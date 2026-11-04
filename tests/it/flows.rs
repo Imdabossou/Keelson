@@ -47,6 +47,27 @@ async fn order_to_cash_with_partial_shipment() {
 }
 
 #[tokio::test]
+async fn voiding_the_last_invoice_reopens_a_closed_order() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let widget = w.widget.clone();
+    w.stock_in(&widget, "2", "10").await;
+    let so = w.c.make("sales_orders", json!({"party_id":w.customer,"warehouse_id":w.wh,"lines":[{"item_id":widget,"qty":"2"}]})).await;
+    w.c.act("sales_orders", &so, "confirm", json!({})).await;
+    let sh = w.c.act("sales_orders", &so, "create_shipment", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    w.c.act("shipments", &sh, "release", json!({})).await;
+    let inv = w.c.act("sales_orders", &so, "create_invoice", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    w.c.act("ar_invoices", &inv, "release", json!({})).await;
+    assert_eq!(w.c.read("sales_orders", &so).await["status"], "closed");
+    w.c.act("ar_invoices", &inv, "void", json!({})).await;
+    assert_eq!(w.c.read("sales_orders", &so).await["status"], "open");
+    let again = w.c.act("sales_orders", &so, "create_invoice", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    w.c.act("ar_invoices", &again, "release", json!({})).await;
+    assert_eq!(w.c.read("sales_orders", &so).await["status"], "closed");
+    assert_books_balance(&mut w.c).await;
+}
+
+#[tokio::test]
 async fn cannot_ship_stock_that_is_not_there_and_failure_leaves_no_trace() {
     let st = state().await;
     let mut w = world(&st).await;
@@ -133,6 +154,43 @@ async fn voiding_a_bill_frees_the_receipt_for_rebilling() {
     w.c.act("ap_bills", &bill2, "release", json!({})).await;
     let tb = w.c.report("trial_balance", "").await;
     assert!(tb.iter().all(|r| r["code"] != "2010"), "GRNI cleared after rebilling: {tb:?}");
+    assert_books_balance(&mut w.c).await;
+}
+
+#[tokio::test]
+async fn voiding_one_of_several_part_bills_returns_exactly_what_it_cleared() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    // 3 units worth 100.00 bill as 33.33, 33.33, then 33.34, so the last bill holds the odd penny.
+    let po = w.c.make("purchase_orders", json!({"party_id":w.vendor,"warehouse_id":w.wh,"rate":"1","lines":[{"item_id":w.widget,"qty":"3","unit_price":"33.3333"}]})).await;
+    w.c.act("purchase_orders", &po, "approve", json!({})).await;
+    let rc = w.c.act("purchase_orders", &po, "create_receipt", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    w.c.act("receipts", &rc, "release", json!({})).await;
+    let mut bills = vec![];
+    for _ in 0..3 {
+        let id = w.c.act("purchase_orders", &po, "create_bill", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+        let mut b = w.c.read("ap_bills", &id).await;
+        b["lines"][0]["qty"] = json!("1");
+        let (s, v) = w.c.call("PUT", &format!("/api/r/ap_bills/{id}"), Some(b)).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        w.c.act("ap_bills", &id, "release", json!({})).await;
+        bills.push(id);
+    }
+    let cleared = |rows: Vec<serde_json::Value>| rows.iter().all(|r| r["code"] != "2010");
+    assert!(cleared(w.c.report("trial_balance", "").await));
+    let last = bills.pop().unwrap();
+    w.c.act("ap_bills", &last, "void", json!({})).await;
+    let line = w.c.read("receipts", &rc).await["lines"][0].clone();
+    assert_eq!(num(&line["billed_value"]), d("66.66"), "the void gave back 33.34, not a recalculated 33.33");
+    assert_eq!(num(&line["billed_qty"]), d("2"));
+    let tb = w.c.report("trial_balance", "").await;
+    let grni = tb.iter().find(|r| r["code"] == "2010").unwrap();
+    assert_eq!(num(&grni["credit"]), d("33.34"));
+    assert_books_balance(&mut w.c).await;
+    // Billing the last unit again clears it to zero.
+    let id = w.c.act("purchase_orders", &po, "create_bill", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    w.c.act("ap_bills", &id, "release", json!({})).await;
+    assert!(cleared(w.c.report("trial_balance", "").await));
     assert_books_balance(&mut w.c).await;
 }
 

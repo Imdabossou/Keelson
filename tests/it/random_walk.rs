@@ -1,0 +1,288 @@
+//! Throws long random sequences of awkward business operations at one company. Individual steps may be
+//! refused by a business rule, which is fine. What must never happen is a server error, or books that stop
+//! reconciling. Each seed is fixed, so a failure can be replayed.
+use crate::support::*;
+use axum::http::StatusCode;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+const PRICES: &[&str] = &["33.33", "0.07", "19.99", "1234.56", "7.77", "100", "0.33"];
+const QTYS: &[&str] = &["1", "2", "3", "0.333", "7", "1.5", "11"];
+const RATES: &[&str] = &["0.8333", "1.1719", "0.79", "0.8571", "1.3333"];
+
+fn pick<'a>(r: &mut StdRng, v: &'a [&'a str]) -> &'a str {
+    v[r.random_range(0..v.len())]
+}
+
+fn pick_id(r: &mut StdRng, v: &[String]) -> Option<String> {
+    if v.is_empty() { None } else { Some(v[r.random_range(0..v.len())].clone()) }
+}
+
+/// Counts how often each step really happened, so a step that never succeeds cannot pass unnoticed.
+#[derive(Default)]
+struct Tally(BTreeMap<&'static str, (u32, u32)>);
+
+impl Tally {
+    /// Returns the reply. A refusal is allowed; a server error is a bug.
+    fn ok(&mut self, step: &'static str, reply: &(StatusCode, Value)) -> bool {
+        assert!(!reply.0.is_server_error(), "{step} caused a server error: {}", reply.1);
+        let e = self.0.entry(step).or_default();
+        if reply.0.is_success() { e.0 += 1 } else { e.1 += 1 }
+        reply.0.is_success()
+    }
+}
+
+async fn walk(seed: u64, steps: usize, require_coverage: bool) {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let mut r = StdRng::seed_from_u64(seed);
+    let c = &mut w.c;
+
+    let eur_gl = c.lookup_id("accounts", "1010").await;
+    let eur_bank = c.make("bank_accounts", json!({"code":"BE","name":"Euro bank","account_id":eur_gl,"currency":"EUR"})).await;
+    let eur_cust = c.make("customers", json!({"code":"CE","name":"Euro customer","currency":"EUR"})).await;
+    let eur_vend = c.make("vendors", json!({"code":"VE","name":"Euro vendor","currency":"EUR"})).await;
+    let wh2 = c.make("warehouses", json!({"code":"W2","name":"Second"})).await;
+    let items: Vec<String> = vec![w.widget.clone(), c.make("items", json!({"sku":"W2","name":"Gadget","type":"stock","sale_price":"19.99","tax_code_id":w.std})).await, c.make("items", json!({"sku":"W3","name":"Thing","type":"stock","sale_price":"7.77"})).await];
+    let fg = c.make("items", json!({"sku":"FG","name":"Assembly","type":"stock","sale_price":"99"})).await;
+    let bom = c.make("boms", json!({"code":"BM","item_id":fg,"output_qty":"3","lines":[{"item_id":items[0],"qty":"2"},{"item_id":items[1],"qty":"0.5"}]})).await;
+    let (rent, adj) = (c.lookup_id("accounts", "6100").await, c.lookup_id("accounts", "5200").await);
+
+    let (mut sos, mut pos, mut ar, mut ap, mut credits_ar, mut pays_ar, mut pays_ap, mut journals) = (vec![], vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
+    let mut released = 0;
+    let mut tally = Tally::default();
+    let mut unapplied: Vec<(&str, String)> = vec![];
+
+    for i in 0..steps {
+        let op = r.random_range(0..16);
+        let item = items[r.random_range(0..items.len())].clone();
+        let (q, p, rate) = (pick(&mut r, QTYS), pick(&mut r, PRICES), pick(&mut r, RATES));
+        let foreign = r.random_bool(0.4);
+        let wh = if r.random_bool(0.8) { w.wh.clone() } else { wh2.clone() };
+        match op {
+            0 => {
+                let d = c.call("POST", "/api/r/stock_docs", Some(json!({"type":"receipt","warehouse_id":wh,"offset_account_id":adj,"lines":[{"item_id":item,"qty":q,"unit_cost":p}]}))).await;
+                if tally.ok("stock receipt", &d) {
+                    let id = d.1["id"].as_str().unwrap().to_string();
+                    released += tally.ok("release stock receipt", &c.act_raw("stock_docs", &id, "release", json!({})).await) as i32;
+                }
+            }
+            1 => {
+                let body = json!({"type": if r.random_bool(0.5) { "issue" } else { "transfer" }, "warehouse_id":w.wh,"to_warehouse_id":wh2,"offset_account_id":adj,"lines":[{"item_id":item,"qty":q}]});
+                let d = c.call("POST", "/api/r/stock_docs", Some(body)).await;
+                if tally.ok("stock move", &d) {
+                    let id = d.1["id"].as_str().unwrap().to_string();
+                    tally.ok("release stock move", &c.act_raw("stock_docs", &id, "release", json!({})).await);
+                }
+            }
+            2 => {
+                let party = if foreign { &eur_vend } else { &w.vendor };
+                let d = c.call("POST", "/api/r/purchase_orders", Some(json!({"party_id":party,"warehouse_id":wh,"rate": if foreign { Some(rate) } else { None },"lines":[{"item_id":item,"qty":q,"unit_price":p,"tax_code_id":w.std}]}))).await;
+                if tally.ok("purchase order", &d) {
+                    let id = d.1["id"].as_str().unwrap().to_string();
+                    if tally.ok("approve", &c.act_raw("purchase_orders", &id, "approve", json!({})).await) { pos.push(id); }
+                }
+            }
+            3 => {
+                let Some(po) = pick_id(&mut r, &pos) else { continue };
+                let d = c.act_raw("purchase_orders", &po, "create_receipt", json!({})).await;
+                if tally.ok("create receipt", &d) {
+                    let id = d.1["redirect"]["id"].as_str().unwrap().to_string();
+                    released += tally.ok("release receipt", &c.act_raw("receipts", &id, "release", json!({})).await) as i32;
+                }
+            }
+            4 => {
+                let Some(po) = pick_id(&mut r, &pos) else { continue };
+                let d = c.act_raw("purchase_orders", &po, "create_bill", json!({})).await;
+                if tally.ok("create bill", &d) {
+                    let id = d.1["redirect"]["id"].as_str().unwrap().to_string();
+                    // Sometimes the vendor charges a different price, or bills only part.
+                    let mut b = c.read("ap_bills", &id).await;
+                    if r.random_bool(0.5) { b["lines"][0]["unit_price"] = json!(p); }
+                    if r.random_bool(0.3) { let half = num(&b["lines"][0]["qty"]) / d_two(); b["lines"][0]["qty"] = json!(half.round_dp(4).to_string()); }
+                    tally.ok("edit bill", &c.call("PUT", &format!("/api/r/ap_bills/{id}"), Some(b)).await);
+                    if tally.ok("release bill", &c.act_raw("ap_bills", &id, "release", json!({})).await) { ap.push(id); released += 1; }
+                }
+            }
+            5 => {
+                let party = if foreign { &eur_cust } else { &w.customer };
+                let d = c.call("POST", "/api/r/sales_orders", Some(json!({"party_id":party,"warehouse_id":wh,"lines":[{"item_id":item,"qty":q},{"item_id":w.service,"qty":"1"}]}))).await;
+                if tally.ok("sales order", &d) {
+                    let id = d.1["id"].as_str().unwrap().to_string();
+                    if tally.ok("confirm", &c.act_raw("sales_orders", &id, "confirm", json!({})).await) { sos.push(id); }
+                }
+            }
+            6 => {
+                let Some(so) = pick_id(&mut r, &sos) else { continue };
+                let d = c.act_raw("sales_orders", &so, "create_shipment", json!({})).await;
+                if tally.ok("create shipment", &d) {
+                    let id = d.1["redirect"]["id"].as_str().unwrap().to_string();
+                    if r.random_bool(0.3) {
+                        let mut s = c.read("shipments", &id).await;
+                        let half = num(&s["lines"][0]["qty"]) / d_two();
+                        s["lines"][0]["qty"] = json!(half.round_dp(4).to_string());
+                        tally.ok("part ship", &c.call("PUT", &format!("/api/r/shipments/{id}"), Some(s)).await);
+                    }
+                    released += tally.ok("release shipment", &c.act_raw("shipments", &id, "release", json!({})).await) as i32;
+                }
+            }
+            7 => {
+                let Some(so) = pick_id(&mut r, &sos) else { continue };
+                let d = c.act_raw("sales_orders", &so, "create_invoice", json!({})).await;
+                if tally.ok("create invoice", &d) {
+                    let id = d.1["redirect"]["id"].as_str().unwrap().to_string();
+                    let mut inv = c.read("ar_invoices", &id).await;
+                    if inv["currency"] == "EUR" { inv["rate"] = json!(rate); tally.ok("set rate", &c.call("PUT", &format!("/api/r/ar_invoices/{id}"), Some(inv)).await); }
+                    if tally.ok("release invoice", &c.act_raw("ar_invoices", &id, "release", json!({})).await) { ar.push(id); released += 1; }
+                }
+            }
+            8 => {
+                let party = if foreign { &eur_cust } else { &w.customer };
+                let credit = r.random_bool(0.3);
+                let d = c.call("POST", "/api/r/ar_invoices", Some(json!({"party_id":party,"rate": if foreign { Some(rate) } else { None },"doc_type": if credit { "credit" } else { "invoice" },"lines":[{"description":"Work","qty":q,"unit_price":p,"tax_code_id":w.std}]}))).await;
+                if tally.ok("direct invoice", &d) {
+                    let id = d.1["id"].as_str().unwrap().to_string();
+                    if tally.ok("release direct", &c.act_raw("ar_invoices", &id, "release", json!({})).await) { if credit { credits_ar.push(id) } else { ar.push(id) } released += 1; }
+                }
+            }
+            9 => {
+                let party = if foreign { &eur_vend } else { &w.vendor };
+                let d = c.call("POST", "/api/r/ap_bills", Some(json!({"party_id":party,"rate": if foreign { Some(rate) } else { None },"lines":[{"description":"Fees","qty":q,"unit_price":p,"account_id":rent}]}))).await;
+                if tally.ok("direct bill", &d) {
+                    let id = d.1["id"].as_str().unwrap().to_string();
+                    if tally.ok("release direct bill", &c.act_raw("ap_bills", &id, "release", json!({})).await) { ap.push(id); released += 1; }
+                }
+            }
+            10 | 11 => {
+                let side_ar = op == 10;
+                let (res, list, payres) = if side_ar { ("ar_invoices", &ar, "ar_payments") } else { ("ap_bills", &ap, "ap_payments") };
+                let Some(inv) = pick_id(&mut r, list) else { continue };
+                let row = c.read(res, &inv).await;
+                let open = num(&row["open_balance"]);
+                if open <= d("0") { continue; }
+                let bank = if row["currency"] == "EUR" { &eur_bank } else { &w.bank };
+                let part = (open * d(if r.random_bool(0.5) { "1" } else { "0.37" })).round_dp(2);
+                if part <= d("0") { continue; }
+                // Sometimes overpay, leaving cash unapplied.
+                let amount = if r.random_bool(0.2) { part + d("5.55") } else { part };
+                // And sometimes record cash now and apply it later.
+                let later = r.random_bool(0.3);
+                let lines = if later { json!([]) } else { json!([{"invoice_id":inv,"amount":part.to_string()}]) };
+                let d2 = c.call("POST", &format!("/api/r/{payres}"), Some(json!({"party_id":row["party_id"],"bank_account_id":bank,"rate": if row["currency"] == "EUR" { Some(rate) } else { None },"amount":amount.to_string(),"lines":lines}))).await;
+                if tally.ok("payment", &d2) {
+                    let id = d2.1["id"].as_str().unwrap().to_string();
+                    if tally.ok("release payment", &c.act_raw(payres, &id, "release", json!({})).await) {
+                        released += 1;
+                        // Half of the later ones stay unapplied, for voids to find.
+                        if later && r.random_bool(0.5) {
+                            tally.ok("apply payment", &c.act_raw(payres, &id, "apply", json!({"invoice_id":inv,"amount":part.to_string()})).await);
+                        } else if later {
+                            unapplied.push((payres, id.clone()));
+                        }
+                        if side_ar { pays_ar.push(id) } else { pays_ap.push(id) }
+                    }
+                }
+            }
+            12 => {
+                let Some(cr) = pick_id(&mut r, &credits_ar) else { continue };
+                let Some(inv) = pick_id(&mut r, &ar) else { continue };
+                let open = num(&c.read("ar_invoices", &cr).await["open_balance"]);
+                let amt = (open * d("0.5")).round_dp(2);
+                tally.ok("apply credit", &c.act_raw("ar_invoices", &cr, "apply_credit", json!({"invoice_id":inv,"amount":amt.to_string()})).await);
+            }
+            13 => {
+                // Voids: of invoices, bills and payments, often refused because something is applied.
+                match r.random_range(0..3) {
+                    0 => if let Some(x) = pick_id(&mut r, &ar) { tally.ok("void invoice", &c.act_raw("ar_invoices", &x, "void", json!({})).await); },
+                    1 => if let Some(x) = pick_id(&mut r, &ap) { tally.ok("void bill", &c.act_raw("ap_bills", &x, "void", json!({})).await); },
+                    _ => {
+                        if r.random_bool(0.6) && !unapplied.is_empty() {
+                            let (res, x) = unapplied.swap_remove(r.random_range(0..unapplied.len()));
+                            tally.ok("void payment", &c.act_raw(res, &x, "void", json!({})).await);
+                        } else if r.random_bool(0.5) {
+                            if let Some(x) = pick_id(&mut r, &pays_ar) { tally.ok("void payment", &c.act_raw("ar_payments", &x, "void", json!({})).await); }
+                        } else if let Some(x) = pick_id(&mut r, &pays_ap) { tally.ok("void payment", &c.act_raw("ap_payments", &x, "void", json!({})).await); }
+                    }
+                }
+            }
+            14 => {
+                let d = c.call("POST", "/api/r/production_orders", Some(json!({"bom_id":bom,"qty":q,"warehouse_id":w.wh}))).await;
+                if tally.ok("production", &d) {
+                    let id = d.1["id"].as_str().unwrap().to_string();
+                    tally.ok("complete", &c.act_raw("production_orders", &id, "complete", json!({})).await);
+                }
+            }
+            _ => {
+                let d = c.call("POST", "/api/r/journals", Some(json!({"description":"Manual","lines":[{"account_id":rent,"debit":p},{"account_id":eur_gl,"credit":p}]}))).await;
+                if tally.ok("journal", &d) {
+                    let id = d.1["id"].as_str().unwrap().to_string();
+                    if tally.ok("post", &c.act_raw("journals", &id, "post", json!({})).await) { journals.push(id); }
+                }
+                if r.random_bool(0.3) && let Some(j) = pick_id(&mut r, &journals) {
+                    tally.ok("reverse", &c.act_raw("journals", &j, "reverse", json!({})).await);
+                }
+            }
+        }
+        if i % 25 == 24 {
+            assert_books_balance(c).await;
+            assert_grni(c).await;
+        }
+    }
+    assert_books_balance(c).await;
+    assert_grni(c).await;
+    println!("seed {seed}: {:?}", tally.0);
+    if !require_coverage {
+        return;
+    }
+    for step in ["release receipt", "release bill", "release shipment", "release invoice", "release direct", "release direct bill", "release payment", "complete", "release stock move", "post", "apply payment", "void payment"] {
+        assert!(tally.0.get(step).is_some_and(|x| x.0 > 0), "seed {seed}: '{step}' never succeeded, so this walk proves little: {:?}", tally.0);
+    }
+    assert!(released > steps as i32 / 8, "seed {seed}: too few steps did anything ({released}), so this walk proves little");
+}
+
+fn d_two() -> rust_decimal::Decimal {
+    d("2")
+}
+
+/// Received but not billed goods must equal the balance of their control account.
+async fn assert_grni(c: &mut Client) {
+    let tb = c.report("trial_balance", "").await;
+    let gl = tb.iter().find(|r| r["code"] == "2010").map(|r| num(&r["credit"]) - num(&r["debit"])).unwrap_or_default();
+    let mut unbilled = d("0");
+    let list = c.get("/api/r/receipts?limit=500&filter.status=released").await;
+    for row in list["rows"].as_array().unwrap() {
+        let id = row["id"].as_str().unwrap().to_string();
+        let rc = c.read("receipts", &id).await;
+        for l in rc["lines"].as_array().unwrap() {
+            unbilled += num(&l["value"]) - num(&l["billed_value"]);
+        }
+    }
+    assert_eq!(gl, unbilled, "goods received not invoiced does not match its ledger account");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn random_business_days_seed_1() {
+    walk(1, 400, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn random_business_days_seed_2() {
+    walk(2, 400, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn random_business_days_seed_3() {
+    walk(20261104, 400, true).await;
+}
+
+/// A longer soak, run by hand: WALK_SEEDS=50 cargo test --test it soak -- --ignored
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "long running"]
+async fn soak() {
+    let n: u64 = std::env::var("WALK_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(20);
+    for seed in 100..100 + n {
+        walk(seed, 400, false).await;
+    }
+}

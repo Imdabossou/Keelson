@@ -415,6 +415,9 @@ fn all() -> Vec<Res> {
     v.push(Res {
         search: vec!["name"],
         can_delete: true,
+        // A closed period only changes through Reopen, which needs the stronger permission.
+        edit_when: vec!["open"],
+        delete_when: vec!["open"],
         fields: vec![
             text("name", "Name").req().ls(),
             date("start_date", "Start").req().ls(),
@@ -700,8 +703,9 @@ fn all() -> Vec<Res> {
             fixed: true,
             fields: vec![rf("item_id", "Item", "items").ro(), qty("qty", "Quantity").req(), money("value", "Cost").ro()],
         }),
-        actions: vec![act("release", "Release", &["draft"], "sales.post").primary()],
-        ..base("shipments", "Shipments", "Shipment", "sales", "shipments", "number", "date desc, number desc")
+        actions: vec![act("release", "Release", &["draft"], "inventory.post").primary()],
+        // Sales raises the shipment; the warehouse confirms what actually left.
+        ..base("shipments", "Shipments", "Shipment", "inventory", "shipments", "number", "date desc, number desc")
     });
     // ---------- Purchasing
     v.push(doc_status_rules(Res {
@@ -754,10 +758,11 @@ fn all() -> Vec<Res> {
             fk: "receipt_id",
             title: "Lines",
             fixed: true,
-            fields: vec![rf("item_id", "Item", "items").ro(), qty("qty", "Quantity").req(), money("value", "Value").ro(), qty("billed_qty", "Billed").ro()],
+            fields: vec![rf("item_id", "Item", "items").ro(), qty("qty", "Quantity").req(), money("value", "Value").ro(), qty("billed_qty", "Billed").ro(), money("billed_value", "Billed value").ro()],
         }),
-        actions: vec![act("release", "Release", &["draft"], "purchasing.post").primary()],
-        ..base("receipts", "Purchase receipts", "Purchase receipt", "purchasing", "receipts", "number", "date desc, number desc")
+        actions: vec![act("release", "Release", &["draft"], "inventory.post").primary()],
+        // Purchasing raises the receipt; the warehouse confirms what actually arrived.
+        ..base("receipts", "Purchase receipts", "Purchase receipt", "inventory", "receipts", "number", "date desc, number desc")
     });
     // ---------- Projects
     v.push(master(

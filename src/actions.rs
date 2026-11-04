@@ -132,7 +132,7 @@ pub async fn dispatch(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action
         }
         ("fiscal_periods", "close") => close_period(c, id).await?,
         ("fiscal_periods", "reopen") => {
-            sqlx::query("update fiscal_periods set status = 'open', version = version + 1 where id = $1").bind(id).execute(&mut *c).await?;
+            sqlx::query("update fiscal_periods set status = 'open', version = version + 1 where id = $1 and status = 'closed'").bind(id).execute(&mut *c).await?;
         }
         ("ar_invoices" | "ap_bills", "release") => subledger::release_invoice(c, ctx, id).await?,
         ("ar_invoices" | "ap_bills", "void") => subledger::void_invoice(c, ctx, id, p_date(p, "date")?).await?,

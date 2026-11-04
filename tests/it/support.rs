@@ -184,6 +184,12 @@ pub async fn assert_books_balance(c: &mut Client) {
     assert_eq!(num(&ar.last().unwrap()["total"]), gl_balance("1100"), "receivables aging does not match the ledger");
     let ap = c.report("ap_aging", "").await;
     assert_eq!(num(&ap.last().unwrap()["total"]), -gl_balance("2000"), "payables aging does not match the ledger");
+    // The stored open balances, which screens and the dashboard show, must agree too.
+    let stored = |rows: Value| rows["rows"].as_array().unwrap().iter().map(|r| num(&r["balance"])).sum::<Decimal>();
+    let customers = c.get("/api/r/customers?limit=500").await;
+    assert_eq!(stored(customers), gl_balance("1100"), "customer balances do not match the ledger");
+    let vendors = c.get("/api/r/vendors?limit=500").await;
+    assert_eq!(stored(vendors), -gl_balance("2000"), "vendor balances do not match the ledger");
     let stock = c.report("stock_valuation", "").await;
     let value: Decimal = stock.iter().map(|r| num(&r["value"])).sum();
     assert_eq!(value, gl_balance("1200"), "stock valuation does not match the ledger");

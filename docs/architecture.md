@@ -1,0 +1,52 @@
+# Architecture
+
+One Rust binary (axum, sqlx) serves the API and an embedded web client. PostgreSQL holds everything.
+
+```
+src/meta.rs        Every screen: fields, lines, actions, reports. The single source of truth.
+src/crud.rs        Generic list, read, create, update, delete, CSV, notes, driven by meta.
+src/actions.rs     Workflow buttons, dispatched by resource and action name.
+src/gl.rs          The posting engine. Every financial effect goes through gl::post.
+src/subledger.rs   Receivables and payables: one implementation, two sides.
+src/orders.rs      Sales and purchase flows.
+src/stock.rs       Stock ledger at moving average cost.
+src/calc.rs        Pure financial calculations, unit tested.
+src/reports.rs     Reports return columns and rows, so the UI and CSV are generic.
+src/ctx.rs         Who is calling, and their permissions.
+src/db.rs          Migrations and tenant-scoped transactions.
+web/app.js         The client: draws every screen from /api/meta. No build step.
+migrations/        Schema, including the triggers that enforce the ledger rules.
+tests/it/          End-to-end tests through the real router against real PostgreSQL.
+```
+
+## Request path
+
+The `Ctx` extractor resolves a session cookie or API token to a user, company and permissions. A handler checks
+a permission, then opens `ctx.begin()`: a transaction with `app.tenant_id` set. Row level security does the rest.
+A request either commits entirely or leaves no trace.
+
+## Adding a master data screen
+
+1. Add a table in a new migration, with `tenant_id`, `id`, `version`, and composite foreign keys. End with
+   `select lw_apply_rls();`.
+2. Add a `Res` in `src/meta.rs`. The API, screen, CSV, OpenAPI and search all follow.
+
+## Adding a workflow action
+
+1. Add an `act(...)` to the resource in `src/meta.rs`, with its permission and any parameters.
+2. Handle it in `actions::dispatch`. Lock the row, check its status, post through `gl::post`.
+3. Add a test that ends with `assert_books_balance`.
+
+## Rules worth keeping
+
+- SQL identifiers come only from `meta.rs`, never from a request. Values are always bound. Dynamic SQL is marked
+  with `AssertSqlSafe` so it stays easy to audit.
+- Record text reaches the page only through `textContent`, and the content security policy allows no inline scripts.
+- Lock before checking status, and lock rows in a consistent order.
+- Anything financial must be reversible by a mirror entry, never by editing.
+- Business rule failures return 422 with a sentence telling the user what to do next.
+
+## Permissions
+
+Permissions are `module.read`, `module.write` and `module.post`, with `module.*` and `*` as wildcards. Read sees,
+write edits drafts and master data, post does anything that affects the books.

@@ -134,6 +134,19 @@ async fn roles_limit_what_each_user_can_do() {
     let inv = w.c.make("ap_bills", json!({"party_id":w.vendor,"lines":[{"description":"x","qty":"1","unit_price":"1"}]})).await;
     let (s, _) = sales.act_raw("ap_bills", &inv, "release", json!({})).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
+    // Sales raises a shipment but cannot confirm it; the warehouse can, and cannot sell.
+    let widget = w.widget.clone();
+    w.stock_in(&widget, "5", "10").await;
+    let so = sales.make("sales_orders", json!({"party_id":w.customer,"warehouse_id":w.wh,"lines":[{"item_id":widget,"qty":"1"}]})).await;
+    sales.act("sales_orders", &so, "confirm", json!({})).await;
+    let sh = sales.act("sales_orders", &so, "create_shipment", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    let (s, _) = sales.act_raw("shipments", &sh, "release", json!({})).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let mut warehouse = invite_user(&st, &mut w.c, "Warehouse").await;
+    warehouse.act("shipments", &sh, "release", json!({})).await;
+    let (s, _) = warehouse.act_raw("sales_orders", &so, "create_invoice", json!({})).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
     let meta = sales.get("/api/meta").await;
     assert!(meta["resources"].as_array().unwrap().iter().all(|r| r["module"] != "gl"), "menus only show what the role can reach");
 }

@@ -68,6 +68,12 @@ async fn closed_period_refuses_postings_until_reopened() {
     c.call("DELETE", &format!("/api/r/journals/{draft}"), None).await;
     c.act("fiscal_periods", &period, "close", json!({})).await;
 
+    // A closed period cannot be edited or deleted out of the way.
+    let (s, _) = c.call("PUT", &format!("/api/r/fiscal_periods/{period}"), Some(json!({"name":"Moved"}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    let (s, _) = c.call("DELETE", &format!("/api/r/fiscal_periods/{period}"), None).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+
     let j = c.make("journals", json!({"lines":[{"account_id":rent,"debit":"10"},{"account_id":cash,"credit":"10"}]})).await;
     let (s, v) = c.act_raw("journals", &j, "post", json!({})).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);

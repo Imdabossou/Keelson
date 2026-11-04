@@ -118,6 +118,7 @@ pub async fn release_invoice(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resul
             }
             let grni = grni_portion(rq, rv.unwrap_or_default(), bq, bv, qty);
             sqlx::query("update receipt_lines set billed_qty = billed_qty + $2, billed_value = billed_value + $3 where id = $1").bind(rl).bind(qty).bind(grni).execute(&mut *c).await?;
+            sqlx::query("update invoice_lines set grni_amount = $2 where id = $1").bind(l.get::<Uuid, _>("id")).bind(grni).execute(&mut *c).await?;
             lines.push(Line::new(gl::default_account(c, "grni").await?, grni).desc(desc.clone()).project(project).branch(h.branch_id));
             let ppv = base - grni;
             if !ppv.is_zero() {
@@ -197,19 +198,19 @@ pub async fn void_invoice(c: &mut PgConnection, ctx: &Ctx, id: Uuid, date: Naive
     if let Some(j) = h.journal_id {
         gl::reverse(c, ctx, j, date).await?;
     }
-    // Undo receipt matching using the values at which it was matched.
-    let lines = sqlx::query("select id, receipt_line_id, qty from invoice_lines where invoice_id = $1 and receipt_line_id is not null").bind(id).fetch_all(&mut *c).await?;
-    for l in &lines {
-        let rl: Uuid = l.get("receipt_line_id");
-        let qty: Decimal = l.get("qty");
-        let row = sqlx::query("select qty, value, billed_qty, billed_value from receipt_lines where id = $1 for update").bind(rl).fetch_one(&mut *c).await?;
-        let (bq, bv): (Decimal, Decimal) = (row.get("billed_qty"), row.get("billed_value"));
-        let rv: Option<Decimal> = row.get("value");
-        let rq: Decimal = row.get("qty");
-        let back = if qty >= bq { bv } else { round2(rv.unwrap_or_default() * qty / rq).min(bv) };
-        sqlx::query("update receipt_lines set billed_qty = billed_qty - $2, billed_value = billed_value - $3 where id = $1").bind(rl).bind(qty).bind(back).execute(&mut *c).await?;
-    }
+    // Undo receipt matching with exactly the value this bill cleared.
+    sqlx::query(
+        "update receipt_lines r set billed_qty = r.billed_qty - l.qty, billed_value = r.billed_value - l.grni_amount
+         from invoice_lines l where l.invoice_id = $1 and l.receipt_line_id = r.id",
+    )
+    .bind(id)
+    .execute(&mut *c)
+    .await?;
     sqlx::query("update time_entries set status = 'released', invoice_id = null where invoice_id = $1").bind(id).execute(&mut *c).await?;
+    // Its order may have closed itself on this document. What it covered needs billing again, so reopen it.
+    let order: Option<Uuid> = sqlx::query_scalar("select source_order_id from invoices where id = $1").bind(id).fetch_one(&mut *c).await?;
+    let table = if h.side == "ar" { "sales_orders" } else { "purchase_orders" };
+    sqlx::query(AssertSqlSafe(format!("update {table} set status = 'open', version = version + 1 where id = $1 and status = 'closed'"))).bind(order).execute(&mut *c).await?;
     sqlx::query("update invoices set status = 'void', open_balance = 0, open_base = 0, version = version + 1 where id = $1").bind(id).execute(&mut *c).await?;
     Ok(())
 }

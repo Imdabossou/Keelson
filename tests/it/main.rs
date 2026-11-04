@@ -3,4 +3,5 @@
 mod accounting;
 mod flows;
 mod platform;
+mod random_walk;
 mod support;
