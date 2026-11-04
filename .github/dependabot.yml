@@ -1,0 +1,19 @@
+# Proposes updates to the pinned GitHub Actions and Rust crates once a month, against development.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    target-branch: development
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: cargo
+    directory: /
+    target-branch: development
+    schedule:
+      interval: monthly
+    groups:
+      crates:
+        patterns: ["*"]

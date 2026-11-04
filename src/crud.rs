@@ -1,0 +1,644 @@
+//! Generic list, read, create, update, delete, CSV import/export and notes, driven by `meta`.
+use crate::AppState;
+use sqlx::AssertSqlSafe;
+use crate::ctx::Ctx;
+use crate::db::Tx;
+use crate::error::{AppError, Result, rule};
+use crate::gl;
+use crate::meta::{self, Field, Res};
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::header;
+use axum::response::{IntoResponse, Response};
+use serde_json::{Map, Value, json};
+use sqlx::PgConnection;
+use std::collections::HashMap;
+use uuid::Uuid;
+
+pub fn res(name: &str) -> Result<&'static Res> {
+    meta::find(name).ok_or(AppError::NotFound)
+}
+
+fn row_expr(r: &Res) -> String {
+    let mut s = String::from("to_jsonb(t) - 'tenant_id'");
+    for h in &r.hidden {
+        s.push_str(&format!(" - '{h}'"));
+    }
+    s = format!("({s})");
+    let labels = ref_labels(&r.fields, "t");
+    if !labels.is_empty() {
+        s.push_str(&format!(" || jsonb_build_object({labels})"));
+    }
+    s
+}
+
+/// Each reference column also returns `<col>__label`, the readable name of what it points to.
+fn ref_labels(fields: &[Field], alias: &str) -> String {
+    fields
+        .iter()
+        .filter_map(|f| {
+            let t = target_sql(f.target?)?;
+            let col = f.name;
+            Some(format!("'{col}__label', (select {label} from {table} r where r.{key} = {alias}.{col})", label = t.0, table = t.1, key = t.2))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn target_sql(target: &str) -> Option<(String, &'static str, &'static str)> {
+    if target == "users_public" {
+        return Some(("r.name || ' <' || r.email || '>'".into(), "users", "id"));
+    }
+    if target == "currencies" {
+        return Some(("r.code".into(), "currencies", "code"));
+    }
+    let tr = meta::find(target)?;
+    Some((qualify(tr.label_sql), tr.table, "id"))
+}
+
+/// Prefixes the bare columns of a label expression with the alias `r`.
+fn qualify(label: &str) -> String {
+    label
+        .split(" || ")
+        .map(|part| if part.starts_with('\'') { part.to_string() } else { format!("r.{part}") })
+        .collect::<Vec<_>>()
+        .join(" || ")
+}
+
+fn fixed_where(r: &Res, alias: &str) -> String {
+    r.fixed.iter().map(|(c, v)| format!(" and {alias}.{c}::text = '{v}'")).collect()
+}
+
+fn checked_order(r: &Res, sort: Option<&str>, dir: Option<&str>) -> String {
+    if let Some(s) = sort
+        && let Some(fld) = r.field(s) {
+            let d = if dir == Some("desc") { "desc" } else { "asc" };
+            return format!("t.{} {d} nulls last, t.id", fld.name);
+        }
+    let ord = r.order.split(',').map(|p| format!("t.{}", p.trim())).collect::<Vec<_>>().join(", ");
+    format!("{ord}, t.{}", if r.table == "currencies" { "code" } else { "id" })
+}
+
+struct ListQuery {
+    where_sql: String,
+    binds: Vec<String>,
+}
+
+fn build_where(r: &Res, q: &HashMap<String, String>) -> ListQuery {
+    let mut w = format!("true{}", fixed_where(r, "t"));
+    let mut binds: Vec<String> = vec![];
+    if let Some(term) = q.get("q").map(|s| s.trim()).filter(|s| !s.is_empty())
+        && !r.search.is_empty() {
+            binds.push(format!("%{}%", term.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")));
+            let n = binds.len();
+            let ors = r.search.iter().map(|c| format!("t.{c} ilike ${n}")).collect::<Vec<_>>().join(" or ");
+            w.push_str(&format!(" and ({ors})"));
+        }
+    for (k, v) in q {
+        if let Some(col) = k.strip_prefix("filter.")
+            && let Some(fld) = r.field(col) {
+                binds.push(v.clone());
+                w.push_str(&format!(" and t.{}::text = ${}", fld.name, binds.len()));
+            }
+    }
+    ListQuery { where_sql: w, binds }
+}
+
+async fn list_rows(c: &mut PgConnection, r: &Res, q: &HashMap<String, String>, limit: i64, offset: i64) -> Result<(Vec<Value>, i64)> {
+    let lq = build_where(r, q);
+    let order = checked_order(r, q.get("sort").map(String::as_str), q.get("dir").map(String::as_str));
+    let sql = format!("select {} from {} t where {} order by {order} limit {limit} offset {offset}", row_expr(r), r.table, lq.where_sql);
+    let mut qry = sqlx::query_scalar::<_, Value>(AssertSqlSafe(sql.clone()));
+    for b in &lq.binds {
+        qry = qry.bind(b);
+    }
+    let rows = qry.fetch_all(&mut *c).await?;
+    let count_sql = format!("select count(*) from {} t where {}", r.table, lq.where_sql);
+    let mut cq = sqlx::query_scalar::<_, i64>(AssertSqlSafe(count_sql.clone()));
+    for b in &lq.binds {
+        cq = cq.bind(b);
+    }
+    let total = cq.fetch_one(&mut *c).await?;
+    Ok((rows, total))
+}
+
+pub async fn list(ctx: Ctx, State(st): State<AppState>, Path(name): Path<String>, Query(q): Query<HashMap<String, String>>) -> Result<Json<Value>> {
+    let r = res(&name)?;
+    ctx.need(&r.perm("read"))?;
+    let limit = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(50i64).clamp(1, 500);
+    let offset = q.get("offset").and_then(|v| v.parse().ok()).unwrap_or(0i64).max(0);
+    let mut tx = ctx.begin(&st).await?;
+    let (rows, total) = list_rows(&mut tx, r, &q, limit, offset).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"rows": rows, "total": total})))
+}
+
+pub async fn lookup(ctx: Ctx, State(st): State<AppState>, Path(name): Path<String>, Query(q): Query<HashMap<String, String>>) -> Result<Json<Value>> {
+    let r = res(&name)?;
+    // Pickers on one module's screens need labels from another's. Shared master data is open to any
+    // role that can read something; documents and administration records need their own module's read.
+    let shared = r.number.is_none() && r.module != "admin";
+    if shared {
+        if !ctx.perms.iter().any(|p| p == "*" || p.ends_with(".read") || p.ends_with(".*")) {
+            return Err(AppError::Forbidden("Your role does not allow this.".into()));
+        }
+    } else {
+        ctx.need(&r.perm("read"))?;
+    }
+    let key = if r.table == "currencies" { "code" } else { "id" };
+    let label = qualify(r.label_sql);
+    let extras: String = r.lookup_extra.iter().map(|c| format!(", '{c}', r.{c}")).collect();
+    let open_extra = if r.table == "invoices" { ", 'open_balance', r.open_balance, 'total', r.total" } else { "" };
+    let mut w = format!("true{}", fixed_where(r, "r"));
+    if r.table == "invoices" && q.get("open").is_some_and(|v| v == "1") {
+        w.push_str(" and r.status = 'released' and r.doc_type = 'invoice' and r.open_balance > 0");
+    }
+    if r.table == "invoices" {
+        // Parsed as a uuid first, so only a well-formed id can reach the SQL text.
+        if let Some(p) = q.get("party").and_then(|s| Uuid::parse_str(s).ok()) {
+            w.push_str(&format!(" and r.party_id = '{p}'"));
+        }
+    }
+    let term = q.get("q").map(|s| s.trim().to_string()).unwrap_or_default();
+    let pattern = format!("%{}%", term.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+    let search = if term.is_empty() { "true".to_string() } else { format!("({label}) ilike $1") };
+    let sql = format!(
+        "select jsonb_build_object('id', r.{key}, 'label', {label}{extras}{open_extra}) from {table} r where {w} and {search}
+         order by {label} limit 20",
+        table = r.table
+    );
+    let mut tx = ctx.begin(&st).await?;
+    let rows: Vec<Value> = if term.is_empty() {
+        sqlx::query_scalar(AssertSqlSafe(sql.clone())).fetch_all(&mut *tx).await?
+    } else {
+        sqlx::query_scalar(AssertSqlSafe(sql.clone())).bind(pattern).fetch_all(&mut *tx).await?
+    };
+    tx.commit().await?;
+    Ok(Json(json!({"rows": rows})))
+}
+
+pub async fn read_row(c: &mut PgConnection, r: &Res, id: Uuid) -> Result<Value> {
+    let sql = format!("select {} from {} t where t.id = $1{}", row_expr(r), r.table, fixed_where(r, "t"));
+    let mut row: Value = sqlx::query_scalar(AssertSqlSafe(sql.clone())).bind(id).fetch_one(&mut *c).await?;
+    if let Some(l) = &r.lines {
+        let mut expr = String::from("to_jsonb(t) - 'tenant_id'");
+        let labels = ref_labels(&l.fields, "t");
+        if !labels.is_empty() {
+            expr = format!("({expr}) || jsonb_build_object({labels})");
+        }
+        let sql = format!("select {expr} from {} t where t.{} = $1 order by t.line_no, t.id", l.table, l.fk);
+        let rows: Vec<Value> = sqlx::query_scalar(AssertSqlSafe(sql.clone())).bind(id).fetch_all(&mut *c).await?;
+        row["lines"] = Value::Array(rows);
+    }
+    Ok(row)
+}
+
+pub async fn get(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Path<(String, Uuid)>) -> Result<Json<Value>> {
+    let r = res(&name)?;
+    ctx.need(&r.perm("read"))?;
+    let mut tx = ctx.begin(&st).await?;
+    let row = read_row(&mut tx, r, id).await?;
+    tx.commit().await?;
+    Ok(Json(row))
+}
+
+/// Keeps only editable fields, turns blanks into nulls and checks required values.
+fn clean(fields: &[Field], body: &Map<String, Value>, creating: bool) -> Result<Map<String, Value>> {
+    let mut out = Map::new();
+    for fld in fields {
+        if fld.readonly {
+            continue;
+        }
+        match body.get(fld.name) {
+            Some(Value::String(s)) if s.trim().is_empty() => {
+                if fld.required {
+                    return rule(format!("{} is required.", fld.label));
+                }
+                out.insert(fld.name.to_string(), Value::Null);
+            }
+            Some(Value::Null) if fld.required => return rule(format!("{} is required.", fld.label)),
+            Some(v) => {
+                out.insert(fld.name.to_string(), v.clone());
+            }
+            None if creating && fld.required && fld.default.is_none() => {
+                return rule(format!("{} is required.", fld.label));
+            }
+            None => {}
+        }
+    }
+    Ok(out)
+}
+
+fn apply_defaults(r: &Res, ctx: &Ctx, obj: &mut Map<String, Value>) {
+    for fld in &r.fields {
+        if fld.readonly || obj.get(fld.name).is_some_and(|v| !v.is_null()) {
+            continue;
+        }
+        if fld.default == Some("today") {
+            obj.insert(fld.name.to_string(), json!(chrono::Local::now().date_naive().to_string()));
+        }
+    }
+    if r.field("currency").is_some() && !obj.get("currency").is_some_and(|v| !v.is_null()) && r.recalc.is_some() {
+        obj.insert("currency".into(), json!(ctx.base_currency));
+    }
+}
+
+/// Fills the document currency from the party when none was given.
+async fn party_currency(c: &mut PgConnection, ctx: &Ctx, r: &Res, obj: &mut Map<String, Value>, explicit: bool) -> Result<()> {
+    if r.recalc.is_none() || explicit {
+        return Ok(());
+    }
+    if let Some(p) = obj.get("party_id").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok()) {
+        let cur: Option<Option<String>> = sqlx::query_scalar("select currency from business_accounts where id = $1").bind(p).fetch_optional(&mut *c).await?;
+        obj.insert("currency".into(), json!(cur.flatten().unwrap_or_else(|| ctx.base_currency.clone())));
+    }
+    Ok(())
+}
+
+pub async fn insert_row(c: &mut PgConnection, table: &str, obj: &Map<String, Value>, extra: &[(&str, Value)]) -> Result<Uuid> {
+    let mut m = obj.clone();
+    for (k, v) in extra {
+        m.insert((*k).to_string(), v.clone());
+    }
+    // Column names here always come from `meta`: `clean` only passes fields it defines.
+    let cols = m.keys().cloned().collect::<Vec<_>>().join(", ");
+    let sql = format!("insert into {table} ({cols}) select {cols} from jsonb_populate_record(null::{table}, $1) returning id");
+    Ok(sqlx::query_scalar(AssertSqlSafe(sql.clone())).bind(Value::Object(m)).fetch_one(&mut *c).await?)
+}
+
+async fn save_lines(c: &mut PgConnection, r: &Res, id: Uuid, body: &Map<String, Value>) -> Result<()> {
+    let (Some(l), Some(Value::Array(incoming))) = (&r.lines, body.get("lines")) else { return Ok(()) };
+    let keep: Vec<Uuid> = incoming.iter().filter_map(|x| x.get("id").and_then(Value::as_str)).filter_map(|s| Uuid::parse_str(s).ok()).collect();
+    sqlx::query(AssertSqlSafe(format!("delete from {} where {} = $1 and not (id = any($2))", l.table, l.fk))).bind(id).bind(&keep).execute(&mut *c).await?;
+    for (i, line) in incoming.iter().enumerate() {
+        let Value::Object(line) = line else { return Err(AppError::BadRequest("Each line must be an object.".into())) };
+        let line_id = line.get("id").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok());
+        let cleaned = clean(&l.fields, line, line_id.is_none()).map_err(|e| match e {
+            AppError::Rule(m) => AppError::Rule(format!("Line {}: {m}", i + 1)),
+            o => o,
+        })?;
+        match line_id {
+            Some(lid) => {
+                let mut sets = vec![format!("line_no = {}", i + 1)];
+                if !cleaned.is_empty() {
+                    let cols = cleaned.keys().cloned().collect::<Vec<_>>().join(", ");
+                    sets.push(format!("({cols}) = (select {cols} from jsonb_populate_record(null::{}, $3))", l.table));
+                }
+                let sql = format!("update {} set {} where id = $1 and {} = $2", l.table, sets.join(", "), l.fk);
+                let res = sqlx::query(AssertSqlSafe(sql.clone())).bind(lid).bind(id).bind(Value::Object(cleaned.clone())).execute(&mut *c).await;
+                if res?.rows_affected() == 0 {
+                    return Err(AppError::BadRequest(format!("Line {} no longer exists.", i + 1)));
+                }
+            }
+            None => {
+                if l.fixed {
+                    return rule("Lines on this document come from its order and cannot be added here.");
+                }
+                insert_row(c, l.table, &cleaned, &[(l.fk, json!(id)), ("line_no", json!(i + 1))]).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Defaults missing prices and tax from the item, works out each line, and totals the header.
+pub async fn recalc(c: &mut PgConnection, r: &Res, id: Uuid) -> Result<()> {
+    let Some(kind) = r.recalc else { return Ok(()) };
+    let (lines, fk, price, hdr) = match kind {
+        "ar" => ("invoice_lines", "invoice_id", "sale_price", "invoices"),
+        "ap" => ("invoice_lines", "invoice_id", "last_cost", "invoices"),
+        "so" => ("sales_order_lines", "order_id", "sale_price", "sales_orders"),
+        _ => ("purchase_order_lines", "order_id", "last_cost", "purchase_orders"),
+    };
+    sqlx::query(AssertSqlSafe(format!(
+        "update {lines} l set description = coalesce(l.description, i.name), unit_price = coalesce(l.unit_price, i.{price}),
+           tax_code_id = coalesce(l.tax_code_id, i.tax_code_id)
+         from items i where i.id = l.item_id and l.{fk} = $1"
+    )))
+    .bind(id)
+    .execute(&mut *c)
+    .await?;
+    sqlx::query(AssertSqlSafe(format!(
+        "update {lines} l set amount = round(l.qty * coalesce(l.unit_price, 0), 2),
+           tax_amount = round(round(l.qty * coalesce(l.unit_price, 0), 2) * coalesce((select x.rate from tax_codes x where x.id = l.tax_code_id), 0) / 100, 2)
+         where l.{fk} = $1"
+    )))
+    .bind(id)
+    .execute(&mut *c)
+    .await?;
+    sqlx::query(AssertSqlSafe(format!(
+        "update {hdr} h set subtotal = s.a, tax_total = s.t, total = s.a + s.t
+         from (select coalesce(sum(amount),0) a, coalesce(sum(tax_amount),0) t from {lines} where {fk} = $1) s where h.id = $1"
+    )))
+    .bind(id)
+    .execute(&mut *c)
+    .await?;
+    Ok(())
+}
+
+fn body_map(v: Value) -> Result<Map<String, Value>> {
+    match v {
+        Value::Object(m) => Ok(m),
+        _ => Err(AppError::BadRequest("Expected a JSON object.".into())),
+    }
+}
+
+pub async fn create_record(c: &mut PgConnection, ctx: &Ctx, r: &Res, body: Map<String, Value>) -> Result<Uuid> {
+    let explicit_currency = body.get("currency").is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
+    let mut obj = clean(&r.fields, &body, true)?;
+    apply_defaults(r, ctx, &mut obj);
+    party_currency(c, ctx, r, &mut obj, explicit_currency).await?;
+    let mut extra: Vec<(&str, Value)> = r.fixed.iter().map(|(k, v)| (*k, parse_fixed(v))).collect();
+    if let Some((key, prefix)) = r.number {
+        extra.push(("number", json!(gl::next_number(c, key, prefix).await?)));
+    }
+    let id = insert_row(c, r.table, &obj, &extra).await?;
+    save_lines(c, r, id, &body).await?;
+    recalc(c, r, id).await?;
+    let after = read_row(c, r, id).await?;
+    gl::audit(c, ctx, r.name, Some(id), "create", None, Some(&after)).await?;
+    Ok(id)
+}
+
+fn parse_fixed(v: &str) -> Value {
+    match v {
+        "true" => json!(true),
+        "false" => json!(false),
+        o => json!(o),
+    }
+}
+
+pub async fn create(ctx: Ctx, State(st): State<AppState>, Path(name): Path<String>, Json(body): Json<Value>) -> Result<Json<Value>> {
+    let r = res(&name)?;
+    ctx.need(&r.perm("write"))?;
+    if !r.can_create {
+        return rule(format!("{} are not created directly.", r.title));
+    }
+    let body = body_map(body)?;
+    let mut tx = ctx.begin(&st).await?;
+    guard_admin_write(r, &body)?;
+    let id = create_record(&mut tx, &ctx, r, body).await?;
+    let row = read_row(&mut tx, r, id).await?;
+    tx.commit().await?;
+    Ok(Json(row))
+}
+
+fn guard_admin_write(r: &Res, body: &Map<String, Value>) -> Result<()> {
+    if r.name == "roles"
+        && let Some(Value::Array(p)) = body.get("perms")
+            && p.iter().any(|x| !x.is_string()) {
+                return rule("Permissions must be a list of names.");
+            }
+    Ok(())
+}
+
+/// Saving a role or user must never leave a company without an administrator.
+async fn ensure_admin_remains(c: &mut PgConnection) -> Result<()> {
+    let n: i64 = sqlx::query_scalar(
+        "select count(*) from memberships m join roles r on r.id = m.role_id where m.active and ('*' = any(r.perms) or 'admin.*' = any(r.perms))",
+    )
+    .fetch_one(&mut *c)
+    .await?;
+    if n == 0 {
+        return rule("A company needs at least one active administrator.");
+    }
+    Ok(())
+}
+
+pub async fn update(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Path<(String, Uuid)>, Json(body): Json<Value>) -> Result<Json<Value>> {
+    let r = res(&name)?;
+    ctx.need(&r.perm("write"))?;
+    if !r.can_edit {
+        return rule(format!("{} cannot be edited.", r.title));
+    }
+    let body = body_map(body)?;
+    let mut tx = ctx.begin(&st).await?;
+    guard_admin_write(r, &body)?;
+    // Lock first: a concurrent release must not slip between the status check and the write.
+    let lock = format!("select to_jsonb(t) ->> 'status' from {} t where t.id = $1{} for update", r.table, fixed_where(r, "t"));
+    let status: Option<String> = sqlx::query_scalar(AssertSqlSafe(lock.clone())).bind(id).fetch_one(&mut *tx).await?;
+    if !r.edit_when.is_empty() && !status.as_deref().is_some_and(|s| r.edit_when.contains(&s)) {
+        return rule(format!("This {} can no longer be edited.", r.singular.to_lowercase()));
+    }
+    let before = read_row(&mut tx, r, id).await?;
+    let obj = clean(&r.fields, &body, false)?;
+    let version = body.get("version").and_then(Value::as_i64);
+    if !obj.is_empty() || version.is_some() {
+        let cols = obj.keys().cloned().collect::<Vec<_>>().join(", ");
+        let set = if obj.is_empty() { String::new() } else { format!("({cols}) = (select {cols} from jsonb_populate_record(null::{}, $3)), ", r.table) };
+        let sql = format!("update {} set {set}version = version + 1 where id = $1 and ($2::int is null or version = $2)", r.table);
+        let done = sqlx::query(AssertSqlSafe(sql.clone())).bind(id).bind(version.map(|v| v as i32)).bind(Value::Object(obj)).execute(&mut *tx).await?;
+        if done.rows_affected() == 0 {
+            return Err(AppError::Conflict("Someone else changed this record. Reload to see their changes.".into()));
+        }
+    }
+    save_lines(&mut tx, r, id, &body).await?;
+    recalc(&mut tx, r, id).await?;
+    if matches!(r.name, "memberships" | "roles") {
+        ensure_admin_remains(&mut tx).await?;
+    }
+    let after = read_row(&mut tx, r, id).await?;
+    gl::audit(&mut tx, &ctx, r.name, Some(id), "update", Some(&before), Some(&after)).await?;
+    tx.commit().await?;
+    Ok(Json(after))
+}
+
+pub async fn delete(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Path<(String, Uuid)>) -> Result<Json<Value>> {
+    let r = res(&name)?;
+    ctx.need(&r.perm("write"))?;
+    if !r.can_delete {
+        return rule(format!("{} cannot be deleted.", r.title));
+    }
+    let mut tx = ctx.begin(&st).await?;
+    let before = read_row(&mut tx, r, id).await?;
+    let status = before.get("status").and_then(Value::as_str);
+    if !r.delete_when.is_empty() && !status.is_some_and(|s| r.delete_when.contains(&s)) {
+        return rule(format!("This {} can no longer be deleted.", r.singular.to_lowercase()));
+    }
+    if r.name == "ar_invoices" {
+        sqlx::query("update time_entries set status = 'released', invoice_id = null where invoice_id = $1").bind(id).execute(&mut *tx).await?;
+    }
+    sqlx::query(AssertSqlSafe(format!("delete from {} t where t.id = $1{}", r.table, fixed_where(r, "t")))).bind(id).execute(&mut *tx).await?;
+    if matches!(r.name, "memberships" | "roles") {
+        ensure_admin_remains(&mut tx).await?;
+    }
+    gl::audit(&mut tx, &ctx, r.name, Some(id), "delete", Some(&before), None).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"ok": true})))
+}
+
+/// Starts a CSV field with a quote if it could be run as a spreadsheet formula when opened.
+pub fn csv_safe(s: &str) -> String {
+    if s.starts_with(['=', '+', '-', '@', '\t', '\r']) && s.parse::<f64>().is_err() { format!("'{s}") } else { s.to_string() }
+}
+
+fn csv_cell(row: &Value, fld: &Field) -> String {
+    let label = format!("{}__label", fld.name);
+    let v = row.get(&label).filter(|v| !v.is_null()).or_else(|| row.get(fld.name));
+    match v {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => csv_safe(s),
+        Some(o) => o.to_string(),
+    }
+}
+
+pub fn csv_response(filename: &str, body: Vec<u8>) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
+            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{filename}.csv\"")),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+pub async fn export_csv(ctx: Ctx, State(st): State<AppState>, Path(name): Path<String>, Query(q): Query<HashMap<String, String>>) -> Result<Response> {
+    let r = res(&name)?;
+    ctx.need(&r.perm("read"))?;
+    let mut tx = ctx.begin(&st).await?;
+    let (rows, _) = list_rows(&mut tx, r, &q, 100_000, 0).await?;
+    tx.commit().await?;
+    let mut w = csv::Writer::from_writer(vec![]);
+    w.write_record(r.fields.iter().map(|f| f.label)).map_err(anyhow::Error::from)?;
+    for row in &rows {
+        w.write_record(r.fields.iter().map(|f| csv_cell(row, f))).map_err(anyhow::Error::from)?;
+    }
+    let body = w.into_inner().map_err(|e| anyhow::anyhow!("csv: {e}"))?;
+    Ok(csv_response(r.name, body))
+}
+
+/// Finds the id of a referenced record from what people put in a spreadsheet: its code, or its id.
+async fn resolve_ref(tx: &mut Tx, target: &str, text: &str) -> Result<Value> {
+    if target == "currencies" {
+        return Ok(json!(text.to_uppercase()));
+    }
+    if Uuid::parse_str(text).is_ok() {
+        return Ok(json!(text));
+    }
+    let tr = res(target)?;
+    let code = ["code", "sku", "number", "name"].into_iter().find(|c| tr.field(c).is_some()).ok_or(AppError::NotFound)?;
+    let sql = format!("select id from {} t where t.{code} = $1{}", tr.table, fixed_where(tr, "t"));
+    let found: Option<Uuid> = sqlx::query_scalar(AssertSqlSafe(sql.clone())).bind(text).fetch_optional(&mut **tx).await?;
+    match found {
+        Some(i) => Ok(json!(i)),
+        None => rule(format!("No {} with {code} '{text}'.", tr.singular.to_lowercase())),
+    }
+}
+
+/// All-or-nothing CSV import. A single bad row rejects the whole file and names the row.
+pub async fn import_csv(ctx: Ctx, State(st): State<AppState>, Path(name): Path<String>, body: String) -> Result<Json<Value>> {
+    let r = res(&name)?;
+    ctx.need(&r.perm("write"))?;
+    if !r.importable {
+        return rule(format!("{} cannot be imported.", r.title));
+    }
+    let mut rd = csv::ReaderBuilder::new().flexible(true).trim(csv::Trim::All).from_reader(body.as_bytes());
+    let headers = rd.headers().map_err(|e| AppError::BadRequest(format!("Could not read the CSV header: {e}")))?.clone();
+    let cols: Vec<Option<&Field>> = headers
+        .iter()
+        .map(|h| r.fields.iter().find(|f| f.name.eq_ignore_ascii_case(h) || f.label.eq_ignore_ascii_case(h)))
+        .collect();
+    let mut tx = ctx.begin(&st).await?;
+    let mut count = 0;
+    for (i, rec) in rd.records().enumerate() {
+        let row_no = i + 2;
+        let rec = rec.map_err(|e| AppError::BadRequest(format!("Row {row_no}: {e}")))?;
+        let mut m = Map::new();
+        for (cell, fld) in rec.iter().zip(cols.iter()) {
+            let Some(fld) = fld else { continue };
+            if cell.is_empty() || fld.readonly {
+                continue;
+            }
+            let v = match fld.kind {
+                "ref" => resolve_ref(&mut tx, fld.target.unwrap_or_default(), cell).await.map_err(|e| prefix_row(e, row_no))?,
+                "bool" => json!(matches!(cell.to_ascii_lowercase().as_str(), "true" | "yes" | "1" | "y")),
+                _ => json!(cell),
+            };
+            m.insert(fld.name.to_string(), v);
+        }
+        create_record(&mut tx, &ctx, r, m).await.map_err(|e| prefix_row(e, row_no))?;
+        count += 1;
+    }
+    tx.commit().await?;
+    Ok(Json(json!({"imported": count})))
+}
+
+fn prefix_row(e: AppError, row: usize) -> AppError {
+    match e {
+        AppError::Rule(m) => AppError::Rule(format!("Row {row}: {m}")),
+        AppError::Conflict(m) => AppError::Conflict(format!("Row {row}: {m}")),
+        AppError::BadRequest(m) => AppError::BadRequest(format!("Row {row}: {m}")),
+        o => o,
+    }
+}
+
+pub async fn history(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Path<(String, Uuid)>) -> Result<Json<Value>> {
+    let r = res(&name)?;
+    ctx.need(&r.perm("read"))?;
+    let mut tx = ctx.begin(&st).await?;
+    let rows: Vec<Value> = sqlx::query_scalar(
+        "select jsonb_build_object('at', at, 'who', user_name, 'action', action) from audit_log where entity = $1 and entity_id = $2 order by at desc limit 100",
+    )
+    .bind(r.name)
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let notes: Vec<Value> = sqlx::query_scalar(
+        "select jsonb_build_object('at', created_at, 'who', author, 'body', body) from notes where entity = $1 and entity_id = $2 order by created_at desc limit 100",
+    )
+    .bind(r.name)
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({"history": rows, "notes": notes})))
+}
+
+pub async fn add_note(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Path<(String, Uuid)>, Json(body): Json<Value>) -> Result<Json<Value>> {
+    let r = res(&name)?;
+    ctx.need(&r.perm("write"))?;
+    let text = body.get("body").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let Some(text) = text else { return rule("Write something first.") };
+    let mut tx = ctx.begin(&st).await?;
+    read_row(&mut tx, r, id).await?;
+    sqlx::query("insert into notes (entity, entity_id, body, author) values ($1,$2,$3,$4)")
+        .bind(r.name)
+        .bind(id)
+        .bind(text)
+        .bind(&ctx.user_name)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Json(json!({"ok": true})))
+}
+
+/// Everything a company has stored, as one JSON file. Customers can always leave with their data.
+pub async fn export_all(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>> {
+    ctx.need("admin.read")?;
+    let mut out = Map::new();
+    let mut tx = ctx.begin(&st).await?;
+    let mut seen = std::collections::HashSet::new();
+    for r in meta::RESOURCES.iter() {
+        if r.table == "currencies" || !seen.insert(r.table) {
+            continue;
+        }
+        let mut hidden = String::from("to_jsonb(t)");
+        for h in &r.hidden {
+            hidden = format!("({hidden} - '{h}')");
+        }
+        let rows: Vec<Value> = sqlx::query_scalar(AssertSqlSafe(format!("select {hidden} from {} t", r.table))).fetch_all(&mut *tx).await?;
+        out.insert(r.table.to_string(), Value::Array(rows));
+        if let Some(l) = &r.lines
+            && seen.insert(l.table) {
+                let rows: Vec<Value> = sqlx::query_scalar(AssertSqlSafe(format!("select to_jsonb(t) from {} t", l.table))).fetch_all(&mut *tx).await?;
+                out.insert(l.table.to_string(), Value::Array(rows));
+            }
+    }
+    for table in ["applications", "depreciation_entries", "stock_balances", "numbering", "notes"] {
+        let rows: Vec<Value> = sqlx::query_scalar(AssertSqlSafe(format!("select to_jsonb(t) from {table} t"))).fetch_all(&mut *tx).await?;
+        out.insert(table.to_string(), Value::Array(rows));
+    }
+    tx.commit().await?;
+    Ok(Json(Value::Object(out)))
+}

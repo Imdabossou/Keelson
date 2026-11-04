@@ -1,0 +1,59 @@
+//! Static web app, metadata, health check and security headers.
+use crate::ctx::Ctx;
+use crate::error::Result;
+use crate::{AppState, meta};
+use axum::Json;
+use axum::extract::{Request, State};
+use axum::http::{HeaderValue, StatusCode, Uri, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use rust_embed::Embed;
+use serde_json::{Value, json};
+
+#[derive(Embed)]
+#[folder = "web/"]
+struct Assets;
+
+pub async fn assets(uri: Uri) -> Response {
+    let path = uri.path().trim_start_matches('/');
+    let path = if path.is_empty() { "index.html" } else { path };
+    match Assets::get(path) {
+        Some(f) => {
+            let mime = mime_guess::from_path(path).first_or_octet_stream();
+            let cache = if path == "index.html" { "no-cache" } else { "public, max-age=300" };
+            ([(header::CONTENT_TYPE, mime.as_ref().to_string()), (header::CACHE_CONTROL, cache.to_string())], f.data).into_response()
+        }
+        None => (StatusCode::NOT_FOUND, "Not found").into_response(),
+    }
+}
+
+pub async fn security_headers(req: Request, next: Next) -> Response {
+    let mut r = next.run(req).await;
+    let h = r.headers_mut();
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"),
+    );
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    h.insert(header::STRICT_TRANSPORT_SECURITY, HeaderValue::from_static("max-age=31536000"));
+    r
+}
+
+pub async fn healthz(State(st): State<AppState>) -> Result<Json<Value>> {
+    sqlx::query("select 1").execute(&st.pool).await?;
+    Ok(Json(json!({"status": "ok"})))
+}
+
+/// The screens, actions and reports the caller's role can reach.
+pub async fn meta(ctx: Ctx) -> Json<Value> {
+    let resources: Vec<&meta::Res> = meta::RESOURCES.iter().filter(|r| ctx.can(&r.perm("read"))).collect();
+    let reports: Vec<&meta::Report> = meta::REPORTS.iter().filter(|r| ctx.can(&format!("{}.read", r.module))).collect();
+    Json(json!({
+        "modules": meta::MODULES.iter().map(|(k, v)| json!({"key": k, "title": v})).collect::<Vec<_>>(),
+        "resources": resources,
+        "reports": reports,
+        "read_only": ctx.read_only,
+    }))
+}

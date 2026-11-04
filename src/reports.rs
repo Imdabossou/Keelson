@@ -1,0 +1,587 @@
+//! Financial and operational reports. Each returns columns and rows, so the UI and CSV export are generic.
+use crate::AppState;
+use sqlx::AssertSqlSafe;
+use crate::crud::{csv_response, csv_safe};
+use crate::ctx::Ctx;
+use crate::error::{AppError, Result};
+use crate::meta;
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::response::Response;
+use chrono::{Datelike, NaiveDate};
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+use sqlx::{PgConnection, Row};
+use std::collections::HashMap;
+use std::str::FromStr;
+use uuid::Uuid;
+
+type Q = HashMap<String, String>;
+
+fn col(key: &str, label: &str, kind: &str) -> Value {
+    json!({"key": key, "label": label, "kind": kind})
+}
+
+fn p_date(q: &Q, k: &str, default: NaiveDate) -> Result<NaiveDate> {
+    match q.get(k).filter(|s| !s.is_empty()) {
+        Some(s) => NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|_| AppError::BadRequest(format!("{k} must be a date, YYYY-MM-DD."))),
+        None => Ok(default),
+    }
+}
+
+fn p_uuid(q: &Q, k: &str) -> Result<Uuid> {
+    q.get(k).and_then(|s| Uuid::parse_str(s).ok()).ok_or_else(|| AppError::Rule("Choose a value to run this report.".into()))
+}
+
+fn today() -> NaiveDate {
+    chrono::Local::now().date_naive()
+}
+
+fn year_start() -> NaiveDate {
+    NaiveDate::from_ymd_opt(today().year(), 1, 1).expect("valid")
+}
+
+fn n(v: Decimal) -> Value {
+    Value::Number(serde_json::Number::from_str(&v.to_string()).unwrap_or_else(|_| 0.into()))
+}
+
+async fn rows(c: &mut PgConnection, sql: &str) -> Result<Vec<Value>> {
+    Ok(sqlx::query_scalar(AssertSqlSafe(format!("select to_jsonb(x) from ({sql}) x"))).fetch_all(&mut *c).await?)
+}
+
+const NOT_DRAFT: &str = "j.status <> 'draft'";
+
+/// Code, name, type, report section and balance of an account.
+type Balance = (String, String, String, String, Decimal);
+
+async fn balances(c: &mut PgConnection, from: Option<NaiveDate>, to: NaiveDate) -> Result<Vec<Balance>> {
+    let r = sqlx::query(AssertSqlSafe(format!(
+        "select a.code, a.name, a.type, coalesce(a.section, 'Other') as section,
+                coalesce(sum(l.debit - l.credit), 0) as bal
+         from accounts a join journal_lines l on l.account_id = a.id join journals j on j.id = l.journal_id
+         where {NOT_DRAFT} and j.date <= $1 and ($2::date is null or j.date >= $2)
+         group by a.code, a.name, a.type, a.section having sum(l.debit - l.credit) <> 0 order by a.code"
+    )))
+    .bind(to)
+    .bind(from)
+    .fetch_all(&mut *c)
+    .await?;
+    Ok(r.iter().map(|x| (x.get("code"), x.get("name"), x.get("type"), x.get("section"), x.get("bal"))).collect())
+}
+
+fn heading(t: &str) -> Value {
+    json!({"name": t, "_style": "heading"})
+}
+fn total(t: &str, v: Decimal) -> Value {
+    json!({"name": t, "amount": n(v), "_style": "total"})
+}
+
+async fn trial_balance(c: &mut PgConnection, q: &Q) -> Result<Value> {
+    let d = p_date(q, "as_of", today())?;
+    let mut out = vec![];
+    let (mut td, mut tc) = (Decimal::ZERO, Decimal::ZERO);
+    for (code, name, ty, _, bal) in balances(c, None, d).await? {
+        let (dr, cr) = if bal > Decimal::ZERO { (bal, Decimal::ZERO) } else { (Decimal::ZERO, -bal) };
+        td += dr;
+        tc += cr;
+        out.push(json!({"code": code, "name": name, "type": ty, "debit": n(dr), "credit": n(cr)}));
+    }
+    out.push(json!({"name": "Total", "debit": n(td), "credit": n(tc), "_style": "total"}));
+    Ok(json!({
+        "columns": [col("code","Code","text"), col("name","Account","text"), col("type","Type","text"), col("debit","Debit","money"), col("credit","Credit","money")],
+        "rows": out
+    }))
+}
+
+/// Income statement rows in reading order, with income and expenses both shown as positive numbers.
+fn pnl_rows(bal: &[Balance]) -> (Vec<Value>, Decimal) {
+    fn group(out: &mut Vec<Value>, bal: &[Balance], title: &str, f: &dyn Fn(&str, &str) -> bool, sign: Decimal) -> Decimal {
+        let matching: Vec<_> = bal.iter().filter(|x| f(&x.2, &x.3)).collect();
+        let mut t = Decimal::ZERO;
+        if matching.is_empty() {
+            return t;
+        }
+        out.push(heading(title));
+        for (code, name, _, _, b) in matching {
+            let v = *b * sign;
+            t += v;
+            out.push(json!({"code": code, "name": name, "amount": n(v)}));
+        }
+        out.push(total(&format!("Total {}", title.to_lowercase()), t));
+        t
+    }
+    let mut out = vec![];
+    let income = group(&mut out, bal, "Revenue", &|t, s| t == "income" && s == "Revenue", Decimal::NEGATIVE_ONE);
+    let cos = group(&mut out, bal, "Cost of sales", &|t, s| t == "expense" && s == "Cost of sales", Decimal::ONE);
+    let gross = income - cos;
+    out.push(total("Gross profit", gross));
+    let over = group(&mut out, bal, "Overheads", &|t, s| t == "expense" && s != "Cost of sales", Decimal::ONE);
+    let other = group(&mut out, bal, "Other income", &|t, s| t == "income" && s != "Revenue", Decimal::NEGATIVE_ONE);
+    let net = gross - over + other;
+    out.push(total("Net profit", net));
+    (out, net)
+}
+
+async fn income_statement(c: &mut PgConnection, q: &Q) -> Result<Value> {
+    let from = p_date(q, "from", year_start())?;
+    let to = p_date(q, "to", today())?;
+    let bal = balances(c, Some(from), to).await?;
+    let (rows, _) = pnl_rows(&bal);
+    Ok(json!({"columns": [col("code","Code","text"), col("name","Account","text"), col("amount","Amount","money")], "rows": rows}))
+}
+
+async fn balance_sheet(c: &mut PgConnection, q: &Q) -> Result<Value> {
+    let d = p_date(q, "as_of", today())?;
+    let bal = balances(c, None, d).await?;
+    let mut out = vec![];
+    let mut section = |title: &str, ty: &str, sign: Decimal| -> Decimal {
+        let mut t = Decimal::ZERO;
+        let m: Vec<_> = bal.iter().filter(|x| x.2 == ty).collect();
+        out.push(heading(title));
+        for (code, name, _, _, b) in m {
+            t += *b * sign;
+            out.push(json!({"code": code, "name": name, "amount": n(*b * sign)}));
+        }
+        t
+    };
+    let assets = section("Assets", "asset", Decimal::ONE);
+    out.push(total("Total assets", assets));
+    let mut section2 = |title: &str, ty: &str| -> Decimal {
+        let mut t = Decimal::ZERO;
+        out.push(heading(title));
+        for (code, name, _, _, b) in bal.iter().filter(|x| x.2 == ty) {
+            t -= *b;
+            out.push(json!({"code": code, "name": name, "amount": n(-*b)}));
+        }
+        t
+    };
+    let liab = section2("Liabilities", "liability");
+    let eq = section2("Equity", "equity");
+    // Income and expense accounts are not closed out: their running total is shown as earnings to date.
+    let earnings: Decimal = bal.iter().filter(|x| x.2 == "income" || x.2 == "expense").map(|x| -x.4).sum();
+    out.push(json!({"name": "Earnings to date", "amount": n(earnings)}));
+    out.push(total("Total liabilities and equity", liab + eq + earnings));
+    Ok(json!({"columns": [col("code","Code","text"), col("name","Account","text"), col("amount","Amount","money")], "rows": out}))
+}
+
+async fn cash_flow(c: &mut PgConnection, q: &Q) -> Result<Value> {
+    let from = p_date(q, "from", year_start())?;
+    let to = p_date(q, "to", today())?;
+    let open: Decimal = sqlx::query_scalar(AssertSqlSafe(format!(
+        "select coalesce(sum(l.debit - l.credit),0) from journal_lines l join journals j on j.id = l.journal_id
+         where {NOT_DRAFT} and j.date < $1 and l.account_id in (select account_id from bank_accounts)"
+    )))
+    .bind(from)
+    .fetch_one(&mut *c)
+    .await?;
+    let lines = sqlx::query(AssertSqlSafe(format!(
+        "select j.source, coalesce(sum(l.debit),0) as inflow, coalesce(sum(l.credit),0) as outflow
+         from journal_lines l join journals j on j.id = l.journal_id
+         where {NOT_DRAFT} and j.date between $1 and $2 and l.account_id in (select account_id from bank_accounts)
+         group by j.source order by j.source"
+    )))
+    .bind(from)
+    .bind(to)
+    .fetch_all(&mut *c)
+    .await?;
+    let label = |s: &str| match s {
+        "ar_payments" => "Customer payments",
+        "ap_payments" => "Vendor payments",
+        "cash_txns" => "Cash transactions",
+        "manual" => "Manual journals",
+        "assets" => "Asset disposals",
+        _ => "Other",
+    };
+    let mut out = vec![json!({"name": "Opening cash", "inflow": null, "outflow": null, "net": n(open), "_style": "total"})];
+    let mut net_all = Decimal::ZERO;
+    for l in &lines {
+        let (i, o): (Decimal, Decimal) = (l.get("inflow"), l.get("outflow"));
+        net_all += i - o;
+        out.push(json!({"name": label(l.get("source")), "inflow": n(i), "outflow": n(o), "net": n(i - o)}));
+    }
+    out.push(json!({"name": "Closing cash", "net": n(open + net_all), "_style": "total"}));
+    Ok(json!({"columns": [col("name","Source","text"), col("inflow","In","money"), col("outflow","Out","money"), col("net","Net","money")], "rows": out}))
+}
+
+async fn general_ledger(c: &mut PgConnection, q: &Q) -> Result<Value> {
+    let acct = p_uuid(q, "account_id")?;
+    let from = p_date(q, "from", year_start())?;
+    let to = p_date(q, "to", today())?;
+    let open: Decimal = sqlx::query_scalar(AssertSqlSafe(format!(
+        "select coalesce(sum(l.debit - l.credit),0) from journal_lines l join journals j on j.id = l.journal_id where {NOT_DRAFT} and l.account_id = $1 and j.date < $2"
+    )))
+    .bind(acct)
+    .bind(from)
+    .fetch_one(&mut *c)
+    .await?;
+    let lines = sqlx::query(AssertSqlSafe(format!(
+        "select j.date::text as date, j.number, coalesce(l.description, j.description) as description, l.debit, l.credit
+         from journal_lines l join journals j on j.id = l.journal_id
+         where {NOT_DRAFT} and l.account_id = $1 and j.date between $2 and $3 order by j.date, j.number, l.line_no"
+    )))
+    .bind(acct)
+    .bind(from)
+    .bind(to)
+    .fetch_all(&mut *c)
+    .await?;
+    let mut bal = open;
+    let mut out = vec![json!({"description": "Opening balance", "balance": n(open), "_style": "total"})];
+    for l in &lines {
+        let (d, cr): (Decimal, Decimal) = (l.get("debit"), l.get("credit"));
+        bal += d - cr;
+        out.push(json!({"date": l.get::<String,_>("date"), "number": l.get::<String,_>("number"), "description": l.get::<Option<String>,_>("description"), "debit": n(d), "credit": n(cr), "balance": n(bal)}));
+    }
+    out.push(json!({"description": "Closing balance", "balance": n(bal), "_style": "total"}));
+    Ok(json!({"columns": [col("date","Date","date"), col("number","Journal","text"), col("description","Description","text"), col("debit","Debit","money"), col("credit","Credit","money"), col("balance","Balance","money")], "rows": out}))
+}
+
+async fn budget_vs_actual(c: &mut PgConnection, q: &Q) -> Result<Value> {
+    let year: i32 = q.get("year").and_then(|s| s.parse().ok()).unwrap_or(today().year());
+    let r = sqlx::query(AssertSqlSafe(format!(
+        "select a.code, a.name, a.type, b.amount as budget,
+           coalesce((select sum(case when a.type = 'income' then l.credit - l.debit else l.debit - l.credit end)
+             from journal_lines l join journals j on j.id = l.journal_id
+             where l.account_id = a.id and {NOT_DRAFT} and extract(year from j.date) = $1), 0) as actual
+         from budgets b join accounts a on a.id = b.account_id where b.year = $1 order by a.code"
+    )))
+    .bind(year)
+    .fetch_all(&mut *c)
+    .await?;
+    let out: Vec<Value> = r
+        .iter()
+        .map(|x| {
+            let (b, a): (Decimal, Decimal) = (x.get("budget"), x.get("actual"));
+            json!({"code": x.get::<String,_>("code"), "name": x.get::<String,_>("name"), "budget": n(b), "actual": n(a), "variance": n(a - b)})
+        })
+        .collect();
+    Ok(json!({"columns": [col("code","Code","text"), col("name","Account","text"), col("budget","Budget","money"), col("actual","Actual","money"), col("variance","Variance","money")], "rows": out}))
+}
+
+async fn tax_summary(c: &mut PgConnection, q: &Q) -> Result<Value> {
+    let from = p_date(q, "from", year_start())?;
+    let to = p_date(q, "to", today())?;
+    let r = sqlx::query(
+        "select t.code, t.name,
+           coalesce(sum(case when i.side='ar' then s * round(l.amount * i.rate, 2) end),0) as sales_net,
+           coalesce(sum(case when i.side='ar' then s * round(l.tax_amount * i.rate, 2) end),0) as output_tax,
+           coalesce(sum(case when i.side='ap' then s * round(l.amount * i.rate, 2) end),0) as purchases_net,
+           coalesce(sum(case when i.side='ap' then s * round(l.tax_amount * i.rate, 2) end),0) as input_tax
+         from invoice_lines l join invoices i on i.id = l.invoice_id
+         join tax_codes t on t.id = l.tax_code_id
+         cross join lateral (select case when i.doc_type = 'credit' then -1 else 1 end as s) x
+         where i.status = 'released' and i.date between $1 and $2 group by t.code, t.name order by t.code",
+    )
+    .bind(from)
+    .bind(to)
+    .fetch_all(&mut *c)
+    .await?;
+    let (mut o, mut i) = (Decimal::ZERO, Decimal::ZERO);
+    let mut out: Vec<Value> = vec![];
+    for x in &r {
+        let (a, b, cc, d): (Decimal, Decimal, Decimal, Decimal) = (x.get("sales_net"), x.get("output_tax"), x.get("purchases_net"), x.get("input_tax"));
+        o += b;
+        i += d;
+        out.push(json!({"code": x.get::<String,_>("code"), "name": x.get::<String,_>("name"), "sales_net": n(a), "output_tax": n(b), "purchases_net": n(cc), "input_tax": n(d)}));
+    }
+    out.push(json!({"name": "Total", "output_tax": n(o), "input_tax": n(i), "_style": "total"}));
+    out.push(json!({"name": "Net tax due", "output_tax": n(o - i), "_style": "total"}));
+    Ok(json!({"columns": [col("code","Code","text"), col("name","Tax","text"), col("sales_net","Sales, net","money"), col("output_tax","Output tax","money"), col("purchases_net","Purchases, net","money"), col("input_tax","Input tax","money")], "rows": out}))
+}
+
+async fn aging(c: &mut PgConnection, q: &Q, side: &str) -> Result<Value> {
+    let d = p_date(q, "as_of", today())?;
+    let r = sqlx::query(
+        "with docs as (
+           select i.party_id, coalesce(i.due_date, i.date) as due,
+             case when i.doc_type = 'credit' then -1 else 1 end *
+              (i.total_base
+               - coalesce((select sum(a.base_target) from applications a where a.invoice_id = i.id and a.date <= $2), 0)
+               - coalesce((select sum(a.base_source) from applications a where a.credit_id = i.id and a.date <= $2), 0)) as open
+           from invoices i where i.side = $1 and i.status = 'released' and i.date <= $2
+           union all
+           select p.party_id, p.date,
+             -(round(p.amount * p.rate, 2) - coalesce((select sum(a.base_source) from applications a where a.payment_id = p.id and a.date <= $2), 0))
+           from payments p where p.side = $1 and p.status = 'released' and p.date <= $2
+         )
+         select b.code, b.name,
+           coalesce(sum(open) filter (where $2 - due <= 0), 0) as current,
+           coalesce(sum(open) filter (where $2 - due between 1 and 30), 0) as d30,
+           coalesce(sum(open) filter (where $2 - due between 31 and 60), 0) as d60,
+           coalesce(sum(open) filter (where $2 - due between 61 and 90), 0) as d90,
+           coalesce(sum(open) filter (where $2 - due > 90), 0) as over90,
+           coalesce(sum(open), 0) as total
+         from docs join business_accounts b on b.id = docs.party_id
+         group by b.code, b.name having sum(open) <> 0 order by b.code",
+    )
+    .bind(side)
+    .bind(d)
+    .fetch_all(&mut *c)
+    .await?;
+    let keys = ["current", "d30", "d60", "d90", "over90", "total"];
+    let mut totals = [Decimal::ZERO; 6];
+    let mut out = vec![];
+    for x in &r {
+        let mut row = json!({"code": x.get::<String,_>("code"), "name": x.get::<String,_>("name")});
+        for (i, k) in keys.iter().enumerate() {
+            let v: Decimal = x.get(*k);
+            totals[i] += v;
+            row[*k] = n(v);
+        }
+        out.push(row);
+    }
+    let mut t = json!({"name": "Total", "_style": "total"});
+    for (i, k) in keys.iter().enumerate() {
+        t[*k] = n(totals[i]);
+    }
+    out.push(t);
+    Ok(json!({"columns": [col("code","Code","text"), col("name","Name","text"), col("current","Not yet due","money"), col("d30","1-30 days","money"), col("d60","31-60 days","money"), col("d90","61-90 days","money"), col("over90","Over 90 days","money"), col("total","Total","money")], "rows": out}))
+}
+
+async fn customer_statement(c: &mut PgConnection, q: &Q) -> Result<Value> {
+    let party = p_uuid(q, "party_id")?;
+    let from = p_date(q, "from", year_start())?;
+    let to = p_date(q, "to", today())?;
+    let r = sqlx::query(
+        "select * from (
+           select date, number, case when doc_type='credit' then 'Credit note' else 'Invoice' end as kind, case when doc_type='credit' then -total_base else total_base end as amount
+           from invoices where side='ar' and status='released' and party_id=$1
+           union all select date, number, 'Payment', -round(amount*rate,2) from payments where side='ar' and status='released' and party_id=$1
+           union all select a.date, i.number, 'Exchange difference', a.fx_diff from applications a join invoices i on i.id = a.invoice_id where a.side='ar' and i.party_id=$1 and a.fx_diff <> 0
+         ) x where date <= $3 order by date, number",
+    )
+    .bind(party)
+    .bind(from)
+    .bind(to)
+    .fetch_all(&mut *c)
+    .await?;
+    let mut bal = Decimal::ZERO;
+    let mut opening_done = false;
+    let mut out = vec![];
+    for x in &r {
+        let date: NaiveDate = x.get("date");
+        let a: Decimal = x.get("amount");
+        if date >= from && !opening_done {
+            out.push(json!({"kind": "Opening balance", "balance": n(bal), "_style": "total"}));
+            opening_done = true;
+        }
+        bal += a;
+        if date >= from {
+            out.push(json!({"date": date.to_string(), "number": x.get::<String,_>("number"), "kind": x.get::<String,_>("kind"), "amount": n(a), "balance": n(bal)}));
+        }
+    }
+    if !opening_done {
+        out.push(json!({"kind": "Opening balance", "balance": n(bal), "_style": "total"}));
+    }
+    out.push(json!({"kind": "Closing balance", "balance": n(bal), "_style": "total"}));
+    Ok(json!({"columns": [col("date","Date","date"), col("number","Number","text"), col("kind","Type","text"), col("amount","Amount","money"), col("balance","Balance","money")], "rows": out}))
+}
+
+async fn bank_reconciliation(c: &mut PgConnection, q: &Q) -> Result<Value> {
+    let bank = p_uuid(q, "bank_account_id")?;
+    let d = p_date(q, "as_of", today())?;
+    let b = sqlx::query("select account_id from bank_accounts where id = $1").bind(bank).fetch_one(&mut *c).await?;
+    let acct: Uuid = b.get("account_id");
+    let ledger: Decimal = sqlx::query_scalar(AssertSqlSafe(format!(
+        "select coalesce(sum(coalesce(l.txn_amount, l.debit - l.credit)),0) from journal_lines l join journals j on j.id = l.journal_id where l.account_id = $1 and {NOT_DRAFT} and j.date <= $2"
+    )))
+    .bind(acct)
+    .bind(d)
+    .fetch_one(&mut *c)
+    .await?;
+    let unmatched_stmt = sqlx::query("select date, description, amount from bank_statement_lines where bank_account_id = $1 and status = 'unmatched' and date <= $2 order by date").bind(bank).bind(d).fetch_all(&mut *c).await?;
+    let unmatched_ledger = sqlx::query(AssertSqlSafe(format!(
+        "select j.date, j.number, coalesce(l.description, j.description) as description, coalesce(l.txn_amount, l.debit - l.credit) as amount
+         from journal_lines l join journals j on j.id = l.journal_id
+         where l.account_id = $1 and {NOT_DRAFT} and j.date <= $2 and not exists (select 1 from bank_statement_lines s where s.matched_line_id = l.id)
+         order by j.date, j.number"
+    )))
+    .bind(acct)
+    .bind(d)
+    .fetch_all(&mut *c)
+    .await?;
+    let mut out = vec![json!({"description": "Ledger balance", "amount": n(ledger), "_style": "total"}), json!({"description": "In the ledger, not yet on a statement", "_style": "heading"})];
+    let mut sum_l = Decimal::ZERO;
+    for x in &unmatched_ledger {
+        let a: Decimal = x.get("amount");
+        sum_l += a;
+        out.push(json!({"date": x.get::<NaiveDate,_>("date").to_string(), "number": x.get::<String,_>("number"), "description": x.get::<Option<String>,_>("description"), "amount": n(a)}));
+    }
+    out.push(json!({"description": "On a statement, not yet in the ledger", "_style": "heading"}));
+    let mut sum_s = Decimal::ZERO;
+    for x in &unmatched_stmt {
+        let a: Decimal = x.get("amount");
+        sum_s += a;
+        out.push(json!({"date": x.get::<NaiveDate,_>("date").to_string(), "description": x.get::<Option<String>,_>("description"), "amount": n(a)}));
+    }
+    out.push(json!({"description": "Expected statement balance", "amount": n(ledger - sum_l + sum_s), "_style": "total"}));
+    Ok(json!({"columns": [col("date","Date","date"), col("number","Journal","text"), col("description","Description","text"), col("amount","Amount","money")], "rows": out}))
+}
+
+async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
+    let from = p_date(q, "from", year_start())?;
+    let to = p_date(q, "to", today())?;
+    let (cols, sql): (Vec<Value>, String) = match name {
+        "stock_valuation" => (
+            vec![col("sku","SKU","text"), col("name","Item","text"), col("warehouse","Warehouse","text"), col("qty","Quantity","qty"), col("avg_cost","Average cost","money"), col("value","Value","money")],
+            "select i.sku, i.name, w.code as warehouse, b.qty, case when b.qty > 0 then round(b.value / b.qty, 4) else 0 end as avg_cost, b.value
+             from stock_balances b join items i on i.id = b.item_id join warehouses w on w.id = b.warehouse_id where b.qty <> 0 or b.value <> 0 order by i.sku, w.code".into(),
+        ),
+        "reorder" => (
+            vec![col("sku","SKU","text"), col("name","Item","text"), col("on_hand","On hand","qty"), col("on_order","On order","qty"), col("reorder_point","Reorder point","qty"), col("shortfall","Shortfall","qty")],
+            "select * from (select i.sku, i.name, coalesce((select sum(qty) from stock_balances b where b.item_id = i.id),0) as on_hand,
+               coalesce((select sum(l.qty - l.received_qty) from purchase_order_lines l join purchase_orders o on o.id = l.order_id where l.item_id = i.id and o.status = 'open'),0) as on_order,
+               i.reorder_point from items i where i.active and i.type = 'stock' and i.reorder_point > 0) y
+             cross join lateral (select y.reorder_point - y.on_hand - y.on_order as shortfall) z where z.shortfall > 0 order by y.sku".into(),
+        ),
+        "sales_by_customer" => (
+            vec![col("code","Code","text"), col("name","Customer","text"), col("invoices","Invoices","qty"), col("net","Net sales","money")],
+            format!("select b.code, b.name, count(distinct i.id) as invoices, sum((case when i.doc_type='credit' then -1 else 1 end) * round(l.amount * i.rate, 2)) as net
+             from invoices i join invoice_lines l on l.invoice_id = i.id join business_accounts b on b.id = i.party_id
+             where i.side='ar' and i.status='released' and i.date between '{from}' and '{to}' group by b.code, b.name order by net desc"),
+        ),
+        "sales_by_item" => (
+            vec![col("sku","SKU","text"), col("name","Item","text"), col("qty","Quantity","qty"), col("net","Net sales","money")],
+            format!("select coalesce(t.sku,'') as sku, coalesce(t.name, 'No item') as name, sum((case when i.doc_type='credit' then -1 else 1 end) * l.qty) as qty, sum((case when i.doc_type='credit' then -1 else 1 end) * round(l.amount * i.rate, 2)) as net
+             from invoices i join invoice_lines l on l.invoice_id = i.id left join items t on t.id = l.item_id
+             where i.side='ar' and i.status='released' and i.date between '{from}' and '{to}' group by t.sku, t.name order by net desc"),
+        ),
+        "open_purchase_lines" => (
+            vec![col("number","Order","text"), col("vendor","Vendor","text"), col("sku","SKU","text"), col("name","Item","text"), col("qty","Ordered","qty"), col("received_qty","Received","qty"), col("open","Open","qty")],
+            "select o.number, b.name as vendor, i.sku, i.name, l.qty, l.received_qty, l.qty - l.received_qty as open
+             from purchase_order_lines l join purchase_orders o on o.id = l.order_id join items i on i.id = l.item_id join business_accounts b on b.id = o.party_id
+             where o.status = 'open' and l.qty > l.received_qty order by o.number, l.line_no".into(),
+        ),
+        "project_profitability" => (
+            vec![col("code","Code","text"), col("name","Project","text"), col("hours","Hours","qty"), col("budget_hours","Budget hours","qty"), col("revenue","Revenue","money"), col("budget_revenue","Budget revenue","money"), col("cost","Cost","money"), col("budget_cost","Budget cost","money"), col("margin","Margin","money")],
+            format!("select p.code, p.name, p.budget_hours, p.budget_revenue, p.budget_cost,
+               coalesce((select sum(hours) from time_entries t where t.project_id = p.id and t.status <> 'draft'),0) as hours,
+               coalesce(g.revenue,0) as revenue, coalesce(g.cost,0) as cost, coalesce(g.revenue,0) - coalesce(g.cost,0) as margin
+             from projects p left join lateral (
+               select sum(l.credit - l.debit) filter (where a.type='income') as revenue, sum(l.debit - l.credit) filter (where a.type='expense') as cost
+               from journal_lines l join journals j on j.id = l.journal_id join accounts a on a.id = l.account_id where l.project_id = p.id and {NOT_DRAFT}) g on true
+             order by p.code"),
+        ),
+        "pipeline" => (
+            vec![col("stage","Stage","text"), col("deals","Deals","qty"), col("value","Value","money"), col("weighted","Weighted value","money")],
+            "select stage, count(*) as deals, sum(amount) as value, round(sum(amount * probability / 100.0), 2) as weighted from opportunities
+             group by stage order by array_position(array['prospect','qualified','proposal','negotiation','won','lost'], stage)".into(),
+        ),
+        "asset_register" => (
+            vec![col("code","Code","text"), col("name","Asset","text"), col("class","Class","text"), col("acquired_on","Acquired","date"), col("cost","Cost","money"), col("accumulated","Depreciation","money"), col("book_value","Book value","money"), col("status","Status","text")],
+            "select a.code, a.name, k.name as class, a.acquired_on, a.cost, a.accumulated, a.cost - a.accumulated as book_value, a.status from assets a join asset_classes k on k.id = a.class_id order by a.code".into(),
+        ),
+        _ => return Err(AppError::NotFound),
+    };
+    Ok(json!({"columns": cols, "rows": rows(c, &sql).await?}))
+}
+
+async fn build(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
+    match name {
+        "trial_balance" => trial_balance(c, q).await,
+        "income_statement" => income_statement(c, q).await,
+        "balance_sheet" => balance_sheet(c, q).await,
+        "cash_flow" => cash_flow(c, q).await,
+        "general_ledger" => general_ledger(c, q).await,
+        "budget_vs_actual" => budget_vs_actual(c, q).await,
+        "tax_summary" => tax_summary(c, q).await,
+        "ar_aging" => aging(c, q, "ar").await,
+        "ap_aging" => aging(c, q, "ap").await,
+        "customer_statement" => customer_statement(c, q).await,
+        "bank_reconciliation" => bank_reconciliation(c, q).await,
+        o => simple(c, o, q).await,
+    }
+}
+
+fn report_meta(name: &str) -> Result<&'static meta::Report> {
+    meta::REPORTS.iter().find(|r| r.name == name).ok_or(AppError::NotFound)
+}
+
+pub async fn run(ctx: Ctx, State(st): State<AppState>, Path(name): Path<String>, Query(q): Query<Q>) -> Result<Json<Value>> {
+    let m = report_meta(&name)?;
+    ctx.need(&format!("{}.read", m.module))?;
+    let mut tx = ctx.begin(&st).await?;
+    let out = build(&mut tx, &name, &q).await?;
+    tx.commit().await?;
+    Ok(Json(out))
+}
+
+pub async fn export(ctx: Ctx, State(st): State<AppState>, Path(name): Path<String>, Query(q): Query<Q>) -> Result<Response> {
+    let m = report_meta(&name)?;
+    ctx.need(&format!("{}.read", m.module))?;
+    let mut tx = ctx.begin(&st).await?;
+    let out = build(&mut tx, &name, &q).await?;
+    tx.commit().await?;
+    let cols = out["columns"].as_array().cloned().unwrap_or_default();
+    let mut w = csv::Writer::from_writer(vec![]);
+    w.write_record(cols.iter().map(|c| c["label"].as_str().unwrap_or(""))).map_err(anyhow::Error::from)?;
+    for r in out["rows"].as_array().cloned().unwrap_or_default() {
+        w.write_record(cols.iter().map(|c| match &r[c["key"].as_str().unwrap_or("")] {
+            Value::Null => String::new(),
+            Value::String(s) => csv_safe(s),
+            o => o.to_string(),
+        }))
+        .map_err(anyhow::Error::from)?;
+    }
+    let body = w.into_inner().map_err(|e| anyhow::anyhow!("csv: {e}"))?;
+    Ok(csv_response(&name, body))
+}
+
+/// The home screen. Only shows what the caller's role can read.
+pub async fn dashboard(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>> {
+    let mut tx = ctx.begin(&st).await?;
+    let mut tiles = vec![];
+    let scalar = |sql: &'static str| sqlx::query_scalar::<_, Decimal>(sql);
+    if ctx.can("gl.read") {
+        let cash = scalar("select coalesce(sum(l.debit - l.credit),0) from journal_lines l join journals j on j.id = l.journal_id where j.status <> 'draft' and l.account_id in (select account_id from bank_accounts)").fetch_one(&mut *tx).await?;
+        tiles.push(json!({"label": "Cash at bank", "value": n(cash), "kind": "money", "link": "cash_txns"}));
+    }
+    if ctx.can("ar.read") {
+        let ar = scalar("select coalesce(sum(case doc_type when 'credit' then -open_base else open_base end),0) from invoices where side='ar' and status='released'").fetch_one(&mut *tx).await?;
+        let over = scalar("select coalesce(sum(open_base),0) from invoices where side='ar' and status='released' and doc_type='invoice' and due_date < current_date").fetch_one(&mut *tx).await?;
+        tiles.push(json!({"label": "Owed by customers", "value": n(ar), "kind": "money", "link": "ar_invoices"}));
+        tiles.push(json!({"label": "Overdue from customers", "value": n(over), "kind": "money", "link": "ar_invoices", "alert": over > Decimal::ZERO}));
+    }
+    if ctx.can("ap.read") {
+        let ap = scalar("select coalesce(sum(case doc_type when 'credit' then -open_base else open_base end),0) from invoices where side='ap' and status='released'").fetch_one(&mut *tx).await?;
+        tiles.push(json!({"label": "Owed to vendors", "value": n(ap), "kind": "money", "link": "ap_bills"}));
+    }
+    if ctx.can("inventory.read") {
+        let v = scalar("select coalesce(sum(value),0) from stock_balances").fetch_one(&mut *tx).await?;
+        tiles.push(json!({"label": "Stock value", "value": n(v), "kind": "money", "link": "items"}));
+    }
+    if ctx.can("sales.read") {
+        let v = scalar("select coalesce(sum(total),0) from sales_orders where status='open'").fetch_one(&mut *tx).await?;
+        tiles.push(json!({"label": "Open sales orders", "value": n(v), "kind": "money", "link": "sales_orders"}));
+    }
+    let mut chart = Value::Null;
+    if ctx.can("gl.read") {
+        let rows: Vec<Value> = sqlx::query_scalar(
+            "with months as (select generate_series(date_trunc('month', current_date) - interval '11 months', date_trunc('month', current_date), interval '1 month')::date as m)
+             select jsonb_build_object('month', to_char(m,'YYYY-MM'),
+               'revenue', coalesce((select sum(l.credit - l.debit) from journal_lines l join journals j on j.id = l.journal_id join accounts a on a.id = l.account_id
+                  where j.status <> 'draft' and a.type = 'income' and a.section = 'Revenue' and date_trunc('month', j.date) = m), 0),
+               'expenses', coalesce((select sum(l.debit - l.credit) from journal_lines l join journals j on j.id = l.journal_id join accounts a on a.id = l.account_id
+                  where j.status <> 'draft' and a.type = 'expense' and date_trunc('month', j.date) = m), 0))
+             from months order by m",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        chart = Value::Array(rows);
+    }
+    let mut overdue: Vec<Value> = vec![];
+    if ctx.can("ar.read") {
+        overdue = sqlx::query_scalar(
+            "select jsonb_build_object('id', i.id, 'number', i.number, 'customer', b.name, 'due', i.due_date, 'open', i.open_balance, 'currency', i.currency)
+             from invoices i join business_accounts b on b.id = i.party_id
+             where i.side='ar' and i.status='released' and i.doc_type='invoice' and i.open_balance > 0 and i.due_date < current_date order by i.due_date limit 8",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+    }
+    let mut activities: Vec<Value> = vec![];
+    if ctx.can("crm.read") {
+        activities = sqlx::query_scalar("select jsonb_build_object('id', id, 'subject', subject, 'type', type, 'due', due_date) from activities where not done order by due_date nulls last limit 6").fetch_all(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(Json(json!({"tiles": tiles, "chart": chart, "overdue": overdue, "activities": activities})))
+}

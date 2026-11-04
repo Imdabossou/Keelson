@@ -1,0 +1,69 @@
+//! LedgerWright: a multi-tenant cloud ERP.
+pub mod actions;
+pub mod auth;
+pub mod calc;
+pub mod config;
+pub mod crud;
+pub mod ctx;
+pub mod db;
+pub mod demo;
+pub mod error;
+pub mod gl;
+pub mod meta;
+pub mod openapi;
+pub mod orders;
+pub mod reports;
+pub mod seed;
+pub mod stock;
+pub mod subledger;
+pub mod web;
+
+use axum::Router;
+use axum::routing::{delete, get, post};
+use sqlx::PgPool;
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub pool: PgPool,
+    pub cfg: Arc<config::Config>,
+    pub limiter: Arc<auth::Limiter>,
+}
+
+pub fn router(state: AppState) -> Router {
+    let api = Router::new()
+        .route("/auth/signup", post(auth::signup))
+        .route("/auth/login", post(auth::login))
+        .route("/auth/logout", post(auth::logout))
+        .route("/auth/switch", post(auth::switch))
+        .route("/auth/company", post(auth::new_company))
+        .route("/auth/password", post(auth::change_password))
+        .route("/auth/accept-invite", post(auth::accept_invite))
+        .route("/me", get(auth::me))
+        .route("/meta", get(web::meta))
+        .route("/openapi.json", get(openapi::document))
+        .route("/dashboard", get(reports::dashboard))
+        .route("/reports/{name}", get(reports::run))
+        .route("/reports/{name}/export.csv", get(reports::export))
+        .route("/admin/invites", post(auth::create_invite))
+        .route("/admin/tokens", post(auth::create_api_token))
+        .route("/admin/export", get(crud::export_all))
+        .route("/r/{res}", get(crud::list).post(crud::create))
+        .route("/r/{res}/lookup", get(crud::lookup))
+        .route("/r/{res}/export.csv", get(crud::export_csv))
+        .route("/r/{res}/import", post(crud::import_csv))
+        .route("/r/{res}/actions/{action}", post(actions::run_collection))
+        .route("/r/{res}/{id}", get(crud::get).put(crud::update).merge(delete(crud::delete)))
+        .route("/r/{res}/{id}/actions/{action}", post(actions::run))
+        .route("/r/{res}/{id}/history", get(crud::history))
+        .route("/r/{res}/{id}/notes", post(crud::add_note));
+    Router::new()
+        .nest("/api", api)
+        .route("/healthz", get(web::healthz))
+        .fallback(web::assets)
+        .layer(axum::middleware::from_fn(web::security_headers))
+        .layer(tower_http::limit::RequestBodyLimitLayer::new(8 * 1024 * 1024))
+        .layer(tower_http::compression::CompressionLayer::new())
+        .layer(tower_http::trace::TraceLayer::new_for_http())
+        .with_state(state)
+}

@@ -1,0 +1,168 @@
+//! Who is calling: resolves a session cookie or API token to a user, tenant and permissions.
+use crate::auth;
+use crate::db::{self, Tx};
+use crate::error::{AppError, Result};
+use crate::AppState;
+use axum::extract::FromRequestParts;
+use axum::http::{HeaderMap, Method, request::Parts};
+use sqlx::Row;
+use uuid::Uuid;
+
+#[derive(Clone, Debug)]
+pub struct Ctx {
+    pub user_id: Uuid,
+    pub user_name: String,
+    pub tenant_id: Uuid,
+    pub base_currency: String,
+    pub perms: Vec<String>,
+    /// Trial finished: everything stays readable and exportable, but nothing can change.
+    pub read_only: bool,
+}
+
+impl Ctx {
+    pub fn can(&self, perm: &str) -> bool {
+        let module = perm.split('.').next().unwrap_or(perm);
+        self.perms.iter().any(|p| p == "*" || p == perm || *p == format!("{module}.*"))
+    }
+
+    pub fn need(&self, perm: &str) -> Result<()> {
+        if self.read_only && !perm.ends_with(".read") {
+            return Err(AppError::Forbidden("The trial for this company has ended, so it is read-only. Choose a plan to continue.".into()));
+        }
+        if self.can(perm) {
+            Ok(())
+        } else {
+            Err(AppError::Forbidden(format!("Your role does not allow this ({perm}).")))
+        }
+    }
+
+    pub async fn begin(&self, state: &AppState) -> Result<Tx> {
+        db::tenant_tx(&state.pool, self.tenant_id, self.user_id).await
+    }
+}
+
+fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers.get(axum::http::header::COOKIE)?.to_str().ok()?.split(';').find_map(|p| {
+        let (k, v) = p.trim().split_once('=')?;
+        (k == name).then(|| v.to_string())
+    })
+}
+
+pub fn session_token(headers: &HeaderMap) -> Option<String> {
+    cookie(headers, auth::COOKIE)
+}
+
+/// Cookie-authenticated writes must come from our own origin.
+pub fn check_origin(state: &AppState, method: &Method, headers: &HeaderMap) -> Result<()> {
+    if method.is_safe() {
+        return Ok(());
+    }
+    if headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) == Some("cross-site") {
+        return Err(AppError::Forbidden("Cross-site request refused.".into()));
+    }
+    let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) else { return Ok(()) };
+    if let Some(public) = &state.cfg.public_origin
+        && origin == public {
+            return Ok(());
+        }
+    let host = headers.get("host").and_then(|v| v.to_str().ok()).unwrap_or("");
+    let origin_host = origin.split_once("://").map(|x| x.1).unwrap_or(origin);
+    if origin_host == host {
+        Ok(())
+    } else {
+        Err(AppError::Forbidden("Cross-site request refused.".into()))
+    }
+}
+
+/// User from the session alone, with no company needed yet.
+pub struct SessionUser {
+    pub user_id: Uuid,
+    pub name: String,
+    pub email: String,
+    pub active_tenant: Option<Uuid>,
+    pub token_hash: String,
+}
+
+pub async fn session_user(state: &AppState, headers: &HeaderMap) -> Result<SessionUser> {
+    let token = session_token(headers).ok_or(AppError::Unauthorized)?;
+    let hash = auth::sha256_hex(&token);
+    let row = sqlx::query(
+        "select s.user_id, s.active_tenant_id, u.name, u.email from sessions s join users u on u.id = s.user_id
+         where s.token_hash = $1 and s.expires_at > now() and not u.disabled",
+    )
+    .bind(&hash)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or(AppError::Unauthorized)?;
+    Ok(SessionUser {
+        user_id: row.get("user_id"),
+        name: row.get("name"),
+        email: row.get("email"),
+        active_tenant: row.get("active_tenant_id"),
+        token_hash: hash,
+    })
+}
+
+async fn load(state: &AppState, user_id: Uuid, name: String, tenant_id: Uuid) -> Result<Ctx> {
+    let mut tx = db::tenant_tx(&state.pool, tenant_id, user_id).await?;
+    let row = sqlx::query(
+        "select r.perms, t.base_currency, t.status, t.plan_code, t.trial_ends_at < now() as trial_over
+         from memberships m join roles r on r.id = m.role_id join tenants t on t.id = m.tenant_id
+         where m.user_id = $1 and m.active",
+    )
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::Forbidden("You are not a member of this company.".into()))?;
+    tx.commit().await?;
+    if row.get::<String, _>("status") != "active" {
+        return Err(AppError::Forbidden("This company is suspended.".into()));
+    }
+    let plan: String = row.get("plan_code");
+    Ok(Ctx {
+        user_id,
+        user_name: name,
+        tenant_id,
+        base_currency: row.get("base_currency"),
+        perms: row.get("perms"),
+        read_only: plan == "trial" && row.get::<Option<bool>, _>("trial_over").unwrap_or(false),
+    })
+}
+
+impl FromRequestParts<AppState> for Ctx {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self> {
+        let bearer = parts
+            .headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(str::to_string);
+        if let Some(token) = bearer {
+            let hash = auth::sha256_hex(&token);
+            let mut tx = state.pool.begin().await?;
+            sqlx::query("select set_config('app.lookup_hash', $1, true)").bind(&hash).execute(&mut *tx).await?;
+            let row = sqlx::query("select tenant_id, user_id from api_tokens where token_hash = $1")
+                .bind(&hash)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(AppError::Unauthorized)?;
+            let (tenant, user): (Uuid, Uuid) = (row.get("tenant_id"), row.get("user_id"));
+            // Recorded at most once a minute, so a busy integration does not write on every call.
+            sqlx::query("select set_config('app.tenant_id', $1, true)").bind(tenant.to_string()).execute(&mut *tx).await?;
+            sqlx::query("update api_tokens set last_used_at = now() where token_hash = $1 and (last_used_at is null or last_used_at < now() - interval '1 minute')").bind(&hash).execute(&mut *tx).await?;
+            tx.commit().await?;
+            let name: Option<String> = sqlx::query_scalar("select name from users where id = $1 and not disabled")
+                .bind(user)
+                .fetch_optional(&state.pool)
+                .await?;
+            let name = name.ok_or(AppError::Unauthorized)?;
+            return load(state, user, name, tenant).await;
+        }
+        check_origin(state, &parts.method, &parts.headers)?;
+        let su = session_user(state, &parts.headers).await?;
+        let tenant = su.active_tenant.ok_or_else(|| AppError::Forbidden("Choose a company first.".into()))?;
+        load(state, su.user_id, su.name, tenant).await
+    }
+}

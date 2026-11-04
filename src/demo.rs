@@ -1,0 +1,217 @@
+//! A believable sample company with a year of history, for trying the product and for screenshots.
+//! Every record goes through the same code paths as real use, so the demo also proves the books balance.
+use crate::actions;
+use sqlx::AssertSqlSafe;
+use crate::auth::{self, Signup};
+use crate::crud;
+use crate::ctx::Ctx;
+use crate::db;
+use crate::error::Result;
+use crate::meta;
+use crate::AppState;
+use chrono::{Datelike, Duration, NaiveDate};
+use serde_json::{Map, Value, json};
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+async fn mk(c: &mut PgConnection, ctx: &Ctx, res: &str, v: Value) -> Result<Uuid> {
+    let Value::Object(m) = v else { unreachable!("demo data is always an object") };
+    let m: Map<String, Value> = m;
+    crud::create_record(c, ctx, meta::find(res).expect("defined"), m).await
+}
+
+async fn act(c: &mut PgConnection, ctx: &Ctx, res: &str, id: Uuid, action: &str, p: Value) -> Result<Option<Value>> {
+    actions::dispatch(c, ctx, meta::find(res).expect("defined"), id, action, &p).await
+}
+
+fn redirect_id(v: Option<Value>) -> Uuid {
+    v.and_then(|x| x["id"].as_str().and_then(|s| Uuid::parse_str(s).ok())).expect("action creates a document")
+}
+
+async fn id_of(c: &mut PgConnection, table: &str, col: &str, v: &str) -> Result<Uuid> {
+    Ok(sqlx::query_scalar(AssertSqlSafe(format!("select id from {table} where {col} = $1"))).bind(v).fetch_one(&mut *c).await?)
+}
+
+async fn set_date(c: &mut PgConnection, table: &str, id: Uuid, d: NaiveDate) -> Result<()> {
+    sqlx::query(AssertSqlSafe(format!("update {table} set date = $2 where id = $1"))).bind(id).bind(d).execute(&mut *c).await?;
+    Ok(())
+}
+
+pub async fn seed(state: &AppState, email: &str, password: &str) -> Result<()> {
+    let (user, tenant) = auth::create_account(
+        state,
+        Signup { name: "Demo Owner".into(), email: email.into(), password: password.into(), company: "Harbour & Vale Joinery Ltd".into(), base_currency: Some("GBP".into()) },
+    )
+    .await?;
+    let ctx = Ctx { user_id: user, user_name: "Demo Owner".into(), tenant_id: tenant, base_currency: "GBP".into(), perms: vec!["*".into()], read_only: false };
+    let mut tx = db::tenant_tx(&state.pool, tenant, user).await?;
+    let c: &mut PgConnection = &mut tx;
+    let today = chrono::Local::now().date_naive();
+    let accounts: std::collections::HashMap<String, Uuid> = sqlx::query_as::<_, (String, Uuid)>("select code, id from accounts").fetch_all(&mut *c).await?.into_iter().collect();
+    let a = |code: &str| accounts[code];
+    let a = |code: &str| a(code);
+    let bank_gl = a("1000");
+    let main = id_of(c, "warehouses", "code", "MAIN").await?;
+    let std = id_of(c, "tax_codes", "code", "STD").await?;
+    let net30 = id_of(c, "payment_terms", "code", "NET30").await?;
+    let opening = today - Duration::days(370);
+
+    let bank = mk(c, &ctx, "bank_accounts", json!({"code":"CUR","name":"Business current account","account_id":bank_gl,"currency":"GBP"})).await?;
+    mk(c, &ctx, "exchange_rates", json!({"currency":"EUR","rate_date":opening,"rate":"0.86"})).await?;
+    mk(c, &ctx, "exchange_rates", json!({"currency":"USD","rate_date":opening,"rate":"0.79"})).await?;
+    let j = mk(c, &ctx, "journals", json!({"date":opening,"description":"Opening capital","lines":[
+        {"account_id":bank_gl,"debit":"120000","credit":"0","description":"Capital introduced"},
+        {"account_id":a("3000"),"debit":"0","credit":"120000","description":"Capital introduced"}]})).await?;
+    act(c, &ctx, "journals", j, "post", Value::Null).await?;
+
+    let customers = [
+        ("C-ALD","Alder Street Interiors","hello@alderstreet.example",Some("GBP")),
+        ("C-BRK","Brook & Tide Hotels","accounts@brooktide.example",Some("GBP")),
+        ("C-CRN","Cornfield Schools Trust","finance@cornfield.example",Some("GBP")),
+        ("C-DUN","Dunmore Kitchens","orders@dunmore.example",Some("GBP")),
+        ("C-ELM","Elm Row Architects","studio@elmrow.example",Some("GBP")),
+        ("C-FJD","Fjordhus Møbler","ordre@fjordhus.example",Some("EUR")),
+    ];
+    let mut cust = vec![];
+    for (code,name,email,cur) in customers {
+        cust.push((mk(c,&ctx,"customers",json!({"code":code,"name":name,"email":email,"currency":cur,"terms_id":net30,"tax_code_id":std,"credit_limit":"60000"})).await?, cur == Some("EUR")));
+    }
+    let mut vend = vec![];
+    for (code,name,email) in [("V-OAK","Oakhanger Timber Merchants","sales@oakhanger.example"),("V-FIX","Fixings Direct","trade@fixingsdirect.example"),("V-FIN","Finish Works Coatings","orders@finishworks.example")] {
+        vend.push(mk(c,&ctx,"vendors",json!({"code":code,"name":name,"email":email,"currency":"GBP","terms_id":net30,"tax_code_id":std})).await?);
+    }
+    let rent_vendor = mk(c,&ctx,"vendors",json!({"code":"V-RNT","name":"Quayside Estates","currency":"GBP","terms_id":net30})).await?;
+
+    let oak = mk(c,&ctx,"items",json!({"sku":"RM-OAK","name":"Oak board, 2m","type":"stock","uom":"board","last_cost":"18","reorder_point":"80","tax_code_id":std})).await?;
+    let hinge = mk(c,&ctx,"items",json!({"sku":"RM-HNG","name":"Soft-close hinge","type":"stock","uom":"each","last_cost":"3.2","reorder_point":"100","tax_code_id":std})).await?;
+    let oil = mk(c,&ctx,"items",json!({"sku":"RM-OIL","name":"Hardwax oil, 1L","type":"stock","uom":"tin","last_cost":"24","reorder_point":"10","tax_code_id":std})).await?;
+    let cabinet = mk(c,&ctx,"items",json!({"sku":"FG-CAB","name":"Oak wall cabinet","type":"stock","sale_price":"385","reorder_point":"5","tax_code_id":std})).await?;
+    let table = mk(c,&ctx,"items",json!({"sku":"FG-TBL","name":"Refectory table","type":"stock","sale_price":"1250","reorder_point":"2","tax_code_id":std})).await?;
+    let fitting = mk(c,&ctx,"items",json!({"sku":"SV-FIT","name":"Fitting service, per day","type":"service","uom":"day","sale_price":"420","tax_code_id":std})).await?;
+
+    let bom_cab = mk(c,&ctx,"boms",json!({"code":"BOM-CAB","item_id":cabinet,"output_qty":"1","lines":[{"item_id":oak,"qty":"4"},{"item_id":hinge,"qty":"4"},{"item_id":oil,"qty":"0.25"}]})).await?;
+    let bom_tbl = mk(c,&ctx,"boms",json!({"code":"BOM-TBL","item_id":table,"output_qty":"1","lines":[{"item_id":oak,"qty":"14"},{"item_id":oil,"qty":"0.5"}]})).await?;
+
+    // A year of trading, oldest first, so stock is always there before it is used.
+    for m in (0..12).rev() {
+        let first = month_start(today, m);
+        let d = |day: i64| (first + Duration::days(day)).min(today);
+        // Buy materials, receive them and pay the bill.
+        let po = mk(c,&ctx,"purchase_orders",json!({"party_id":vend[0],"date":d(1),"warehouse_id":main,"lines":[
+            {"item_id":oak,"qty":"220","unit_price":"18"},{"item_id":hinge,"qty":"160","unit_price":"3.20"},{"item_id":oil,"qty":"12","unit_price":"24"}]})).await?;
+        act(c,&ctx,"purchase_orders",po,"approve",Value::Null).await?;
+        let rc = redirect_id(act(c,&ctx,"purchase_orders",po,"create_receipt",Value::Null).await?);
+        set_date(c,"receipts",rc,d(3)).await?;
+        act(c,&ctx,"receipts",rc,"release",Value::Null).await?;
+        let bill = redirect_id(act(c,&ctx,"purchase_orders",po,"create_bill",Value::Null).await?);
+        set_date(c,"invoices",bill,d(4)).await?;
+        act(c,&ctx,"ap_bills",bill,"release",Value::Null).await?;
+        if m > 0 {
+            let total: rust_decimal::Decimal = sqlx::query_scalar("select total from invoices where id = $1").bind(bill).fetch_one(&mut *c).await?;
+            let due = (d(4) + Duration::days(25)).min(today);
+            let pay = mk(c,&ctx,"ap_payments",json!({"party_id":vend[0],"bank_account_id":bank,"date":due,"amount":total,"lines":[{"invoice_id":bill,"amount":total}]})).await?;
+            act(c,&ctx,"ap_payments",pay,"release",Value::Null).await?;
+        }
+        // Make finished goods.
+        for (bom,q) in [(bom_cab,"36"),(bom_tbl,"4")] {
+            let mo = mk(c,&ctx,"production_orders",json!({"bom_id":bom,"qty":q,"warehouse_id":main,"date":d(5)})).await?;
+            act(c,&ctx,"production_orders",mo,"complete",Value::Null).await?;
+        }
+        // Overheads.
+        let rent = mk(c,&ctx,"ap_bills",json!({"party_id":rent_vendor,"date":d(0),"reference":format!("Rent {}", first.format("%b %Y")),"lines":[
+            {"description":"Workshop rent","qty":"1","unit_price":"3200","account_id":a("6100")}]})).await?;
+        act(c,&ctx,"ap_bills",rent,"release",Value::Null).await?;
+        let rp = mk(c,&ctx,"ap_payments",json!({"party_id":rent_vendor,"bank_account_id":bank,"date":d(0),"amount":"3200","lines":[{"invoice_id":rent,"amount":"3200"}]})).await?;
+        act(c,&ctx,"ap_payments",rp,"release",Value::Null).await?;
+        let wage = mk(c,&ctx,"cash_txns",json!({"bank_account_id":bank,"date":d(26).min(today),"direction":"out","amount":"7800","account_id":a("6000"),"description":"Monthly payroll"})).await?;
+        act(c,&ctx,"cash_txns",wage,"release",Value::Null).await?;
+        // Sell, with a seasonal swing, to customers in turn.
+        let season = [9,8,10,12,11,13,10,9,12,14,16,12][first.month0() as usize];
+        for k in 0..3usize {
+            let (party,eur) = cust[(m as usize + k) % cust.len()];
+            if eur { continue; }
+            let cabs = (season - k as i32 * 2).max(2);
+            let so = mk(c,&ctx,"sales_orders",json!({"party_id":party,"date":d(7 + k as i64),"warehouse_id":main,"lines":[
+                {"item_id":cabinet,"qty":cabs.to_string()},{"item_id":table,"qty":"1"},{"item_id":fitting,"qty":"2"}]})).await?;
+            act(c,&ctx,"sales_orders",so,"confirm",Value::Null).await?;
+            let sh = redirect_id(act(c,&ctx,"sales_orders",so,"create_shipment",Value::Null).await?);
+            set_date(c,"shipments",sh,d(9 + k as i64).min(today)).await?;
+            act(c,&ctx,"shipments",sh,"release",Value::Null).await?;
+            let inv = redirect_id(act(c,&ctx,"sales_orders",so,"create_invoice",Value::Null).await?);
+            set_date(c,"invoices",inv,d(9 + k as i64).min(today)).await?;
+            act(c,&ctx,"ar_invoices",inv,"release",Value::Null).await?;
+            // One old invoice stays unpaid, so the overdue views have something to show.
+            if (m >= 2 && !(m == 3 && k == 1)) || (m == 1 && k == 0) {
+                let total: rust_decimal::Decimal = sqlx::query_scalar("select total from invoices where id = $1").bind(inv).fetch_one(&mut *c).await?;
+                let p = mk(c,&ctx,"ar_payments",json!({"party_id":party,"bank_account_id":bank,"date":(d(9 + k as i64) + Duration::days(28)).min(today),"amount":total,"lines":[{"invoice_id":inv,"amount":total}]})).await?;
+                act(c,&ctx,"ar_payments",p,"release",Value::Null).await?;
+            }
+        }
+    }
+
+    // A foreign currency customer, still owing.
+    let (fj,_) = cust[5];
+    let so = mk(c,&ctx,"sales_orders",json!({"party_id":fj,"date":today - Duration::days(20),"warehouse_id":main,"reference":"FJ-2231","lines":[{"item_id":cabinet,"qty":"4","unit_price":"460"}]})).await?;
+    act(c,&ctx,"sales_orders",so,"confirm",Value::Null).await?;
+    let sh = redirect_id(act(c,&ctx,"sales_orders",so,"create_shipment",Value::Null).await?);
+    set_date(c,"shipments",sh,today - Duration::days(18)).await?;
+    act(c,&ctx,"shipments",sh,"release",Value::Null).await?;
+    let inv = redirect_id(act(c,&ctx,"sales_orders",so,"create_invoice",Value::Null).await?);
+    set_date(c,"invoices",inv,today - Duration::days(18)).await?;
+    act(c,&ctx,"ar_invoices",inv,"release",Value::Null).await?;
+    // Open orders waiting on the warehouse and vendor.
+    let so = mk(c,&ctx,"sales_orders",json!({"party_id":cust[1].0,"date":today - Duration::days(3),"warehouse_id":main,"reference":"Lobby refit","lines":[{"item_id":cabinet,"qty":"6"},{"item_id":fitting,"qty":"3"}]})).await?;
+    act(c,&ctx,"sales_orders",so,"confirm",Value::Null).await?;
+    mk(c,&ctx,"sales_orders",json!({"party_id":cust[3].0,"date":today - Duration::days(1),"order_type":"quote","warehouse_id":main,"lines":[{"item_id":table,"qty":"2"}]})).await?;
+    let po = mk(c,&ctx,"purchase_orders",json!({"party_id":vend[1],"date":today - Duration::days(2),"warehouse_id":main,"lines":[{"item_id":hinge,"qty":"400","unit_price":"3.05"}]})).await?;
+    act(c,&ctx,"purchase_orders",po,"approve",Value::Null).await?;
+
+    // Fixed assets.
+    let class = mk(c,&ctx,"asset_classes",json!({"code":"EQP","name":"Workshop equipment","method":"straight_line","useful_life_months":60,
+        "asset_account_id":a("1500"),"accumulated_account_id":a("1510"),"expense_account_id":a("7000")})).await?;
+    let buy = today - Duration::days(300);
+    let spend = mk(c,&ctx,"cash_txns",json!({"bank_account_id":bank,"date":buy,"direction":"out","amount":"38000","account_id":a("1500"),"description":"CNC router and panel saw"})).await?;
+    act(c,&ctx,"cash_txns",spend,"release",Value::Null).await?;
+    mk(c,&ctx,"assets",json!({"code":"FA-001","name":"CNC router","class_id":class,"acquired_on":buy,"cost":"29000","salvage":"2000"})).await?;
+    mk(c,&ctx,"assets",json!({"code":"FA-002","name":"Panel saw","class_id":class,"acquired_on":buy,"cost":"9000","salvage":"0"})).await?;
+    let last_month_end = month_start(today, 0) - Duration::days(1);
+    actions::depreciate(c, &ctx, last_month_end).await?;
+
+    // Projects and time.
+    let ann = mk(c,&ctx,"employees",json!({"code":"E-01","name":"Ana Teixeira","email":"ana@harbourvale.example","cost_rate":"24","bill_rate":"60"})).await?;
+    let ben = mk(c,&ctx,"employees",json!({"code":"E-02","name":"Ben Okafor","email":"ben@harbourvale.example","cost_rate":"21","bill_rate":"52"})).await?;
+    let proj = mk(c,&ctx,"projects",json!({"code":"P-CHAPEL","name":"Chapel library fit-out","customer_id":cust[2].0,"status":"active","start_date":today - Duration::days(60),"budget_hours":"320","budget_cost":"7600","budget_revenue":"18500"})).await?;
+    let task = mk(c,&ctx,"project_tasks",json!({"project_id":proj,"code":"SURVEY","name":"Survey and drawings","budget_hours":"40"})).await?;
+    let task2 = mk(c,&ctx,"project_tasks",json!({"project_id":proj,"code":"INSTALL","name":"Install shelving","budget_hours":"280"})).await?;
+    for i in 0..14 {
+        let (emp,t) = if i % 3 == 0 { (ann,task) } else { (ben,task2) };
+        let te = mk(c,&ctx,"time_entries",json!({"employee_id":emp,"project_id":proj,"task_id":t,"date":today - Duration::days(50 - i * 3),"hours":"7.5","notes":"On site"})).await?;
+        if i < 12 {
+            act(c,&ctx,"time_entries",te,"release",Value::Null).await?;
+        }
+    }
+    let inv = redirect_id(act(c,&ctx,"projects",proj,"bill_time",Value::Null).await?);
+    act(c,&ctx,"ar_invoices",inv,"release",Value::Null).await?;
+
+    // Pipeline.
+    for (name,company,email,status,source) in [("Priya Raman","Lantern Row Cafés","priya@lanternrow.example","new","Website"),("Tom Haig","Haig & Sons Builders","tom@haigbuild.example","contacted","Trade show"),("Marta Nowak","Nowak Dental","marta@nowakdental.example","qualified","Referral")] {
+        mk(c,&ctx,"leads",json!({"name":name,"company":company,"email":email,"status":status,"source":source})).await?;
+    }
+    for (name,cu,stage,amount,prob,days) in [("Hotel lobby phase 2",1,"negotiation","42000",70,20),("School library shelving",2,"proposal","26500",50,45),("Showroom kitchens",3,"qualified","88000",30,90),("Boardroom table",4,"prospect","9500",10,120)] {
+        mk(c,&ctx,"opportunities",json!({"name":name,"account_id":cust[cu].0,"stage":stage,"amount":amount,"probability":prob,"close_date":today + Duration::days(days)})).await?;
+    }
+    for (ty,subject,days,cu) in [("call","Chase overdue statement",1,0),("meeting","Site visit, hotel lobby",4,1),("task","Send revised drawings",6,4)] {
+        mk(c,&ctx,"activities",json!({"type":ty,"subject":subject,"due_date":today + Duration::days(days),"account_id":cust[cu].0})).await?;
+    }
+    // Budgets for the year.
+    for (code,amount) in [("4000","620000"),("5000","260000"),("6000","93600"),("6100","38400")] {
+        mk(c,&ctx,"budgets",json!({"account_id":a(code),"year":today.year(),"amount":amount})).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+fn month_start(today: NaiveDate, back: i32) -> NaiveDate {
+    let total = today.year() * 12 + today.month0() as i32 - back;
+    NaiveDate::from_ymd_opt(total.div_euclid(12), total.rem_euclid(12) as u32 + 1, 1).expect("valid")
+}

@@ -1,0 +1,1053 @@
+//! Screen and API definitions. Each resource is described once here; the generic API, the web UI,
+//! CSV import/export and the OpenAPI document are all driven from these definitions.
+//! Identifiers in generated SQL come only from this file, never from a request.
+use serde::Serialize;
+use std::sync::LazyLock;
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Field {
+    pub name: &'static str,
+    pub label: &'static str,
+    pub kind: &'static str, // text longtext int decimal money qty date bool enum ref tags
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub required: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub readonly: bool,
+    pub list: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<&'static str>,
+    /// When a reference is picked, copy these columns of the chosen record into sibling fields: (field, source column).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fill: Vec<(&'static str, &'static str)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default: Option<&'static str>,
+}
+
+fn f(name: &'static str, label: &'static str, kind: &'static str) -> Field {
+    Field { name, label, kind, required: false, readonly: false, list: false, options: vec![], target: None, fill: vec![], default: None }
+}
+impl Field {
+    fn req(mut self) -> Self {
+        self.required = true;
+        self
+    }
+    fn ro(mut self) -> Self {
+        self.readonly = true;
+        self
+    }
+    fn ls(mut self) -> Self {
+        self.list = true;
+        self
+    }
+    fn def(mut self, d: &'static str) -> Self {
+        self.default = Some(d);
+        self
+    }
+    fn fill(mut self, m: &[(&'static str, &'static str)]) -> Self {
+        self.fill = m.to_vec();
+        self
+    }
+}
+fn text(n: &'static str, l: &'static str) -> Field {
+    f(n, l, "text")
+}
+fn long(n: &'static str, l: &'static str) -> Field {
+    f(n, l, "longtext")
+}
+fn date(n: &'static str, l: &'static str) -> Field {
+    f(n, l, "date")
+}
+fn money(n: &'static str, l: &'static str) -> Field {
+    f(n, l, "money")
+}
+fn qty(n: &'static str, l: &'static str) -> Field {
+    f(n, l, "qty")
+}
+fn dec(n: &'static str, l: &'static str) -> Field {
+    f(n, l, "decimal")
+}
+fn int(n: &'static str, l: &'static str) -> Field {
+    f(n, l, "int")
+}
+fn boolean(n: &'static str, l: &'static str) -> Field {
+    f(n, l, "bool")
+}
+fn en(n: &'static str, l: &'static str, o: &[&'static str]) -> Field {
+    let mut x = f(n, l, "enum");
+    x.options = o.to_vec();
+    x
+}
+fn rf(n: &'static str, l: &'static str, t: &'static str) -> Field {
+    let mut x = f(n, l, "ref");
+    x.target = Some(t);
+    x
+}
+fn status(o: &[&'static str]) -> Field {
+    en("status", "Status", o).ro().ls()
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Action {
+    pub name: &'static str,
+    pub label: &'static str,
+    pub when: Vec<&'static str>,
+    pub perm: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<&'static str>,
+    pub params: Vec<Field>,
+    pub primary: bool,
+}
+
+fn act(name: &'static str, label: &'static str, when: &[&'static str], perm: &'static str) -> Action {
+    Action { name, label, when: when.to_vec(), perm, confirm: None, params: vec![], primary: false }
+}
+impl Action {
+    fn confirm(mut self, c: &'static str) -> Self {
+        self.confirm = Some(c);
+        self
+    }
+    fn params(mut self, p: Vec<Field>) -> Self {
+        self.params = p;
+        self
+    }
+    fn primary(mut self) -> Self {
+        self.primary = true;
+        self
+    }
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Lines {
+    pub table: &'static str,
+    pub fk: &'static str,
+    pub title: &'static str,
+    pub fields: Vec<Field>,
+    /// Lines come from the source document: they can be edited or removed, but not added.
+    pub fixed: bool,
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct Res {
+    pub name: &'static str,
+    pub title: &'static str,
+    pub singular: &'static str,
+    pub module: &'static str,
+    #[serde(skip)]
+    pub table: &'static str,
+    #[serde(skip)]
+    pub label_sql: &'static str,
+    #[serde(skip)]
+    pub search: Vec<&'static str>,
+    #[serde(skip)]
+    pub fixed: Vec<(&'static str, &'static str)>,
+    #[serde(skip)]
+    pub order: &'static str,
+    #[serde(skip)]
+    pub hidden: Vec<&'static str>,
+    #[serde(skip)]
+    pub number: Option<(&'static str, &'static str)>,
+    /// Kept on the row so a lookup can fill sibling fields.
+    #[serde(skip)]
+    pub lookup_extra: Vec<&'static str>,
+    #[serde(skip)]
+    pub recalc: Option<&'static str>,
+    pub fields: Vec<Field>,
+    pub lines: Option<Lines>,
+    pub actions: Vec<Action>,
+    pub collection_actions: Vec<Action>,
+    pub edit_when: Vec<&'static str>,
+    pub delete_when: Vec<&'static str>,
+    pub can_create: bool,
+    pub can_edit: bool,
+    pub can_delete: bool,
+    pub importable: bool,
+    pub nav: bool,
+    pub printable: bool,
+}
+
+impl Res {
+    pub fn perm(&self, op: &str) -> String {
+        format!("{}.{}", self.module, op)
+    }
+    pub fn field(&self, n: &str) -> Option<&Field> {
+        self.fields.iter().find(|x| x.name == n)
+    }
+}
+
+fn base(name: &'static str, title: &'static str, singular: &'static str, module: &'static str, table: &'static str, label: &'static str, order: &'static str) -> Res {
+    Res {
+        name,
+        title,
+        singular,
+        module,
+        table,
+        label_sql: label,
+        order,
+        can_create: true,
+        can_edit: true,
+        can_delete: true,
+        nav: true,
+        ..Default::default()
+    }
+}
+
+fn master(r: Res, search: &[&'static str], fields: Vec<Field>) -> Res {
+    Res { search: search.to_vec(), fields, importable: true, ..r }
+}
+
+fn doc_status_rules(mut r: Res) -> Res {
+    r.edit_when = vec!["draft"];
+    r.delete_when = vec!["draft"];
+    r
+}
+
+fn invoice_lines_meta(ar: bool) -> Lines {
+    let item = rf("item_id", "Item", "items").fill(if ar {
+        &[("description", "name"), ("unit_price", "sale_price"), ("tax_code_id", "tax_code_id")]
+    } else {
+        &[("description", "name"), ("unit_price", "last_cost"), ("tax_code_id", "tax_code_id")]
+    });
+    Lines {
+        table: "invoice_lines",
+        fk: "invoice_id",
+        title: "Lines",
+        fixed: false,
+        fields: vec![
+            item,
+            text("description", "Description"),
+            qty("qty", "Quantity").def("1"),
+            dec("unit_price", "Unit price"),
+            rf("tax_code_id", "Tax", "tax_codes"),
+            rf("account_id", "Account", "accounts"),
+            rf("project_id", "Project", "projects"),
+            money("amount", "Amount").ro(),
+            money("tax_amount", "Tax amount").ro(),
+        ],
+    }
+}
+
+fn invoice(side: &'static str) -> Res {
+    let ar = side == "ar";
+    let (name, title, singular, module, party, party_label): (_, _, _, _, _, _) = if ar {
+        ("ar_invoices", "Invoices", "Invoice", "ar", "customers", "Customer")
+    } else {
+        ("ap_bills", "Bills", "Bill", "ap", "vendors", "Vendor")
+    };
+    let void = act("void", "Void", &["released"], if ar { "ar.post" } else { "ap.post" })
+        .confirm("Void this document? Its ledger entries are reversed.")
+        .params(vec![date("date", "Reversal date").req().def("today")]);
+    let release = act("release", "Release", &["draft"], if ar { "ar.post" } else { "ap.post" }).primary();
+    let apply = act("apply_credit", "Apply credit", &["released"], if ar { "ar.post" } else { "ap.post" }).params(vec![
+        rf("invoice_id", "Open invoice", if ar { "ar_invoices" } else { "ap_bills" }).req(),
+        money("amount", "Amount").req(),
+        date("date", "Date").req().def("today"),
+    ]);
+    let fields = vec![
+        text("number", "Number").ro().ls(),
+        en("doc_type", "Type", &["invoice", "credit"]).def("invoice").ls(),
+        rf("party_id", party_label, party).req().ls(),
+        date("date", "Date").req().def("today").ls(),
+        date("due_date", "Due").ls(),
+        rf("currency", "Currency", "currencies"),
+        dec("rate", "Exchange rate"),
+        rf("branch_id", "Branch", "branches"),
+        rf("terms_id", "Terms", "payment_terms"),
+        text("reference", if ar { "Customer reference" } else { "Vendor reference" }),
+        long("notes", "Notes"),
+        money("subtotal", "Subtotal").ro(),
+        money("tax_total", "Tax").ro(),
+        money("total", "Total").ro().ls(),
+        money("open_balance", "Open balance").ro().ls(),
+        status(&["draft", "released", "void"]),
+    ];
+    doc_status_rules(Res {
+        search: vec!["number", "reference"],
+        fixed: vec![("side", side)],
+        number: Some(if ar { ("ar_invoice", "INV-") } else { ("ap_bill", "BILL-") }),
+        recalc: Some(if ar { "ar" } else { "ap" }),
+        fields,
+        lines: Some(invoice_lines_meta(ar)),
+        actions: vec![release, apply, void],
+        printable: true,
+        ..base(name, title, singular, module, "invoices", "number", "date desc, number desc")
+    })
+}
+
+fn payment(side: &'static str) -> Res {
+    let ar = side == "ar";
+    let (name, title, singular, module, party, party_label) = if ar {
+        ("ar_payments", "Customer payments", "Customer payment", "ar", "customers", "Customer")
+    } else {
+        ("ap_payments", "Vendor payments", "Vendor payment", "ap", "vendors", "Vendor")
+    };
+    let post = if ar { "ar.post" } else { "ap.post" };
+    doc_status_rules(Res {
+        search: vec!["number", "reference"],
+        fixed: vec![("side", side)],
+        number: Some(if ar { ("ar_payment", "RCPT-") } else { ("ap_payment", "PAY-") }),
+        fields: vec![
+            text("number", "Number").ro().ls(),
+            rf("party_id", party_label, party).req().ls(),
+            rf("bank_account_id", "Bank account", "bank_accounts").req().ls(),
+            date("date", "Date").req().def("today").ls(),
+            dec("rate", "Exchange rate"),
+            money("amount", "Amount").req().ls(),
+            money("unapplied", "Unapplied").ro().ls(),
+            text("reference", "Reference"),
+            status(&["draft", "released", "void"]),
+        ],
+        lines: Some(Lines {
+            table: "payment_lines",
+            fk: "payment_id",
+            title: "Apply to",
+            fixed: false,
+            fields: vec![
+                rf("invoice_id", if ar { "Invoice" } else { "Bill" }, if ar { "ar_invoices" } else { "ap_bills" }).req().fill(&[("amount", "open_balance")]),
+                money("amount", "Amount").req(),
+            ],
+        }),
+        actions: vec![
+            act("release", "Release", &["draft"], post).primary(),
+            act("apply", "Apply", &["released"], post).params(vec![
+                rf("invoice_id", if ar { "Open invoice" } else { "Open bill" }, if ar { "ar_invoices" } else { "ap_bills" }).req(),
+                money("amount", "Amount").req(),
+                date("date", "Date").req().def("today"),
+            ]),
+            act("void", "Void", &["released"], post)
+                .confirm("Void this payment? Its ledger entries are reversed.")
+                .params(vec![date("date", "Reversal date").req().def("today")]),
+        ],
+        ..base(name, title, singular, module, "payments", "number", "date desc, number desc")
+    })
+}
+
+fn order_lines(ar: bool) -> Lines {
+    let item = rf("item_id", "Item", "items").req().fill(if ar {
+        &[("description", "name"), ("unit_price", "sale_price"), ("tax_code_id", "tax_code_id")]
+    } else {
+        &[("description", "name"), ("unit_price", "last_cost"), ("tax_code_id", "tax_code_id")]
+    });
+    let mut fields = vec![
+        item,
+        text("description", "Description"),
+        qty("qty", "Quantity").req().def("1"),
+        dec("unit_price", "Unit price"),
+        rf("tax_code_id", "Tax", "tax_codes"),
+        money("amount", "Amount").ro(),
+        money("tax_amount", "Tax amount").ro(),
+    ];
+    fields.push(if ar { qty("shipped_qty", "Shipped").ro() } else { qty("received_qty", "Received").ro() });
+    Lines { table: if ar { "sales_order_lines" } else { "purchase_order_lines" }, fk: "order_id", title: "Lines", fixed: false, fields }
+}
+
+// Built one module at a time, so the definitions read in menu order.
+#[allow(clippy::vec_init_then_push)]
+fn all() -> Vec<Res> {
+    let mut v: Vec<Res> = vec![];
+    // ---------- General ledger
+    v.push(doc_status_rules(Res {
+        search: vec!["number", "description"],
+        number: Some(("journal", "JE-")),
+        fields: vec![
+            text("number", "Number").ro().ls(),
+            date("date", "Date").req().def("today").ls(),
+            text("description", "Description").ls(),
+            text("source", "Source").ro().ls(),
+            money("debit_total", "Debits").ro().ls(),
+            money("credit_total", "Credits").ro(),
+            text("posted_by", "Posted by").ro(),
+            status(&["draft", "posted", "reversed"]),
+        ],
+        lines: Some(Lines {
+            table: "journal_lines",
+            fk: "journal_id",
+            title: "Lines",
+            fixed: false,
+            fields: vec![
+                rf("account_id", "Account", "accounts").req(),
+                text("description", "Description"),
+                money("debit", "Debit").def("0"),
+                money("credit", "Credit").def("0"),
+                rf("branch_id", "Branch", "branches"),
+                rf("project_id", "Project", "projects"),
+            ],
+        }),
+        actions: vec![
+            act("post", "Post", &["draft"], "gl.post").primary(),
+            act("reverse", "Reverse", &["posted"], "gl.post")
+                .confirm("Post a mirror-image journal to reverse this one?")
+                .params(vec![date("date", "Reversal date").req().def("today")]),
+        ],
+        ..base("journals", "Journal entries", "Journal entry", "gl", "journals", "number", "date desc, number desc")
+    }));
+    v.push(master(
+        Res { lookup_extra: vec!["type"], ..base("accounts", "Chart of accounts", "Account", "gl", "accounts", "code || ' ' || name", "code") },
+        &["code", "name"],
+        vec![
+            text("code", "Code").req().ls(),
+            text("name", "Name").req().ls(),
+            en("type", "Type", &["asset", "liability", "equity", "income", "expense"]).req().ls(),
+            text("section", "Report section").ls(),
+            en("control", "Control account for", &["ar", "ap", "inventory", "grni"]).ls(),
+            boolean("active", "Active").def("true").ls(),
+        ],
+    ));
+    v.push(Res {
+        search: vec!["role"],
+        fields: vec![text("role", "Purpose").req().ls(), rf("account_id", "Account", "accounts").req().ls()],
+        ..base("account_defaults", "Default accounts", "Default account", "gl", "account_defaults", "role", "role")
+    });
+    v.push(Res {
+        search: vec!["name"],
+        can_delete: true,
+        fields: vec![
+            text("name", "Name").req().ls(),
+            date("start_date", "Start").req().ls(),
+            date("end_date", "End").req().ls(),
+            status(&["open", "closed"]),
+        ],
+        actions: vec![
+            act("close", "Close period", &["open"], "gl.post").confirm("Close this period? Nothing can post into it until it is reopened."),
+            act("reopen", "Reopen period", &["closed"], "gl.post").confirm("Reopen this closed period?"),
+        ],
+        collection_actions: vec![act("generate_year", "Generate year", &[], "gl.post").params(vec![int("year", "Calendar year").req()])],
+        ..base("fiscal_periods", "Financial periods", "Financial period", "gl", "fiscal_periods", "name", "start_date desc")
+    });
+    v.push(master(
+        base("budgets", "Budgets", "Budget", "gl", "budgets", "year::text", "year desc"),
+        &[],
+        vec![rf("account_id", "Account", "accounts").req().ls(), int("year", "Year").req().ls(), money("amount", "Annual amount").req().ls()],
+    ));
+    v.push(master(
+        base("branches", "Branches", "Branch", "gl", "branches", "code || ' ' || name", "code"),
+        &["code", "name"],
+        vec![text("code", "Code").req().ls(), text("name", "Name").req().ls(), boolean("active", "Active").def("true").ls()],
+    ));
+    v.push(Res {
+        search: vec!["code", "name"],
+        can_create: false,
+        can_edit: false,
+        can_delete: false,
+        nav: false,
+        fields: vec![text("code", "Code").ls(), text("name", "Name").ls()],
+        ..base("currencies", "Currencies", "Currency", "gl", "currencies", "code", "code")
+    });
+    v.push(master(
+        base("exchange_rates", "Exchange rates", "Exchange rate", "gl", "exchange_rates", "currency", "rate_date desc, currency"),
+        &["currency"],
+        vec![
+            rf("currency", "Currency", "currencies").req().ls(),
+            date("rate_date", "Date").req().def("today").ls(),
+            dec("rate", "Base currency per unit").req().ls(),
+        ],
+    ));
+    v.push(master(
+        Res { lookup_extra: vec!["rate"], ..base("tax_codes", "Tax codes", "Tax code", "gl", "tax_codes", "code", "code") },
+        &["code", "name"],
+        vec![
+            text("code", "Code").req().ls(),
+            text("name", "Name").req().ls(),
+            dec("rate", "Rate %").req().ls(),
+            rf("sales_account_id", "Output tax account", "accounts"),
+            rf("purchase_account_id", "Input tax account", "accounts"),
+            boolean("active", "Active").def("true").ls(),
+        ],
+    ));
+    v.push(master(
+        base("payment_terms", "Payment terms", "Payment term", "gl", "payment_terms", "code", "code"),
+        &["code", "name"],
+        vec![text("code", "Code").req().ls(), text("name", "Name").req().ls(), int("net_days", "Days to pay").req().ls()],
+    ));
+    // ---------- Receivables
+    let party_fields = |extra: Vec<Field>| {
+        let mut x = vec![
+            text("code", "Code").req().ls(),
+            text("name", "Name").req().ls(),
+            text("email", "Email").ls(),
+            text("phone", "Phone").ls(),
+            long("address", "Address"),
+            text("tax_number", "Tax number"),
+            rf("currency", "Currency", "currencies"),
+            rf("terms_id", "Payment terms", "payment_terms"),
+            rf("tax_code_id", "Default tax", "tax_codes"),
+        ];
+        x.extend(extra);
+        x.push(boolean("active", "Active").def("true").ls());
+        x
+    };
+    v.push(master(
+        Res {
+            fixed: vec![("is_customer", "true")],
+            lookup_extra: vec!["currency", "terms_id", "tax_code_id"],
+            ..base("customers", "Customers", "Customer", "ar", "business_accounts", "code || ' ' || name", "code")
+        },
+        &["code", "name", "email"],
+        party_fields(vec![money("credit_limit", "Credit limit")]),
+    ));
+    v.push(invoice("ar"));
+    v.push(payment("ar"));
+    // ---------- Payables
+    v.push(master(
+        Res {
+            fixed: vec![("is_vendor", "true")],
+            lookup_extra: vec!["currency", "terms_id", "tax_code_id"],
+            ..base("vendors", "Vendors", "Vendor", "ap", "business_accounts", "code || ' ' || name", "code")
+        },
+        &["code", "name", "email"],
+        party_fields(vec![]),
+    ));
+    v.push(invoice("ap"));
+    v.push(payment("ap"));
+    // ---------- Cash
+    v.push(master(
+        Res { lookup_extra: vec!["currency"], ..base("bank_accounts", "Bank accounts", "Bank account", "cash", "bank_accounts", "code || ' ' || name", "code") },
+        &["code", "name"],
+        vec![
+            text("code", "Code").req().ls(),
+            text("name", "Name").req().ls(),
+            rf("account_id", "Ledger account", "accounts").req().ls(),
+            rf("currency", "Currency", "currencies").req().ls(),
+            text("iban", "Account number"),
+            boolean("active", "Active").def("true").ls(),
+        ],
+    ));
+    v.push(doc_status_rules(Res {
+        search: vec!["number", "description"],
+        number: Some(("cash_txn", "CASH-")),
+        fields: vec![
+            text("number", "Number").ro().ls(),
+            rf("bank_account_id", "Bank account", "bank_accounts").req().ls(),
+            date("date", "Date").req().def("today").ls(),
+            en("direction", "Direction", &["in", "out"]).req().ls(),
+            money("amount", "Amount").req().ls(),
+            dec("rate", "Exchange rate"),
+            rf("account_id", "Offset account", "accounts").req().ls(),
+            text("description", "Description").ls(),
+            status(&["draft", "released"]),
+        ],
+        actions: vec![act("release", "Release", &["draft"], "cash.post").primary()],
+        ..base("cash_txns", "Cash transactions", "Cash transaction", "cash", "cash_txns", "number", "date desc, number desc")
+    }));
+    v.push(Res {
+        search: vec!["description"],
+        can_create: false,
+        can_edit: false,
+        can_delete: true,
+        delete_when: vec!["unmatched"],
+        fields: vec![
+            rf("bank_account_id", "Bank account", "bank_accounts").ro().ls(),
+            date("date", "Date").ro().ls(),
+            text("description", "Description").ro().ls(),
+            money("amount", "Amount").ro().ls(),
+            status(&["unmatched", "matched"]),
+        ],
+        actions: vec![act("unmatch", "Unmatch", &["matched"], "cash.post")],
+        collection_actions: vec![
+            act("import_statement", "Import statement", &[], "cash.post").params(vec![
+                rf("bank_account_id", "Bank account", "bank_accounts").req(),
+                long("csv", "CSV: date, description, amount").req(),
+            ]),
+            act("auto_match", "Match automatically", &[], "cash.post").params(vec![rf("bank_account_id", "Bank account", "bank_accounts").req()]),
+        ],
+        ..base("bank_statement_lines", "Bank statements", "Statement line", "cash", "bank_statement_lines", "description", "date desc")
+    });
+    // ---------- Inventory
+    v.push(master(
+        Res {
+            lookup_extra: vec!["name", "sale_price", "last_cost", "tax_code_id"],
+            ..base("items", "Items", "Item", "inventory", "items", "sku || ' ' || name", "sku")
+        },
+        &["sku", "name"],
+        vec![
+            text("sku", "SKU").req().ls(),
+            text("name", "Name").req().ls(),
+            en("type", "Type", &["stock", "nonstock", "service"]).req().def("stock").ls(),
+            text("uom", "Unit").def("each"),
+            money("sale_price", "Sale price").ls(),
+            money("last_cost", "Last cost").ls(),
+            qty("reorder_point", "Reorder point"),
+            rf("tax_code_id", "Tax", "tax_codes"),
+            rf("revenue_account_id", "Revenue account", "accounts"),
+            rf("expense_account_id", "Expense account", "accounts"),
+            rf("cogs_account_id", "Cost of sales account", "accounts"),
+            rf("inventory_account_id", "Inventory account", "accounts"),
+            boolean("active", "Active").def("true").ls(),
+        ],
+    ));
+    v.push(master(
+        base("warehouses", "Warehouses", "Warehouse", "inventory", "warehouses", "code || ' ' || name", "code"),
+        &["code", "name"],
+        vec![text("code", "Code").req().ls(), text("name", "Name").req().ls(), long("address", "Address"), boolean("active", "Active").def("true").ls()],
+    ));
+    v.push(doc_status_rules(Res {
+        search: vec!["number", "notes"],
+        number: Some(("stock_doc", "STK-")),
+        fields: vec![
+            text("number", "Number").ro().ls(),
+            en("type", "Type", &["receipt", "issue", "transfer"]).req().ls(),
+            date("date", "Date").req().def("today").ls(),
+            rf("warehouse_id", "Warehouse", "warehouses").req().ls(),
+            rf("to_warehouse_id", "To warehouse", "warehouses").ls(),
+            rf("offset_account_id", "Offset account", "accounts"),
+            long("notes", "Notes"),
+            status(&["draft", "released"]),
+        ],
+        lines: Some(Lines {
+            table: "stock_doc_lines",
+            fk: "doc_id",
+            title: "Lines",
+            fixed: false,
+            fields: vec![
+                rf("item_id", "Item", "items").req().fill(&[("unit_cost", "last_cost")]),
+                qty("qty", "Quantity").req(),
+                dec("unit_cost", "Unit cost (receipts)"),
+            ],
+        }),
+        actions: vec![act("release", "Release", &["draft"], "inventory.post").primary()],
+        ..base("stock_docs", "Stock adjustments", "Stock adjustment", "inventory", "stock_docs", "number", "date desc, number desc")
+    }));
+    v.push(Res {
+        can_create: false,
+        can_edit: false,
+        can_delete: false,
+        fields: vec![
+            date("date", "Date").ro().ls(),
+            rf("item_id", "Item", "items").ro().ls(),
+            rf("warehouse_id", "Warehouse", "warehouses").ro().ls(),
+            qty("qty", "Quantity").ro().ls(),
+            money("value", "Value").ro().ls(),
+            qty("qty_after", "Quantity after").ro().ls(),
+            money("value_after", "Value after").ro().ls(),
+            text("source", "Source").ro().ls(),
+        ],
+        ..base("stock_moves", "Stock movements", "Stock movement", "inventory", "stock_moves", "source", "created_at desc")
+    });
+    // ---------- Sales
+    v.push(doc_status_rules(Res {
+        search: vec!["number", "reference"],
+        number: Some(("sales_order", "SO-")),
+        recalc: Some("so"),
+        printable: true,
+        fields: vec![
+            text("number", "Number").ro().ls(),
+            en("order_type", "Type", &["quote", "order"]).def("order").ls(),
+            rf("party_id", "Customer", "customers").req().ls(),
+            date("date", "Date").req().def("today").ls(),
+            rf("currency", "Currency", "currencies"),
+            rf("warehouse_id", "Ship from", "warehouses"),
+            rf("branch_id", "Branch", "branches"),
+            rf("project_id", "Project", "projects"),
+            text("reference", "Customer reference"),
+            long("notes", "Notes"),
+            money("subtotal", "Subtotal").ro(),
+            money("tax_total", "Tax").ro(),
+            money("total", "Total").ro().ls(),
+            status(&["draft", "open", "closed", "cancelled"]),
+        ],
+        lines: Some(order_lines(true)),
+        actions: vec![
+            act("confirm", "Confirm order", &["draft"], "sales.post").primary(),
+            act("create_shipment", "Create shipment", &["open"], "sales.post").primary(),
+            act("create_invoice", "Create invoice", &["open"], "sales.post"),
+            act("close", "Close order", &["open"], "sales.post").confirm("Close this order? Anything not shipped stays unshipped."),
+            act("cancel", "Cancel order", &["draft", "open"], "sales.post").confirm("Cancel this order?"),
+        ],
+        ..base("sales_orders", "Sales orders", "Sales order", "sales", "sales_orders", "number", "date desc, number desc")
+    }));
+    v.push(Res {
+        search: vec!["number"],
+        can_create: false,
+        edit_when: vec!["draft"],
+        delete_when: vec!["draft"],
+        number: Some(("shipment", "SHP-")),
+        fields: vec![
+            text("number", "Number").ro().ls(),
+            rf("order_id", "Order", "sales_orders").ro().ls(),
+            rf("party_id", "Customer", "customers").ro().ls(),
+            rf("warehouse_id", "Warehouse", "warehouses").req().ls(),
+            date("date", "Date").req().ls(),
+            status(&["draft", "released"]),
+        ],
+        lines: Some(Lines {
+            table: "shipment_lines",
+            fk: "shipment_id",
+            title: "Lines",
+            fixed: true,
+            fields: vec![rf("item_id", "Item", "items").ro(), qty("qty", "Quantity").req(), money("value", "Cost").ro()],
+        }),
+        actions: vec![act("release", "Release", &["draft"], "sales.post").primary()],
+        ..base("shipments", "Shipments", "Shipment", "sales", "shipments", "number", "date desc, number desc")
+    });
+    // ---------- Purchasing
+    v.push(doc_status_rules(Res {
+        search: vec!["number", "reference"],
+        number: Some(("purchase_order", "PO-")),
+        recalc: Some("po"),
+        printable: true,
+        fields: vec![
+            text("number", "Number").ro().ls(),
+            rf("party_id", "Vendor", "vendors").req().ls(),
+            date("date", "Date").req().def("today").ls(),
+            rf("currency", "Currency", "currencies"),
+            dec("rate", "Exchange rate"),
+            rf("warehouse_id", "Deliver to", "warehouses"),
+            rf("branch_id", "Branch", "branches"),
+            text("reference", "Vendor reference"),
+            long("notes", "Notes"),
+            money("subtotal", "Subtotal").ro(),
+            money("tax_total", "Tax").ro(),
+            money("total", "Total").ro().ls(),
+            status(&["draft", "open", "closed", "cancelled"]),
+        ],
+        lines: Some(order_lines(false)),
+        actions: vec![
+            act("approve", "Approve order", &["draft"], "purchasing.post").primary(),
+            act("create_receipt", "Create receipt", &["open"], "purchasing.post").primary(),
+            act("create_bill", "Create bill", &["open"], "purchasing.post"),
+            act("close", "Close order", &["open"], "purchasing.post").confirm("Close this order? Anything not received stays unreceived."),
+            act("cancel", "Cancel order", &["draft", "open"], "purchasing.post").confirm("Cancel this order?"),
+        ],
+        ..base("purchase_orders", "Purchase orders", "Purchase order", "purchasing", "purchase_orders", "number", "date desc, number desc")
+    }));
+    v.push(Res {
+        search: vec!["number"],
+        can_create: false,
+        edit_when: vec!["draft"],
+        delete_when: vec!["draft"],
+        number: Some(("receipt", "RCV-")),
+        fields: vec![
+            text("number", "Number").ro().ls(),
+            rf("order_id", "Order", "purchase_orders").ro().ls(),
+            rf("party_id", "Vendor", "vendors").ro().ls(),
+            rf("warehouse_id", "Warehouse", "warehouses").req().ls(),
+            date("date", "Date").req().ls(),
+            status(&["draft", "released"]),
+        ],
+        lines: Some(Lines {
+            table: "receipt_lines",
+            fk: "receipt_id",
+            title: "Lines",
+            fixed: true,
+            fields: vec![rf("item_id", "Item", "items").ro(), qty("qty", "Quantity").req(), money("value", "Value").ro(), qty("billed_qty", "Billed").ro()],
+        }),
+        actions: vec![act("release", "Release", &["draft"], "purchasing.post").primary()],
+        ..base("receipts", "Purchase receipts", "Purchase receipt", "purchasing", "receipts", "number", "date desc, number desc")
+    });
+    // ---------- Projects
+    v.push(master(
+        base("projects", "Projects", "Project", "projects", "projects", "code || ' ' || name", "code"),
+        &["code", "name"],
+        vec![
+            text("code", "Code").req().ls(),
+            text("name", "Name").req().ls(),
+            rf("customer_id", "Customer", "customers").ls(),
+            en("status", "Status", &["planned", "active", "on_hold", "completed", "cancelled"]).def("active").ls(),
+            date("start_date", "Start"),
+            date("end_date", "End"),
+            money("budget_hours", "Budget hours").ls(),
+            money("budget_cost", "Budget cost").ls(),
+            money("budget_revenue", "Budget revenue").ls(),
+        ],
+    ));
+    if let Some(p) = v.last_mut() {
+        p.actions = vec![act("bill_time", "Bill unbilled time", &["active", "on_hold", "completed"], "projects.post")];
+    }
+    v.push(master(
+        base("project_tasks", "Project tasks", "Project task", "projects", "project_tasks", "code || ' ' || name", "code"),
+        &["code", "name"],
+        vec![
+            rf("project_id", "Project", "projects").req().ls(),
+            text("code", "Code").req().ls(),
+            text("name", "Name").req().ls(),
+            money("budget_hours", "Budget hours").ls(),
+            en("status", "Status", &["open", "completed"]).def("open").ls(),
+        ],
+    ));
+    v.push(master(
+        base("employees", "Employees", "Employee", "projects", "employees", "code || ' ' || name", "code"),
+        &["code", "name", "email"],
+        vec![
+            text("code", "Code").req().ls(),
+            text("name", "Name").req().ls(),
+            text("email", "Email").ls(),
+            money("cost_rate", "Hourly cost").ls(),
+            money("bill_rate", "Hourly bill rate").ls(),
+            boolean("active", "Active").def("true").ls(),
+        ],
+    ));
+    v.push(doc_status_rules(Res {
+        search: vec!["notes"],
+        fields: vec![
+            rf("employee_id", "Employee", "employees").req().ls(),
+            rf("project_id", "Project", "projects").req().ls(),
+            rf("task_id", "Task", "project_tasks").ls(),
+            date("date", "Date").req().def("today").ls(),
+            f("hours", "Hours", "money").req().ls(),
+            boolean("billable", "Billable").def("true").ls(),
+            text("notes", "Notes"),
+            money("cost_amount", "Cost").ro().ls(),
+            money("bill_amount", "Billable value").ro().ls(),
+            status(&["draft", "released", "billed"]),
+        ],
+        actions: vec![act("release", "Release", &["draft"], "projects.post").primary()],
+        ..base("time_entries", "Time entries", "Time entry", "projects", "time_entries", "date::text", "date desc")
+    }));
+    // ---------- CRM
+    v.push(master(
+        base("leads", "Leads", "Lead", "crm", "leads", "name", "created_at desc"),
+        &["name", "company", "email"],
+        vec![
+            text("name", "Name").req().ls(),
+            text("company", "Company").ls(),
+            text("email", "Email").ls(),
+            text("phone", "Phone"),
+            text("source", "Source").ls(),
+            en("status", "Status", &["new", "contacted", "qualified", "converted", "lost"]).def("new").ls(),
+            long("notes", "Notes"),
+        ],
+    ));
+    if let Some(p) = v.last_mut() {
+        p.actions = vec![act("convert", "Convert to customer", &["new", "contacted", "qualified"], "crm.post")
+            .primary()
+            .params(vec![money("amount", "Opportunity value")])];
+    }
+    v.push(master(
+        base("contacts", "Contacts", "Contact", "crm", "contacts", "name", "name"),
+        &["name", "email"],
+        vec![
+            text("name", "Name").req().ls(),
+            rf("account_id", "Business account", "customers").ls(),
+            text("title", "Job title").ls(),
+            text("email", "Email").ls(),
+            text("phone", "Phone").ls(),
+        ],
+    ));
+    v.push(Res {
+        search: vec!["number", "name"],
+        number: Some(("opportunity", "OPP-")),
+        fields: vec![
+            text("number", "Number").ro().ls(),
+            text("name", "Name").req().ls(),
+            rf("account_id", "Customer", "customers").ls(),
+            en("stage", "Stage", &["prospect", "qualified", "proposal", "negotiation", "won", "lost"]).def("prospect").ls(),
+            money("amount", "Value").ls(),
+            int("probability", "Probability %").def("10").ls(),
+            date("close_date", "Expected close").ls(),
+            long("notes", "Notes"),
+        ],
+        actions: vec![act("create_quote", "Create quote", &[], "crm.post").primary()],
+        ..base("opportunities", "Opportunities", "Opportunity", "crm", "opportunities", "number || ' ' || name", "created_at desc")
+    });
+    v.push(master(
+        base("activities", "Activities", "Activity", "crm", "activities", "subject", "due_date desc nulls last"),
+        &["subject"],
+        vec![
+            en("type", "Type", &["task", "call", "email", "meeting", "note"]).def("task").ls(),
+            text("subject", "Subject").req().ls(),
+            date("due_date", "Due").ls(),
+            boolean("done", "Done").ls(),
+            rf("account_id", "Customer", "customers").ls(),
+            rf("opportunity_id", "Opportunity", "opportunities"),
+            long("notes", "Notes"),
+        ],
+    ));
+    // ---------- Manufacturing
+    v.push(Res {
+        search: vec!["code", "notes"],
+        fields: vec![
+            text("code", "Code").req().ls(),
+            rf("item_id", "Makes item", "items").req().ls(),
+            qty("output_qty", "Output quantity").def("1").ls(),
+            long("notes", "Notes"),
+            boolean("active", "Active").def("true").ls(),
+        ],
+        lines: Some(Lines {
+            table: "bom_lines",
+            fk: "bom_id",
+            title: "Components",
+            fixed: false,
+            fields: vec![rf("item_id", "Component", "items").req(), qty("qty", "Quantity").req()],
+        }),
+        ..base("boms", "Bills of material", "Bill of material", "manufacturing", "boms", "code", "code")
+    });
+    v.push(doc_status_rules(Res {
+        search: vec!["number", "notes"],
+        number: Some(("production_order", "MO-")),
+        fields: vec![
+            text("number", "Number").ro().ls(),
+            rf("bom_id", "Bill of material", "boms").req().ls(),
+            qty("qty", "Quantity to make").req().ls(),
+            rf("warehouse_id", "Warehouse", "warehouses").req().ls(),
+            date("date", "Date").req().def("today").ls(),
+            money("total_cost", "Total cost").ro().ls(),
+            long("notes", "Notes"),
+            status(&["draft", "completed", "cancelled"]),
+        ],
+        actions: vec![
+            act("complete", "Complete production", &["draft"], "manufacturing.post")
+                .primary()
+                .confirm("Consume the components and add the finished goods to stock?"),
+            act("cancel", "Cancel", &["draft"], "manufacturing.post").confirm("Cancel this production order?"),
+        ],
+        ..base("production_orders", "Production orders", "Production order", "manufacturing", "production_orders", "number", "date desc, number desc")
+    }));
+    // ---------- Fixed assets
+    v.push(master(
+        base("asset_classes", "Asset classes", "Asset class", "assets", "asset_classes", "code || ' ' || name", "code"),
+        &["code", "name"],
+        vec![
+            text("code", "Code").req().ls(),
+            text("name", "Name").req().ls(),
+            en("method", "Method", &["straight_line", "reducing_balance"]).req().def("straight_line").ls(),
+            int("useful_life_months", "Useful life, months").def("60").ls(),
+            dec("annual_rate", "Reducing balance rate %"),
+            rf("asset_account_id", "Asset account", "accounts").req(),
+            rf("accumulated_account_id", "Accumulated depreciation account", "accounts").req(),
+            rf("expense_account_id", "Depreciation expense account", "accounts").req(),
+        ],
+    ));
+    v.push(Res {
+        search: vec!["code", "name"],
+        edit_when: vec!["active"],
+        delete_when: vec!["active"],
+        importable: true,
+        fields: vec![
+            text("code", "Code").req().ls(),
+            text("name", "Name").req().ls(),
+            rf("class_id", "Class", "asset_classes").req().ls(),
+            date("acquired_on", "Acquired").req().def("today").ls(),
+            money("cost", "Cost").req().ls(),
+            money("salvage", "Residual value"),
+            money("accumulated", "Depreciated to date").ro().ls(),
+            date("disposed_on", "Disposed").ro(),
+            status(&["active", "fully_depreciated", "disposed"]),
+        ],
+        actions: vec![act("dispose", "Dispose", &["active", "fully_depreciated"], "assets.post")
+            .confirm("Dispose of this asset? Its cost and depreciation leave the ledger.")
+            .params(vec![date("date", "Disposal date").req().def("today"), money("proceeds", "Proceeds"), rf("bank_account_id", "Paid into", "bank_accounts")])],
+        collection_actions: vec![act("depreciate", "Run depreciation", &[], "assets.post").params(vec![date("through", "Through date").req().def("today")])],
+        ..base("assets", "Fixed assets", "Fixed asset", "assets", "assets", "code || ' ' || name", "code")
+    });
+    // ---------- Administration
+    v.push(Res {
+        search: vec!["name"],
+        hidden: vec!["builtin"],
+        fields: vec![text("name", "Name").req().ls(), f("perms", "Permissions", "tags").req().ls()],
+        edit_when: vec![],
+        ..base("roles", "Roles", "Role", "admin", "roles", "name", "name")
+    });
+    v.push(Res {
+        can_create: false,
+        lookup_extra: vec![],
+        hidden: vec![],
+        fields: vec![
+            rf("user_id", "User", "users_public").ro().ls(),
+            rf("role_id", "Role", "roles").req().ls(),
+            boolean("active", "Active").ls(),
+        ],
+        ..base("memberships", "Users", "User", "admin", "memberships", "user_id::text", "created_at")
+    });
+    v.push(Res {
+        search: vec!["email"],
+        can_create: false,
+        can_edit: false,
+        hidden: vec!["token_hash"],
+        fields: vec![
+            text("email", "Email").ro().ls(),
+            rf("role_id", "Role", "roles").ro().ls(),
+            f("expires_at", "Expires", "datetime").ro().ls(),
+            f("accepted_at", "Accepted", "datetime").ro().ls(),
+        ],
+        ..base("invites", "Invitations", "Invitation", "admin", "invites", "email", "created_at desc")
+    });
+    v.push(Res {
+        search: vec!["name"],
+        can_create: false,
+        can_edit: false,
+        hidden: vec!["token_hash"],
+        fields: vec![text("name", "Name").ro().ls(), f("last_used_at", "Last used", "datetime").ro().ls(), f("created_at", "Created", "datetime").ro().ls()],
+        ..base("api_tokens", "API tokens", "API token", "admin", "api_tokens", "name", "created_at desc")
+    });
+    v.push(Res {
+        search: vec!["entity", "action", "user_name"],
+        can_create: false,
+        can_edit: false,
+        can_delete: false,
+        fields: vec![
+            f("at", "When", "datetime").ro().ls(),
+            text("user_name", "Who").ro().ls(),
+            text("entity", "Record type").ro().ls(),
+            text("action", "Action").ro().ls(),
+        ],
+        ..base("audit_log", "Audit trail", "Audit entry", "admin", "audit_log", "action", "at desc")
+    });
+    v
+}
+
+pub static RESOURCES: LazyLock<Vec<Res>> = LazyLock::new(all);
+
+pub fn find(name: &str) -> Option<&'static Res> {
+    RESOURCES.iter().find(|r| r.name == name)
+}
+
+// ---------- Reports
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Report {
+    pub name: &'static str,
+    pub title: &'static str,
+    pub module: &'static str,
+    pub params: Vec<Field>,
+}
+
+pub static REPORTS: LazyLock<Vec<Report>> = LazyLock::new(|| {
+    let rep = |name, title, module, params| Report { name, title, module, params };
+    let range = || vec![date("from", "From").req().def("year_start"), date("to", "To").req().def("today")];
+    let asof = || vec![date("as_of", "As of").req().def("today")];
+    vec![
+        rep("trial_balance", "Trial balance", "gl", asof()),
+        rep("income_statement", "Income statement", "gl", range()),
+        rep("balance_sheet", "Balance sheet", "gl", asof()),
+        rep("cash_flow", "Cash flow", "gl", range()),
+        rep("general_ledger", "General ledger", "gl", {
+            let mut p = vec![rf("account_id", "Account", "accounts").req()];
+            p.extend(range());
+            p
+        }),
+        rep("budget_vs_actual", "Budget against actual", "gl", vec![int("year", "Year").req().def("this_year")]),
+        rep("tax_summary", "Tax summary", "gl", range()),
+        rep("ar_aging", "Receivables aging", "ar", asof()),
+        rep("customer_statement", "Customer statement", "ar", {
+            let mut p = vec![rf("party_id", "Customer", "customers").req()];
+            p.extend(range());
+            p
+        }),
+        rep("ap_aging", "Payables aging", "ap", asof()),
+        rep("bank_reconciliation", "Bank reconciliation", "cash", vec![rf("bank_account_id", "Bank account", "bank_accounts").req(), date("as_of", "As of").req().def("today")]),
+        rep("stock_valuation", "Stock valuation", "inventory", vec![]),
+        rep("reorder", "Items to reorder", "inventory", vec![]),
+        rep("sales_by_customer", "Sales by customer", "sales", range()),
+        rep("sales_by_item", "Sales by item", "sales", range()),
+        rep("open_purchase_lines", "Open purchase lines", "purchasing", vec![]),
+        rep("project_profitability", "Project profitability", "projects", vec![]),
+        rep("pipeline", "Sales pipeline", "crm", vec![]),
+        rep("asset_register", "Asset register", "assets", vec![]),
+    ]
+});
+
+pub const MODULES: &[(&str, &str)] = &[
+    ("gl", "General ledger"),
+    ("ar", "Receivables"),
+    ("ap", "Payables"),
+    ("cash", "Cash"),
+    ("sales", "Sales"),
+    ("purchasing", "Purchasing"),
+    ("inventory", "Inventory"),
+    ("projects", "Projects"),
+    ("crm", "Customers & leads"),
+    ("manufacturing", "Manufacturing"),
+    ("assets", "Fixed assets"),
+    ("admin", "Administration"),
+];

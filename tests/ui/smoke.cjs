@@ -1,0 +1,165 @@
+// Drives real business flows through the browser. Usage, with a server running on a fresh demo database:
+//   BASE=http://127.0.0.1:8080 EMAIL=... PASSWORD=... CHROME=/usr/bin/chromium node tests/ui/smoke.cjs
+const { chromium } = require('playwright-core');
+const assert = require('node:assert');
+
+const BASE = process.env.BASE || 'http://127.0.0.1:8080';
+
+async function pick(page, container, text) {
+  const input = container.locator('input').first();
+  await input.click();
+  await input.fill(text);
+  await page.waitForSelector('.picker-list button');
+  await page.waitForTimeout(250);
+  await page.locator('.picker-list button').first().click();
+}
+
+const field = (page, label) => page.locator('.field', { has: page.locator(`label:has-text("${label}")`) }).first();
+const status = (page) => page.locator('.bar-title .tag').innerText();
+async function act(page, label, { dialog = false } = {}) {
+  await page.locator('.bar-actions button', { hasText: label }).first().click();
+  if (dialog) await page.locator('dialog button[type=submit]').click();
+  await page.waitForTimeout(450);
+}
+
+(async () => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROME || '/usr/bin/chromium', args: ['--no-sandbox'] });
+  const ctx = await browser.newContext({ viewport: { width: 1360, height: 860 }, colorScheme: 'dark' });
+  const page = await ctx.newPage();
+  const errors = [];
+  page.on('pageerror', (e) => errors.push('page error: ' + e.message));
+  page.on('console', (m) => { if (m.type() === 'error' && !/401|422/.test(m.text())) errors.push(m.text()); });
+
+  await page.goto(BASE + '/');
+  await page.fill('input[type=email]', process.env.EMAIL);
+  await page.fill('input[type=password]', process.env.PASSWORD);
+  await page.click('button[type=submit]');
+  await page.waitForSelector('.tiles');
+  console.log('signed in, dashboard drawn');
+
+  // Sales order: pick customer and item, price and tax fill in by themselves.
+  await page.goto(BASE + '/#/r/sales_orders/new');
+  await page.waitForSelector('table.lines');
+  await pick(page, field(page, 'Customer'), 'Alder');
+  await pick(page, field(page, 'Ship from'), 'MAIN');
+  const row = page.locator('table.lines tbody tr').first();
+  await pick(page, row.locator('td').nth(0), 'FG-CAB');
+  await page.waitForTimeout(400);
+  const fresh = page.locator('table.lines tbody tr').first();
+  assert.strictEqual(await fresh.locator('td').nth(1).locator('input').inputValue(), 'Oak wall cabinet', 'description fills from the item');
+  assert.strictEqual(Number(await fresh.locator('td').nth(3).locator('input').inputValue()), 385, 'price fills from the item');
+  assert.match(await fresh.locator('td').nth(4).locator('input').inputValue(), /STD/, 'tax fills from the item');
+  await fresh.locator('td').nth(2).locator('input').fill('2');
+  await page.locator('.bar-actions button', { hasText: 'Create' }).click();
+  await page.waitForSelector('.totals');
+  const grand = await page.locator('.totals .grand').innerText();
+  assert.match(grand, /924\.00/, '2 at 385 plus 20% tax: ' + grand);
+  assert.strictEqual(await status(page), 'Draft');
+  console.log('sales order created:', grand.replace(/\s+/g, ' '));
+
+  // Primary button stays in the same place through the flow.
+  const slot = async () => (await page.locator('.bar-actions button.primary').boundingBox());
+  const before = await slot();
+  await act(page, 'Confirm order');
+  assert.strictEqual(await status(page), 'Open');
+  const after = await slot();
+  assert.ok(Math.abs(before.x + before.width - (after.x + after.width)) < 1, 'primary button keeps its right edge');
+
+  await act(page, 'Create shipment');
+  await page.waitForSelector('table.lines');
+  assert.match(page.url(), /shipments/);
+  await page.waitForTimeout(200);
+  await act(page, 'Release');
+  assert.strictEqual(await status(page), 'Released');
+  console.log('shipped');
+
+  await page.goBack(); await page.waitForTimeout(400);
+  await page.goto(BASE + '/#/r/sales_orders?sort=number&dir=desc');
+  await page.waitForSelector('tbody tr.link');
+  await page.locator('tbody tr.link').first().click();
+  await page.waitForSelector('.bar-title .tag');
+  await page.waitForTimeout(300);
+  await act(page, 'Create invoice');
+  assert.match(page.url(), /ar_invoices/);
+  await page.waitForTimeout(300);
+  await act(page, 'Release');
+  assert.strictEqual(await status(page), 'Released');
+  const invoiceUrl = page.url();
+  console.log('invoiced');
+
+  // Pay it from the payment screen, applying through the invoice picker.
+  await page.goto(BASE + '/#/r/ar_payments/new');
+  await page.waitForSelector('table.lines');
+  await pick(page, field(page, 'Customer'), 'Alder');
+  await pick(page, field(page, 'Bank account'), 'CUR');
+  await field(page, 'Amount').locator('input').fill('924');
+  await pick(page, page.locator('table.lines tbody tr').first().locator('td').nth(0), '');
+  await page.waitForTimeout(300);
+  await page.locator('table.lines tbody tr').first().locator('td').nth(1).locator('input').fill('924');
+  await page.locator('.bar-actions button', { hasText: 'Create' }).click();
+  await page.waitForSelector('.bar-title .tag');
+  await page.waitForTimeout(300);
+  await act(page, 'Release');
+  assert.strictEqual(await status(page), 'Released');
+  console.log('paid');
+
+  // A rule failure shows in the message strip and does not move the toolbar.
+  await page.goto(BASE + '/#/r/journals/new');
+  await page.waitForSelector('table.lines');
+  const l = page.locator('table.lines tbody tr').first();
+  await pick(page, l.locator('td').nth(0), '6100');
+  await l.locator('td').nth(2).locator('input').fill('10');
+  await page.locator('.bar-actions button', { hasText: 'Create' }).click();
+  await page.waitForSelector('.bar-title .tag');
+  await page.waitForTimeout(300);
+  const y1 = (await page.locator('.bar-actions').boundingBox()).y;
+  const contentY1 = (await page.locator('.content').boundingBox()).y;
+  await page.locator('.bar-actions button.primary').click();
+  await page.waitForSelector('.msg.error');
+  assert.match(await page.locator('#msg').innerText(), /out of balance/);
+  assert.strictEqual((await page.locator('.bar-actions').boundingBox()).y, y1, 'toolbar does not jump');
+  assert.strictEqual((await page.locator('.content').boundingBox()).y, contentY1, 'content does not jump');
+  console.log('rule error shown without layout shift');
+
+  // Reports and every list screen open with no script errors.
+  const meta = await page.evaluate(() => fetch('/api/meta').then((r) => r.json()));
+  for (const r of meta.resources.filter((x) => x.nav)) {
+    await page.goto(BASE + `/#/r/${r.name}`);
+    await page.waitForSelector('table');
+    await page.waitForTimeout(40);
+  }
+  for (const r of meta.reports) {
+    await page.goto(BASE + `/#/report/${r.name}`);
+    await page.waitForSelector('form.params');
+    await page.waitForTimeout(40);
+  }
+  console.log(`opened ${meta.resources.filter((x) => x.nav).length} screens and ${meta.reports.length} reports`);
+
+  // Theme override is remembered and does not flash.
+  await page.goto(BASE + '/#/settings');
+  await page.waitForSelector('select[aria-label=Appearance]');
+  await page.selectOption('select[aria-label=Appearance]', 'light');
+  await page.reload();
+  await page.waitForSelector('.side');
+  assert.strictEqual(await page.evaluate(() => document.documentElement.dataset.theme), 'light');
+  await page.selectOption('select[aria-label=Appearance]', 'system');
+
+  // Print view.
+  await page.goto(invoiceUrl.replace('#/r/', '#/print/'));
+  await page.waitForSelector('.paper');
+  assert.match(await page.locator('.paper').innerText(), /Oak wall cabinet/);
+
+  // Phone layout.
+  await page.setViewportSize({ width: 390, height: 780 });
+  await page.goto(BASE + '/#/');
+  await page.waitForSelector('.tiles');
+  const overflow = await page.evaluate(() => document.querySelector('.main').scrollWidth > window.innerWidth + 1);
+  assert.ok(!overflow, 'no sideways scrolling on a phone');
+  await page.click('.menu-btn');
+  await page.waitForTimeout(250);
+  assert.ok((await page.locator('#side').boundingBox()).x >= 0, 'menu opens');
+
+  assert.deepStrictEqual(errors, [], 'no script errors');
+  console.log('UI SMOKE PASSED');
+  await browser.close();
+})().catch((e) => { console.error(e); process.exit(1); });

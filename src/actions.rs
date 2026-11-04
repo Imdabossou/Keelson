@@ -1,0 +1,583 @@
+//! Workflow actions on records: the buttons on each screen.
+use crate::AppState;
+use sqlx::AssertSqlSafe;
+use crate::calc::{DepMethod, monthly_depreciation};
+use crate::crud;
+use crate::ctx::Ctx;
+use crate::error::{AppError, Result, rule};
+use crate::gl::{self, Journal, Line};
+use crate::meta::{self, Action, Res};
+use crate::orders;
+use crate::stock;
+use crate::subledger::{self, Source};
+use axum::Json;
+use axum::extract::{Path, State};
+use chrono::{Datelike, NaiveDate};
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+use sqlx::{PgConnection, Row};
+use std::str::FromStr;
+use uuid::Uuid;
+
+fn today() -> NaiveDate {
+    chrono::Local::now().date_naive()
+}
+
+fn p_date(p: &Value, key: &str) -> Result<NaiveDate> {
+    match p.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        Some(s) => NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|_| AppError::BadRequest(format!("{key} must be a date, YYYY-MM-DD."))),
+        None => Ok(today()),
+    }
+}
+
+fn p_dec(p: &Value, key: &str) -> Result<Option<Decimal>> {
+    let v = p.get(key);
+    let s = match v {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(s)) if s.is_empty() => return Ok(None),
+        Some(Value::String(s)) => s.clone(),
+        Some(o) => o.to_string(),
+    };
+    Decimal::from_str(&s).map(Some).map_err(|_| AppError::BadRequest(format!("{key} must be a number.")))
+}
+
+fn p_uuid(p: &Value, key: &str) -> Result<Uuid> {
+    p.get(key).and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok()).ok_or_else(|| AppError::Rule(format!("Choose a value for {key}.")))
+}
+
+fn find_action<'a>(list: &'a [Action], name: &str) -> Result<&'a Action> {
+    list.iter().find(|a| a.name == name).ok_or(AppError::NotFound)
+}
+
+pub async fn run(ctx: Ctx, State(st): State<AppState>, Path((name, id, action)): Path<(String, Uuid, String)>, body: Option<Json<Value>>) -> Result<Json<Value>> {
+    let r = crud::res(&name)?;
+    let a = find_action(&r.actions, &action)?;
+    ctx.need(a.perm)?;
+    let params = body.map(|b| b.0).unwrap_or(Value::Null);
+    let mut tx = ctx.begin(&st).await?;
+    let before = crud::read_row(&mut tx, r, id).await?;
+    // The row read above honours the resource's fixed filter, so a bill's id can't act through the invoice screen.
+    let redirect = dispatch(&mut tx, &ctx, r, id, &action, &params).await?;
+    let after = crud::read_row(&mut tx, r, id).await?;
+    gl::audit(&mut tx, &ctx, r.name, Some(id), &action, Some(&before), Some(&after)).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"record": after, "redirect": redirect})))
+}
+
+fn go(res: &str, id: Uuid) -> Option<Value> {
+    Some(json!({"res": res, "id": id}))
+}
+
+pub async fn dispatch(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action: &str, p: &Value) -> Result<Option<Value>> {
+    match (r.name, action) {
+        ("journals", "post") => gl::post_manual(c, ctx, id).await?,
+        ("journals", "reverse") => {
+            let src: String = sqlx::query_scalar("select source from journals where id = $1").bind(id).fetch_one(&mut *c).await?;
+            if src != "manual" {
+                return rule("This journal came from another document. Void that document instead, so its records stay in step.");
+            }
+            let nid = gl::reverse(c, ctx, id, p_date(p, "date")?).await?;
+            return Ok(go("journals", nid));
+        }
+        ("fiscal_periods", "close") => close_period(c, id).await?,
+        ("fiscal_periods", "reopen") => {
+            sqlx::query("update fiscal_periods set status = 'open', version = version + 1 where id = $1").bind(id).execute(&mut *c).await?;
+        }
+        ("ar_invoices" | "ap_bills", "release") => subledger::release_invoice(c, ctx, id).await?,
+        ("ar_invoices" | "ap_bills", "void") => subledger::void_invoice(c, ctx, id, p_date(p, "date")?).await?,
+        ("ar_invoices" | "ap_bills", "apply_credit") => {
+            let amount = p_dec(p, "amount")?.ok_or_else(|| AppError::Rule("Enter an amount.".into()))?;
+            subledger::apply(c, ctx, Source::Credit(id), p_uuid(p, "invoice_id")?, amount, p_date(p, "date")?).await?;
+        }
+        ("ar_payments" | "ap_payments", "release") => subledger::release_payment(c, ctx, id).await?,
+        ("ar_payments" | "ap_payments", "void") => subledger::void_payment(c, ctx, id, p_date(p, "date")?).await?,
+        ("ar_payments" | "ap_payments", "apply") => {
+            let amount = p_dec(p, "amount")?.ok_or_else(|| AppError::Rule("Enter an amount.".into()))?;
+            subledger::apply(c, ctx, Source::Payment(id), p_uuid(p, "invoice_id")?, amount, p_date(p, "date")?).await?;
+        }
+        ("cash_txns", "release") => release_cash(c, ctx, id).await?,
+        ("bank_statement_lines", "unmatch") => {
+            sqlx::query("update bank_statement_lines set status = 'unmatched', matched_line_id = null, version = version + 1 where id = $1").bind(id).execute(&mut *c).await?;
+        }
+        ("stock_docs", "release") => release_stock_doc(c, ctx, id).await?,
+        ("sales_orders", "confirm") => orders::confirm_sales(c, ctx, id).await?,
+        ("sales_orders", "create_shipment") => return Ok(go("shipments", orders::create_shipment(c, id).await?)),
+        ("sales_orders", "create_invoice") => return Ok(go("ar_invoices", orders::create_sales_invoice(c, id).await?)),
+        ("sales_orders", "close") => orders::close_order(c, "sales_orders", id).await?,
+        ("sales_orders", "cancel") => orders::cancel_order(c, "sales_orders", id).await?,
+        ("shipments", "release") => orders::release_shipment(c, ctx, id).await?,
+        ("purchase_orders", "approve") => orders::approve_purchase(c, ctx, id).await?,
+        ("purchase_orders", "create_receipt") => return Ok(go("receipts", orders::create_receipt(c, id).await?)),
+        ("purchase_orders", "create_bill") => return Ok(go("ap_bills", orders::create_bill(c, id).await?)),
+        ("purchase_orders", "close") => orders::close_order(c, "purchase_orders", id).await?,
+        ("purchase_orders", "cancel") => orders::cancel_order(c, "purchase_orders", id).await?,
+        ("receipts", "release") => orders::release_receipt(c, ctx, id).await?,
+        ("time_entries", "release") => release_time(c, ctx, id).await?,
+        ("projects", "bill_time") => return Ok(go("ar_invoices", bill_time(c, ctx, id).await?)),
+        ("leads", "convert") => return Ok(go("customers", convert_lead(c, id, p_dec(p, "amount")?).await?)),
+        ("opportunities", "create_quote") => return Ok(go("sales_orders", create_quote(c, ctx, id).await?)),
+        ("production_orders", "complete") => complete_production(c, ctx, id).await?,
+        ("production_orders", "cancel") => {
+            sqlx::query("update production_orders set status = 'cancelled', version = version + 1 where id = $1 and status = 'draft'").bind(id).execute(&mut *c).await?;
+        }
+        ("assets", "dispose") => dispose_asset(c, ctx, id, p).await?,
+        _ => return Err(AppError::NotFound),
+    }
+    Ok(None)
+}
+
+pub async fn run_collection(ctx: Ctx, State(st): State<AppState>, Path((name, action)): Path<(String, String)>, body: Option<Json<Value>>) -> Result<Json<Value>> {
+    let r = crud::res(&name)?;
+    let a = find_action(&r.collection_actions, &action)?;
+    ctx.need(a.perm)?;
+    let p = body.map(|b| b.0).unwrap_or(Value::Null);
+    let mut tx = ctx.begin(&st).await?;
+    let msg = match (r.name, action.as_str()) {
+        ("fiscal_periods", "generate_year") => generate_year(&mut tx, &p).await?,
+        ("bank_statement_lines", "import_statement") => import_statement(&mut tx, &p).await?,
+        ("bank_statement_lines", "auto_match") => auto_match(&mut tx, &p).await?,
+        ("assets", "depreciate") => depreciate(&mut tx, &ctx, p_date(&p, "through")?).await?,
+        _ => return Err(AppError::NotFound),
+    };
+    gl::audit(&mut tx, &ctx, r.name, None, &action, None, Some(&json!({"result": msg}))).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"message": msg})))
+}
+
+pub async fn generate_year(c: &mut PgConnection, p: &Value) -> Result<String> {
+    let year = p.get("year").and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))).ok_or_else(|| AppError::Rule("Enter a year.".into()))? as i32;
+    if !(1990..=2200).contains(&year) {
+        return rule("Enter a year between 1990 and 2200.");
+    }
+    let mut made = 0;
+    for m in 1..=12 {
+        let start = NaiveDate::from_ymd_opt(year, m, 1).expect("valid");
+        let next = if m == 12 { NaiveDate::from_ymd_opt(year + 1, 1, 1) } else { NaiveDate::from_ymd_opt(year, m + 1, 1) }.expect("valid");
+        let end = next.pred_opt().expect("valid");
+        let exists: bool = sqlx::query_scalar("select exists(select 1 from fiscal_periods where start_date <= $2 and end_date >= $1)").bind(start).bind(end).fetch_one(&mut *c).await?;
+        if !exists {
+            sqlx::query("insert into fiscal_periods (name, start_date, end_date) values ($1,$2,$3)").bind(start.format("%b %Y").to_string()).bind(start).bind(end).execute(&mut *c).await?;
+            made += 1;
+        }
+    }
+    Ok(format!("Created {made} periods for {year}."))
+}
+
+async fn close_period(c: &mut PgConnection, id: Uuid) -> Result<()> {
+    let (start, end): (NaiveDate, NaiveDate) = sqlx::query_as("select start_date, end_date from fiscal_periods where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
+    for (table, label) in [
+        ("journals", "journals"),
+        ("invoices", "invoices or bills"),
+        ("payments", "payments"),
+        ("cash_txns", "cash transactions"),
+        ("stock_docs", "stock adjustments"),
+        ("shipments", "shipments"),
+        ("receipts", "receipts"),
+    ] {
+        let n: i64 = sqlx::query_scalar(AssertSqlSafe(format!("select count(*) from {table} where status = 'draft' and date between $1 and $2"))).bind(start).bind(end).fetch_one(&mut *c).await?;
+        if n > 0 {
+            return rule(format!("{n} draft {label} are dated in this period. Release or delete them first."));
+        }
+    }
+    sqlx::query("update fiscal_periods set status = 'closed', version = version + 1 where id = $1").bind(id).execute(&mut *c).await?;
+    Ok(())
+}
+
+async fn release_cash(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
+    let t = sqlx::query(
+        "select t.number, t.status, t.date, t.direction, t.amount, t.rate, t.account_id, t.description, b.account_id as bank_gl, b.currency
+         from cash_txns t join bank_accounts b on b.id = t.bank_account_id where t.id = $1 for update of t",
+    )
+    .bind(id)
+    .fetch_one(&mut *c)
+    .await?;
+    if t.get::<String, _>("status") != "draft" {
+        return rule("Only a draft transaction can be released.");
+    }
+    let offset: Uuid = t.get("account_id");
+    let control: Option<String> = sqlx::query_scalar("select control from accounts where id = $1").bind(offset).fetch_one(&mut *c).await?;
+    if control.is_some() {
+        return rule("The offset account is a control account. Use a customer or vendor payment instead.");
+    }
+    let currency: String = t.get("currency");
+    let date: NaiveDate = t.get("date");
+    let rate = gl::resolve_rate(c, ctx, &currency, date, t.get("rate")).await?;
+    let amount: Decimal = t.get("amount");
+    let sign = if t.get::<String, _>("direction") == "in" { Decimal::ONE } else { Decimal::NEGATIVE_ONE };
+    let base = crate::calc::round2(amount * rate);
+    let number: String = t.get("number");
+    let desc = t.get::<Option<String>, _>("description").unwrap_or_else(|| number.clone());
+    let lines = vec![
+        Line::new(t.get("bank_gl"), sign * base).desc(desc.clone()).txn(&currency, sign * amount),
+        Line::new(offset, -sign * base).desc(desc),
+    ];
+    let j = gl::post(c, ctx, Journal { date, description: format!("Cash {number}"), source: "cash_txns", source_id: Some(id), lines }).await?;
+    sqlx::query("update cash_txns set status = 'released', rate = $2, journal_id = $3, version = version + 1 where id = $1").bind(id).bind(rate).bind(j).execute(&mut *c).await?;
+    Ok(())
+}
+
+pub async fn import_statement(c: &mut PgConnection, p: &Value) -> Result<String> {
+    let bank = p_uuid(p, "bank_account_id")?;
+    let text = p.get("csv").and_then(Value::as_str).unwrap_or("");
+    let mut rd = csv::ReaderBuilder::new().has_headers(false).flexible(true).trim(csv::Trim::All).from_reader(text.as_bytes());
+    let mut n = 0;
+    for (i, rec) in rd.records().enumerate() {
+        let rec = rec.map_err(|e| AppError::BadRequest(format!("Row {}: {e}", i + 1)))?;
+        if rec.len() < 3 {
+            return rule(format!("Row {}: expected date, description, amount.", i + 1));
+        }
+        // Tolerate a heading row.
+        let Ok(date) = NaiveDate::parse_from_str(&rec[0], "%Y-%m-%d") else {
+            if i == 0 {
+                continue;
+            }
+            return rule(format!("Row {}: the date must be YYYY-MM-DD.", i + 1));
+        };
+        let amount = Decimal::from_str(&rec[2].replace(',', "")).map_err(|_| AppError::Rule(format!("Row {}: the amount is not a number.", i + 1)))?;
+        sqlx::query("insert into bank_statement_lines (bank_account_id, date, description, amount) values ($1,$2,$3,$4)").bind(bank).bind(date).bind(&rec[1]).bind(amount).execute(&mut *c).await?;
+        n += 1;
+    }
+    Ok(format!("Imported {n} statement lines."))
+}
+
+/// Pairs each unmatched statement line with an unmatched ledger line of the same amount, closest date first.
+pub async fn auto_match(c: &mut PgConnection, p: &Value) -> Result<String> {
+    let bank = p_uuid(p, "bank_account_id")?;
+    let b = sqlx::query("select account_id, currency from bank_accounts where id = $1").bind(bank).fetch_one(&mut *c).await?;
+    let gl_acct: Uuid = b.get("account_id");
+    let lines = sqlx::query("select id, date, amount from bank_statement_lines where bank_account_id = $1 and status = 'unmatched' order by date").bind(bank).fetch_all(&mut *c).await?;
+    let mut matched = 0;
+    for l in &lines {
+        let (id, date, amount): (Uuid, NaiveDate, Decimal) = (l.get("id"), l.get("date"), l.get("amount"));
+        let m: Option<Uuid> = sqlx::query_scalar(
+            "select jl.id from journal_lines jl join journals j on j.id = jl.journal_id
+             where jl.account_id = $1 and j.status in ('posted','reversed')
+               and coalesce(jl.txn_amount, jl.debit - jl.credit) = $2
+               and abs(j.date - $3) <= 7
+               and not exists (select 1 from bank_statement_lines s where s.matched_line_id = jl.id)
+             order by abs(j.date - $3), jl.id limit 1",
+        )
+        .bind(gl_acct)
+        .bind(amount)
+        .bind(date)
+        .fetch_optional(&mut *c)
+        .await?;
+        if let Some(m) = m {
+            sqlx::query("update bank_statement_lines set status = 'matched', matched_line_id = $2, version = version + 1 where id = $1").bind(id).bind(m).execute(&mut *c).await?;
+            matched += 1;
+        }
+    }
+    Ok(format!("Matched {matched} of {} statement lines.", lines.len()))
+}
+
+async fn release_stock_doc(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
+    let d = sqlx::query("select number, type, status, date, warehouse_id, to_warehouse_id, offset_account_id from stock_docs where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
+    if d.get::<String, _>("status") != "draft" {
+        return rule("Only a draft adjustment can be released.");
+    }
+    let kind: String = d.get("type");
+    let (number, date, wh): (String, NaiveDate, Uuid) = (d.get("number"), d.get("date"), d.get("warehouse_id"));
+    let to: Option<Uuid> = d.get("to_warehouse_id");
+    let lines = sqlx::query("select l.item_id, l.qty, l.unit_cost, i.type from stock_doc_lines l join items i on i.id = l.item_id where l.doc_id = $1 order by l.line_no").bind(id).fetch_all(&mut *c).await?;
+    if lines.is_empty() {
+        return rule("Add at least one line before releasing.");
+    }
+    let offset: Option<Uuid> = d.get("offset_account_id");
+    let offset = match offset {
+        Some(o) => o,
+        None => gl::default_account(c, "inventory_adjustment").await?,
+    };
+    let mut gl_lines = vec![];
+    for l in &lines {
+        let (item, qty): (Uuid, Decimal) = (l.get("item_id"), l.get("qty"));
+        if l.get::<String, _>("type") != "stock" {
+            return rule("Only stock items can be adjusted.");
+        }
+        let inv = orders::item_gl(c, item, "inventory_account_id", "inventory").await?;
+        match kind.as_str() {
+            "receipt" => {
+                let cost: Option<Decimal> = l.get("unit_cost");
+                let Some(cost) = cost else { return rule("Enter a unit cost on every line of a stock receipt.") };
+                let value = crate::calc::round2(qty * cost);
+                stock::receive(c, item, wh, date, qty, value, "stock_docs", Some(id)).await?;
+                gl_lines.push(Line::new(inv, value).desc(number.clone()));
+                gl_lines.push(Line::new(offset, -value).desc(number.clone()));
+            }
+            "issue" => {
+                let value = stock::issue(c, item, wh, date, qty, "stock_docs", Some(id)).await?;
+                gl_lines.push(Line::new(offset, value).desc(number.clone()));
+                gl_lines.push(Line::new(inv, -value).desc(number.clone()));
+            }
+            _ => {
+                let Some(to) = to else { return rule("Choose the warehouse to transfer to.") };
+                if to == wh {
+                    return rule("A transfer needs two different warehouses.");
+                }
+                let value = stock::issue(c, item, wh, date, qty, "stock_docs", Some(id)).await?;
+                stock::receive(c, item, to, date, qty, value, "stock_docs", Some(id)).await?;
+            }
+        }
+    }
+    let j = gl::post(c, ctx, Journal { date, description: format!("Stock {kind} {number}"), source: "stock_docs", source_id: Some(id), lines: gl_lines }).await?;
+    sqlx::query("update stock_docs set status = 'released', journal_id = $2, version = version + 1 where id = $1").bind(id).bind(j).execute(&mut *c).await?;
+    Ok(())
+}
+
+async fn release_time(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
+    let t = sqlx::query(
+        "select t.status, t.date, t.hours, t.billable, t.project_id, e.cost_rate, e.bill_rate, e.name
+         from time_entries t join employees e on e.id = t.employee_id where t.id = $1 for update of t",
+    )
+    .bind(id)
+    .fetch_one(&mut *c)
+    .await?;
+    if t.get::<String, _>("status") != "draft" {
+        return rule("Only a draft time entry can be released.");
+    }
+    let hours: Decimal = t.get("hours");
+    let cost = crate::calc::round2(hours * t.get::<Decimal, _>("cost_rate"));
+    let bill = if t.get::<bool, _>("billable") { crate::calc::round2(hours * t.get::<Decimal, _>("bill_rate")) } else { Decimal::ZERO };
+    let name: String = t.get("name");
+    let project: Uuid = t.get("project_id");
+    let lines = vec![
+        Line::new(gl::default_account(c, "labor_expense").await?, cost).desc(format!("Time: {name}")).project(Some(project)),
+        Line::new(gl::default_account(c, "labor_accrual").await?, -cost).desc(format!("Time: {name}")),
+    ];
+    let j = gl::post(c, ctx, Journal { date: t.get("date"), description: format!("Time: {name}"), source: "time_entries", source_id: Some(id), lines }).await?;
+    sqlx::query("update time_entries set status = 'released', cost_amount = $2, bill_amount = $3, journal_id = $4, version = version + 1 where id = $1").bind(id).bind(cost).bind(bill).bind(j).execute(&mut *c).await?;
+    Ok(())
+}
+
+async fn bill_time(c: &mut PgConnection, ctx: &Ctx, project: Uuid) -> Result<Uuid> {
+    let p = sqlx::query("select code, name, customer_id from projects where id = $1 for update").bind(project).fetch_one(&mut *c).await?;
+    let cust: Option<Uuid> = p.get("customer_id");
+    let Some(cust) = cust else { return rule("Set a customer on the project before billing it.") };
+    let rows = sqlx::query(
+        "select t.id, t.hours, t.date, t.notes, e.bill_rate, e.name from time_entries t join employees e on e.id = t.employee_id
+         where t.project_id = $1 and t.status = 'released' and t.billable order by t.date for update of t",
+    )
+    .bind(project)
+    .fetch_all(&mut *c)
+    .await?;
+    if rows.is_empty() {
+        return rule("There is no released, billable time left to bill on this project.");
+    }
+    let currency: Option<String> = sqlx::query_scalar("select currency from business_accounts where id = $1").bind(cust).fetch_one(&mut *c).await?;
+    let number = gl::next_number(c, "ar_invoice", "INV-").await?;
+    let inv: Uuid = sqlx::query_scalar("insert into invoices (side, number, party_id, date, currency, reference) values ('ar',$1,$2,current_date,$3,$4) returning id")
+        .bind(number)
+        .bind(cust)
+        .bind(currency.unwrap_or_else(|| ctx.base_currency.clone()))
+        .bind(p.get::<String, _>("code"))
+        .fetch_one(&mut *c)
+        .await?;
+    let acct = gl::default_account(c, "service_revenue").await?;
+    for (i, t) in rows.iter().enumerate() {
+        let date: NaiveDate = t.get("date");
+        let name: String = t.get("name");
+        sqlx::query("insert into invoice_lines (invoice_id, line_no, description, qty, unit_price, account_id, project_id) values ($1,$2,$3,$4,$5,$6,$7)")
+            .bind(inv)
+            .bind(i as i32 + 1)
+            .bind(format!("{date} {name}"))
+            .bind(t.get::<Decimal, _>("hours"))
+            .bind(t.get::<Decimal, _>("bill_rate"))
+            .bind(acct)
+            .bind(project)
+            .execute(&mut *c)
+            .await?;
+        sqlx::query("update time_entries set status = 'billed', invoice_id = $2, version = version + 1 where id = $1").bind(t.get::<Uuid, _>("id")).bind(inv).execute(&mut *c).await?;
+    }
+    crud::recalc(c, meta::find("ar_invoices").expect("defined"), inv).await?;
+    Ok(inv)
+}
+
+async fn convert_lead(c: &mut PgConnection, id: Uuid, amount: Option<Decimal>) -> Result<Uuid> {
+    let l = sqlx::query("select name, company, email, phone, status from leads where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
+    let status: String = l.get("status");
+    if status == "converted" || status == "lost" {
+        return rule("This lead is already closed.");
+    }
+    let person: String = l.get("name");
+    let company: Option<String> = l.get("company");
+    let display = company.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| person.clone());
+    let code = gl::next_number(c, "customer", "C").await?;
+    let acct: Uuid = sqlx::query_scalar("insert into business_accounts (code, name, is_customer, email, phone) values ($1,$2,true,$3,$4) returning id")
+        .bind(code)
+        .bind(&display)
+        .bind(l.get::<Option<String>, _>("email"))
+        .bind(l.get::<Option<String>, _>("phone"))
+        .fetch_one(&mut *c)
+        .await?;
+    sqlx::query("insert into contacts (account_id, name, email, phone) values ($1,$2,$3,$4)")
+        .bind(acct)
+        .bind(&person)
+        .bind(l.get::<Option<String>, _>("email"))
+        .bind(l.get::<Option<String>, _>("phone"))
+        .execute(&mut *c)
+        .await?;
+    let number = gl::next_number(c, "opportunity", "OPP-").await?;
+    sqlx::query("insert into opportunities (number, name, account_id, lead_id, stage, amount, probability) values ($1,$2,$3,$4,'qualified',$5,30)")
+        .bind(number)
+        .bind(format!("New business: {display}"))
+        .bind(acct)
+        .bind(id)
+        .bind(amount.unwrap_or_default())
+        .execute(&mut *c)
+        .await?;
+    sqlx::query("update leads set status = 'converted', converted_account_id = $2, version = version + 1 where id = $1").bind(id).bind(acct).execute(&mut *c).await?;
+    Ok(acct)
+}
+
+async fn create_quote(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<Uuid> {
+    let o = sqlx::query("select account_id, name from opportunities where id = $1").bind(id).fetch_one(&mut *c).await?;
+    let acct: Option<Uuid> = o.get("account_id");
+    let Some(acct) = acct else { return rule("Set a customer on the opportunity first.") };
+    let currency: Option<String> = sqlx::query_scalar("select currency from business_accounts where id = $1").bind(acct).fetch_one(&mut *c).await?;
+    let number = gl::next_number(c, "sales_order", "SO-").await?;
+    let so: Uuid = sqlx::query_scalar("insert into sales_orders (number, order_type, party_id, date, currency, opportunity_id, notes) values ($1,'quote',$2,current_date,$3,$4,$5) returning id")
+        .bind(number)
+        .bind(acct)
+        .bind(currency.unwrap_or_else(|| ctx.base_currency.clone()))
+        .bind(id)
+        .bind(o.get::<String, _>("name"))
+        .fetch_one(&mut *c)
+        .await?;
+    sqlx::query("update opportunities set stage = 'proposal', version = version + 1 where id = $1 and stage in ('prospect','qualified')").bind(id).execute(&mut *c).await?;
+    Ok(so)
+}
+
+async fn complete_production(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
+    let m = sqlx::query(
+        "select m.number, m.status, m.qty, m.warehouse_id, m.date, b.item_id, b.output_qty, b.id as bom, i.type
+         from production_orders m join boms b on b.id = m.bom_id join items i on i.id = b.item_id where m.id = $1 for update of m",
+    )
+    .bind(id)
+    .fetch_one(&mut *c)
+    .await?;
+    if m.get::<String, _>("status") != "draft" {
+        return rule("Only a draft production order can be completed.");
+    }
+    if m.get::<String, _>("type") != "stock" {
+        return rule("A bill of material must make a stock item.");
+    }
+    let (number, qty, wh, date, output, out_qty, bom): (String, Decimal, Uuid, NaiveDate, Uuid, Decimal, Uuid) =
+        (m.get("number"), m.get("qty"), m.get("warehouse_id"), m.get("date"), m.get("item_id"), m.get("output_qty"), m.get("bom"));
+    let comps = sqlx::query("select item_id, qty from bom_lines where bom_id = $1 order by line_no").bind(bom).fetch_all(&mut *c).await?;
+    if comps.is_empty() {
+        return rule("This bill of material has no components.");
+    }
+    let wip = gl::default_account(c, "wip").await?;
+    let mut lines = vec![];
+    let mut total = Decimal::ZERO;
+    for comp in &comps {
+        let item: Uuid = comp.get("item_id");
+        let need = comp.get::<Decimal, _>("qty") * qty / out_qty;
+        let value = stock::issue(c, item, wh, date, need, "production_orders", Some(id)).await?;
+        total += value;
+        let inv = orders::item_gl(c, item, "inventory_account_id", "inventory").await?;
+        lines.push(Line::new(wip, value).desc(number.clone()));
+        lines.push(Line::new(inv, -value).desc(number.clone()));
+    }
+    stock::receive(c, output, wh, date, qty, total, "production_orders", Some(id)).await?;
+    let inv = orders::item_gl(c, output, "inventory_account_id", "inventory").await?;
+    lines.push(Line::new(inv, total).desc(number.clone()));
+    lines.push(Line::new(wip, -total).desc(number.clone()));
+    let j = gl::post(c, ctx, Journal { date, description: format!("Production {number}"), source: "production_orders", source_id: Some(id), lines }).await?;
+    sqlx::query("update production_orders set status = 'completed', total_cost = $2, journal_id = $3, version = version + 1 where id = $1").bind(id).bind(total).bind(j).execute(&mut *c).await?;
+    Ok(())
+}
+
+fn month_end(y: i32, m: u32) -> NaiveDate {
+    let next = if m == 12 { NaiveDate::from_ymd_opt(y + 1, 1, 1) } else { NaiveDate::from_ymd_opt(y, m + 1, 1) };
+    next.expect("valid").pred_opt().expect("valid")
+}
+
+/// Charges every month up to `through` that has not been charged yet. Safe to run repeatedly.
+pub async fn depreciate(c: &mut PgConnection, ctx: &Ctx, through: NaiveDate) -> Result<String> {
+    let assets = sqlx::query(
+        "select a.id, a.code, a.acquired_on, a.cost, a.salvage, a.accumulated, k.method, k.useful_life_months, k.annual_rate, k.accumulated_account_id, k.expense_account_id,
+                (select max(period_end) from depreciation_entries d where d.asset_id = a.id) as last
+         from assets a join asset_classes k on k.id = a.class_id where a.status = 'active' order by a.code for update of a",
+    )
+    .fetch_all(&mut *c)
+    .await?;
+    let mut by_month: std::collections::BTreeMap<NaiveDate, Vec<(Uuid, Decimal, Line, Line)>> = Default::default();
+    for a in &assets {
+        let id: Uuid = a.get("id");
+        let (cost, salvage): (Decimal, Decimal) = (a.get("cost"), a.get("salvage"));
+        let mut acc: Decimal = a.get("accumulated");
+        let method = if a.get::<String, _>("method") == "reducing_balance" { DepMethod::ReducingBalance } else { DepMethod::StraightLine };
+        let life: i32 = a.get("useful_life_months");
+        let rate: Decimal = a.get("annual_rate");
+        let acquired: NaiveDate = a.get("acquired_on");
+        let last: Option<NaiveDate> = a.get("last");
+        let mut me = match last {
+            Some(d) => month_end(if d.month() == 12 { d.year() + 1 } else { d.year() }, if d.month() == 12 { 1 } else { d.month() + 1 }),
+            None => month_end(acquired.year(), acquired.month()),
+        };
+        while me <= through {
+            let charge = monthly_depreciation(method, cost, salvage, acc, life, rate);
+            if charge.is_zero() {
+                break;
+            }
+            acc += charge;
+            let code: String = a.get("code");
+            by_month.entry(me).or_default().push((
+                id,
+                charge,
+                Line::new(a.get("expense_account_id"), charge).desc(format!("Depreciation {code}")),
+                Line::new(a.get("accumulated_account_id"), -charge).desc(format!("Depreciation {code}")),
+            ));
+            me = month_end(if me.month() == 12 { me.year() + 1 } else { me.year() }, if me.month() == 12 { 1 } else { me.month() + 1 });
+        }
+    }
+    let mut total = Decimal::ZERO;
+    let mut months = 0;
+    for (me, entries) in by_month {
+        let lines: Vec<Line> = entries.iter().flat_map(|(_, _, d, cr)| [d.clone(), cr.clone()]).collect();
+        let j = gl::post(c, ctx, Journal { date: me, description: format!("Depreciation {}", me.format("%b %Y")), source: "assets", source_id: None, lines }).await?;
+        for (id, charge, _, _) in entries {
+            sqlx::query("insert into depreciation_entries (asset_id, period_end, amount, journal_id) values ($1,$2,$3,$4)").bind(id).bind(me).bind(charge).bind(j).execute(&mut *c).await?;
+            sqlx::query(
+                "update assets set accumulated = accumulated + $2, version = version + 1,
+                   status = case when accumulated + $2 >= cost - salvage then 'fully_depreciated' else status end where id = $1",
+            )
+            .bind(id)
+            .bind(charge)
+            .execute(&mut *c)
+            .await?;
+            total += charge;
+        }
+        months += 1;
+    }
+    Ok(format!("Charged {total} of depreciation over {months} months."))
+}
+
+async fn dispose_asset(c: &mut PgConnection, ctx: &Ctx, id: Uuid, p: &Value) -> Result<()> {
+    let a = sqlx::query(
+        "select a.code, a.status, a.cost, a.accumulated, k.asset_account_id, k.accumulated_account_id
+         from assets a join asset_classes k on k.id = a.class_id where a.id = $1 for update of a",
+    )
+    .bind(id)
+    .fetch_one(&mut *c)
+    .await?;
+    if a.get::<String, _>("status") == "disposed" {
+        return rule("This asset is already disposed of.");
+    }
+    let date = p_date(p, "date")?;
+    let proceeds = p_dec(p, "proceeds")?.unwrap_or_default();
+    let code: String = a.get("code");
+    let (cost, acc): (Decimal, Decimal) = (a.get("cost"), a.get("accumulated"));
+    let mut lines = vec![Line::new(a.get("asset_account_id"), -cost).desc(format!("Disposal {code}")), Line::new(a.get("accumulated_account_id"), acc).desc(format!("Disposal {code}"))];
+    if proceeds > Decimal::ZERO {
+        let bank = p_uuid(p, "bank_account_id").map_err(|_| AppError::Rule("Choose the bank account the proceeds went into.".into()))?;
+        let gl_acct: Uuid = sqlx::query_scalar("select account_id from bank_accounts where id = $1").bind(bank).fetch_one(&mut *c).await?;
+        lines.push(Line::new(gl_acct, proceeds).desc(format!("Disposal {code}")));
+    }
+    // Book value less proceeds: a positive number is a loss.
+    let loss = cost - acc - proceeds;
+    lines.push(Line::new(gl::default_account(c, "asset_disposal").await?, loss).desc(format!("Disposal {code}")));
+    gl::post(c, ctx, Journal { date, description: format!("Disposal {code}"), source: "assets", source_id: Some(id), lines }).await?;
+    sqlx::query("update assets set status = 'disposed', disposed_on = $2, version = version + 1 where id = $1").bind(id).bind(date).execute(&mut *c).await?;
+    Ok(())
+}

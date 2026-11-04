@@ -1,0 +1,142 @@
+//! Pure financial calculations, kept free of I/O so they can be tested exhaustively.
+use rust_decimal::prelude::*;
+
+pub fn round2(d: Decimal) -> Decimal {
+    d.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero)
+}
+
+/// Value leaving stock when issuing at moving average cost. Taking the last unit takes all
+/// remaining value, so rounding can never strand value in an empty location.
+pub fn issue_value(balance_qty: Decimal, balance_value: Decimal, qty: Decimal) -> Decimal {
+    if qty >= balance_qty {
+        balance_value
+    } else {
+        round2(balance_value * qty / balance_qty)
+    }
+}
+
+/// Base currency carried by part of an open amount. Settling the whole remainder takes all of
+/// the remaining base value, so nothing is left behind by rounding.
+pub fn carrying_base(open: Decimal, open_base: Decimal, amount: Decimal) -> Decimal {
+    if amount >= open {
+        open_base
+    } else {
+        round2(open_base * amount / open)
+    }
+}
+
+/// Portion of a received value matched by billing `qty` more units.
+pub fn grni_portion(received_qty: Decimal, value: Decimal, billed_qty: Decimal, billed_value: Decimal, qty: Decimal) -> Decimal {
+    if billed_qty + qty >= received_qty {
+        value - billed_value
+    } else {
+        round2(value * qty / received_qty)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DepMethod {
+    StraightLine,
+    ReducingBalance,
+}
+
+/// Depreciation for one month. Never takes the book value below salvage.
+pub fn monthly_depreciation(
+    method: DepMethod,
+    cost: Decimal,
+    salvage: Decimal,
+    accumulated: Decimal,
+    life_months: i32,
+    annual_rate_pct: Decimal,
+) -> Decimal {
+    let depreciable = cost - salvage;
+    let remaining = depreciable - accumulated;
+    if remaining <= Decimal::ZERO {
+        return Decimal::ZERO;
+    }
+    let charge = match method {
+        DepMethod::StraightLine => round2(depreciable / Decimal::from(life_months.max(1))),
+        DepMethod::ReducingBalance => round2((cost - accumulated) * annual_rate_pct / Decimal::from(1200)),
+    };
+    charge.min(remaining)
+}
+
+/// A rounding difference small enough to book automatically on a multi-line document.
+pub fn is_rounding(diff: Decimal, lines: usize) -> bool {
+    diff.abs() <= Decimal::new(1, 2) * Decimal::from(lines.max(1) as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal_macros_free::d;
+
+    mod rust_decimal_macros_free {
+        use rust_decimal::Decimal;
+        use std::str::FromStr;
+        pub fn d(s: &str) -> Decimal {
+            Decimal::from_str(s).unwrap()
+        }
+    }
+
+    #[test]
+    fn issues_drain_value_exactly() {
+        // 3 units worth 10.00: thirds round, but the last issue takes what is left.
+        let (mut q, mut v) = (d("3"), d("10.00"));
+        let mut issued = d("0");
+        for _ in 0..3 {
+            let x = issue_value(q, v, d("1"));
+            q -= d("1");
+            v -= x;
+            issued += x;
+        }
+        assert_eq!(issued, d("10.00"));
+        assert_eq!(v, d("0"));
+    }
+
+    #[test]
+    fn carrying_base_settles_fully() {
+        let first = carrying_base(d("100"), d("123.45"), d("33.33"));
+        assert_eq!(first, d("41.15"));
+        let rest = carrying_base(d("66.67"), d("123.45") - first, d("66.67"));
+        assert_eq!(first + rest, d("123.45"));
+    }
+
+    #[test]
+    fn grni_drains_on_last_bill() {
+        let a = grni_portion(d("3"), d("100.00"), d("0"), d("0"), d("1"));
+        let b = grni_portion(d("3"), d("100.00"), d("1"), a, d("1"));
+        let c = grni_portion(d("3"), d("100.00"), d("2"), a + b, d("1"));
+        assert_eq!(a + b + c, d("100.00"));
+    }
+
+    #[test]
+    fn straight_line_ends_exactly_at_salvage() {
+        let (cost, salvage) = (d("1000"), d("100"));
+        let mut acc = d("0");
+        for _ in 0..7 {
+            acc += monthly_depreciation(DepMethod::StraightLine, cost, salvage, acc, 7, d("0"));
+        }
+        // 128.57 x 7 = 899.99, so one more month picks up the last penny and then it stops.
+        assert_eq!(acc, d("899.99"));
+        acc += monthly_depreciation(DepMethod::StraightLine, cost, salvage, acc, 7, d("0"));
+        assert_eq!(acc, d("900"));
+        assert_eq!(monthly_depreciation(DepMethod::StraightLine, cost, salvage, acc, 7, d("0")), d("0"));
+    }
+
+    #[test]
+    fn reducing_balance_respects_salvage() {
+        let (cost, salvage) = (d("1000"), d("900"));
+        let mut acc = d("0");
+        for _ in 0..600 {
+            acc += monthly_depreciation(DepMethod::ReducingBalance, cost, salvage, acc, 60, d("25"));
+        }
+        assert_eq!(acc, d("100"));
+    }
+
+    #[test]
+    fn rounding_tolerance_scales_with_lines() {
+        assert!(is_rounding(d("0.03"), 3));
+        assert!(!is_rounding(d("0.04"), 3));
+    }
+}

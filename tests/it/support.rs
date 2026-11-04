@@ -1,0 +1,188 @@
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use http_body_util::BodyExt;
+use ledgerwright::{AppState, auth, config::Config, db, router};
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+use std::str::FromStr;
+use std::sync::{Arc, Once};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+pub fn app_url() -> String {
+    std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://lw_app:devapp@127.0.0.1:55432/ledgerwright".into())
+}
+pub fn admin_url() -> String {
+    std::env::var("TEST_DATABASE_ADMIN_URL").unwrap_or_else(|_| "postgres://lw_owner:devowner@127.0.0.1:55432/ledgerwright".into())
+}
+
+static MIGRATE: Once = Once::new();
+
+pub async fn state() -> AppState {
+    MIGRATE.call_once(|| {
+        std::thread::spawn(|| {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(db::migrate(&admin_url(), &app_url())).unwrap();
+        })
+        .join()
+        .unwrap();
+    });
+    let cfg = Config {
+        database_url: app_url(),
+        admin_database_url: None,
+        bind: String::new(),
+        public_origin: None,
+        secure_cookies: false,
+        allow_signup: true,
+        trust_proxy: false,
+        db_connections: 8,
+    };
+    let pool = db::connect(&cfg.database_url, cfg.db_connections).await.unwrap();
+    AppState { pool, cfg: Arc::new(cfg), limiter: Arc::new(auth::Limiter::default()) }
+}
+
+#[derive(Clone)]
+pub struct Client {
+    pub app: Router,
+    pub cookie: Option<String>,
+    pub bearer: Option<String>,
+    pub origin: Option<String>,
+}
+
+pub type Reply = (StatusCode, Value);
+
+impl Client {
+    pub async fn call(&mut self, method: &str, path: &str, body: Option<Value>) -> Reply {
+        let mut b = Request::builder().method(method).uri(path).header(header::CONTENT_TYPE, "application/json").header(header::HOST, "erp.test");
+        if let Some(c) = &self.cookie {
+            b = b.header(header::COOKIE, c);
+        }
+        if let Some(t) = &self.bearer {
+            b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
+        }
+        if let Some(o) = &self.origin {
+            b = b.header(header::ORIGIN, o);
+        }
+        let req = b.body(body.map(|v| Body::from(v.to_string())).unwrap_or(Body::empty())).unwrap();
+        let res = self.app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        if let Some(sc) = res.headers().get(header::SET_COOKIE) {
+            let v = sc.to_str().unwrap();
+            self.cookie = Some(v.split(';').next().unwrap().to_string());
+        }
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let val = serde_json::from_slice(&bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        (status, val)
+    }
+    pub async fn get(&mut self, p: &str) -> Value {
+        let (s, v) = self.call("GET", p, None).await;
+        assert_eq!(s, StatusCode::OK, "GET {p}: {v}");
+        v
+    }
+    pub async fn post(&mut self, p: &str, b: Value) -> Value {
+        let (s, v) = self.call("POST", p, Some(b)).await;
+        assert_eq!(s, StatusCode::OK, "POST {p}: {v}");
+        v
+    }
+    pub async fn make(&mut self, res: &str, b: Value) -> String {
+        self.post(&format!("/api/r/{res}"), b).await["id"].as_str().unwrap().to_string()
+    }
+    pub async fn act(&mut self, res: &str, id: &str, action: &str, b: Value) -> Value {
+        self.post(&format!("/api/r/{res}/{id}/actions/{action}"), b).await
+    }
+    pub async fn act_raw(&mut self, res: &str, id: &str, action: &str, b: Value) -> Reply {
+        self.call("POST", &format!("/api/r/{res}/{id}/actions/{action}"), Some(b)).await
+    }
+    pub async fn read(&mut self, res: &str, id: &str) -> Value {
+        self.get(&format!("/api/r/{res}/{id}")).await
+    }
+    pub async fn lookup_id(&mut self, res: &str, q: &str) -> String {
+        let v = self.get(&format!("/api/r/{res}/lookup?q={q}")).await;
+        v["rows"][0]["id"].as_str().unwrap_or_else(|| panic!("no {res} matching {q}")).to_string()
+    }
+    pub async fn report(&mut self, name: &str, qs: &str) -> Vec<Value> {
+        self.get(&format!("/api/reports/{name}?{qs}")).await["rows"].as_array().unwrap().clone()
+    }
+}
+
+pub fn num(v: &Value) -> Decimal {
+    match v {
+        Value::Number(n) => Decimal::from_str(&n.to_string()).unwrap(),
+        Value::String(s) => Decimal::from_str(s).unwrap(),
+        Value::Null => Decimal::ZERO,
+        o => panic!("not a number: {o}"),
+    }
+}
+
+pub fn d(s: &str) -> Decimal {
+    Decimal::from_str(s).unwrap()
+}
+
+/// A freshly signed-up user with their own company.
+pub async fn company(st: &AppState, currency: &str) -> Client {
+    let mut c = anon(st);
+    let email = format!("{}@test.example", Uuid::new_v4());
+    let (s, v) = c.call("POST", "/api/auth/signup", Some(json!({"name":"Test Owner","email":email,"password":"correct-horse-battery","company":"Test Co","base_currency":currency}))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    c
+}
+
+pub fn anon(st: &AppState) -> Client {
+    Client { app: router(st.clone()), cookie: None, bearer: None, origin: None }
+}
+
+/// A company set up with everything a typical scenario needs.
+pub struct World {
+    pub c: Client,
+    pub customer: String,
+    pub vendor: String,
+    pub bank: String,
+    pub wh: String,
+    pub widget: String,
+    pub service: String,
+    pub std: String,
+}
+
+pub async fn world(st: &AppState) -> World {
+    let mut c = company(st, "GBP").await;
+    let customer = c.make("customers", json!({"code":"C1","name":"Customer One"})).await;
+    let vendor = c.make("vendors", json!({"code":"V1","name":"Vendor One"})).await;
+    let gl = c.lookup_id("accounts", "1000").await;
+    let bank = c.make("bank_accounts", json!({"code":"B1","name":"Main bank","account_id":gl,"currency":"GBP"})).await;
+    let wh = c.lookup_id("warehouses", "MAIN").await;
+    let std = c.lookup_id("tax_codes", "STD").await;
+    let widget = c.make("items", json!({"sku":"W1","name":"Widget","type":"stock","sale_price":"100","tax_code_id":std})).await;
+    let service = c.make("items", json!({"sku":"S1","name":"Consulting","type":"service","sale_price":"500"})).await;
+    World { c, customer, vendor, bank, wh, widget, service, std }
+}
+
+impl World {
+    /// Brings stock in through a released stock receipt at a known cost.
+    pub async fn stock_in(&mut self, item: &str, qty: &str, unit_cost: &str) {
+        let offset = self.c.lookup_id("accounts", "3000").await;
+        let id = self.c.make("stock_docs", json!({"type":"receipt","warehouse_id":self.wh,"offset_account_id":offset,"lines":[{"item_id":item,"qty":qty,"unit_cost":unit_cost}]})).await;
+        self.c.act("stock_docs", &id, "release", json!({})).await;
+    }
+}
+
+/// The real test of an ERP: every subledger must agree with the general ledger, to the penny.
+pub async fn assert_books_balance(c: &mut Client) {
+    let tb = c.report("trial_balance", "").await;
+    let t = tb.last().unwrap();
+    assert_eq!(num(&t["debit"]), num(&t["credit"]), "trial balance out of balance: {t}");
+
+    let bs = c.report("balance_sheet", "").await;
+    let find = |name: &str| num(&bs.iter().find(|r| r["name"] == name).unwrap()["amount"]);
+    assert_eq!(find("Total assets"), find("Total liabilities and equity"), "balance sheet does not balance");
+
+    let gl_balance = |code: &str| {
+        tb.iter().find(|r| r["code"] == code).map(|r| num(&r["debit"]) - num(&r["credit"])).unwrap_or_default()
+    };
+    let ar = c.report("ar_aging", "").await;
+    assert_eq!(num(&ar.last().unwrap()["total"]), gl_balance("1100"), "receivables aging does not match the ledger");
+    let ap = c.report("ap_aging", "").await;
+    assert_eq!(num(&ap.last().unwrap()["total"]), -gl_balance("2000"), "payables aging does not match the ledger");
+    let stock = c.report("stock_valuation", "").await;
+    let value: Decimal = stock.iter().map(|r| num(&r["value"])).sum();
+    assert_eq!(value, gl_balance("1200"), "stock valuation does not match the ledger");
+}

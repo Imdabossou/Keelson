@@ -1,0 +1,388 @@
+//! Sales and purchase order flows: order, shipment or receipt, then invoice or bill.
+use crate::calc::round2;
+use sqlx::AssertSqlSafe;
+use crate::crud;
+use crate::ctx::Ctx;
+use crate::error::{AppError, Result, rule};
+use crate::gl::{self, Journal, Line};
+use crate::meta;
+use crate::stock;
+use chrono::NaiveDate;
+use rust_decimal::Decimal;
+use sqlx::{PgConnection, Row};
+use uuid::Uuid;
+
+pub async fn item_gl(c: &mut PgConnection, item: Uuid, col: &str, role: &str) -> Result<Uuid> {
+    let a: Option<Uuid> = sqlx::query_scalar(AssertSqlSafe(format!("select {col} from items where id = $1"))).bind(item).fetch_one(&mut *c).await?;
+    match a {
+        Some(a) => Ok(a),
+        None => gl::default_account(c, role).await,
+    }
+}
+
+// ---------- Sales
+
+pub async fn confirm_sales(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
+    let r = sqlx::query("select status, party_id, currency, date from sales_orders where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
+    if r.get::<String, _>("status") != "draft" {
+        return rule("Only a draft order can be confirmed.");
+    }
+    crud::recalc(c, meta::find("sales_orders").expect("defined"), id).await?;
+    let (n, total): (i64, Decimal) = sqlx::query_as("select count(*), coalesce(sum(amount + tax_amount), 0) from sales_order_lines where order_id = $1").bind(id).fetch_one(&mut *c).await?;
+    if n == 0 {
+        return rule("Add at least one line before confirming.");
+    }
+    let party: Uuid = r.get("party_id");
+    let limit: Option<Decimal> = sqlx::query_scalar("select credit_limit from business_accounts where id = $1").bind(party).fetch_one(&mut *c).await?;
+    if let Some(limit) = limit {
+        let rate = gl::resolve_rate(c, ctx, &r.get::<String, _>("currency"), r.get("date"), None).await?;
+        let open: Decimal = sqlx::query_scalar(
+            "select (select coalesce(sum(case doc_type when 'credit' then -open_base else open_base end),0) from invoices where side='ar' and party_id=$1 and status='released')
+                  - (select coalesce(sum(unapplied_base),0) from payments where side='ar' and party_id=$1 and status='released')",
+        )
+        .bind(party)
+        .fetch_one(&mut *c)
+        .await?;
+        let exposure = open + round2(total * rate);
+        if exposure > limit {
+            return rule(format!("This order takes the customer to {exposure}, over their credit limit of {limit}."));
+        }
+    }
+    sqlx::query("update sales_orders set status = 'open', order_type = 'order', version = version + 1 where id = $1").bind(id).execute(&mut *c).await?;
+    Ok(())
+}
+
+pub async fn create_shipment(c: &mut PgConnection, id: Uuid) -> Result<Uuid> {
+    let o = sqlx::query("select status, party_id, warehouse_id, number from sales_orders where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
+    if o.get::<String, _>("status") != "open" {
+        return rule("Only an open order can be shipped.");
+    }
+    let wh: Option<Uuid> = o.get("warehouse_id");
+    let Some(wh) = wh else { return rule("Set the Ship from warehouse on the order first.") };
+    let lines = sqlx::query(
+        "select l.id, l.item_id, l.qty - l.shipped_qty - coalesce((select sum(x.qty) from shipment_lines x join shipments s on s.id = x.shipment_id where x.order_line_id = l.id and s.status = 'draft'), 0) as open
+         from sales_order_lines l join items i on i.id = l.item_id where l.order_id = $1 and i.type = 'stock' order by l.line_no",
+    )
+    .bind(id)
+    .fetch_all(&mut *c)
+    .await?;
+    let lines: Vec<_> = lines.into_iter().filter(|l| l.get::<Decimal, _>("open") > Decimal::ZERO).collect();
+    if lines.is_empty() {
+        return rule("Nothing is left to ship on this order.");
+    }
+    let number = gl::next_number(c, "shipment", "SHP-").await?;
+    let sid: Uuid = sqlx::query_scalar("insert into shipments (number, order_id, party_id, warehouse_id, date) values ($1,$2,$3,$4,current_date) returning id")
+        .bind(number)
+        .bind(id)
+        .bind(o.get::<Uuid, _>("party_id"))
+        .bind(wh)
+        .fetch_one(&mut *c)
+        .await?;
+    for (i, l) in lines.iter().enumerate() {
+        sqlx::query("insert into shipment_lines (shipment_id, line_no, order_line_id, item_id, qty) values ($1,$2,$3,$4,$5)")
+            .bind(sid)
+            .bind(i as i32 + 1)
+            .bind(l.get::<Uuid, _>("id"))
+            .bind(l.get::<Uuid, _>("item_id"))
+            .bind(l.get::<Decimal, _>("open"))
+            .execute(&mut *c)
+            .await?;
+    }
+    Ok(sid)
+}
+
+pub async fn release_shipment(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
+    let s = sqlx::query("select number, status, warehouse_id, date, party_id, order_id from shipments where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
+    if s.get::<String, _>("status") != "draft" {
+        return rule("Only a draft shipment can be released.");
+    }
+    let (number, wh, date, party, order): (String, Uuid, NaiveDate, Uuid, Uuid) = (s.get("number"), s.get("warehouse_id"), s.get("date"), s.get("party_id"), s.get("order_id"));
+    let o = sqlx::query("select project_id, status from sales_orders where id = $1 for update").bind(order).fetch_one(&mut *c).await?;
+    if o.get::<String, _>("status") != "open" {
+        return rule("The order for this shipment is no longer open.");
+    }
+    let project: Option<Uuid> = o.get("project_id");
+    let lines = sqlx::query("select id, order_line_id, item_id, qty from shipment_lines where shipment_id = $1 order by line_no").bind(id).fetch_all(&mut *c).await?;
+    if lines.is_empty() {
+        return rule("A shipment needs at least one line.");
+    }
+    let mut gl_lines = vec![];
+    for l in &lines {
+        let (item, qty, ol): (Uuid, Decimal, Uuid) = (l.get("item_id"), l.get("qty"), l.get("order_line_id"));
+        let upd = sqlx::query("update sales_order_lines set shipped_qty = shipped_qty + $2 where id = $1 and shipped_qty + $2 <= qty").bind(ol).bind(qty).execute(&mut *c).await?;
+        if upd.rows_affected() == 0 {
+            return rule("This shipment is for more than is left open on the order.");
+        }
+        let value = stock::issue(c, item, wh, date, qty, "shipment", Some(id)).await?;
+        sqlx::query("update shipment_lines set value = $2 where id = $1").bind(l.get::<Uuid, _>("id")).bind(value).execute(&mut *c).await?;
+        let cogs = item_gl(c, item, "cogs_account_id", "cogs").await?;
+        let inv = item_gl(c, item, "inventory_account_id", "inventory").await?;
+        gl_lines.push(Line::new(cogs, value).desc(number.clone()).project(project).party(party));
+        gl_lines.push(Line::new(inv, -value).desc(number.clone()));
+    }
+    let j = gl::post(c, ctx, Journal { date, description: format!("Shipment {number}"), source: "shipments", source_id: Some(id), lines: gl_lines }).await?;
+    sqlx::query("update shipments set status = 'released', journal_id = $2, version = version + 1 where id = $1").bind(id).bind(j).execute(&mut *c).await?;
+    Ok(())
+}
+
+pub async fn create_sales_invoice(c: &mut PgConnection, id: Uuid) -> Result<Uuid> {
+    let o = sqlx::query("select status, party_id, currency, number, branch_id, project_id from sales_orders where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
+    if o.get::<String, _>("status") != "open" {
+        return rule("Only an open order can be invoiced.");
+    }
+    // Anything already on a live invoice, draft or released, is not invoiced twice.
+    let rows = sqlx::query(
+        "select l.id, l.item_id, l.description, l.unit_price, l.tax_code_id,
+                (case when i.type = 'stock' then l.shipped_qty else l.qty end)
+                - coalesce((select sum(x.qty) from invoice_lines x join invoices v on v.id = x.invoice_id where x.so_line_id = l.id and v.status <> 'void'), 0) as open
+         from sales_order_lines l join items i on i.id = l.item_id where l.order_id = $1 order by l.line_no",
+    )
+    .bind(id)
+    .fetch_all(&mut *c)
+    .await?;
+    let rows: Vec<_> = rows.into_iter().filter(|r| r.get::<Decimal, _>("open") > Decimal::ZERO).collect();
+    if rows.is_empty() {
+        return rule("Nothing is ready to invoice. Stock items must ship first.");
+    }
+    let number = gl::next_number(c, "ar_invoice", "INV-").await?;
+    let inv: Uuid = sqlx::query_scalar(
+        "insert into invoices (side, number, party_id, date, currency, branch_id, source_order_id, reference) values ('ar',$1,$2,current_date,$3,$4,$5,$6) returning id",
+    )
+    .bind(number)
+    .bind(o.get::<Uuid, _>("party_id"))
+    .bind(o.get::<String, _>("currency"))
+    .bind(o.get::<Option<Uuid>, _>("branch_id"))
+    .bind(id)
+    .bind(o.get::<String, _>("number"))
+    .fetch_one(&mut *c)
+    .await?;
+    for (i, l) in rows.iter().enumerate() {
+        sqlx::query("insert into invoice_lines (invoice_id, line_no, item_id, description, qty, unit_price, tax_code_id, so_line_id, project_id) values ($1,$2,$3,$4,$5,$6,$7,$8,$9)")
+            .bind(inv)
+            .bind(i as i32 + 1)
+            .bind(l.get::<Uuid, _>("item_id"))
+            .bind(l.get::<Option<String>, _>("description"))
+            .bind(l.get::<Decimal, _>("open"))
+            .bind(l.get::<Option<Decimal>, _>("unit_price"))
+            .bind(l.get::<Option<Uuid>, _>("tax_code_id"))
+            .bind(l.get::<Uuid, _>("id"))
+            .bind(o.get::<Option<Uuid>, _>("project_id"))
+            .execute(&mut *c)
+            .await?;
+    }
+    crud::recalc(c, meta::find("ar_invoices").expect("defined"), inv).await?;
+    Ok(inv)
+}
+
+/// Closes a sales order once everything on it has shipped and been invoiced.
+pub async fn refresh_sales_status(c: &mut PgConnection, invoice: Uuid) -> Result<()> {
+    let order: Option<Uuid> = sqlx::query_scalar("select source_order_id from invoices where id = $1 and side = 'ar'").bind(invoice).fetch_one(&mut *c).await?;
+    let Some(order) = order else { return Ok(()) };
+    sqlx::query(
+        "update sales_orders o set status = 'closed', version = version + 1 where o.id = $1 and o.status = 'open' and not exists (
+           select 1 from sales_order_lines l join items i on i.id = l.item_id
+           where l.order_id = o.id and (
+             (i.type = 'stock' and l.shipped_qty < l.qty)
+             or l.qty > coalesce((select sum(x.qty) from invoice_lines x join invoices v on v.id = x.invoice_id where x.so_line_id = l.id and v.status = 'released'), 0)))",
+    )
+    .bind(order)
+    .execute(&mut *c)
+    .await?;
+    Ok(())
+}
+
+pub async fn cancel_order(c: &mut PgConnection, table: &str, id: Uuid) -> Result<()> {
+    let st: String = sqlx::query_scalar(AssertSqlSafe(format!("select status from {table} where id = $1 for update"))).bind(id).fetch_one(&mut *c).await?;
+    if st != "draft" && st != "open" {
+        return rule("Only a draft or open order can be cancelled.");
+    }
+    let started: bool = if table == "sales_orders" {
+        sqlx::query_scalar(
+            "select exists(select 1 from shipments where order_id = $1) or exists(select 1 from invoices where source_order_id = $1 and status <> 'void')",
+        )
+    } else {
+        sqlx::query_scalar("select exists(select 1 from receipts where order_id = $1)")
+    }
+    .bind(id)
+    .fetch_one(&mut *c)
+    .await?;
+    if started {
+        return rule("This order has shipments, receipts or invoices. Close it instead of cancelling.");
+    }
+    sqlx::query(AssertSqlSafe(format!("update {table} set status = 'cancelled', version = version + 1 where id = $1"))).bind(id).execute(&mut *c).await?;
+    Ok(())
+}
+
+pub async fn close_order(c: &mut PgConnection, table: &str, id: Uuid) -> Result<()> {
+    let done = sqlx::query(AssertSqlSafe(format!("update {table} set status = 'closed', version = version + 1 where id = $1 and status = 'open'"))).bind(id).execute(&mut *c).await?;
+    if done.rows_affected() == 0 {
+        return rule("Only an open order can be closed.");
+    }
+    Ok(())
+}
+
+// ---------- Purchasing
+
+pub async fn approve_purchase(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
+    let r = sqlx::query("select status, currency, date, rate from purchase_orders where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
+    if r.get::<String, _>("status") != "draft" {
+        return rule("Only a draft order can be approved.");
+    }
+    crud::recalc(c, meta::find("purchase_orders").expect("defined"), id).await?;
+    let n: i64 = sqlx::query_scalar("select count(*) from purchase_order_lines where order_id = $1").bind(id).fetch_one(&mut *c).await?;
+    if n == 0 {
+        return rule("Add at least one line before approving.");
+    }
+    let rate = gl::resolve_rate(c, ctx, &r.get::<String, _>("currency"), r.get("date"), r.get("rate")).await?;
+    sqlx::query("update purchase_orders set status = 'open', rate = $2, version = version + 1 where id = $1").bind(id).bind(rate).execute(&mut *c).await?;
+    Ok(())
+}
+
+pub async fn create_receipt(c: &mut PgConnection, id: Uuid) -> Result<Uuid> {
+    let o = sqlx::query("select status, party_id, warehouse_id from purchase_orders where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
+    if o.get::<String, _>("status") != "open" {
+        return rule("Only an open order can be received.");
+    }
+    let wh: Option<Uuid> = o.get("warehouse_id");
+    let Some(wh) = wh else { return rule("Set the Deliver to warehouse on the order first.") };
+    let lines = sqlx::query(
+        "select l.id, l.item_id, l.qty - l.received_qty - coalesce((select sum(x.qty) from receipt_lines x join receipts s on s.id = x.receipt_id where x.order_line_id = l.id and s.status = 'draft'), 0) as open
+         from purchase_order_lines l where l.order_id = $1 order by l.line_no",
+    )
+    .bind(id)
+    .fetch_all(&mut *c)
+    .await?;
+    let lines: Vec<_> = lines.into_iter().filter(|l| l.get::<Decimal, _>("open") > Decimal::ZERO).collect();
+    if lines.is_empty() {
+        return rule("Nothing is left to receive on this order.");
+    }
+    let number = gl::next_number(c, "receipt", "RCV-").await?;
+    let rid: Uuid = sqlx::query_scalar("insert into receipts (number, order_id, party_id, warehouse_id, date) values ($1,$2,$3,$4,current_date) returning id")
+        .bind(number)
+        .bind(id)
+        .bind(o.get::<Uuid, _>("party_id"))
+        .bind(wh)
+        .fetch_one(&mut *c)
+        .await?;
+    for (i, l) in lines.iter().enumerate() {
+        sqlx::query("insert into receipt_lines (receipt_id, line_no, order_line_id, item_id, qty) values ($1,$2,$3,$4,$5)")
+            .bind(rid)
+            .bind(i as i32 + 1)
+            .bind(l.get::<Uuid, _>("id"))
+            .bind(l.get::<Uuid, _>("item_id"))
+            .bind(l.get::<Decimal, _>("open"))
+            .execute(&mut *c)
+            .await?;
+    }
+    Ok(rid)
+}
+
+pub async fn release_receipt(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
+    let s = sqlx::query("select number, status, warehouse_id, date, party_id, order_id from receipts where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
+    if s.get::<String, _>("status") != "draft" {
+        return rule("Only a draft receipt can be released.");
+    }
+    let (number, wh, date, party, order): (String, Uuid, NaiveDate, Uuid, Uuid) = (s.get("number"), s.get("warehouse_id"), s.get("date"), s.get("party_id"), s.get("order_id"));
+    let o = sqlx::query("select rate, status from purchase_orders where id = $1 for update").bind(order).fetch_one(&mut *c).await?;
+    if o.get::<String, _>("status") != "open" {
+        return rule("The order for this receipt is no longer open.");
+    }
+    let rate = o.get::<Option<Decimal>, _>("rate").unwrap_or(Decimal::ONE);
+    let lines = sqlx::query(
+        "select r.id, r.order_line_id, r.item_id, r.qty, p.unit_price, i.type, i.name from receipt_lines r
+         join purchase_order_lines p on p.id = r.order_line_id join items i on i.id = r.item_id where r.receipt_id = $1 order by r.line_no",
+    )
+    .bind(id)
+    .fetch_all(&mut *c)
+    .await?;
+    if lines.is_empty() {
+        return rule("A receipt needs at least one line.");
+    }
+    let grni = gl::default_account(c, "grni").await?;
+    let mut gl_lines = vec![];
+    for l in &lines {
+        let (item, qty, ol): (Uuid, Decimal, Uuid) = (l.get("item_id"), l.get("qty"), l.get("order_line_id"));
+        let price: Option<Decimal> = l.get("unit_price");
+        let price = price.unwrap_or_default();
+        let upd = sqlx::query("update purchase_order_lines set received_qty = received_qty + $2 where id = $1 and received_qty + $2 <= qty").bind(ol).bind(qty).execute(&mut *c).await?;
+        if upd.rows_affected() == 0 {
+            return rule("This receipt is for more than is left open on the order.");
+        }
+        let value = round2(qty * price * rate);
+        sqlx::query("update receipt_lines set value = $2 where id = $1").bind(l.get::<Uuid, _>("id")).bind(value).execute(&mut *c).await?;
+        sqlx::query("update items set last_cost = $2 where id = $1").bind(item).bind(round2(price * rate)).execute(&mut *c).await?;
+        let debit = if l.get::<String, _>("type") == "stock" {
+            stock::receive(c, item, wh, date, qty, value, "receipt", Some(id)).await?;
+            item_gl(c, item, "inventory_account_id", "inventory").await?
+        } else {
+            item_gl(c, item, "expense_account_id", "expense").await?
+        };
+        gl_lines.push(Line::new(debit, value).desc(number.clone()));
+        gl_lines.push(Line::new(grni, -value).desc(number.clone()).party(party));
+    }
+    let j = gl::post(c, ctx, Journal { date, description: format!("Receipt {number}"), source: "receipts", source_id: Some(id), lines: gl_lines }).await?;
+    sqlx::query("update receipts set status = 'released', journal_id = $2, version = version + 1 where id = $1").bind(id).bind(j).execute(&mut *c).await?;
+    Ok(())
+}
+
+pub async fn create_bill(c: &mut PgConnection, id: Uuid) -> Result<Uuid> {
+    let o = sqlx::query("select status, party_id, currency, rate, number, branch_id from purchase_orders where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
+    if o.get::<String, _>("status") != "open" {
+        return rule("Only an open order can be billed.");
+    }
+    let rows = sqlx::query(
+        "select r.id, r.item_id, p.description, p.unit_price, p.tax_code_id,
+                r.qty - coalesce((select sum(x.qty) from invoice_lines x join invoices v on v.id = x.invoice_id where x.receipt_line_id = r.id and v.status <> 'void'), 0) as open
+         from receipt_lines r join receipts h on h.id = r.receipt_id join purchase_order_lines p on p.id = r.order_line_id
+         where h.order_id = $1 and h.status = 'released' order by h.number, r.line_no",
+    )
+    .bind(id)
+    .fetch_all(&mut *c)
+    .await?;
+    let rows: Vec<_> = rows.into_iter().filter(|r| r.get::<Decimal, _>("open") > Decimal::ZERO).collect();
+    if rows.is_empty() {
+        return Err(AppError::Rule("Nothing is ready to bill. Release a receipt first.".into()));
+    }
+    let number = gl::next_number(c, "ap_bill", "BILL-").await?;
+    let bill: Uuid = sqlx::query_scalar(
+        "insert into invoices (side, number, party_id, date, currency, rate, branch_id, source_order_id, reference) values ('ap',$1,$2,current_date,$3,$4,$5,$6,$7) returning id",
+    )
+    .bind(number)
+    .bind(o.get::<Uuid, _>("party_id"))
+    .bind(o.get::<String, _>("currency"))
+    .bind(o.get::<Option<Decimal>, _>("rate"))
+    .bind(o.get::<Option<Uuid>, _>("branch_id"))
+    .bind(id)
+    .bind(o.get::<String, _>("number"))
+    .fetch_one(&mut *c)
+    .await?;
+    for (i, l) in rows.iter().enumerate() {
+        sqlx::query("insert into invoice_lines (invoice_id, line_no, item_id, description, qty, unit_price, tax_code_id, receipt_line_id) values ($1,$2,$3,$4,$5,$6,$7,$8)")
+            .bind(bill)
+            .bind(i as i32 + 1)
+            .bind(l.get::<Uuid, _>("item_id"))
+            .bind(l.get::<Option<String>, _>("description"))
+            .bind(l.get::<Decimal, _>("open"))
+            .bind(l.get::<Option<Decimal>, _>("unit_price"))
+            .bind(l.get::<Option<Uuid>, _>("tax_code_id"))
+            .bind(l.get::<Uuid, _>("id"))
+            .execute(&mut *c)
+            .await?;
+    }
+    crud::recalc(c, meta::find("ap_bills").expect("defined"), bill).await?;
+    Ok(bill)
+}
+
+pub async fn refresh_purchase_status(c: &mut PgConnection, bill: Uuid) -> Result<()> {
+    let order: Option<Uuid> = sqlx::query_scalar("select source_order_id from invoices where id = $1 and side = 'ap'").bind(bill).fetch_one(&mut *c).await?;
+    let Some(order) = order else { return Ok(()) };
+    sqlx::query(
+        "update purchase_orders o set status = 'closed', version = version + 1 where o.id = $1 and o.status = 'open'
+         and not exists (select 1 from purchase_order_lines l where l.order_id = o.id and l.received_qty < l.qty)
+         and not exists (select 1 from receipt_lines r join receipts h on h.id = r.receipt_id where h.order_id = o.id and r.billed_qty < r.qty)",
+    )
+    .bind(order)
+    .execute(&mut *c)
+    .await?;
+    Ok(())
+}

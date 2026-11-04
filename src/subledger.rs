@@ -1,0 +1,384 @@
+//! Receivables and payables. The two sides mirror each other, so one implementation serves both.
+//! Invariant: each control account's balance always equals open documents less unapplied payments.
+use crate::calc::{carrying_base, grni_portion, round2};
+use sqlx::AssertSqlSafe;
+use crate::crud;
+use crate::ctx::Ctx;
+use crate::error::{Result, rule};
+use crate::gl::{self, Journal, Line};
+use crate::meta;
+use chrono::NaiveDate;
+use rust_decimal::Decimal;
+use sqlx::{FromRow, PgConnection, Row};
+use uuid::Uuid;
+
+#[derive(FromRow)]
+struct Inv {
+    side: String,
+    doc_type: String,
+    number: String,
+    party_id: Uuid,
+    date: NaiveDate,
+    due_date: Option<NaiveDate>,
+    currency: String,
+    rate: Option<Decimal>,
+    branch_id: Option<Uuid>,
+    terms_id: Option<Uuid>,
+    status: String,
+    total: Decimal,
+    open_balance: Decimal,
+    open_base: Decimal,
+    journal_id: Option<Uuid>,
+}
+
+const INV: &str = "select side, doc_type, number, party_id, date, due_date, currency, rate, branch_id, terms_id, status, total, open_balance, open_base, journal_id from invoices where id = $1 for update";
+
+fn control_role(side: &str) -> &'static str {
+    if side == "ar" { "ar" } else { "ap" }
+}
+
+async fn item_account(c: &mut PgConnection, item: Option<Uuid>, col: &str) -> Result<Option<Uuid>> {
+    let Some(item) = item else { return Ok(None) };
+    Ok(sqlx::query_scalar::<_, Option<Uuid>>(AssertSqlSafe(format!("select {col} from items where id = $1"))).bind(item).fetch_one(&mut *c).await?)
+}
+
+pub async fn release_invoice(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
+    let h: Inv = sqlx::query_as(INV).bind(id).fetch_one(&mut *c).await?;
+    if h.status != "draft" {
+        return rule("Only a draft document can be released.");
+    }
+    let res_name = if h.side == "ar" { "ar_invoices" } else { "ap_bills" };
+    crud::recalc(c, meta::find(res_name).expect("defined"), id).await?;
+    let ar = h.side == "ar";
+    let credit = h.doc_type == "credit";
+    let rate = gl::resolve_rate(c, ctx, &h.currency, h.date, h.rate).await?;
+    // Line sign: invoices credit revenue (AR) or debit expense (AP); credit notes flip.
+    let line_sign = if ar != credit { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
+
+    let rows = sqlx::query(
+        "select l.id, l.item_id, l.description, l.qty, l.amount, l.tax_amount, l.tax_code_id, l.account_id, l.project_id, l.so_line_id, l.receipt_line_id,
+                i.type as item_type, l.unit_price
+         from invoice_lines l left join items i on i.id = l.item_id where l.invoice_id = $1 order by l.line_no",
+    )
+    .bind(id)
+    .fetch_all(&mut *c)
+    .await?;
+    if rows.is_empty() {
+        return rule("Add at least one line before releasing.");
+    }
+    let mut lines: Vec<Line> = vec![];
+    let mut total_base = Decimal::ZERO;
+    let mut total = Decimal::ZERO;
+    for l in &rows {
+        let amount: Decimal = l.get("amount");
+        let tax: Decimal = l.get("tax_amount");
+        total += amount + tax;
+        let base = round2(amount * rate);
+        let tax_base = round2(tax * rate);
+        total_base += base + tax_base;
+        let item: Option<Uuid> = l.get("item_id");
+        let item_type: Option<String> = l.get("item_type");
+        let project: Option<Uuid> = l.get("project_id");
+        let qty: Decimal = l.get("qty");
+        let desc: Option<String> = l.get("description");
+        let desc = desc.unwrap_or_else(|| h.number.clone());
+        let explicit: Option<Uuid> = l.get("account_id");
+        let so_line: Option<Uuid> = l.get("so_line_id");
+        let rc_line: Option<Uuid> = l.get("receipt_line_id");
+        if item_type.as_deref() == Some("stock") && explicit.is_none() {
+            if ar && !credit && so_line.is_none() {
+                return rule("Stock items are invoiced from a sales order, so that stock and cost of sales stay right. For a price-only charge, set an account on the line.");
+            }
+            if !ar && rc_line.is_none() {
+                return rule("Stock items are billed from a purchase receipt, so that stock and cost stay right. For a price-only charge, set an account on the line.");
+            }
+        }
+        if let Some(sl) = so_line {
+            let allowed = sqlx::query(
+                "select sl.qty, sl.shipped_qty, i.type, coalesce((select sum(x.qty) from invoice_lines x join invoices v on v.id = x.invoice_id
+                    where x.so_line_id = sl.id and v.status = 'released' and v.doc_type = 'invoice'), 0) as done
+                 from sales_order_lines sl join items i on i.id = sl.item_id where sl.id = $1 for update of sl",
+            )
+            .bind(sl)
+            .fetch_one(&mut *c)
+            .await?;
+            let limit: Decimal = if allowed.get::<String, _>("type") == "stock" { allowed.get("shipped_qty") } else { allowed.get("qty") };
+            if allowed.get::<Decimal, _>("done") + qty > limit {
+                return rule(format!("{desc}: invoicing {qty} is more than has been shipped and not yet invoiced."));
+            }
+        }
+        if let Some(rl) = rc_line {
+            if credit {
+                return rule("A credit note cannot be matched to a receipt line.");
+            }
+            let row = sqlx::query("select qty, value, billed_qty, billed_value from receipt_lines where id = $1 for update").bind(rl).fetch_one(&mut *c).await?;
+            let (rq, rv, bq, bv): (Decimal, Option<Decimal>, Decimal, Decimal) = (row.get("qty"), row.get("value"), row.get("billed_qty"), row.get("billed_value"));
+            if bq + qty > rq {
+                return rule(format!("{desc}: billing {qty} is more than was received and not yet billed."));
+            }
+            let grni = grni_portion(rq, rv.unwrap_or_default(), bq, bv, qty);
+            sqlx::query("update receipt_lines set billed_qty = billed_qty + $2, billed_value = billed_value + $3 where id = $1").bind(rl).bind(qty).bind(grni).execute(&mut *c).await?;
+            lines.push(Line::new(gl::default_account(c, "grni").await?, grni).desc(desc.clone()).project(project).branch(h.branch_id));
+            let ppv = base - grni;
+            if !ppv.is_zero() {
+                lines.push(Line::new(gl::default_account(c, "ppv").await?, ppv).desc(format!("Price variance: {desc}")).project(project).branch(h.branch_id));
+            }
+        } else {
+            let acct = match explicit {
+                Some(a) => a,
+                None => {
+                    let col = if ar { "revenue_account_id" } else { "expense_account_id" };
+                    match item_account(c, item, col).await? {
+                        Some(a) => a,
+                        None => gl::default_account(c, if ar { "revenue" } else { "expense" }).await?,
+                    }
+                }
+            };
+            lines.push(Line::new(acct, line_sign * base).desc(desc.clone()).project(project).branch(h.branch_id).txn(&h.currency, line_sign * amount));
+        }
+        if !tax_base.is_zero() {
+            let code: Option<Uuid> = l.get("tax_code_id");
+            let col = if ar { "sales_account_id" } else { "purchase_account_id" };
+            let acct: Option<Uuid> = match code {
+                Some(x) => sqlx::query_scalar::<_, Option<Uuid>>(AssertSqlSafe(format!("select {col} from tax_codes where id = $1"))).bind(x).fetch_one(&mut *c).await?,
+                None => None,
+            };
+            let acct = match acct {
+                Some(a) => a,
+                None => gl::default_account(c, if ar { "tax_output" } else { "tax_input" }).await?,
+            };
+            lines.push(Line::new(acct, line_sign * tax_base).desc(format!("Tax: {desc}")).project(project).branch(h.branch_id));
+        }
+    }
+    if total <= Decimal::ZERO {
+        return rule("The document total must be greater than zero.");
+    }
+    let control = gl::default_account(c, control_role(&h.side)).await?;
+    lines.push(Line::new(control, -line_sign * total_base).desc(h.number.clone()).party(h.party_id).branch(h.branch_id).txn(&h.currency, -line_sign * total));
+
+    let journal = gl::post(c, ctx, Journal { date: h.date, description: format!("{} {}", if ar { "Invoice" } else { "Bill" }, h.number), source: res_name, source_id: Some(id), lines }).await?;
+    let due = match h.due_date {
+        Some(d) => d,
+        None => {
+            let days: Option<i32> = sqlx::query_scalar(
+                "select coalesce((select net_days from payment_terms where id = $2), (select t.net_days from business_accounts b join payment_terms t on t.id = b.terms_id where b.id = $1))",
+            )
+            .bind(h.party_id)
+            .bind(h.terms_id)
+            .fetch_one(&mut *c)
+            .await?;
+            h.date + chrono::Duration::days(days.unwrap_or(0) as i64)
+        }
+    };
+    sqlx::query("update invoices set status = 'released', rate = $2, total_base = $3, open_balance = total, open_base = $3, journal_id = $4, due_date = $5, version = version + 1 where id = $1")
+        .bind(id)
+        .bind(rate)
+        .bind(total_base)
+        .bind(journal)
+        .bind(due)
+        .execute(&mut *c)
+        .await?;
+    if ar {
+        crate::orders::refresh_sales_status(c, id).await?;
+    } else {
+        crate::orders::refresh_purchase_status(c, id).await?;
+    }
+    Ok(())
+}
+
+pub async fn void_invoice(c: &mut PgConnection, ctx: &Ctx, id: Uuid, date: NaiveDate) -> Result<()> {
+    let h: Inv = sqlx::query_as(INV).bind(id).fetch_one(&mut *c).await?;
+    if h.status != "released" {
+        return rule("Only a released document can be voided.");
+    }
+    if h.open_balance != h.total {
+        return rule("Payments or credits are applied to this document. Remove them first.");
+    }
+    if let Some(j) = h.journal_id {
+        gl::reverse(c, ctx, j, date).await?;
+    }
+    // Undo receipt matching using the values at which it was matched.
+    let lines = sqlx::query("select id, receipt_line_id, qty from invoice_lines where invoice_id = $1 and receipt_line_id is not null").bind(id).fetch_all(&mut *c).await?;
+    for l in &lines {
+        let rl: Uuid = l.get("receipt_line_id");
+        let qty: Decimal = l.get("qty");
+        let row = sqlx::query("select qty, value, billed_qty, billed_value from receipt_lines where id = $1 for update").bind(rl).fetch_one(&mut *c).await?;
+        let (bq, bv): (Decimal, Decimal) = (row.get("billed_qty"), row.get("billed_value"));
+        let rv: Option<Decimal> = row.get("value");
+        let rq: Decimal = row.get("qty");
+        let back = if qty >= bq { bv } else { round2(rv.unwrap_or_default() * qty / rq).min(bv) };
+        sqlx::query("update receipt_lines set billed_qty = billed_qty - $2, billed_value = billed_value - $3 where id = $1").bind(rl).bind(qty).bind(back).execute(&mut *c).await?;
+    }
+    sqlx::query("update time_entries set status = 'released', invoice_id = null where invoice_id = $1").bind(id).execute(&mut *c).await?;
+    sqlx::query("update invoices set status = 'void', open_balance = 0, open_base = 0, version = version + 1 where id = $1").bind(id).execute(&mut *c).await?;
+    Ok(())
+}
+
+#[derive(FromRow)]
+struct Pay {
+    side: String,
+    number: String,
+    party_id: Uuid,
+    bank_account_id: Uuid,
+    date: NaiveDate,
+    rate: Option<Decimal>,
+    amount: Decimal,
+    unapplied: Decimal,
+    unapplied_base: Decimal,
+    status: String,
+    journal_id: Option<Uuid>,
+}
+const PAY: &str = "select side, number, party_id, bank_account_id, date, rate, amount, unapplied, unapplied_base, status, journal_id from payments where id = $1 for update";
+
+pub async fn release_payment(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
+    let p: Pay = sqlx::query_as(PAY).bind(id).fetch_one(&mut *c).await?;
+    if p.status != "draft" {
+        return rule("Only a draft payment can be released.");
+    }
+    if p.amount <= Decimal::ZERO {
+        return rule("The payment amount must be greater than zero.");
+    }
+    let bank = sqlx::query("select account_id, currency from bank_accounts where id = $1").bind(p.bank_account_id).fetch_one(&mut *c).await?;
+    let currency: String = bank.get("currency");
+    let bank_acct: Uuid = bank.get("account_id");
+    let rate = gl::resolve_rate(c, ctx, &currency, p.date, p.rate).await?;
+    let base = round2(p.amount * rate);
+    let ar = p.side == "ar";
+    let sign = if ar { Decimal::ONE } else { Decimal::NEGATIVE_ONE };
+    let control = gl::default_account(c, control_role(&p.side)).await?;
+    let lines = vec![
+        Line::new(bank_acct, sign * base).desc(p.number.clone()).party(p.party_id).txn(&currency, sign * p.amount),
+        Line::new(control, -sign * base).desc(p.number.clone()).party(p.party_id).txn(&currency, -sign * p.amount),
+    ];
+    let source = if ar { "ar_payments" } else { "ap_payments" };
+    let j = gl::post(c, ctx, Journal { date: p.date, description: format!("Payment {}", p.number), source, source_id: Some(id), lines }).await?;
+    sqlx::query("update payments set status = 'released', rate = $2, currency = $3, unapplied = amount, unapplied_base = $4, journal_id = $5, version = version + 1 where id = $1")
+        .bind(id)
+        .bind(rate)
+        .bind(&currency)
+        .bind(base)
+        .bind(j)
+        .execute(&mut *c)
+        .await?;
+    let apps = sqlx::query("select invoice_id, amount from payment_lines where payment_id = $1 order by line_no").bind(id).fetch_all(&mut *c).await?;
+    for a in &apps {
+        apply(c, ctx, Source::Payment(id), a.get("invoice_id"), a.get("amount"), p.date).await?;
+    }
+    Ok(())
+}
+
+pub async fn void_payment(c: &mut PgConnection, ctx: &Ctx, id: Uuid, date: NaiveDate) -> Result<()> {
+    let p: Pay = sqlx::query_as(PAY).bind(id).fetch_one(&mut *c).await?;
+    if p.status != "released" {
+        return rule("Only a released payment can be voided.");
+    }
+    if p.unapplied != p.amount {
+        return rule("This payment is applied to documents. Voiding it would reopen them: only an unapplied payment can be voided.");
+    }
+    if let Some(j) = p.journal_id {
+        gl::reverse(c, ctx, j, date).await?;
+    }
+    sqlx::query("update payments set status = 'void', unapplied = 0, unapplied_base = 0, version = version + 1 where id = $1").bind(id).execute(&mut *c).await?;
+    Ok(())
+}
+
+pub enum Source {
+    Payment(Uuid),
+    Credit(Uuid),
+}
+
+/// Settles part of an invoice from a payment or credit note, and books any realised exchange difference.
+pub async fn apply(c: &mut PgConnection, ctx: &Ctx, src: Source, invoice: Uuid, amount: Decimal, date: NaiveDate) -> Result<()> {
+    if amount <= Decimal::ZERO {
+        return rule("The amount to apply must be greater than zero.");
+    }
+    // Always lock in the same order, so two simultaneous applications cannot deadlock.
+    let (src_id, inv_first) = match &src {
+        Source::Payment(p) => (*p, false),
+        Source::Credit(cr) => (*cr, *cr > invoice),
+    };
+    let (side, party, src_open, src_base, currency, number);
+    let locked_first: Option<Inv> = if inv_first { Some(sqlx::query_as(INV).bind(invoice).fetch_one(&mut *c).await?) } else { None };
+    match &src {
+        Source::Payment(pid) => {
+            let p: Pay = sqlx::query_as(PAY).bind(pid).fetch_one(&mut *c).await?;
+            if p.status != "released" {
+                return rule("Only a released payment can be applied.");
+            }
+            let cur: Option<String> = sqlx::query_scalar("select currency from payments where id = $1").bind(pid).fetch_one(&mut *c).await?;
+            (side, party, src_open, src_base, currency, number) = (p.side, p.party_id, p.unapplied, p.unapplied_base, cur.unwrap_or_default(), p.number);
+        }
+        Source::Credit(cid) => {
+            let cr: Inv = sqlx::query_as(INV).bind(cid).fetch_one(&mut *c).await?;
+            if cr.status != "released" || cr.doc_type != "credit" {
+                return rule("Only a released credit note can be applied.");
+            }
+            (side, party, src_open, src_base, currency, number) = (cr.side, cr.party_id, cr.open_balance, cr.open_base, cr.currency, cr.number);
+        }
+    }
+    let inv: Inv = match locked_first {
+        Some(i) => i,
+        None => sqlx::query_as(INV).bind(invoice).fetch_one(&mut *c).await?,
+    };
+    if inv.status != "released" || inv.doc_type != "invoice" {
+        return rule(format!("{} is not an open, released invoice.", inv.number));
+    }
+    if inv.side != side || inv.party_id != party {
+        return rule(format!("{} belongs to a different customer or vendor.", inv.number));
+    }
+    if inv.currency != currency {
+        return rule(format!("{} is in {}, but this is in {currency}.", inv.number, inv.currency));
+    }
+    if amount > inv.open_balance {
+        return rule(format!("{} has only {} left open.", inv.number, inv.open_balance));
+    }
+    if amount > src_open {
+        return rule(format!("{number} has only {src_open} left to apply."));
+    }
+    let base_source = carrying_base(src_open, src_base, amount);
+    let base_target = carrying_base(inv.open_balance, inv.open_base, amount);
+    let fx = base_source - base_target;
+    let mut journal = None;
+    if !fx.is_zero() {
+        let control = gl::default_account(c, control_role(&side)).await?;
+        let fx_acct = gl::default_account(c, "fx").await?;
+        // AR: settling for more base than carried is a gain. AP: paying more base than carried is a loss.
+        let control_amt = if side == "ar" { fx } else { -fx };
+        journal = gl::post(
+            c,
+            ctx,
+            Journal {
+                date,
+                description: format!("Exchange difference: {number} to {}", inv.number),
+                source: "applications",
+                source_id: Some(invoice),
+                lines: vec![Line::new(control, control_amt).party(party), Line::new(fx_acct, -control_amt).desc("Realised exchange difference")],
+            },
+        )
+        .await?;
+    }
+    let (payment_id, credit_id) = match src {
+        Source::Payment(p) => (Some(p), None),
+        Source::Credit(cr) => (None, Some(cr)),
+    };
+    sqlx::query("insert into applications (side, payment_id, credit_id, invoice_id, date, amount, base_source, base_target, fx_diff, journal_id) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
+        .bind(&side)
+        .bind(payment_id)
+        .bind(credit_id)
+        .bind(invoice)
+        .bind(date)
+        .bind(amount)
+        .bind(base_source)
+        .bind(base_target)
+        .bind(fx)
+        .bind(journal)
+        .execute(&mut *c)
+        .await?;
+    sqlx::query("update invoices set open_balance = open_balance - $2, open_base = open_base - $3, version = version + 1 where id = $1").bind(invoice).bind(amount).bind(base_target).execute(&mut *c).await?;
+    if payment_id.is_some() {
+        sqlx::query("update payments set unapplied = unapplied - $2, unapplied_base = unapplied_base - $3, version = version + 1 where id = $1").bind(src_id).bind(amount).bind(base_source).execute(&mut *c).await?;
+    } else {
+        sqlx::query("update invoices set open_balance = open_balance - $2, open_base = open_base - $3, version = version + 1 where id = $1").bind(src_id).bind(amount).bind(base_source).execute(&mut *c).await?;
+    }
+    Ok(())
+}
