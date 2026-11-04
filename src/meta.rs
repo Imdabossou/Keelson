@@ -153,6 +153,9 @@ pub struct Res {
     pub lookup_extra: Vec<&'static str>,
     #[serde(skip)]
     pub recalc: Option<&'static str>,
+    /// Read-only figures worked out when a row is read: (field, SQL over the row alias t).
+    #[serde(skip)]
+    pub computed: Vec<(&'static str, &'static str)>,
     pub fields: Vec<Field>,
     pub lines: Option<Lines>,
     pub actions: Vec<Action>,
@@ -173,6 +176,10 @@ impl Res {
     }
     pub fn field(&self, n: &str) -> Option<&Field> {
         self.fields.iter().find(|x| x.name == n)
+    }
+    /// A stored column, as opposed to a computed figure. Only these can be sorted or filtered on.
+    pub fn column(&self, n: &str) -> Option<&Field> {
+        self.field(n).filter(|f| !self.computed.iter().any(|c| c.0 == f.name))
     }
 }
 
@@ -239,6 +246,7 @@ fn invoice(side: &'static str) -> Res {
         .confirm("Void this document? Its ledger entries are reversed.")
         .params(vec![date("date", "Reversal date").req().def("today")]);
     let release = act("release", "Release", &["draft"], if ar { "ar.post" } else { "ap.post" }).primary();
+    let duplicate = act("duplicate", "Duplicate", &[], if ar { "ar.write" } else { "ap.write" });
     let apply = act("apply_credit", "Apply credit", &["released"], if ar { "ar.post" } else { "ap.post" }).params(vec![
         rf("invoice_id", "Open invoice", if ar { "ar_invoices" } else { "ap_bills" }).req(),
         money("amount", "Amount").req(),
@@ -269,7 +277,11 @@ fn invoice(side: &'static str) -> Res {
         recalc: Some(if ar { "ar" } else { "ap" }),
         fields,
         lines: Some(invoice_lines_meta(ar)),
-        actions: vec![release, apply, void],
+        actions: if ar {
+            vec![release, act("email", "Email", &["released"], "ar.post").params(vec![text("to", "Send to")]), apply, void, duplicate]
+        } else {
+            vec![release, apply, void, duplicate]
+        },
         printable: true,
         ..base(name, title, singular, module, "invoices", "number", "date desc, number desc")
     })
@@ -379,6 +391,7 @@ fn all() -> Vec<Res> {
             act("reverse", "Reverse", &["posted"], "gl.post")
                 .confirm("Post a mirror-image journal to reverse this one?")
                 .params(vec![date("date", "Reversal date").req().def("today")]),
+            act("duplicate", "Duplicate", &[], "gl.write"),
         ],
         ..base("journals", "Journal entries", "Journal entry", "gl", "journals", "number", "date desc, number desc")
     }));
@@ -481,10 +494,11 @@ fn all() -> Vec<Res> {
         Res {
             fixed: vec![("is_customer", "true")],
             lookup_extra: vec!["currency", "terms_id", "tax_code_id"],
+            computed: vec![("balance", "(select coalesce(sum(case i.doc_type when 'credit' then -i.open_base else i.open_base end),0) from invoices i where i.party_id = t.id and i.side = 'ar' and i.status = 'released') - (select coalesce(sum(p.unapplied_base),0) from payments p where p.party_id = t.id and p.side = 'ar' and p.status = 'released')")],
             ..base("customers", "Customers", "Customer", "ar", "business_accounts", "code || ' ' || name", "code")
         },
         &["code", "name", "email"],
-        party_fields(vec![money("credit_limit", "Credit limit")]),
+        party_fields(vec![money("credit_limit", "Credit limit"), money("balance", "Balance").ro().ls()]),
     ));
     v.push(invoice("ar"));
     v.push(payment("ar"));
@@ -493,22 +507,28 @@ fn all() -> Vec<Res> {
         Res {
             fixed: vec![("is_vendor", "true")],
             lookup_extra: vec!["currency", "terms_id", "tax_code_id"],
+            computed: vec![("balance", "(select coalesce(sum(case i.doc_type when 'credit' then -i.open_base else i.open_base end),0) from invoices i where i.party_id = t.id and i.side = 'ap' and i.status = 'released') - (select coalesce(sum(p.unapplied_base),0) from payments p where p.party_id = t.id and p.side = 'ap' and p.status = 'released')")],
             ..base("vendors", "Vendors", "Vendor", "ap", "business_accounts", "code || ' ' || name", "code")
         },
         &["code", "name", "email"],
-        party_fields(vec![]),
+        party_fields(vec![money("balance", "Balance").ro().ls()]),
     ));
     v.push(invoice("ap"));
     v.push(payment("ap"));
     // ---------- Cash
     v.push(master(
-        Res { lookup_extra: vec!["currency"], ..base("bank_accounts", "Bank accounts", "Bank account", "cash", "bank_accounts", "code || ' ' || name", "code") },
+        Res {
+            lookup_extra: vec!["currency"],
+            computed: vec![("balance", "(select coalesce(sum(coalesce(l.txn_amount, l.debit - l.credit)),0) from journal_lines l join journals j on j.id = l.journal_id where l.account_id = t.account_id and j.status <> 'draft')")],
+            ..base("bank_accounts", "Bank accounts", "Bank account", "cash", "bank_accounts", "code || ' ' || name", "code")
+        },
         &["code", "name"],
         vec![
             text("code", "Code").req().ls(),
             text("name", "Name").req().ls(),
             rf("account_id", "Ledger account", "accounts").req().ls(),
             rf("currency", "Currency", "currencies").req().ls(),
+            money("balance", "Balance").ro().ls(),
             text("iban", "Account number"),
             boolean("active", "Active").def("true").ls(),
         ],
@@ -557,6 +577,7 @@ fn all() -> Vec<Res> {
     v.push(master(
         Res {
             lookup_extra: vec!["name", "sale_price", "last_cost", "tax_code_id"],
+            computed: vec![("on_hand", "(select coalesce(sum(b.qty),0) from stock_balances b where b.item_id = t.id)")],
             ..base("items", "Items", "Item", "inventory", "items", "sku || ' ' || name", "sku")
         },
         &["sku", "name"],
@@ -567,6 +588,7 @@ fn all() -> Vec<Res> {
             text("uom", "Unit").def("each"),
             money("sale_price", "Sale price").ls(),
             money("last_cost", "Last cost").ls(),
+            qty("on_hand", "On hand").ro().ls(),
             qty("reorder_point", "Reorder point"),
             rf("tax_code_id", "Tax", "tax_codes"),
             rf("revenue_account_id", "Revenue account", "accounts"),
@@ -653,6 +675,7 @@ fn all() -> Vec<Res> {
             act("create_invoice", "Create invoice", &["open"], "sales.post"),
             act("close", "Close order", &["open"], "sales.post").confirm("Close this order? Anything not shipped stays unshipped."),
             act("cancel", "Cancel order", &["draft", "open"], "sales.post").confirm("Cancel this order?"),
+            act("duplicate", "Duplicate", &[], "sales.write"),
         ],
         ..base("sales_orders", "Sales orders", "Sales order", "sales", "sales_orders", "number", "date desc, number desc")
     }));
@@ -708,6 +731,7 @@ fn all() -> Vec<Res> {
             act("create_bill", "Create bill", &["open"], "purchasing.post"),
             act("close", "Close order", &["open"], "purchasing.post").confirm("Close this order? Anything not received stays unreceived."),
             act("cancel", "Cancel order", &["draft", "open"], "purchasing.post").confirm("Cancel this order?"),
+            act("duplicate", "Duplicate", &[], "purchasing.write"),
         ],
         ..base("purchase_orders", "Purchase orders", "Purchase order", "purchasing", "purchase_orders", "number", "date desc, number desc")
     }));
@@ -1008,7 +1032,11 @@ pub static REPORTS: LazyLock<Vec<Report>> = LazyLock::new(|| {
     let asof = || vec![date("as_of", "As of").req().def("today")];
     vec![
         rep("trial_balance", "Trial balance", "gl", asof()),
-        rep("income_statement", "Income statement", "gl", range()),
+        rep("income_statement", "Income statement", "gl", {
+            let mut p = range();
+            p.push(rf("branch_id", "Branch", "branches"));
+            p
+        }),
         rep("balance_sheet", "Balance sheet", "gl", asof()),
         rep("cash_flow", "Cash flow", "gl", range()),
         rep("general_ledger", "General ledger", "gl", {

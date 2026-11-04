@@ -368,3 +368,135 @@ async fn expired_trial_becomes_read_only() {
     assert_eq!(c.get("/api/r/branches").await["total"], 1, "data stays readable");
     c.get("/api/admin/export").await;
 }
+
+async fn mail_state() -> (ledgerwright::AppState, std::sync::Arc<std::sync::Mutex<Vec<ledgerwright::mail::Sent>>>) {
+    let mut st = state().await;
+    let outbox = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    st.mailer = ledgerwright::mail::Mailer::Capture(outbox.clone());
+    let mut cfg = (*st.cfg).clone();
+    cfg.public_origin = Some("https://erp.test".into());
+    st.cfg = std::sync::Arc::new(cfg);
+    (st, outbox)
+}
+
+#[tokio::test]
+async fn password_reset_works_once_and_reveals_nothing_about_accounts() {
+    let (st, outbox) = mail_state().await;
+    let mut c = company(&st, "GBP").await;
+    let email = c.get("/api/me").await["email"].as_str().unwrap().to_string();
+
+    let mut anon1 = anon(&st);
+    let known = anon1.post("/api/auth/forgot", json!({"email":email})).await;
+    let unknown = anon1.post("/api/auth/forgot", json!({"email":"nobody@test.example"})).await;
+    assert_eq!(known, unknown, "the same answer whether or not the account exists");
+    let sent = outbox.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].to, email);
+    let token = sent[0].body.split("/#/reset/").nth(1).unwrap().split_whitespace().next().unwrap().to_string();
+    assert!(sent[0].body.contains("https://erp.test/#/reset/"), "the link uses the configured address, not a request header");
+
+    let (s, _) = anon1.call("POST", "/api/auth/reset", Some(json!({"token":token,"password":"short"}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    anon1.post("/api/auth/reset", json!({"token":token,"password":"a-brand-new-password"})).await;
+    let (s, _) = anon1.call("POST", "/api/auth/reset", Some(json!({"token":token,"password":"another-new-password"}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "the link only works once");
+    let (s, _) = c.call("GET", "/api/me", None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "existing sessions end");
+    let mut fresh = anon(&st);
+    fresh.post("/api/auth/login", json!({"email":email,"password":"a-brand-new-password"})).await;
+}
+
+#[tokio::test]
+async fn invoices_and_invitations_can_be_emailed() {
+    let (st, outbox) = mail_state().await;
+    let mut c = company(&st, "GBP").await;
+    let cust = c.make("customers", json!({"code":"C","name":"Cust","email":"cust@test.example"})).await;
+    let inv = c.make("ar_invoices", json!({"party_id":cust,"lines":[{"description":"Work","qty":"1","unit_price":"50"}]})).await;
+    let (s, _) = c.act_raw("ar_invoices", &inv, "email", json!({})).await;
+    assert_eq!(s, StatusCode::OK);
+    let last = outbox.lock().unwrap().last().unwrap().clone();
+    assert_eq!(last.to, "cust@test.example");
+    assert!(last.body.contains("Work"), "{}", last.body);
+    let roles = c.get("/api/r/roles?limit=100").await;
+    let role = roles["rows"].as_array().unwrap().iter().find(|r| r["name"] == "Viewer").unwrap()["id"].clone();
+    let i = c.post("/api/admin/invites", json!({"email":"new@test.example","role_id":role})).await;
+    assert_eq!(i["emailed"], true);
+}
+
+#[tokio::test]
+async fn attachments_are_private_to_a_company_and_download_only() {
+    let st = state().await;
+    let mut a = company(&st, "GBP").await;
+    let cust = a.make("customers", json!({"code":"C","name":"Cust"})).await;
+    let up = |c: Client, path: String, body: Vec<u8>| async move {
+        use tower::ServiceExt;
+        let req = axum::http::Request::builder().method("POST").uri(path).header("cookie", c.cookie.clone().unwrap()).header("host", "erp.test").body(axum::body::Body::from(body)).unwrap();
+        c.app.clone().oneshot(req).await.unwrap()
+    };
+    let res = up(a.clone(), format!("/api/r/customers/{cust}/attachments?name=..%2F..%2Fcontract.html"), b"<script>alert(1)</script>".to_vec()).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let list = a.get(&format!("/api/r/customers/{cust}/attachments")).await;
+    assert_eq!(list["rows"][0]["filename"], "contract.html", "path parts are dropped");
+    let id = list["rows"][0]["id"].as_str().unwrap().to_string();
+
+    let (s, body) = a.call("GET", &format!("/api/attachments/{id}"), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.as_str().unwrap().contains("alert"));
+    {
+        use tower::ServiceExt;
+        let req = axum::http::Request::builder().uri(format!("/api/attachments/{id}")).header("cookie", a.cookie.clone().unwrap()).header("host", "erp.test").body(axum::body::Body::empty()).unwrap();
+        let res = a.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.headers()["content-type"], "application/octet-stream", "never served as a page");
+        assert!(res.headers()["content-disposition"].to_str().unwrap().starts_with("attachment"));
+    }
+    let mut b = company(&st, "GBP").await;
+    let (s, _) = b.call("GET", &format!("/api/attachments/{id}"), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "other companies cannot fetch it");
+    let (s, _) = b.call("DELETE", &format!("/api/attachments/{id}"), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let res = up(b.clone(), format!("/api/r/customers/{cust}/attachments?name=x"), b"x".to_vec()).await;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND, "nor attach to another company's records");
+    let res = up(a.clone(), format!("/api/r/customers/{cust}/attachments?name=big"), vec![0u8; 6 * 1024 * 1024]).await;
+    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY, "size limit");
+    a.call("DELETE", &format!("/api/attachments/{id}"), None).await;
+    assert_eq!(a.get(&format!("/api/r/customers/{cust}/attachments")).await["rows"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn duplicate_makes_a_fresh_draft_and_computed_balances_show() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let inv = w.c.make("ar_invoices", json!({"party_id":w.customer,"reference":"R1","lines":[{"description":"Work","qty":"2","unit_price":"10"}]})).await;
+    w.c.act("ar_invoices", &inv, "release", json!({})).await;
+    let copy = w.c.act("ar_invoices", &inv, "duplicate", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    assert_ne!(copy, inv);
+    let row = w.c.read("ar_invoices", &copy).await;
+    assert_eq!(row["status"], "draft");
+    assert_eq!(row["reference"], "R1");
+    assert_eq!(num(&row["total"]), d("20"));
+    assert_ne!(row["number"], w.c.read("ar_invoices", &inv).await["number"]);
+    assert_books_balance(&mut w.c).await;
+
+    assert_eq!(num(&w.c.read("customers", &w.customer.clone()).await["balance"]), d("20"));
+    let widget = w.widget.clone();
+    w.stock_in(&widget, "7", "1").await;
+    assert_eq!(num(&w.c.read("items", &widget).await["on_hand"]), d("7"));
+    // Computed figures can't be sorted or filtered as if they were columns, but the screens still work.
+    w.c.get("/api/r/items?sort=on_hand&dir=desc").await;
+    w.c.get("/api/r/items?filter.on_hand=7").await;
+}
+
+#[tokio::test]
+async fn income_statement_can_be_limited_to_a_branch() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let north = w.c.make("branches", json!({"code":"N","name":"North"})).await;
+    let south = w.c.make("branches", json!({"code":"S","name":"South"})).await;
+    for (branch, amount) in [(&north, "100"), (&south, "30")] {
+        let inv = w.c.make("ar_invoices", json!({"party_id":w.customer,"branch_id":branch,"lines":[{"description":"Work","qty":"1","unit_price":amount}]})).await;
+        w.c.act("ar_invoices", &inv, "release", json!({})).await;
+    }
+    let net = |rows: Vec<serde_json::Value>| num(&rows.iter().find(|r| r["name"] == "Net profit").unwrap()["amount"]);
+    assert_eq!(net(w.c.report("income_statement", "from=2000-01-01&to=2100-01-01").await), d("130"));
+    assert_eq!(net(w.c.report("income_statement", &format!("from=2000-01-01&to=2100-01-01&branch_id={north}")).await), d("100"));
+}

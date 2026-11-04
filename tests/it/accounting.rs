@@ -58,7 +58,8 @@ async fn closed_period_refuses_postings_until_reopened() {
     let mut c = company(&st, "GBP").await;
     let (cash, rent) = (c.lookup_id("accounts", "1000").await, c.lookup_id("accounts", "6100").await);
     let today = chrono::Local::now().date_naive();
-    let periods = c.get(&"/api/r/fiscal_periods?limit=500".to_string()).await;
+    let today_s = today.to_string();
+    let periods = c.get("/api/r/fiscal_periods?limit=500").await;
     let period = periods["rows"].as_array().unwrap().iter().find(|p| p["start_date"].as_str().unwrap() <= today_s.as_str() && p["end_date"].as_str().unwrap() >= today_s.as_str()).unwrap()["id"].as_str().unwrap().to_string();
 
     let draft = c.make("journals", json!({"lines":[{"account_id":rent,"debit":"10"},{"account_id":cash,"credit":"10"}]})).await;

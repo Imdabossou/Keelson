@@ -55,15 +55,20 @@ const NOT_DRAFT: &str = "j.status <> 'draft'";
 type Balance = (String, String, String, String, Decimal);
 
 async fn balances(c: &mut PgConnection, from: Option<NaiveDate>, to: NaiveDate) -> Result<Vec<Balance>> {
+    balances_for(c, from, to, None).await
+}
+
+async fn balances_for(c: &mut PgConnection, from: Option<NaiveDate>, to: NaiveDate, branch: Option<Uuid>) -> Result<Vec<Balance>> {
     let r = sqlx::query(AssertSqlSafe(format!(
         "select a.code, a.name, a.type, coalesce(a.section, 'Other') as section,
                 coalesce(sum(l.debit - l.credit), 0) as bal
          from accounts a join journal_lines l on l.account_id = a.id join journals j on j.id = l.journal_id
-         where {NOT_DRAFT} and j.date <= $1 and ($2::date is null or j.date >= $2)
+         where {NOT_DRAFT} and j.date <= $1 and ($2::date is null or j.date >= $2) and ($3::uuid is null or l.branch_id = $3)
          group by a.code, a.name, a.type, a.section having sum(l.debit - l.credit) <> 0 order by a.code"
     )))
     .bind(to)
     .bind(from)
+    .bind(branch)
     .fetch_all(&mut *c)
     .await?;
     Ok(r.iter().map(|x| (x.get("code"), x.get("name"), x.get("type"), x.get("section"), x.get("bal"))).collect())
@@ -125,7 +130,8 @@ fn pnl_rows(bal: &[Balance]) -> (Vec<Value>, Decimal) {
 async fn income_statement(c: &mut PgConnection, q: &Q) -> Result<Value> {
     let from = p_date(q, "from", year_start())?;
     let to = p_date(q, "to", today())?;
-    let bal = balances(c, Some(from), to).await?;
+    let branch = q.get("branch_id").and_then(|s| Uuid::parse_str(s).ok());
+    let bal = balances_for(c, Some(from), to, branch).await?;
     let (rows, _) = pnl_rows(&bal);
     Ok(json!({"columns": [col("code","Code","text"), col("name","Account","text"), col("amount","Amount","money")], "rows": rows}))
 }

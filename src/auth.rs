@@ -349,7 +349,16 @@ pub async fn create_invite(ctx: Ctx, State(state): State<AppState>, Json(b): Jso
         .await?;
     crate::gl::audit(&mut tx, &ctx, "invites", None, "create", None, Some(&json!({"email": email}))).await?;
     tx.commit().await?;
-    Ok(Json(json!({"token": token, "path": format!("/#/invite/{token}")})))
+    let path = format!("/#/invite/{token}");
+    let mut emailed = false;
+    if let Some(origin) = state.cfg.public_origin.as_ref().filter(|_| state.mailer.enabled()) {
+        let body = format!("{} has invited you to LedgerWright. Use this link within 7 days to join:\n\n{origin}{path}", ctx.user_name);
+        match state.mailer.send(&email, "You are invited to LedgerWright", body).await {
+            Ok(()) => emailed = true,
+            Err(e) => tracing::error!("invitation email failed: {e:#}"),
+        }
+    }
+    Ok(Json(json!({"token": token, "path": path, "emailed": emailed})))
 }
 
 #[derive(Deserialize)]
@@ -403,6 +412,59 @@ pub async fn accept_invite(State(state): State<AppState>, headers: HeaderMap, Js
     tx.commit().await?;
     let token = start_session(&state, user, Some(tenant)).await?;
     Ok(with_cookie(&state, &token, json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+pub struct Forgot {
+    pub email: String,
+}
+
+/// Always answers the same way, so this cannot be used to find out who has an account.
+pub async fn forgot(State(state): State<AppState>, headers: HeaderMap, Json(b): Json<Forgot>) -> Result<Json<Value>> {
+    ctx::check_origin(&state, &axum::http::Method::POST, &headers)?;
+    let email = b.email.trim().to_lowercase();
+    state.limiter.hit(&format!("forgot-ip:{}", client_ip(&state, &headers)), 20, Duration::from_secs(3600))?;
+    state.limiter.hit(&format!("forgot:{email}"), 3, Duration::from_secs(3600))?;
+    let reply = Json(json!({"ok": true, "email_enabled": state.mailer.enabled()}));
+    // The link must use the configured address: a Host header is attacker-controlled.
+    let Some(origin) = state.cfg.public_origin.clone().filter(|_| state.mailer.enabled()) else { return Ok(reply) };
+    let user: Option<Uuid> = sqlx::query_scalar("select id from users where lower(email) = $1 and not disabled").bind(&email).fetch_optional(&state.pool).await?;
+    if let Some(user) = user {
+        let token = new_token();
+        sqlx::query("insert into password_resets (token_hash, user_id, expires_at) values ($1,$2, now() + interval '1 hour')")
+            .bind(sha256_hex(&token))
+            .bind(user)
+            .execute(&state.pool)
+            .await?;
+        let body = format!("Use this link within an hour to choose a new LedgerWright password:\n\n{origin}/#/reset/{token}\n\nIf you did not ask for this, you can ignore this email.");
+        if let Err(e) = state.mailer.send(&email, "Reset your LedgerWright password", body).await {
+            tracing::error!("password reset email failed: {e:#}");
+        }
+    }
+    Ok(reply)
+}
+
+#[derive(Deserialize)]
+pub struct Reset {
+    pub token: String,
+    pub password: String,
+}
+
+pub async fn reset(State(state): State<AppState>, headers: HeaderMap, Json(b): Json<Reset>) -> Result<Json<Value>> {
+    ctx::check_origin(&state, &axum::http::Method::POST, &headers)?;
+    state.limiter.hit(&format!("reset:{}", client_ip(&state, &headers)), 30, Duration::from_secs(300))?;
+    check_password_rules(&b.password)?;
+    let hash = hash_password(b.password).await?;
+    let mut tx = state.pool.begin().await?;
+    let user: Option<Uuid> = sqlx::query_scalar("update password_resets set used_at = now() where token_hash = $1 and used_at is null and expires_at > now() returning user_id")
+        .bind(sha256_hex(&b.token))
+        .fetch_optional(&mut *tx)
+        .await?;
+    let Some(user) = user else { return rule("This link has expired or was already used. Ask for a new one.") };
+    sqlx::query("update users set password_hash = $1 where id = $2").bind(hash).bind(user).execute(&mut *tx).await?;
+    sqlx::query("delete from sessions where user_id = $1").bind(user).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"ok": true})))
 }
 
 #[derive(Deserialize)]

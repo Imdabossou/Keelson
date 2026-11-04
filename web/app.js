@@ -456,6 +456,7 @@ async function recordScreen(r, id) {
     const out = await runAction(r, a, id, rec);
     if (out === false) return;
     if (out && out.redirect) { go(`#/r/${out.redirect.res}/${out.redirect.id}`); return; }
+    if (a.name === 'email') { setMsg('Email sent.', 'ok'); return; }
     state.dirty = false;
     await render();
     setMsg(`${a.label}: done.`, 'ok');
@@ -478,7 +479,7 @@ async function recordScreen(r, id) {
     h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, grid)),
     linesPanel, totals,
   ];
-  if (!isNew) parts.push(activityPanel(r, id));
+  if (!isNew) parts.push(activityPanel(r, id), h('div', { class: 'files-gap' }, filesPanel(r, id)));
   shell(parts, { title: headerTitle, tag: statusTag(rec.status || rec.stage), back: `#/r/${r.name}`, actions });
 }
 
@@ -489,6 +490,26 @@ async function resolveLabel(target, id) {
   const d = await api('GET', `/r/${target}/lookup`);
   d.rows.forEach((x) => { labelCache[target + ':' + x.id] = x.label; });
   return labelCache[key] || '';
+}
+
+function filesPanel(r, id) {
+  const box = h('div', { class: 'log' });
+  const writable = can(r.module + '.write');
+  const load = guard(async () => {
+    const d = await api('GET', `/r/${r.name}/${id}/attachments`);
+    box.replaceChildren(...(d.rows.length ? d.rows.map((f) => h('div', { class: 'file-row' },
+      h('a', { href: `/api/attachments/${f.id}` }, f.filename), h('span', { class: 'when' }, `${Math.ceil(f.size / 1024)} KB`),
+      writable ? h('button', { class: 'link', onclick: guard(async () => { await api('DELETE', `/attachments/${f.id}`); load(); }) }, 'Remove') : null)) : [h('div', { class: 'when' }, 'No files yet.')]));
+  });
+  const input = h('input', { type: 'file', hidden: true, onchange: guard(async (e) => {
+    const f = e.target.files[0]; if (!f) return;
+    e.target.value = '';
+    const r2 = await fetch(`/api/r/${r.name}/${id}/attachments` + qs({ name: f.name }), { method: 'POST', body: f, credentials: 'same-origin' });
+    if (!r2.ok) { const j = await r2.json().catch(() => ({})); throw new ApiError(j.error || 'That file could not be uploaded.', r2.status); }
+    setMsg(`Attached ${f.name}.`, 'ok'); load();
+  }) });
+  load();
+  return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Files'), writable ? [input, h('button', { class: 'mini', onclick: () => input.click() }, 'Attach file')] : null), h('div', { class: 'panel-body' }, box));
 }
 
 function activityPanel(r, id) {
@@ -705,7 +726,7 @@ function settingsScreen() {
       h('div', { class: 'field' }, h('label', {}, ' '), h('button', { onclick: guard(async () => {
         const d = await api('POST', '/admin/invites', inv);
         linkBox.textContent = location.origin + d.path; linkBox.hidden = false;
-        setMsg('Invitation created. Send this link to them; it works once, for 7 days.', 'ok');
+        setMsg(d.emailed ? 'Invitation emailed. The link below works too: once, for 7 days.' : 'Invitation created. Send this link to them; it works once, for 7 days.', 'ok');
       }) }, 'Create invitation link'))), h('p', {}, linkBox))));
     panels.push(h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'API tokens')), h('div', { class: 'panel-body' }, h('div', { class: 'form-grid' },
       field({ name: 'name', label: 'What it is for', kind: 'text' }, tok, false),
@@ -739,7 +760,7 @@ function loginScreen() {
   const v = {};
   authBox('Sign in', [authField('Email', 'email', v, 'email', { autocomplete: 'username' }), authField('Password', 'password', v, 'password', { autocomplete: 'current-password' })], 'Sign in',
     async () => { await api('POST', '/auth/login', v); await afterAuth(); },
-    h('a', { href: '#/signup' }, 'New here? Start a free trial'));
+    [h('a', { href: '#/signup' }, 'New here? Start a free trial'), ' or ', h('a', { href: '#/forgot' }, 'reset your password')]);
 }
 
 function signupScreen() {
@@ -750,6 +771,23 @@ function signupScreen() {
     authField('Email', 'email', v, 'email', { autocomplete: 'username' }), authField('Password, at least 10 characters', 'password', v, 'password', { autocomplete: 'new-password', minlength: 10 })], 'Create company',
     async () => { await api('POST', '/auth/signup', v); await afterAuth(); },
     h('a', { href: '#/login' }, 'Already have an account? Sign in'));
+}
+
+function forgotScreen() {
+  const v = {};
+  authBox('Reset your password', [authField('Email', 'email', v, 'email', { autocomplete: 'username' })], 'Send reset link', async () => {
+    const d = await api('POST', '/auth/forgot', v);
+    if (!d.email_enabled) throw new Error('Email is not set up on this server. Ask your administrator to reset your password.');
+    $app.replaceChildren(h('div', { class: 'auth' }, h('div', { class: 'auth-box' }, h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, h('h1', {}, 'Check your email'), h('p', {}, 'If that address has an account, a reset link is on its way. It works for one hour.'), h('a', { href: '#/login' }, 'Back to sign in'))))));
+  }, h('a', { href: '#/login' }, 'Back to sign in'));
+}
+
+function resetScreen(token) {
+  const v = { token };
+  authBox('Choose a new password', [authField('New password, at least 10 characters', 'password', v, 'password', { autocomplete: 'new-password', minlength: 10 })], 'Set password', async () => {
+    await api('POST', '/auth/reset', v);
+    location.hash = '#/login';
+  });
 }
 
 function inviteScreen(token) {
@@ -780,6 +818,8 @@ async function render() {
   const seg = path.split('/').filter(Boolean);
   try {
     if (seg[0] === 'invite') return inviteScreen(seg[1]);
+    if (seg[0] === 'reset') return resetScreen(seg[1]);
+    if (seg[0] === 'forgot' && !state.me) return forgotScreen();
     if (seg[0] === 'signup' && !state.me) return signupScreen();
     if (!state.me) {
       try { await loadSession(); } catch (e) {

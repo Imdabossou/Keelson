@@ -29,6 +29,9 @@ fn row_expr(r: &Res) -> String {
     if !labels.is_empty() {
         s.push_str(&format!(" || jsonb_build_object({labels})"));
     }
+    for (name, sql) in &r.computed {
+        s.push_str(&format!(" || jsonb_build_object('{name}', {sql})"));
+    }
     s
 }
 
@@ -71,7 +74,7 @@ fn fixed_where(r: &Res, alias: &str) -> String {
 
 fn checked_order(r: &Res, sort: Option<&str>, dir: Option<&str>) -> String {
     if let Some(s) = sort
-        && let Some(fld) = r.field(s) {
+        && let Some(fld) = r.column(s) {
             let d = if dir == Some("desc") { "desc" } else { "asc" };
             return format!("t.{} {d} nulls last, t.id", fld.name);
         }
@@ -96,7 +99,7 @@ fn build_where(r: &Res, q: &HashMap<String, String>) -> ListQuery {
         }
     for (k, v) in q {
         if let Some(col) = k.strip_prefix("filter.")
-            && let Some(fld) = r.field(col) {
+            && let Some(fld) = r.column(col) {
                 binds.push(v.clone());
                 w.push_str(&format!(" and t.{}::text = ${}", fld.name, binds.len()));
             }

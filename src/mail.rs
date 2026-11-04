@@ -1,0 +1,48 @@
+//! Outgoing email. Optional: without SMTP settings, people join by invitation link and operators reset passwords.
+use anyhow::{Context, Result};
+use lettre::message::{Mailbox, header::ContentType};
+use lettre::transport::smtp::AsyncSmtpTransport;
+use lettre::{AsyncTransport, Message, Tokio1Executor};
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sent {
+    pub to: String,
+    pub subject: String,
+    pub body: String,
+}
+
+#[derive(Clone)]
+pub enum Mailer {
+    None,
+    Smtp { transport: AsyncSmtpTransport<Tokio1Executor>, from: Mailbox },
+    /// Keeps messages in memory, for tests.
+    Capture(Arc<Mutex<Vec<Sent>>>),
+}
+
+impl Mailer {
+    pub fn from_settings(url: Option<&str>, from: Option<&str>) -> Result<Self> {
+        let (Some(url), Some(from)) = (url, from) else { return Ok(Mailer::None) };
+        let transport = AsyncSmtpTransport::<Tokio1Executor>::from_url(url).context("SMTP_URL is not valid")?.build();
+        Ok(Mailer::Smtp { transport, from: from.parse().context("MAIL_FROM is not a valid address")? })
+    }
+
+    pub fn enabled(&self) -> bool {
+        !matches!(self, Mailer::None)
+    }
+
+    pub async fn send(&self, to: &str, subject: &str, body: String) -> Result<()> {
+        match self {
+            Mailer::None => anyhow::bail!("email is not configured"),
+            Mailer::Capture(v) => {
+                v.lock().unwrap_or_else(|e| e.into_inner()).push(Sent { to: to.into(), subject: subject.into(), body });
+                Ok(())
+            }
+            Mailer::Smtp { transport, from } => {
+                let msg = Message::builder().from(from.clone()).to(to.parse().context("recipient address")?).subject(subject).header(ContentType::TEXT_PLAIN).body(body)?;
+                transport.send(msg).await.context("send email")?;
+                Ok(())
+            }
+        }
+    }
+}

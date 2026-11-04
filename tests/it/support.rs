@@ -36,9 +36,11 @@ pub async fn state() -> AppState {
         allow_signup: true,
         trust_proxy: false,
         db_connections: 8,
+        smtp_url: None,
+        mail_from: None,
     };
     let pool = db::connect(&cfg.database_url, cfg.db_connections).await.unwrap();
-    AppState { pool, cfg: Arc::new(cfg), limiter: Arc::new(auth::Limiter::default()) }
+    AppState { pool, cfg: Arc::new(cfg), limiter: Arc::new(auth::Limiter::default()), mailer: ledgerwright::mail::Mailer::None }
 }
 
 #[derive(Clone)]

@@ -8,7 +8,9 @@ pub mod ctx;
 pub mod db;
 pub mod demo;
 pub mod error;
+pub mod files;
 pub mod gl;
+pub mod mail;
 pub mod meta;
 pub mod openapi;
 pub mod orders;
@@ -28,6 +30,7 @@ pub struct AppState {
     pub pool: PgPool,
     pub cfg: Arc<config::Config>,
     pub limiter: Arc<auth::Limiter>,
+    pub mailer: mail::Mailer,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -39,6 +42,8 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/company", post(auth::new_company))
         .route("/auth/password", post(auth::change_password))
         .route("/auth/accept-invite", post(auth::accept_invite))
+        .route("/auth/forgot", post(auth::forgot))
+        .route("/auth/reset", post(auth::reset))
         .route("/me", get(auth::me))
         .route("/meta", get(web::meta))
         .route("/openapi.json", get(openapi::document))
@@ -56,12 +61,15 @@ pub fn router(state: AppState) -> Router {
         .route("/r/{res}/{id}", get(crud::get).put(crud::update).merge(delete(crud::delete)))
         .route("/r/{res}/{id}/actions/{action}", post(actions::run))
         .route("/r/{res}/{id}/history", get(crud::history))
-        .route("/r/{res}/{id}/notes", post(crud::add_note));
+        .route("/r/{res}/{id}/notes", post(crud::add_note))
+        .route("/r/{res}/{id}/attachments", get(files::list).post(files::upload))
+        .route("/attachments/{id}", get(files::download).merge(delete(files::remove)));
     Router::new()
         .nest("/api", api)
         .route("/healthz", get(web::healthz))
         .fallback(web::assets)
         .layer(axum::middleware::from_fn(web::security_headers))
+        .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024))
         .layer(tower_http::limit::RequestBodyLimitLayer::new(8 * 1024 * 1024))
         .layer(tower_http::compression::CompressionLayer::new())
         .layer(tower_http::trace::TraceLayer::new_for_http())

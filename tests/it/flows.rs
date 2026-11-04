@@ -290,7 +290,7 @@ async fn demo_company_books_balance_after_a_full_year_of_trading() {
     let meta = c.get("/api/meta").await;
     for r in meta["reports"].as_array().unwrap() {
         let name = r["name"].as_str().unwrap();
-        let needs: Vec<&str> = r["params"].as_array().unwrap().iter().filter(|p| p["kind"] == "ref").map(|p| p["name"].as_str().unwrap()).collect();
+        let needs: Vec<&str> = r["params"].as_array().unwrap().iter().filter(|p| p["kind"] == "ref" && p["required"] == true).map(|p| p["name"].as_str().unwrap()).collect();
         let mut qs = String::new();
         for p in needs {
             let target = r["params"].as_array().unwrap().iter().find(|x| x["name"] == p).unwrap()["target"].as_str().unwrap();

@@ -49,11 +49,33 @@ fn find_action<'a>(list: &'a [Action], name: &str) -> Result<&'a Action> {
     list.iter().find(|a| a.name == name).ok_or(AppError::NotFound)
 }
 
+/// Copies a document's editable fields and lines to a new draft, dated today.
+async fn duplicate(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid) -> Result<Uuid> {
+    let row = crud::read_row(c, r, id).await?;
+    let mut body = serde_json::Map::new();
+    for f in r.fields.iter().filter(|f| !f.readonly && !matches!(f.name, "date" | "due_date")) {
+        if let Some(v) = row.get(f.name) {
+            body.insert(f.name.to_string(), v.clone());
+        }
+    }
+    if let (Some(l), Some(Value::Array(lines))) = (&r.lines, row.get("lines")) {
+        let copied = lines
+            .iter()
+            .map(|line| Value::Object(l.fields.iter().filter(|f| !f.readonly).filter_map(|f| line.get(f.name).map(|v| (f.name.to_string(), v.clone()))).collect()))
+            .collect();
+        body.insert("lines".into(), Value::Array(copied));
+    }
+    crud::create_record(c, ctx, r, body).await
+}
+
 pub async fn run(ctx: Ctx, State(st): State<AppState>, Path((name, id, action)): Path<(String, Uuid, String)>, body: Option<Json<Value>>) -> Result<Json<Value>> {
     let r = crud::res(&name)?;
     let a = find_action(&r.actions, &action)?;
     ctx.need(a.perm)?;
     let params = body.map(|b| b.0).unwrap_or(Value::Null);
+    if action == "email" {
+        return email_invoice(&ctx, &st, r, id, &params).await;
+    }
     let mut tx = ctx.begin(&st).await?;
     let before = crud::read_row(&mut tx, r, id).await?;
     // The row read above honours the resource's fixed filter, so a bill's id can't act through the invoice screen.
@@ -64,12 +86,41 @@ pub async fn run(ctx: Ctx, State(st): State<AppState>, Path((name, id, action)):
     Ok(Json(json!({"record": after, "redirect": redirect})))
 }
 
+/// Emails a plain text copy of an invoice. Sent after the transaction, so a slow mail server holds no locks.
+async fn email_invoice(ctx: &Ctx, st: &AppState, r: &Res, id: Uuid, p: &Value) -> Result<Json<Value>> {
+    if !st.mailer.enabled() {
+        return rule("Email is not set up on this server.");
+    }
+    let mut tx = ctx.begin(st).await?;
+    let row = crud::read_row(&mut tx, r, id).await?;
+    let party: Uuid = row["party_id"].as_str().and_then(|s| Uuid::parse_str(s).ok()).ok_or(AppError::NotFound)?;
+    let (name, email): (String, Option<String>) = sqlx::query_as("select name, email from business_accounts where id = $1").bind(party).fetch_one(&mut *tx).await?;
+    let company: String = sqlx::query_scalar("select name from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
+    let to = p.get("to").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).or(email);
+    let Some(to) = to else { return rule("This customer has no email address. Enter one to send to.") };
+    let number = row["number"].as_str().unwrap_or("").to_string();
+    let mut body = format!("{company}\n\nInvoice {number} for {name}\nDate: {}\nDue: {}\n\n", row["date"].as_str().unwrap_or(""), row["due_date"].as_str().unwrap_or(""));
+    for l in row["lines"].as_array().into_iter().flatten() {
+        body.push_str(&format!("{}  x {}  {}\n", l["description"].as_str().unwrap_or(""), l["qty"], l["amount"]));
+    }
+    let currency = row["currency"].as_str().unwrap_or("");
+    body.push_str(&format!("\nSubtotal: {}\nTax: {}\nTotal: {} {currency}\nStill to pay: {} {currency}\n", row["subtotal"], row["tax_total"], row["total"], row["open_balance"]));
+    gl::audit(&mut tx, ctx, r.name, Some(id), "email", None, Some(&json!({"to": to}))).await?;
+    tx.commit().await?;
+    if let Err(e) = st.mailer.send(&to, &format!("Invoice {number} from {company}"), body).await {
+        tracing::error!("invoice email failed: {e:#}");
+        return rule("The mail server did not accept this message. Check the address and try again.");
+    }
+    Ok(Json(json!({"record": row, "redirect": null})))
+}
+
 fn go(res: &str, id: Uuid) -> Option<Value> {
     Some(json!({"res": res, "id": id}))
 }
 
 pub async fn dispatch(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action: &str, p: &Value) -> Result<Option<Value>> {
     match (r.name, action) {
+        (_, "duplicate") => return Ok(go(r.name, duplicate(c, ctx, r, id).await?)),
         ("journals", "post") => gl::post_manual(c, ctx, id).await?,
         ("journals", "reverse") => {
             let src: String = sqlx::query_scalar("select source from journals where id = $1").bind(id).fetch_one(&mut *c).await?;
