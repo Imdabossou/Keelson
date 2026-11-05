@@ -47,7 +47,9 @@ async fn item_account(c: &mut PgConnection, item: Option<Uuid>, col: &str) -> Re
 pub async fn release_invoice(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
     release_invoice_core(c, ctx, id).await?;
     let doc = sqlx::query("select side, doc_type, party_id from invoices where id = $1").bind(id).fetch_one(&mut *c).await?;
-    if doc.get::<String, _>("side") == "ar" && doc.get::<String, _>("doc_type") == "invoice" {
+    // A balance brought across was already sent by the old system.
+    let brought: bool = sqlx::query_scalar("select opening from invoices where id = $1").bind(id).fetch_one(&mut *c).await?;
+    if doc.get::<String, _>("side") == "ar" && doc.get::<String, _>("doc_type") == "invoice" && !brought {
         crate::edi::auto_send(c, "invoice", id, doc.get("party_id")).await?;
     }
     // A share held back until the work is signed off. It leaves the amount due and sits on its own account until released.
@@ -78,6 +80,7 @@ pub async fn release_retention(c: &mut PgConnection, ctx: &Ctx, id: Uuid, date: 
 }
 
 async fn release_invoice_core(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
+    let opening: bool = sqlx::query_scalar("select opening from invoices where id = $1").bind(id).fetch_one(&mut *c).await?;
     let h: Inv = sqlx::query_as(INV).bind(id).fetch_one(&mut *c).await?;
     if h.status != "draft" {
         return rule("Only a draft document can be released.");
@@ -186,6 +189,9 @@ async fn release_invoice_core(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resu
                 acct
             };
             lines.push(Line::new(posted_to, line_sign * base).desc(desc.clone()).project(if defer.is_some() { None } else { project }).cost_center(if defer.is_some() { None } else { cost_center }).branch(h.branch_id).txn(&h.currency, line_sign * amount));
+        }
+        if opening {
+            continue;
         }
         let code: Option<Uuid> = l.get("tax_code_id");
         let doc_sign = if credit { Decimal::NEGATIVE_ONE } else { Decimal::ONE };

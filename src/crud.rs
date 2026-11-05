@@ -425,6 +425,9 @@ fn apply_defaults(r: &Res, ctx: &Ctx, obj: &mut Map<String, Value>) {
             Some("today") => {
                 obj.insert(fld.name.to_string(), json!(chrono::Local::now().date_naive().to_string()));
             }
+            Some("base") => {
+                obj.insert(fld.name.to_string(), json!(ctx.base_currency));
+            }
             // A screen's default holds for API callers too, not just people using the form.
             Some(d) if !matches!(d, "base" | "year_start" | "this_year") => {
                 let v = match d {
@@ -555,9 +558,11 @@ pub async fn recalc(c: &mut PgConnection, r: &Res, id: Uuid) -> Result<()> {
     .bind(id)
     .execute(&mut *c)
     .await?;
+    // A balance brought across has no tax of its own: that was accounted for in the old system.
+    let not_opening = if hdr == "invoices" { "and not (select opening from invoices where id = $1)" } else { "" };
     sqlx::query(AssertSqlSafe(format!(
         "update {lines} l set tax_code_id = b.tax_code_id from business_accounts b
-         where l.{fk} = $1 and l.tax_code_id is null and b.id = {party}"
+         where l.{fk} = $1 and l.tax_code_id is null and b.id = {party} {not_opening}"
     )))
     .bind(id)
     .execute(&mut *c)
@@ -648,6 +653,13 @@ pub async fn create_record(c: &mut PgConnection, ctx: &Ctx, r: &Res, mut body: M
     let explicit_currency = body.get("currency").is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
     let mut obj = clean(&r.fields, &body, true)?;
     apply_defaults(r, ctx, &mut obj);
+    // With just the one warehouse there is nothing to ask. Otherwise it stays blank until someone chooses.
+    if r.fields.iter().any(|f| f.name == "warehouse_id" && !f.readonly) && obj.get("warehouse_id").is_none_or(Value::is_null) {
+        let only: Vec<Uuid> = sqlx::query_scalar("select id from warehouses limit 2").fetch_all(&mut *c).await?;
+        if let [one] = only.as_slice() {
+            obj.insert("warehouse_id".into(), json!(one));
+        }
+    }
     party_currency(c, ctx, r, &mut obj, explicit_currency).await?;
     let mut extra: Vec<(&str, Value)> = r.fixed.iter().map(|(k, v)| (*k, parse_fixed(v))).collect();
     if let Some((key, prefix)) = r.number {

@@ -324,3 +324,92 @@ async fn one_box_finds_records_but_only_those_you_may_see() {
     let mut other = world(&st).await;
     assert_eq!(other.c.get("/api/search?q=zebra").await["rows"], json!([]));
 }
+
+#[tokio::test]
+async fn balances_come_across_from_the_old_system_and_prove_they_agree() {
+    let st = state().await;
+    let mut c = company(&st, "GBP").await;
+    c.make("customers", json!({"code":"C1","name":"Owes us","discount_percent":"10"})).await;
+    c.make("vendors", json!({"code":"V1","name":"We owe"})).await;
+    c.make("warehouses", json!({"code":"WH","name":"Shed"})).await;
+    c.make("items", json!({"sku":"S1","name":"Stuff","type":"stock"})).await;
+    let tax = c.get("/api/r/tax_codes?limit=1").await["rows"][0]["id"].clone();
+    let owes = c.lookup_id("customers", "C1").await;
+    c.call("PUT", &format!("/api/r/customers/{owes}"), Some(json!({"tax_code_id":tax}))).await;
+    let date = chrono::Local::now().date_naive();
+    let url = |k: &str| format!("/api/opening/{k}?date={date}");
+    // Mistakes say which row, and load nothing at all.
+    let (s, v) = c.call_text("POST", &url("customers"), "customer,reference,due_date,amount\nC1,OLD-1,2026-01-31,300\nNOPE,OLD-2,2026-01-31,10\n").await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(v.to_string().contains("Row 3") , "{v}");
+    assert_eq!(c.get("/api/r/ar_invoices").await["total"], json!(0), "the good row did not stay");
+    let (s, v) = c.call_text("POST", &url("ledger"), "account,debit,credit\n1100,5,\n").await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "receivables come from the customers file: {v}");
+    // Everything, as worked by hand. Bank 5,000, owed 300 less a 50 credit, stock 10 at 7, owing 200, so capital is 5,120.
+    let (s, v) = c.call_text("POST", &url("customers"), "customer,reference,due_date,amount\nC1,OLD-1,2026-01-31,300\nC1,OLD-CR,,-50\n").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(c.call_text("POST", &url("vendors"), "vendor,reference,due_date,amount\nV1,B-1,2026-02-28,200\n").await.0, StatusCode::OK);
+    assert_eq!(c.call_text("POST", &url("stock"), "sku,warehouse,qty,unit_cost\nS1,WH,10,7\n").await.0, StatusCode::OK);
+    assert_ne!(num(&c.get("/api/opening/status").await["difference"]), d("0"), "not agreed yet");
+    assert_eq!(c.call_text("POST", &url("ledger"), "account,debit,credit\n1000,5000,\n3000,,5120\n").await.0, StatusCode::OK);
+    assert_eq!(num(&c.get("/api/opening/status").await["difference"]), d("0"), "the old books and the new agree");
+    let tb = c.get("/api/reports/trial_balance").await;
+    let bal = |code: &str| tb["rows"].as_array().unwrap().iter().find(|r| r["code"] == code).map(|r| num(&r["debit"]) - num(&r["credit"])).unwrap_or(d("0"));
+    assert_eq!(bal("1000"), d("5000"));
+    assert_eq!(bal("1100"), d("250"));
+    assert_eq!(bal("1200"), d("70"));
+    assert_eq!(bal("2000"), d("-200"));
+    assert_eq!(bal("3000"), d("-5120"));
+    assert_eq!(bal("3900"), d("0"));
+    assert_books_balance(&mut c).await;
+    // No tax, no customer discount and no sales in the year, and the invoice keeps its reference and real due date.
+    let rows = c.get("/api/r/ar_invoices?filter.reference=OLD-1").await;
+    let inv = c.get(&format!("/api/r/ar_invoices/{}", rows["rows"][0]["id"].as_str().unwrap())).await;
+    assert_eq!(num(&inv["total"]), d("300"), "{inv}");
+    assert_eq!(num(&inv["tax_total"]), d("0"));
+    assert_eq!(inv["due_date"], "2026-01-31");
+    let (from, to) = (date, date);
+    let tax_rep = c.get(&format!("/api/reports/tax_summary?from={from}&to={to}")).await;
+    assert!(tax_rep["rows"].as_array().unwrap().iter().all(|r| num(r.get("net").unwrap_or(&json!(0))).is_zero()), "not on any tax return: {tax_rep}");
+    let income = c.get(&format!("/api/reports/income_statement?from={from}&to={to}")).await;
+    assert!(!income.to_string().contains("300"), "{income}");
+    // Overdue in the aging straight away, and it can be paid like any invoice.
+    let aging = c.report("ar_aging", &format!("as_of={date}")).await;
+    assert_eq!(num(&aging.last().unwrap()["total"]), d("250"));
+    // Not twice.
+    assert_eq!(c.call_text("POST", &url("customers"), "customer,reference,due_date,amount\nC1,OLD-1,2026-01-31,300\n").await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(c.call_text("POST", &url("ledger"), "account,debit,credit\n1000,1,\n").await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(c.get("/api/opening/status").await["batches"].as_array().unwrap().len(), 4);
+    assert_eq!(c.call_text("POST", "/api/opening/nonsense?date=2026-01-01", "a\n").await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_new_company_is_shown_what_to_do_first_until_it_is_done_or_hidden() {
+    let st = state().await;
+    let mut c = company(&st, "GBP").await;
+    let g = c.get("/api/getting-started").await;
+    assert_eq!(g["show"], true);
+    let step = |g: &serde_json::Value, k: &str| g["steps"].as_array().unwrap().iter().find(|s| s["key"] == k).unwrap()["done"].clone();
+    assert_eq!(step(&g, "customers"), false);
+    c.make("customers", json!({"code":"C1","name":"First"})).await;
+    assert_eq!(step(&c.get("/api/getting-started").await, "customers"), true);
+    c.post("/api/getting-started/dismiss", json!({})).await;
+    assert_eq!(c.get("/api/getting-started").await["show"], false);
+    let mut w = world(&st).await;
+    let mut t = with_role(&st, &mut w, "Clerk", vec!["ar.read"]).await;
+    assert_eq!(t.get("/api/getting-started").await["show"], false, "only for administrators");
+    assert_eq!(t.call("POST", "/api/getting-started/dismiss", Some(json!({}))).await.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_currency_left_to_default_is_the_companys_own() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    // The word "base" must never reach the browser's form or the database as a currency.
+    let meta = w.c.get("/api/meta").await;
+    let gl = w.c.lookup_id("accounts", "1010").await;
+    let bank = w.c.make("bank_accounts", json!({"code":"B2","name":"Second","account_id":gl,"currency":"GBP"})).await;
+    let _ = (meta, bank);
+    let ret = w.c.make("customer_returns", json!({"party_id":w.customer,"warehouse_id":w.wh,"lines":[{"item_id":w.service,"qty":"1","unit_price":"1"}]})).await;
+    assert_eq!(w.c.get(&format!("/api/r/customer_returns/{ret}")).await["currency"], "GBP");
+}

@@ -54,6 +54,7 @@ const CHART: &[ChartLine] = &[
     ("2500", "Loans", "liability", "Long-term liabilities", None, &[]),
     ("3000", "Owner's capital", "equity", "Equity", None, &[]),
     ("3100", "Retained earnings", "equity", "Equity", None, &["retained"]),
+    ("3900", "Opening balances", "equity", "Equity", None, &["opening_balances"]),
     ("4000", "Sales", "income", "Revenue", None, &["revenue"]),
     ("4100", "Service revenue", "income", "Revenue", None, &["service_revenue"]),
     ("4900", "Other income", "income", "Other income", None, &[]),

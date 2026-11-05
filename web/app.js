@@ -98,6 +98,7 @@ function canAct(r, a) {
 
 function defaultValue(f) {
   if (f.default === 'today') return today();
+  if (f.default === 'base') return (state.me && state.me.tenant && state.me.tenant.base_currency) || '';
   if (f.default === 'year_start') return new Date().getFullYear() + '-01-01';
   if (f.default === 'this_year') return String(new Date().getFullYear());
   if (f.default === 'true') return true;
@@ -404,6 +405,7 @@ function shell(content, { title, tag, actions, back }) {
       if (mod.key === 'inventory' && !off.has('inventory') && can('inventory.read')) det.append(navLink('#/scan', 'Scan', cur));
       if (mod.key === 'sales' && !off.has('sales') && can('sales.post')) det.append(navLink('#/pos', 'Till', cur));
       if (mod.key === 'admin' && can('admin.read')) det.append(navLink('#/system', 'System monitor', cur));
+      if (mod.key === 'admin' && can('admin.write')) det.append(navLink('#/opening', 'Opening balances', cur));
       work.forEach((r) => det.append(link(r)));
       if (setup.length && work.length) det.append(h('div', { class: 'sub' }, 'Records and setup'));
       setup.forEach((r) => det.append(link(r)));
@@ -794,8 +796,14 @@ async function recordScreen(r, id) {
         h('div', { class: 'grand' }, h('span', {}, 'Total' + (rec.currency ? ' ' + rec.currency : '')), h('span', {}, money(rec.total, rec.currency)))) : null;
 
   // Saving
+  // A line nobody has filled in is not a line. New records start with one, ready to type into.
   const payload = () => {
-    return { ...rec };
+    if (!r.lines || !rec.lines) return { ...rec };
+    const untouched = (l) => !l.id && r.lines.fields.every((f) => {
+      const v = l[f.name];
+      return v == null || v === '' || (f.default && String(v) === String(defaultValue(f)));
+    });
+    return { ...rec, lines: rec.lines.filter((l) => !untouched(l)) };
   };
   const save = async () => {
     if (isNew) {
@@ -1008,7 +1016,7 @@ function chart(rows) {
 
 async function dashboard() {
   const started = renderToken;
-  const d = await api('GET', '/dashboard');
+  const [d, setup] = await Promise.all([api('GET', '/dashboard'), api('GET', '/getting-started')]);
   if (started !== renderToken) return;
   const code = state.me.tenant ? state.me.tenant.base_currency : '';
   const off = new Set(state.meta.hidden_modules || []);
@@ -1096,6 +1104,11 @@ async function dashboard() {
       h('button', { class: 'primary', onclick: guard(async () => { await api('PUT', '/dashboard/layout', keys); render(); }) }, 'Save'),
     ] });
   };
+  // A new company's first things to do, until they are done or someone says not to show them.
+  if (setup.show) {
+    parts.unshift(h('div', { class: 'panel getting-started' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Getting started'), h('button', { class: 'mini', onclick: guard(async () => { await api('POST', '/getting-started/dismiss', {}); render(); }) }, 'Hide this')),
+      h('ul', { class: 'steps' }, setup.steps.map((x) => h('li', { class: x.done ? 'done' : '' }, h('a', { href: x.href }, x.label), x.done ? h('span', { class: 'muted' }, ' Done') : null)))));
+  }
   shell(parts, { title: state.me.tenant ? state.me.tenant.name : 'Home', actions: [h('button', { onclick: arrange }, 'Arrange')] });
 }
 
@@ -1336,6 +1349,42 @@ async function configureScreen(id) {
     await api('POST', `/configurators/${id}/build`, { order_id: v.order_id, qty: v.qty, choices: Object.values(picks) });
     go(`#/r/sales_orders/${v.order_id}`);
   }) }, 'Add to order')] });
+}
+
+// Moving in from another system. Each file loads whole or not at all, and the difference shows what is left to agree.
+async function openingScreen() {
+  const started = renderToken;
+  const st = await api('GET', '/opening/status');
+  if (started !== renderToken) return;
+  const v = { date: new Date().toISOString().slice(0, 10) };
+  const KINDS = [
+    ['customers', 'What customers owe', 'customer,reference,due_date,amount', 'One row for each open invoice. A credit is a negative amount. Add currency and rate columns for other currencies.'],
+    ['vendors', 'What you owe vendors', 'vendor,reference,due_date,amount', 'One row for each unpaid bill. A credit is a negative amount.'],
+    ['stock', 'What is on the shelves', 'sku,warehouse,qty,unit_cost', 'Add lots or bin columns where they apply.'],
+    ['ledger', 'Everything else in the ledger', 'account,debit,credit', 'Your closing trial balance, leaving out receivables, payables and stock, which the files above build.'],
+  ];
+  const agree = Number(st.difference) === 0;
+  const panels = KINDS.map(([kind, title, heading, help]) => {
+    const text = { body: '' };
+    const done = st.batches.filter((b) => b.kind === kind);
+    return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, title)), h('div', { class: 'panel-body' },
+      h('p', { class: 'muted' }, help),
+      h('p', { class: 'muted' }, 'Heading row: ', h('code', {}, heading)),
+      h('textarea', { rows: 5, 'aria-label': `${title} as CSV`, oninput: (e) => { text.body = e.target.value; } }),
+      h('p', {}, h('input', { type: 'file', accept: '.csv,text/csv', 'aria-label': `${title} from a file`, onchange: guard(async (e) => { const f = e.target.files[0]; if (f) { text.body = await f.text(); e.target.closest('.panel-body').querySelector('textarea').value = text.body; } }) }),
+        ' ', h('button', { onclick: guard(async () => {
+          const d = await api('POST', `/opening/${kind}?date=${v.date}`, undefined, text.body);
+          await render();
+          setMsg(`${title}: ${d.rows} rows loaded.`, 'ok');
+        }) }, 'Load')),
+      done.length ? h('p', { class: 'muted' }, done.map((b) => `${b.rows} rows at ${fmtDate(b.date)}`).join(', ')) : null));
+  });
+  shell([
+    h('div', { class: 'panel' }, h('div', { class: 'panel-body form-grid' },
+      field({ name: 'date', label: 'Balances are as at', kind: 'date' }, v, false),
+      h('div', { class: 'field' }, h('label', {}, agree ? 'Opening balances agree' : 'Still to agree'), h('div', { class: 'big-figure' }, money(st.difference))))),
+    ...panels,
+  ], { title: 'Opening balances' });
 }
 
 // A till receipt, narrow enough for a receipt printer, with the menus left off the paper.
@@ -2053,6 +2102,7 @@ async function render() {
     if (seg[0] === 'group') return await groupScreen();
     if (seg[0] === 'scan') return scanScreen();
     if (seg[0] === 'pos') return posScreen();
+    if (seg[0] === 'opening') return openingScreen();
     if (seg[0] === 'receipt' && seg[1]) return receiptScreen(seg[1]);
     if (seg[0] === 'configure' && seg[1]) return configureScreen(seg[1]);
     if (seg[0] === 'system') return await systemScreen();

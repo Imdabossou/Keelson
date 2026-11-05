@@ -1185,7 +1185,7 @@ fn all() -> Vec<Res> {
             text("code", "Code").req().ls(),
             text("name", "Name").req().ls(),
             rf("account_id", "Ledger account", "accounts").req().ls(),
-            rf("currency", "Currency", "currencies").req().ls(),
+            rf("currency", "Currency", "currencies").req().def("base").ls(),
             money("balance", "Balance").ro().ls(),
             text("iban", "Account number"),
             boolean("active", "Active").def("true").ls(),

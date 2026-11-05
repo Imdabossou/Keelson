@@ -319,3 +319,6 @@ textarea:disabled { resize: none; }
   table.cards td.pick-col { display: none; }
   .bulk-bar { display: none; }
 }
+.steps { list-style: none; margin: 0; padding: 6px 14px 10px; display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 2px 20px; }
+.steps li { padding: 5px 0; border-bottom: 1px solid var(--line); }
+.steps li.done a { color: var(--muted); text-decoration: line-through; }

@@ -44,6 +44,18 @@ pub struct Client {
 pub type Reply = (StatusCode, Value);
 
 impl Client {
+    /// Sends plain text, as a file upload does.
+    pub async fn call_text(&mut self, method: &str, path: &str, text: &str) -> Reply {
+        let mut b = Request::builder().method(method).uri(path).header(header::CONTENT_TYPE, "text/csv").header(header::HOST, "erp.test");
+        if let Some(c) = &self.cookie {
+            b = b.header(header::COOKIE, c);
+        }
+        let res = self.app.clone().oneshot(b.body(Body::from(text.to_string())).unwrap()).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
     pub async fn call(&mut self, method: &str, path: &str, body: Option<Value>) -> Reply {
         let mut b = Request::builder().method(method).uri(path).header(header::CONTENT_TYPE, "application/json").header(header::HOST, "erp.test");
         if let Some(c) = &self.cookie {
