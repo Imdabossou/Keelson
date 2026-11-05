@@ -15,6 +15,7 @@ mod external;
 mod flows;
 mod making;
 mod operations;
+mod people;
 mod planning;
 mod platform;
 mod platform2;

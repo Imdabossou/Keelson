@@ -94,6 +94,8 @@ function actionFits(a, rec) {
   const n = (k) => Number(rec[k] || 0);
   switch (a.name) {
     case 'apply_credit': case 'refund': return rec.doc_type === 'credit';
+    case 'submit': return !!state.meta.timesheet_approval;
+    case 'release': return !(state.meta.timesheet_approval && 'billable' in rec);
     case 'deduct_cis': return rec.doc_type === 'invoice' && n('open_balance') > 0;
     case 'release_retention': return n('retained') > 0;
     case 'write_off': return n('open_balance') > 0;
@@ -1968,6 +1970,15 @@ function settingsScreen() {
         ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'].map((name, i) => h('option', { value: i + 1, selected: (state.meta.year_start_month || 1) === i + 1 }, name)))) : null,
       can('admin.write') ? h('div', { class: 'field' }, h('label', {}, 'VAT scheme'), h('select', { 'aria-label': 'VAT scheme', onchange: guard(async (e) => { await api('POST', '/admin/company', { vat_scheme: e.target.value }); await loadSession(); setMsg('Saved. Documents released from now on follow this.', 'ok'); }) },
         [['invoice', 'VAT when invoiced'], ['cash', 'Cash accounting, VAT when paid']].map(([k, label]) => h('option', { value: k, selected: state.meta.vat_scheme === k }, label)))) : null,
+      can('admin.write') ? h('div', { class: 'field' }, h('label', {}, 'Leave year starts in'), h('select', { 'aria-label': 'Leave year starts in', onchange: guard(async (e) => { await api('POST', '/admin/company', { holiday_year_month: Number(e.target.value) }); await loadSession(); setMsg('Saved.'); }) },
+        ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'].map((name, i) => h('option', { value: i + 1, selected: state.meta.holiday_year_month === i + 1 }, name)))) : null,
+      can('admin.write') ? h('div', { class: 'field' }, h('label', {}, 'Working days'), h('div', { class: 'checks' }, ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((name, i) => h('label', { class: 'check-inline' }, h('input', { type: 'checkbox', 'aria-label': name, checked: (state.meta.working_days || []).includes(i + 1), onchange: guard(async (e) => {
+        const days = new Set(state.meta.working_days || []);
+        if (e.target.checked) days.add(i + 1); else days.delete(i + 1);
+        const list = [...days].sort();
+        try { await api('POST', '/admin/company', { working_days: list }); await loadSession(); setMsg('Saved.'); } catch (err) { e.target.checked = !e.target.checked; throw err; }
+      }) }), ' ' + name)))) : null,
+      can('admin.write') ? h('div', { class: 'field check' }, h('input', { type: 'checkbox', id: 'tsapprove', checked: !!state.meta.timesheet_approval, onchange: guard(async (e) => { await api('POST', '/admin/company', { timesheet_approval: e.target.checked }); await loadSession(); setMsg('Saved.'); }) }), h('label', { for: 'tsapprove' }, 'Time has to be approved before it counts')) : null,
       can('admin.write') ? field({ name: 'default_tax_code_id', label: 'Usual tax for new items, customers and vendors', kind: 'ref', target: 'tax_codes' }, usualTax, false, guard(async () => { if (usualTax.default_tax_code_id) { await api('POST', '/admin/company', { default_tax_code_id: usualTax.default_tax_code_id }); await loadSession(); setMsg('Saved.', 'ok'); } })) : null,
       can('admin.write') ? h('div', { class: 'field check' }, h('input', { type: 'checkbox', id: 'req2fa', checked: !!t.require_2fa, onchange: guard(async (e) => {
         try { await api('POST', '/admin/company', { require_2fa: e.target.checked }); await loadSession(); setMsg('Saved.', 'ok'); } catch (err) { e.target.checked = !e.target.checked; throw err; }

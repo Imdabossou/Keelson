@@ -616,7 +616,7 @@ async fn payslips_pdf(c: &mut PgConnection, ctx: &Ctx, run: Uuid) -> Result<(Str
     let brand = branding(c, ctx.tenant_id).await?;
     let number: String = r.get("number");
     let dp = ctx.base_dp;
-    let lines = sqlx::query("select l.id, l.gross, l.net, e.code, e.name, e.tax_code, e.tax_reference, e.address from pay_run_lines l join employees e on e.id = l.employee_id where l.run_id = $1 order by e.code").bind(run).fetch_all(&mut *c).await?;
+    let lines = sqlx::query("select l.id, l.gross, l.net, l.overtime_pay, l.holiday_pay, e.code, e.name, e.tax_code, e.tax_reference, e.address from pay_run_lines l join employees e on e.id = l.employee_id where l.run_id = $1 order by e.code").bind(run).fetch_all(&mut *c).await?;
     let mut s = Sheet::new(brand, "Payslip", &number);
     for (i, l) in lines.iter().enumerate() {
         if i > 0 {
@@ -632,6 +632,12 @@ async fn payslips_pdf(c: &mut PgConnection, ctx: &Ctx, run: Uuid) -> Result<(Str
         s.parties("Employee", &l.get::<String, _>("name"), l.get::<Option<String>, _>("address").as_deref(), &facts);
         let cols = [Col { label: "Item", x: LEFT, width: 380.0, right: false }, Col { label: "Amount", x: 430.0, width: 125.0, right: true }];
         s.table_head(&cols);
+        for (key, label) in [("overtime_pay", "Of which overtime"), ("holiday_pay", "Of which holiday pay")] {
+            let amount: Decimal = l.get(key);
+            if !amount.is_zero() {
+                s.row(&cols, &[label.to_string(), fmt_money(amount, dp)], false);
+            }
+        }
         s.row(&cols, &["Gross pay".to_string(), fmt_money(l.get("gross"), dp)], false);
         let parts = sqlx::query("select p.name, p.paid_by, a.amount from pay_run_amounts a join payroll_rates p on p.id = a.rate_id where a.line_id = $1 order by p.paid_by desc, p.code").bind(l.get::<Uuid, _>("id")).fetch_all(&mut *c).await?;
         for p in parts.iter().filter(|p| p.get::<String, _>("paid_by") == "employee") {

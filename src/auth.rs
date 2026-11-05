@@ -476,6 +476,9 @@ pub struct CompanySettings {
     pub default_tax_code_id: Option<Uuid>,
     pub year_start_month: Option<i32>,
     pub vat_scheme: Option<String>,
+    pub holiday_year_month: Option<i32>,
+    pub working_days: Option<Vec<i32>>,
+    pub timesheet_approval: Option<bool>,
 }
 
 pub async fn company_settings(ctx: Ctx, State(state): State<AppState>, Json(b): Json<CompanySettings>) -> Result<Json<Value>> {
@@ -504,6 +507,22 @@ pub async fn company_settings(ctx: Ctx, State(state): State<AppState>, Json(b): 
         // Only documents released from now on follow it, so what is already on the books stays as it was.
         sqlx::query("update tenants set vat_scheme = $2 where id = $1").bind(ctx.tenant_id).bind(scheme).execute(&mut *tx).await?;
         crate::gl::audit(&mut tx, &ctx, "tenants", Some(ctx.tenant_id), "vat scheme", None, Some(&json!({"vat_scheme": scheme}))).await?;
+    }
+    if let Some(month) = b.holiday_year_month {
+        if !(1..=12).contains(&month) {
+            return rule("Choose a month from 1 to 12.");
+        }
+        sqlx::query("update tenants set holiday_year_month = $2 where id = $1").bind(ctx.tenant_id).bind(month).execute(&mut *tx).await?;
+    }
+    if let Some(days) = &b.working_days {
+        if days.is_empty() || days.iter().any(|d| !(1..=7).contains(d)) {
+            return rule("Choose at least one working day, from Monday to Sunday.");
+        }
+        sqlx::query("update tenants set working_days = $2 where id = $1").bind(ctx.tenant_id).bind(days).execute(&mut *tx).await?;
+    }
+    if let Some(on) = b.timesheet_approval {
+        sqlx::query("update tenants set timesheet_approval = $2 where id = $1").bind(ctx.tenant_id).bind(on).execute(&mut *tx).await?;
+        crate::gl::audit(&mut tx, &ctx, "tenants", Some(ctx.tenant_id), "timesheet approval", None, Some(&json!({"timesheet_approval": on}))).await?;
     }
     if let Some(month) = b.year_start_month {
         if !(1..=12).contains(&month) {

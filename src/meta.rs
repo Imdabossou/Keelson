@@ -235,6 +235,12 @@ fn doc_status_rules(mut r: Res) -> Res {
     r
 }
 
+fn doc_status_rules_holiday(mut r: Res) -> Res {
+    r.edit_when = vec!["requested"];
+    r.delete_when = vec!["requested"];
+    r
+}
+
 fn invoice_lines_meta(ar: bool) -> Lines {
     let item = rf("item_id", "Item", "items").fill(if ar {
         &[("description", "name"), ("unit_price", "sale_price"), ("tax_code_id", "tax_code_id")]
@@ -2282,7 +2288,7 @@ fn all() -> Vec<Res> {
     v.push(master(
         // Everyone with a project can see who people are. Pay and personal details are for payroll only.
         Res {
-            hidden: vec!["payroll_active", "annual_salary", "hourly_wage", "tax_code", "tax_reference", "date_of_birth", "gender", "address", "postcode", "student_loan_plan", "postgraduate_loan", "pension_member", "pay_basis", "start_date", "leave_date", "ni_category", "director", "pension_method", "hours_band", "starter_declaration", "director_from", "pension_enrolled_on", "pension_postponed_until", "pension_opted_out_on", "pension_refund_due"],
+            hidden: vec!["pay_group_id", "holiday_basis", "holiday_days", "hours_per_day", "overtime_multiplier", "timesheets_from", "payroll_active", "annual_salary", "hourly_wage", "tax_code", "tax_reference", "date_of_birth", "gender", "address", "postcode", "student_loan_plan", "postgraduate_loan", "pension_member", "pay_basis", "start_date", "leave_date", "ni_category", "director", "pension_method", "hours_band", "starter_declaration", "director_from", "pension_enrolled_on", "pension_postponed_until", "pension_opted_out_on", "pension_refund_due"],
             ..base("employees", "Employees", "Employee", "projects", "employees", "code || ' ' || name", "code")
         },
         &["code", "name", "email"],
@@ -2298,6 +2304,7 @@ fn all() -> Vec<Res> {
     ));
     v.push(doc_status_rules(Res {
         search: vec!["notes"],
+        hidden: vec!["pay_line_id"],
         fields: vec![
             rf("employee_id", "Employee", "employees").req().ls(),
             rf("project_id", "Project", "projects").req().ls(),
@@ -2305,14 +2312,55 @@ fn all() -> Vec<Res> {
             date("date", "Date").req().def("today").ls(),
             f("hours", "Hours", "money").req().ls(),
             boolean("billable", "Billable").def("true").ls(),
+            boolean("overtime", "Overtime"),
             text("notes", "Notes"),
+            f("rejected_reason", "Sent back because", "text").ro(),
             money("cost_amount", "Cost").ro().ls(),
             money("bill_amount", "Billable value").ro().ls(),
-            status(&["draft", "released", "billed"]),
+            status(&["draft", "submitted", "released", "billed"]),
         ],
-        actions: vec![act("release", "Release", &["draft"], "projects.post").primary()],
+        actions: vec![
+            act("release", "Release", &["draft"], "projects.post").primary(),
+            act("submit", "Submit for approval", &["draft"], "projects.write").primary(),
+            act("approve", "Approve", &["submitted"], "projects.post").primary(),
+            act("reject", "Send back", &["submitted"], "projects.post").params(vec![text("reason", "Why").req()]),
+        ],
         ..base("time_entries", "Time entries", "Time entry", "projects", "time_entries", "date::text", "date desc")
     }));
+    v.push(doc_status_rules_holiday(Res {
+        search: vec!["notes"],
+        hidden: vec!["pay_line_id"],
+        fields: vec![
+            rf("employee_id", "Employee", "employees").req().ls(),
+            date("start_date", "First day").req().ls(),
+            date("end_date", "Last day").req().ls(),
+            f("amount", "Days, or hours if on irregular hours. Blank to count working days", "qty").ls(),
+            text("notes", "Notes"),
+            status(&["requested", "approved", "declined", "cancelled"]),
+        ],
+        actions: vec![
+            act("approve", "Approve", &["requested"], "projects.post").primary(),
+            act("decline", "Decline", &["requested"], "projects.post"),
+            act("cancel", "Cancel", &["requested", "approved"], "projects.write").confirm("Cancel this holiday? The time goes back on their balance."),
+        ],
+        ..base("holiday_requests", "Holiday requests", "Holiday request", "projects", "holiday_requests", "start_date::text", "start_date desc")
+    }));
+    v.push(Res {
+        search: vec!["reason"],
+        fields: vec![
+            rf("employee_id", "Employee", "employees").req().ls(),
+            date("date", "Date, which sets the leave year").req().def("today").ls(),
+            f("amount", "Days or hours, minus to take away", "qty").req().ls(),
+            text("reason", "Reason, such as carried over").req().ls(),
+        ],
+        ..base("holiday_adjustments", "Holiday adjustments", "Holiday adjustment", "projects", "holiday_adjustments", "date::text", "date desc")
+    });
+    v.push(Res {
+        search: vec!["name"],
+        fields: vec![date("date", "Date").req().ls(), text("name", "Name").req().ls()],
+        collection_actions: vec![act("load_bank_holidays", "Load UK bank holidays", &[], "projects.write").params(vec![en("region", "Where", &["england-and-wales", "scotland", "northern-ireland"]).req().def("england-and-wales")])],
+        ..base("non_working_days", "Days not worked", "Day not worked", "projects", "non_working_days", "name", "date")
+    });
     v.push(Res {
         search: vec!["name"],
         edit_when: vec!["planned"],
@@ -2575,6 +2623,7 @@ fn all() -> Vec<Res> {
             int("period_no", "Period number").req().def("tax_month_now").ls(),
             en("periods_per_year", "Pay frequency", &["12", "52", "26", "13"]).def("12").ls(),
             date("pay_date", "Pay date").req().def("today").ls(),
+            rf("pay_group_id", "Pay group", "pay_groups").fill(&[("periods_per_year", "periods_per_year"), ("bank_account_id", "bank_account_id")]).ls(),
             date("period_start", "Period from, blank for the pay date's month"),
             date("period_end", "Period to"),
             rf("bank_account_id", "Pay from", "bank_accounts").req(),
@@ -2593,7 +2642,13 @@ fn all() -> Vec<Res> {
             fixed: true,
             fields: vec![
                 rf("employee_id", "Employee", "payroll_employees").ro(),
-                f("hours", "Hours", "qty"),
+                f("hours", "Hours, on top of timesheets", "qty"),
+                f("overtime_hours", "Overtime hours, on top of timesheets", "qty"),
+                f("timesheet_hours", "Hours from timesheets", "qty").ro(),
+                f("timesheet_overtime", "Overtime from timesheets", "qty").ro(),
+                f("holiday_hours", "Holiday hours", "qty").ro(),
+                money("overtime_pay", "Overtime pay").ro(),
+                money("holiday_pay", "Holiday pay").ro(),
                 money("extra_pay", "Bonus or adjustment"),
                 money("statutory_pay", "Statutory pay").ro(),
                 money("gross", "Gross").ro(),
@@ -2611,6 +2666,18 @@ fn all() -> Vec<Res> {
         links: vec![Link { label: "Payslips", path: "/api/pdf/pay_runs/{id}", when: vec!["released", "paid"] }, Link { label: "FPS file", path: "/api/payroll/runs/{id}/fps.xml", when: vec!["released", "paid"] }],
         ..base("pay_runs", "Pay runs", "Pay run", "payroll", "pay_runs", "number", "pay_date desc, number desc")
     });
+    v.push(Res {
+        search: vec!["code", "name"],
+        fields: vec![
+            text("code", "Code").req().ls(),
+            text("name", "Name").req().ls(),
+            en("periods_per_year", "Pay frequency", &["12", "52", "26", "13"]).def("12").ls(),
+            rf("bank_account_id", "Pay from", "bank_accounts").ls(),
+            boolean("active", "Active").def("true").ls(),
+        ],
+        lookup_extra: vec!["periods_per_year", "bank_account_id"],
+        ..base("pay_groups", "Pay groups", "Pay group", "payroll", "pay_groups", "code || ' ' || name", "code")
+    });
     v.push(master(
         Res { computed: vec![], ..base("payroll_employees", "Payroll employees", "Payroll employee", "payroll", "employees", "code || ' ' || name", "code") },
         &["code", "name", "email"],
@@ -2619,9 +2686,15 @@ fn all() -> Vec<Res> {
             text("name", "Name").req().ls(),
             text("email", "Email"),
             boolean("payroll_active", "On payroll").def("true").ls(),
+            rf("pay_group_id", "Pay group", "pay_groups").ls(),
             en("pay_basis", "Paid", &["salary", "hourly"]).def("salary").ls(),
             money("annual_salary", "Annual salary").ls(),
             money("hourly_wage", "Hourly wage"),
+            f("overtime_multiplier", "Overtime pays this many times the hourly wage", "qty").def("1"),
+            date("timesheets_from", "Pay from timesheets, starting"),
+            en("holiday_basis", "Holiday", &["fixed", "irregular"]).def("fixed"),
+            f("holiday_days", "Holiday days a year, including bank holidays unless they're days not worked", "qty").def("28"),
+            f("hours_per_day", "Hours in a day of holiday", "qty").def("7.5"),
             text("tax_code", "Tax code").ls(),
             text("tax_reference", "National Insurance number"),
             date("date_of_birth", "Date of birth"),
@@ -3034,6 +3107,7 @@ pub static REPORTS: LazyLock<Vec<Report>> = LazyLock::new(|| {
         rep("open_cases", "Open cases", "crm", vec![]),
         rep("contract_renewals", "Contracts coming to an end", "ar", vec![]),
         rep("cis_return", "CIS monthly return figures", "ap", range()),
+        rep("holiday_balances", "Holiday balances", "projects", asof()),
         rep("machine_utilisation", "Machine use", "manufacturing", range()),
         rep("rfq_comparison", "Vendor quotes side by side", "purchasing", vec![rf("rfq_id", "Request", "rfqs").req()]),
         rep("short_with_substitutes", "Short items and their substitutes", "inventory", vec![]),

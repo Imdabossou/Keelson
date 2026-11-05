@@ -94,7 +94,7 @@ async fn load_rates(c: &mut PgConnection) -> Result<Vec<Rate>> {
 
 /// Works out every employee's pay for the run. Safe to repeat until released: entered hours and bonuses stay.
 pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
-    let h = sqlx::query("select status, tax_year_start, period_no, periods_per_year, pay_date, period_start, period_end from pay_runs where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
+    let h = sqlx::query("select status, tax_year_start, period_no, periods_per_year, pay_date, period_start, period_end, pay_group_id from pay_runs where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
     if h.get::<String, _>("status") != "draft" {
         return rule("Only a draft pay run can be recalculated.");
     }
@@ -112,15 +112,25 @@ pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> 
     if rates.is_empty() {
         return rule("Add taxes and deductions first, or load the UK rates under Taxes and deductions.");
     }
+    // A run pays one group, or everyone who isn't in one.
+    let group: Option<Uuid> = h.get("pay_group_id");
+    if let Some(g) = group {
+        let every: i32 = sqlx::query_scalar("select periods_per_year from pay_groups where id = $1").bind(g).fetch_one(&mut *c).await?;
+        if every != periods {
+            return rule(format!("This pay group is paid {every} times a year, and this run is set to {periods}."));
+        }
+    }
+    sqlx::query("delete from pay_run_lines where run_id = $1 and employee_id in (select id from employees where pay_group_id is distinct from $2)").bind(id).bind(group).execute(&mut *c).await?;
     sqlx::query(
-        "insert into pay_run_lines (run_id, employee_id) select $1, e.id from employees e where e.payroll_active and e.active
+        "insert into pay_run_lines (run_id, employee_id) select $1, e.id from employees e where e.payroll_active and e.active and e.pay_group_id is not distinct from $2
          on conflict (tenant_id, run_id, employee_id) do nothing",
     )
     .bind(id)
+    .bind(group)
     .execute(&mut *c)
     .await?;
     let lines = sqlx::query(
-        "select l.id, l.employee_id, l.hours, l.extra_pay, e.name, e.pay_basis, e.annual_salary, e.hourly_wage, e.tax_code, e.ni_category, e.director, e.director_from, e.pension_refund_due, e.pension_enrolled_on, e.pension_method, e.student_loan_plan, e.postgraduate_loan, e.pension_member
+        "select l.id, l.employee_id, l.hours, l.overtime_hours, l.extra_pay, e.timesheets_from, e.overtime_multiplier, e.hours_per_day, e.holiday_basis, e.name, e.pay_basis, e.annual_salary, e.hourly_wage, e.tax_code, e.ni_category, e.director, e.director_from, e.pension_refund_due, e.pension_enrolled_on, e.pension_method, e.student_loan_plan, e.postgraduate_loan, e.pension_member
          from pay_run_lines l join employees e on e.id = l.employee_id where l.run_id = $1 order by e.code",
     )
     .bind(id)
@@ -135,12 +145,39 @@ pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> 
         let line: Uuid = l.get("id");
         let employee: Uuid = l.get("employee_id");
         let name: String = l.get("name");
-        let basic = if l.get::<String, _>("pay_basis") == "hourly" {
-            let hours = l.get::<Option<Decimal>, _>("hours").unwrap_or_default();
-            hours * l.get::<Decimal, _>("hourly_wage")
-        } else {
-            l.get::<Decimal, _>("annual_salary") / Decimal::from(periods)
-        };
+        let hourly = l.get::<String, _>("pay_basis") == "hourly";
+        let wage: Decimal = l.get("hourly_wage");
+        // Approved time not yet paid, however old, from the day this person started being paid from timesheets.
+        let (mut sheet_hours, mut sheet_overtime) = (Decimal::ZERO, Decimal::ZERO);
+        if let Some(since) = l.get::<Option<NaiveDate>, _>("timesheets_from") {
+            let sheets = sqlx::query("select hours, overtime from time_entries where employee_id = $1 and status in ('released','billed') and pay_line_id is null and date between $2 and $3 for update").bind(employee).bind(since).bind(to).fetch_all(&mut *c).await?;
+            for t in &sheets {
+                if t.get::<bool, _>("overtime") {
+                    sheet_overtime += t.get::<Decimal, _>("hours");
+                } else {
+                    sheet_hours += t.get::<Decimal, _>("hours");
+                }
+            }
+        }
+        let worked = l.get::<Option<Decimal>, _>("hours").unwrap_or_default() + sheet_hours;
+        let basic = round_dp(if hourly { worked * wage } else { l.get::<Decimal, _>("annual_salary") / Decimal::from(periods) }, dp);
+        let overtime_hours = l.get::<Decimal, _>("overtime_hours") + sheet_overtime;
+        if !overtime_hours.is_zero() && wage.is_zero() {
+            return rule(format!("{name}: set an hourly wage so overtime can be worked out."));
+        }
+        let overtime = round_dp(overtime_hours * wage * l.get::<Decimal, _>("overtime_multiplier"), dp);
+        // A salary carries on through holiday. Anyone paid by the hour is paid for it at their average rate.
+        let irregular = l.get::<String, _>("holiday_basis") == "irregular";
+        let (mut holiday_hours, mut holiday) = (Decimal::ZERO, Decimal::ZERO);
+        if hourly {
+            let requests = sqlx::query("select amount from holiday_requests where employee_id = $1 and status = 'approved' and pay_line_id is null and start_date <= $2 for update").bind(employee).bind(to).fetch_all(&mut *c).await?;
+            let per_unit = if irregular { Decimal::ONE } else { l.get::<Decimal, _>("hours_per_day") };
+            holiday_hours = requests.iter().map(|r| r.get::<Option<Decimal>, _>("amount").unwrap_or_default() * per_unit).sum();
+            if !holiday_hours.is_zero() {
+                holiday = round_dp(holiday_hours * average_hourly(c, employee, h.get("pay_date"), periods, id).await?.unwrap_or(wage), dp);
+            }
+        }
+        let accrued = if irregular { crate::people::hours_accrued(worked + overtime_hours) } else { Decimal::ZERO };
         sqlx::query("delete from pay_run_amounts where line_id = $1").bind(line).execute(&mut *c).await?;
         sqlx::query("delete from pay_run_statutory where line_id = $1").bind(line).execute(&mut *c).await?;
         // Statutory pay for any absence overlapping this period. It is taxable pay like any other.
@@ -165,7 +202,7 @@ pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> 
                 statutory += amount;
             }
         }
-        let gross = round_dp(basic + l.get::<Decimal, _>("extra_pay"), dp) + statutory;
+        let gross = basic + overtime + holiday + round_dp(l.get::<Decimal, _>("extra_pay"), dp) + statutory;
         if gross < Decimal::ZERO {
             return rule(format!("{name}: adjustments take this period's pay below zero."));
         }
@@ -281,7 +318,7 @@ pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> 
         if net < Decimal::ZERO {
             return rule(format!("{name}: deductions come to more than this period's pay. Check their tax code and pay."));
         }
-        sqlx::query("update pay_run_lines set line_no = $2, gross = $3, deductions = $4, employer_cost = $5, net = $6, statutory_pay = $7, taxable_pay = $8 where id = $1")
+        sqlx::query("update pay_run_lines set line_no = $2, gross = $3, deductions = $4, employer_cost = $5, net = $6, statutory_pay = $7, taxable_pay = $8, timesheet_hours = $9, timesheet_overtime = $10, holiday_hours = $11, basic_pay = $12, overtime_pay = $13, holiday_pay = $14, holiday_accrued = $15 where id = $1")
             .bind(line)
             .bind(i as i32 + 1)
             .bind(gross)
@@ -290,6 +327,13 @@ pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> 
             .bind(net)
             .bind(statutory)
             .bind(taxable)
+            .bind(sheet_hours)
+            .bind(sheet_overtime)
+            .bind(holiday_hours)
+            .bind(basic)
+            .bind(overtime)
+            .bind(holiday)
+            .bind(accrued)
             .execute(&mut *c)
             .await?;
         t_gross += gross;
@@ -308,11 +352,49 @@ pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> 
     Ok(())
 }
 
+/// Average pay per hour over a year's worth of the latest runs in the last 104 weeks, counting only runs with pay in them.
+/// Bonuses stay out of it. None if there is no history yet.
+async fn average_hourly(c: &mut PgConnection, employee: Uuid, date: NaiveDate, periods: i32, run: Uuid) -> Result<Option<Decimal>> {
+    let r = sqlx::query(
+        "select coalesce(sum(pay),0)::numeric as pay, coalesce(sum(hours),0)::numeric as hours from (
+           select l.basic_pay + l.overtime_pay as pay, coalesce(l.hours,0) + l.timesheet_hours + l.overtime_hours + l.timesheet_overtime as hours
+           from pay_run_lines l join pay_runs r on r.id = l.run_id
+           where l.employee_id = $1 and r.status <> 'draft' and r.id <> $4 and r.pay_date <= $2 and r.pay_date > $2 - 728 and l.basic_pay + l.overtime_pay > 0
+           order by r.pay_date desc limit $3 ) x",
+    )
+    .bind(employee)
+    .bind(date)
+    .bind(i64::from(periods))
+    .bind(run)
+    .fetch_one(&mut *c)
+    .await?;
+    let hours: Decimal = r.get("hours");
+    Ok((hours > Decimal::ZERO).then(|| r.get::<Decimal, _>("pay") / hours))
+}
+
 /// Posts the run: wages and employer costs as expense; net pay and each tax as owed.
 pub async fn release(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
     calculate(c, ctx, id).await?;
-    let h = sqlx::query("select number, pay_date, gross, net from pay_runs where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
+    let h = sqlx::query("select number, pay_date, gross, net, periods_per_year, period_start, period_end from pay_runs where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
     let (number, date): (String, NaiveDate) = (h.get("number"), h.get("pay_date"));
+    // What this run paid can't be paid again by the next one.
+    let (_, to) = period_dates(date, h.get("periods_per_year"), h.get("period_start"), h.get("period_end"));
+    sqlx::query(
+        "update time_entries t set pay_line_id = l.id from pay_run_lines l join employees e on e.id = l.employee_id
+         where l.run_id = $1 and t.employee_id = l.employee_id and t.status in ('released','billed') and t.pay_line_id is null and t.date >= e.timesheets_from and t.date <= $2",
+    )
+    .bind(id)
+    .bind(to)
+    .execute(&mut *c)
+    .await?;
+    sqlx::query(
+        "update holiday_requests q set pay_line_id = l.id, version = q.version + 1 from pay_run_lines l join employees e on e.id = l.employee_id
+         where l.run_id = $1 and e.pay_basis = 'hourly' and q.employee_id = l.employee_id and q.status = 'approved' and q.pay_line_id is null and q.start_date <= $2",
+    )
+    .bind(id)
+    .bind(to)
+    .execute(&mut *c)
+    .await?;
     let wages = gl::default_account(c, "wages").await?;
     let net_pay = gl::default_account(c, "net_pay").await?;
     let mut lines = vec![Line::new(wages, h.get("gross")).desc(format!("Gross pay {number}")), Line::new(net_pay, -h.get::<Decimal, _>("net")).desc(format!("Net pay {number}"))];

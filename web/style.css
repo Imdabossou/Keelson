@@ -120,6 +120,8 @@ th.n { text-align: right; }
 .field label .req { color: var(--error); }
 .field.wide { grid-column: 1 / -1; }
 .field input:not([type=checkbox]), .field select { width: 100%; }
+.checks { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.check-inline { display: inline-flex; align-items: center; gap: 4px; font-size: 14px; color: var(--ink); }
 .field.check { flex-direction: row; align-items: center; gap: 8px; padding-top: 18px; }
 .field.check label { order: 2; font-size: 14px; color: var(--ink); }
 .field .value { min-height: 32px; display: flex; align-items: center; font-variant-numeric: tabular-nums; }

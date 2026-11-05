@@ -105,7 +105,7 @@ const DATASETS: &[Dataset] = &[
         key: "time",
         title: "Time entries",
         module: "projects",
-        from: "time_entries e join employees p on p.id = e.employee_id join projects j on j.id = e.project_id where e.status <> 'draft'",
+        from: "time_entries e join employees p on p.id = e.employee_id join projects j on j.id = e.project_id where e.status in ('released','billed')",
         cols: &[
             Col("date", "Date", "date", "e.date"), Col("month", "Month", "text", "to_char(e.date, 'YYYY-MM')"), Col("employee", "Employee", "text", "p.name"), Col("project", "Project", "text", "j.code"), Col("project_name", "Project name", "text", "j.name"),
             Col("hours", "Hours", "qty", "e.hours"), Col("cost", "Cost", "money", "e.cost_amount"), Col("billable", "Billable value", "money", "e.bill_amount"),

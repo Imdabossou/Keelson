@@ -587,7 +587,7 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
         "project_profitability" => (
             vec![col("code","Code","text"), col("name","Project","text"), col("hours","Hours","qty"), col("budget_hours","Budget hours","qty"), col("revenue","Revenue","money"), col("budget_revenue","Budget revenue","money"), col("cost","Cost","money"), col("budget_cost","Budget cost","money"), col("margin","Margin","money")],
             format!("select p.code, p.name, p.budget_hours, p.budget_revenue, p.budget_cost,
-               coalesce((select sum(hours) from time_entries t where t.project_id = p.id and t.status <> 'draft'),0) as hours,
+               coalesce((select sum(hours) from time_entries t where t.project_id = p.id and t.status in ('released','billed')),0) as hours,
                coalesce(g.revenue,0) as revenue, coalesce(g.cost,0) as cost, coalesce(g.revenue,0) - coalesce(g.cost,0) as margin
              from projects p left join lateral (
                select sum(l.credit - l.debit) filter (where a.type='income') as revenue, sum(l.debit - l.credit) filter (where a.type='expense') as cost
@@ -687,7 +687,9 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
             (
                 vec![col("employee","Employee","text"), col("item","Item","text"), col("amount","Amount","money")],
                 format!("select * from (
-                   select e.name as employee, 0 as ord, 'Gross pay' as item, l.gross as amount, e.code from pay_run_lines l join employees e on e.id = l.employee_id where l.run_id = '{run}'
+                   select e.name as employee, -1 as ord, 'Of which overtime' as item, l.overtime_pay as amount, e.code from pay_run_lines l join employees e on e.id = l.employee_id where l.run_id = '{run}' and l.overtime_pay <> 0
+                   union all select e.name, -1, 'Of which holiday pay', l.holiday_pay, e.code from pay_run_lines l join employees e on e.id = l.employee_id where l.run_id = '{run}' and l.holiday_pay <> 0
+                   union all select e.name as employee, 0 as ord, 'Gross pay' as item, l.gross as amount, e.code from pay_run_lines l join employees e on e.id = l.employee_id where l.run_id = '{run}'
                    union all select e.name, 1, r.name, -a.amount, e.code from pay_run_amounts a join pay_run_lines l on l.id = a.line_id join employees e on e.id = l.employee_id join payroll_rates r on r.id = a.rate_id where l.run_id = '{run}' and r.paid_by = 'employee'
                    union all select e.name, 2, 'Net pay', l.net, e.code from pay_run_lines l join employees e on e.id = l.employee_id where l.run_id = '{run}'
                    union all select e.name, 3, 'Employer paid: ' || r.name, a.amount, e.code from pay_run_amounts a join pay_run_lines l on l.id = a.line_id join employees e on e.id = l.employee_id join payroll_rates r on r.id = a.rate_id where l.run_id = '{run}' and r.paid_by = 'employer'
@@ -853,6 +855,10 @@ pub async fn build(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
         "lot_trace" => lot_trace(c, q).await,
         "rfq_comparison" => rfq_comparison(c, q).await,
         "cis_return" => cis_return(c, q).await,
+        "holiday_balances" => {
+            let rows = crate::people::holiday_rows(c, p_date(q, "as_of", today())?, None).await?;
+            Ok(json!({"columns": [col("code","Code","text"), col("name","Employee","text"), col("unit","In","text"), col("earned","Earned this year","qty"), col("adjusted","Adjusted","qty"), col("taken","Taken","qty"), col("booked","Booked","qty"), col("left","Left","qty")], "rows": rows}))
+        }
         "machine_utilisation" => machine_utilisation(c, q).await,
         "trial_balance" => trial_balance(c, q).await,
         "income_statement" => income_statement(c, q).await,

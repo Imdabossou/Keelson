@@ -68,6 +68,9 @@ async fn walk_on(seed: u64, steps: usize, require_coverage: bool, cash_vat: bool
     c.make("routing_steps", json!({"bom_id":bom,"seq":20,"work_center_id":wc,"vendor_id":w.vendor,"unit_cost":"1.333"})).await;
     let floor_center = wc.clone();
     let mut payroll_period = 1;
+    let paid_by_time = c.make("payroll_employees", json!({"code":"P4","name":"Payee by the hour","pay_basis":"hourly","hourly_wage":"13.37","tax_code":"1257L","overtime_multiplier":"1.5","timesheets_from":"2026-01-01"})).await;
+    let time_job = c.make("projects", json!({"code":"TIME","name":"Timesheets"})).await;
+    let cis_vendor = c.make("vendors", json!({"code":"CIS1","name":"Subbie","cis_status":"standard","cis_utr":"1234567890"})).await;
     let mut received: Vec<String> = vec![];
     let mut road: Vec<String> = vec![];
     let mut held: Vec<(&str, String)> = vec![];
@@ -95,7 +98,7 @@ async fn walk_on(seed: u64, steps: usize, require_coverage: bool, cash_vat: bool
     let mut unapplied: Vec<(&str, String)> = vec![];
 
     for i in 0..steps {
-        let op = r.random_range(0..43);
+        let op = r.random_range(0..45);
         let item = items[r.random_range(0..items.len())].clone();
         let (q, p, rate) = (pick(&mut r, QTYS), pick(&mut r, PRICES), pick(&mut r, RATES));
         let foreign = r.random_bool(0.4);
@@ -444,6 +447,30 @@ async fn walk_on(seed: u64, steps: usize, require_coverage: bool, cash_vat: bool
                 if !held.is_empty() && r.random_bool(0.5) {
                     let (res, id) = held.swap_remove(r.random_range(0..held.len()));
                     tally.ok("release held", &c.act_raw(res, &id, "release_retention", json!({})).await);
+                }
+            }
+            43 => {
+                // Hours, some overtime, some holiday, for the next pay run to pick up exactly once.
+                let t = c.call("POST", "/api/r/time_entries", Some(json!({"employee_id":paid_by_time,"project_id":time_job,"date":"2026-04-10","hours":"3.5","overtime":r.random_bool(0.3)}))).await;
+                if tally.ok("time entry", &t) {
+                    tally.ok("release time", &c.act_raw("time_entries", t.1["id"].as_str().unwrap(), "release", json!({})).await);
+                }
+                if r.random_bool(0.3) {
+                    let day = r.random_range(1..=27);
+                    let h = c.call("POST", "/api/r/holiday_requests", Some(json!({"employee_id":paid_by_time,"start_date":format!("2026-06-{day:02}"),"end_date":format!("2026-06-{day:02}"),"amount":"1"}))).await;
+                    if tally.ok("holiday request", &h) {
+                        tally.ok("approve holiday", &c.act_raw("holiday_requests", h.1["id"].as_str().unwrap(), "approve", json!({})).await);
+                    }
+                }
+            }
+            44 => {
+                // A subcontractor is paid net, in one go or part by part.
+                let b = c.call("POST", "/api/r/ap_bills", Some(json!({"party_id":cis_vendor,"date":"2026-05-10","lines":[{"description":"Labour","qty":"1","unit_price":"333.33"},{"description":"Bricks","qty":"1","unit_price":"77.77","is_materials":true}]}))).await;
+                if tally.ok("cis bill", &b) {
+                    let id = b.1["id"].as_str().unwrap().to_string();
+                    tally.ok("release cis bill", &c.act_raw("ap_bills", &id, "release", json!({})).await);
+                    let cash = if r.random_bool(0.5) { json!({"date":"2026-05-20"}) } else { json!({"paying":"100","date":"2026-05-20"}) };
+                    tally.ok("deduct cis", &c.act_raw("ap_bills", &id, "deduct_cis", cash).await);
                 }
             }
             42 => {

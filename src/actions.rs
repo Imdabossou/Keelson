@@ -399,7 +399,16 @@ pub async fn dispatch(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action
         ("purchase_orders", "close") => orders::close_order(c, "purchase_orders", id).await?,
         ("purchase_orders", "cancel") => orders::cancel_order(c, "purchase_orders", id).await?,
         ("receipts", "release") => orders::release_receipt(c, ctx, id).await?,
-        ("time_entries", "release") => release_time(c, ctx, id).await?,
+        ("time_entries", "release") => release_time(c, ctx, id, false).await?,
+        ("time_entries", "submit") => crate::people::submit_time(c, id).await?,
+        ("time_entries", "approve") => {
+            crate::people::check_time_approver(c, ctx, id).await?;
+            release_time(c, ctx, id, true).await?
+        }
+        ("time_entries", "reject") => crate::people::reject_time(c, ctx, id, p.get("reason").and_then(Value::as_str).unwrap_or("")).await?,
+        ("holiday_requests", "approve") => crate::people::approve_holiday(c, ctx, id).await?,
+        ("holiday_requests", "decline") => crate::people::decline_holiday(c, ctx, id).await?,
+        ("holiday_requests", "cancel") => crate::people::cancel_holiday(c, id).await?,
         ("projects", "bill_time") => return Ok(go("ar_invoices", bill_time(c, ctx, id).await?)),
         ("leads", "convert") => return Ok(go("customers", convert_lead(c, id, p_dec(p, "amount")?).await?)),
         ("opportunities", "create_quote") => return Ok(go("sales_orders", create_quote(c, ctx, id).await?)),
@@ -511,6 +520,7 @@ pub async fn dispatch_collection(c: &mut PgConnection, ctx: &Ctx, res: &str, act
         ("assets", "depreciate") => depreciate(c, ctx, p_date(p, "through")?).await,
         ("fx_revaluations", "run") => revalue(c, ctx, p_date(p, "date")?).await,
         ("payroll_rates", "load_uk") => crate::payroll::load_uk_rates(c).await,
+        ("non_working_days", "load_bank_holidays") => crate::people::load_bank_holidays(c, p.get("region").and_then(Value::as_str).unwrap_or("")).await,
         ("pick_waves", "create") => operations::create_wave(c, p_uuid(p, "warehouse_id")?, p_date(p, "date")?).await,
         ("pension_letters", "enrol_due") => crate::payroll::enrol_due(c, p_date(p, "date")?).await,
         ("production_orders", "schedule_plant") => schedule_plant(c, p_date(p, "start")?).await,
@@ -731,19 +741,30 @@ async fn release_stock_doc(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<
     Ok(())
 }
 
-async fn release_time(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
+async fn release_time(c: &mut PgConnection, ctx: &Ctx, id: Uuid, approving: bool) -> Result<()> {
     let t = sqlx::query(
-        "select t.status, t.date, t.hours, t.billable, t.project_id, e.cost_rate, e.bill_rate, e.name
+        "select t.status, t.date, t.hours, t.billable, t.overtime, t.project_id, e.cost_rate, e.bill_rate, e.name, e.overtime_multiplier, (select timesheet_approval from tenants where id = app_tenant()) as must_approve
          from time_entries t join employees e on e.id = t.employee_id where t.id = $1 for update of t",
     )
     .bind(id)
     .fetch_one(&mut *c)
     .await?;
-    if t.get::<String, _>("status") != "draft" {
-        return rule("Only a draft time entry can be released.");
+    if approving {
+        if t.get::<String, _>("status") != "submitted" {
+            return rule("Only a submitted time entry can be approved.");
+        }
+    } else {
+        if t.get::<String, _>("status") != "draft" {
+            return rule("Only a draft time entry can be released.");
+        }
+        if t.get::<bool, _>("must_approve") {
+            return rule("Time has to be submitted and approved in this company.");
+        }
     }
     let hours: Decimal = t.get("hours");
-    let cost = crate::calc::round_dp(hours * t.get::<Decimal, _>("cost_rate"), ctx.base_dp);
+    // Overtime costs the job more. What the customer is charged doesn't change.
+    let rate = t.get::<Decimal, _>("cost_rate") * if t.get::<bool, _>("overtime") { t.get::<Decimal, _>("overtime_multiplier") } else { Decimal::ONE };
+    let cost = crate::calc::round_dp(hours * rate, ctx.base_dp);
     let bill = if t.get::<bool, _>("billable") { crate::calc::round_dp(hours * t.get::<Decimal, _>("bill_rate"), ctx.base_dp) } else { Decimal::ZERO };
     let name: String = t.get("name");
     let project: Uuid = t.get("project_id");
