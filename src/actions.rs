@@ -406,6 +406,12 @@ pub async fn dispatch(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action
             release_time(c, ctx, id, true).await?
         }
         ("time_entries", "reject") => crate::people::reject_time(c, ctx, id, p.get("reason").and_then(Value::as_str).unwrap_or("")).await?,
+        ("sales_orders" | "shipments" | "pick_waves" | "ar_invoices", "send_to_printer") => {
+            let copies = p.get("copies").and_then(|v| v.as_str().map(str::to_string).or_else(|| Some(v.to_string()))).and_then(|s| s.parse().ok()).unwrap_or(1);
+            crate::printing::send_to_printer(c, r.name, id, p_uuid(p, "printer_id")?, copies).await?;
+        }
+        ("print_jobs", "retry") => crate::printing::retry(c, id).await?,
+        ("print_jobs", "cancel") => crate::printing::cancel(c, id).await?,
         ("holiday_requests", "approve") => crate::people::approve_holiday(c, ctx, id).await?,
         ("holiday_requests", "decline") => crate::people::decline_holiday(c, ctx, id).await?,
         ("holiday_requests", "cancel") => crate::people::cancel_holiday(c, id).await?,
@@ -520,6 +526,8 @@ pub async fn dispatch_collection(c: &mut PgConnection, ctx: &Ctx, res: &str, act
         ("assets", "depreciate") => depreciate(c, ctx, p_date(p, "through")?).await,
         ("fx_revaluations", "run") => revalue(c, ctx, p_date(p, "date")?).await,
         ("payroll_rates", "load_uk") => crate::payroll::load_uk_rates(c).await,
+        ("print_agents", "add") => crate::printing::add_agent(c, p.get("name").and_then(Value::as_str).unwrap_or("")).await,
+        ("print_agents", "new_key") => crate::printing::new_key(c, p_uuid(p, "agent_id")?).await,
         ("non_working_days", "load_bank_holidays") => crate::people::load_bank_holidays(c, p.get("region").and_then(Value::as_str).unwrap_or("")).await,
         ("pick_waves", "create") => operations::create_wave(c, p_uuid(p, "warehouse_id")?, p_date(p, "date")?).await,
         ("pension_letters", "enrol_due") => crate::payroll::enrol_due(c, p_date(p, "date")?).await,

@@ -18,6 +18,7 @@ mod operations;
 mod people;
 mod planning;
 mod platform;
+mod printing;
 mod platform2;
 mod processes;
 mod random_walk;

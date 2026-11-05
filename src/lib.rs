@@ -2,6 +2,8 @@
 pub mod actions;
 pub mod bank_holidays;
 pub mod people;
+pub mod print_agent;
+pub mod printing;
 pub mod as2;
 pub mod auth;
 pub mod bankfiles;
@@ -171,6 +173,9 @@ pub fn router(state: AppState) -> Router {
         .route("/reports/{name}", get(reports::run))
         .route("/reports/{name}/export.csv", get(reports::export))
         .route("/admin/invites", post(auth::create_invite))
+        .route("/print-agent/jobs", get(printing::next_jobs))
+        .route("/print-agent/jobs/{id}/pdf", get(printing::job_pdf))
+        .route("/print-agent/jobs/{id}/done", post(printing::job_done))
         .route("/admin/tokens", post(auth::create_api_token))
         .route("/admin/export", get(crud::export_all))
         .route("/r/{res}", get(crud::list).post(crud::create))

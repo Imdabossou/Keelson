@@ -94,6 +94,7 @@ function actionFits(a, rec) {
   const n = (k) => Number(rec[k] || 0);
   switch (a.name) {
     case 'apply_credit': case 'refund': return rec.doc_type === 'credit';
+    case 'send_to_printer': return !!f.printers;
     case 'submit': return !!state.meta.timesheet_approval;
     case 'release': return !(state.meta.timesheet_approval && 'billable' in rec);
     case 'deduct_cis': return rec.doc_type === 'invoice' && n('open_balance') > 0;

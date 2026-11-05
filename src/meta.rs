@@ -351,7 +351,7 @@ fn invoice(side: &'static str) -> Res {
             vec![Link { label: "PDF", path: "/api/pdf/ap_bills/{id}", when: vec!["draft", "released", "void"] }]
         },
         actions: if ar {
-            vec![release, act("email", "Email", &["released"], "ar.post").params(vec![text("to", "Send to")]), act("pay_link", "Card payment link", &["released"], "ar.post"), apply, refund, write_off, undo, release_held, void, duplicate, repeat]
+            vec![release, act("send_to_printer", "Send to printer", &["released"], "ar.post").params(vec![rf("printer_id", "Printer", "printers").req(), int("copies", "Copies").def("1")]), act("email", "Email", &["released"], "ar.post").params(vec![text("to", "Send to")]), act("pay_link", "Card payment link", &["released"], "ar.post"), apply, refund, write_off, undo, release_held, void, duplicate, repeat]
         } else {
             vec![release, act("deduct_cis", "Make CIS deduction", &["released"], "ap.post").params(vec![money("paying", "Paying this much now, blank for the whole bill"), date("date", "Date of payment").req().def("today")]), apply, refund, write_off, undo, release_held, void, duplicate, repeat]
         },
@@ -1799,6 +1799,7 @@ fn all() -> Vec<Res> {
             status(&["open", "picked", "released"]),
         ],
         actions: vec![
+            act("send_to_printer", "Send to printer", &[], "inventory.post").params(vec![rf("printer_id", "Printer", "printers").req(), int("copies", "Copies").def("1")]),
             act("picked", "Mark picked", &["open"], "inventory.post").primary(),
             act("release", "Release all", &["picked"], "inventory.post").primary().confirm("Release every shipment in this wave? If one cannot go, none will."),
         ],
@@ -1962,6 +1963,7 @@ fn all() -> Vec<Res> {
         actions: vec![
             act("confirm", "Confirm order", &["draft"], "sales.post").primary(),
             act("create_shipment", "Create shipment", &["open"], "inventory.post").primary(),
+            act("send_to_printer", "Send to printer", &["open"], "inventory.post").params(vec![rf("printer_id", "Printer", "printers").req(), int("copies", "Copies").def("1")]),
             act("create_invoice", "Create invoice", &["open"], "sales.post"),
             act("create_drop_ship", "Create drop ship order", &["open"], "purchasing.post"),
             act("close", "Close order", &["open"], "sales.post").confirm("Close this order? Anything not shipped stays unshipped."),
@@ -2001,7 +2003,7 @@ fn all() -> Vec<Res> {
             fields: vec![rf("item_id", "Item", "items").ro(), qty("qty", "Quantity").req(), text("lots", "Lots or serials"), text("bin", "Bin"), money("value", "Cost").ro(), qty("packed_qty", "Packed").ro()],
         }),
         links: vec![Link { label: "Pick list", path: "/api/pdf/shipments/{id}", when: vec!["draft"] }, Link { label: "Delivery note", path: "/api/pdf/shipments/{id}", when: vec!["released"] }, Link { label: "EDI file", path: "/api/edi/outbound/shipment/{id}", when: vec!["released"] }],
-        actions: vec![act("release", "Release", &["draft"], "inventory.post").primary()],
+        actions: vec![act("release", "Release", &["draft"], "inventory.post").primary(), act("send_to_printer", "Send to printer", &["draft", "released"], "inventory.post").params(vec![rf("printer_id", "Printer", "printers").req(), int("copies", "Copies").def("1")])],
         // Sales raises the shipment; the warehouse confirms what actually left.
         ..base("shipments", "Shipments", "Shipment", "inventory", "shipments", "number", "date desc, number desc")
     });
@@ -2354,6 +2356,61 @@ fn all() -> Vec<Res> {
             text("reason", "Reason, such as carried over").req().ls(),
         ],
         ..base("holiday_adjustments", "Holiday adjustments", "Holiday adjustment", "projects", "holiday_adjustments", "date::text", "date desc")
+    });
+    v.push(Res {
+        search: vec!["name"],
+        hidden: vec!["token_hash"],
+        can_create: false,
+        fields: vec![text("name", "PC it runs on").req().ls(), f("last_seen_at", "Last heard from", "datetime").ro().ls(), boolean("active", "Active").def("true").ls()],
+        collection_actions: vec![
+            act("add", "Add a print agent", &[], "admin.write").params(vec![text("name", "PC it runs on").req()]),
+            act("new_key", "Replace an agent's key", &[], "admin.write").confirm("The old key stops working straight away.").params(vec![rf("agent_id", "Print agent", "print_agents").req()]),
+        ],
+        ..base("print_agents", "Print agents", "Print agent", "admin", "print_agents", "name", "name")
+    });
+    v.push(Res {
+        search: vec!["name", "device_name"],
+        fields: vec![
+            text("name", "Name").req().ls(),
+            rf("agent_id", "Print agent", "print_agents").req().ls(),
+            text("device_name", "Printer's name on that PC").req().ls(),
+            boolean("active", "Active").def("true").ls(),
+        ],
+        ..base("printers", "Printers", "Printer", "inventory", "printers", "name", "name")
+    });
+    v.push(Res {
+        fields: vec![
+            en("print_when", "Print", &["order_pick_list", "order_copy", "shipment_created", "wave_created", "invoice_released"]).req().ls(),
+            rf("warehouse_id", "Only for this warehouse", "warehouses").ls(),
+            rf("printer_id", "On", "printers").req().ls(),
+            int("copies", "Copies").def("1").ls(),
+            boolean("active", "Active").def("true").ls(),
+        ],
+        ..base("print_rules", "Automatic printing", "Automatic print", "inventory", "print_rules", "print_when", "print_when")
+    });
+    v.push(Res {
+        search: vec!["label"],
+        can_create: false,
+        can_edit: false,
+        can_delete: false,
+        importable: false,
+        fields: vec![
+            f("created_at", "Queued", "datetime").ro().ls(),
+            text("label", "Document").ro().ls(),
+            rf("printer_id", "Printer", "printers").ro().ls(),
+            int("copies", "Copies").ro().ls(),
+            status(&["queued", "sent", "printed", "failed", "cancelled"]),
+            f("attempts", "Tries", "int").ro(),
+            f("error", "What went wrong", "text").ro().ls(),
+            f("printed_at", "Printed", "datetime").ro(),
+        ],
+        hidden: vec!["document", "record_id", "claimed_at"],
+        links: vec![Link { label: "PDF", path: "/api/pdf/print_jobs/{id}", when: vec!["queued", "sent", "printed", "failed", "cancelled"] }],
+        actions: vec![
+            act("retry", "Try again", &["failed", "cancelled"], "inventory.post").primary(),
+            act("cancel", "Cancel", &["queued", "failed"], "inventory.post"),
+        ],
+        ..base("print_jobs", "Print queue", "Print job", "inventory", "print_jobs", "label", "created_at desc")
     });
     v.push(Res {
         search: vec!["name"],

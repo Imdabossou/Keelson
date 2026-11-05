@@ -651,6 +651,55 @@ async fn payslips_pdf(c: &mut PgConnection, ctx: &Ctx, run: Uuid) -> Result<(Str
     Ok((format!("payslips-{number}.pdf"), s.done()))
 }
 
+/// Everything the print queue can print, for a job that names it.
+pub async fn print_document(c: &mut PgConnection, tenant: Uuid, document: &str, id: Uuid) -> Result<(String, Vec<u8>)> {
+    match document {
+        "pick_list" => pick_list_pdf(c, tenant, id).await,
+        "sales_order" => order_pdf(c, tenant, id, true).await,
+        "shipment" => shipment_pdf(c, tenant, id).await,
+        "pick_wave" => wave_pdf(c, tenant, id).await,
+        "ar_invoice" => invoice_pdf(c, tenant, id).await,
+        _ => rule("This can't be printed."),
+    }
+}
+
+/// What is still to go out on an order, in walking order round the warehouse. Kits show as what is picked.
+async fn pick_list_pdf(c: &mut PgConnection, tenant: Uuid, id: Uuid) -> Result<(String, Vec<u8>)> {
+    let h = sqlx::query("select o.number, o.date, o.warehouse_id, o.reference, b.name as customer, w.name as warehouse from sales_orders o join business_accounts b on b.id = o.party_id left join warehouses w on w.id = o.warehouse_id where o.id = $1").bind(id).fetch_one(&mut *c).await?;
+    let brand = branding(c, tenant).await?;
+    let number: String = h.get("number");
+    let mut s = Sheet::new(brand, "Pick list", &number);
+    let mut facts = vec![("Date".to_string(), fmt_date(h.get("date"))), ("Customer".to_string(), h.get::<String, _>("customer"))];
+    if let Some(r) = h.get::<Option<String>, _>("reference") {
+        facts.push(("Reference".to_string(), r));
+    }
+    s.parties("Pick from", &h.get::<Option<String>, _>("warehouse").unwrap_or_else(|| "Any warehouse".to_string()), None, &facts);
+    let cols = [
+        Col { label: "Bin", x: LEFT, width: 90.0, right: false },
+        Col { label: "SKU", x: 135.0, width: 100.0, right: false },
+        Col { label: "Item", x: 240.0, width: 235.0, right: false },
+        Col { label: "Quantity", x: 480.0, width: 75.0, right: true },
+    ];
+    s.table_head(&cols);
+    let rows = sqlx::query(
+        "with wanted as (
+           select coalesce(k.component_id, l.item_id) as item, (l.qty - l.shipped_qty) * l.uom_factor * coalesce(k.qty, 1) as qty
+           from sales_order_lines l left join kit_components k on k.kit_id = l.item_id
+           where l.order_id = $1 and l.qty > l.shipped_qty)
+         select coalesce((select x.bin from stock_locations x where x.item_id = w.item and x.warehouse_id = $2 and x.qty > 0 and x.bin <> '' order by x.expires_on nulls last, x.bin limit 1), '') as bin,
+                i.sku, i.name, sum(w.qty) as qty
+         from wanted w join items i on i.id = w.item group by w.item, i.sku, i.name order by 1, i.sku",
+    )
+    .bind(id)
+    .bind(h.get::<Option<Uuid>, _>("warehouse_id"))
+    .fetch_all(&mut *c)
+    .await?;
+    for r in &rows {
+        s.row(&cols, &[r.get::<String, _>("bin"), r.get::<String, _>("sku"), r.get::<String, _>("name"), r.get::<Decimal, _>("qty").normalize().to_string()], false);
+    }
+    Ok((format!("pick-list-{number}.pdf"), s.done()))
+}
+
 fn pdf_response(name: &str, body: Vec<u8>) -> Response {
     let safe: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).collect();
     ([(header::CONTENT_TYPE, "application/pdf".to_string()), (header::CONTENT_DISPOSITION, format!("inline; filename=\"{safe}\""))], body).into_response()
@@ -669,6 +718,10 @@ pub async fn document(ctx: Ctx, State(st): State<AppState>, Path((res, id)): Pat
         "pick_waves" => wave_pdf(&mut tx, ctx.tenant_id, id).await?,
         "pension_letters" => pension_letter_pdf(&mut tx, ctx.tenant_id, id).await?,
         "pay_runs" => payslips_pdf(&mut tx, &ctx, id).await?,
+        "print_jobs" => {
+            let job = sqlx::query("select document, record_id from print_jobs where id = $1").bind(id).fetch_one(&mut *tx).await?;
+            print_document(&mut tx, ctx.tenant_id, &job.get::<String, _>("document"), job.get("record_id")).await?
+        }
         "dunning_letters" => {
             let (n, _, _, b) = dunning_pdf(&mut tx, &ctx, id).await?;
             (n, b)
