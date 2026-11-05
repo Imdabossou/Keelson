@@ -51,8 +51,14 @@ pub async fn meta(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>> {
     let resources: Vec<&meta::Res> = meta::RESOURCES.iter().filter(|r| ctx.can(&r.perm("read"))).collect();
     let reports: Vec<&meta::Report> = meta::REPORTS.iter().filter(|r| ctx.can(&format!("{}.read", r.module))).collect();
     let currencies: Value = sqlx::query_scalar("select jsonb_object_agg(code, decimals) from currencies").fetch_one(&st.pool).await?;
+    let mut tx = ctx.begin(&st).await?;
+    let custom: Vec<Value> = sqlx::query_scalar("select jsonb_build_object('resource', resource, 'name', name, 'label', label, 'kind', kind, 'options', options, 'required', required, 'show_in_list', show_in_list) from custom_fields order by name").fetch_all(&mut *tx).await?;
+    let saved: Vec<Value> = if ctx.can("reports.read") { sqlx::query_scalar("select jsonb_build_object('id', id, 'name', name) from custom_reports order by name").fetch_all(&mut *tx).await? } else { vec![] };
+    tx.commit().await?;
     Ok(Json(json!({
         "currencies": currencies,
+        "custom_fields": custom,
+        "custom_reports": saved,
         "modules": meta::MODULES.iter().map(|(k, v)| json!({"key": k, "title": v})).collect::<Vec<_>>(),
         "resources": resources,
         "reports": reports,

@@ -12,6 +12,7 @@ fn schema(f: &Field) -> Value {
         "datetime" | "datetime_edit" => json!({"type": "string", "format": "date-time"}),
         "enum" => json!({"type": "string", "enum": f.options}),
         "tags" => json!({"type": "array", "items": {"type": "string"}}),
+        "json" => json!({"type": "object"}),
         "ref" if f.target == Some("currencies") => json!({"type": "string"}),
         "ref" => json!({"type": "string", "format": "uuid"}),
         _ => json!({"type": "string"}),

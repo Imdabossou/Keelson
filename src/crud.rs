@@ -32,7 +32,100 @@ fn row_expr(r: &Res) -> String {
     for (name, sql) in &r.computed {
         s.push_str(&format!(" || jsonb_build_object('{name}', {sql})"));
     }
+    if has_custom(r) {
+        s.push_str(&format!(" || jsonb_build_object('custom', coalesce((select v.data from custom_values v where v.entity = '{}' and v.entity_id = t.id), '{{}}'::jsonb))", r.name));
+    }
     s
+}
+
+fn has_custom(r: &Res) -> bool {
+    !matches!(r.table, "currencies" | "custom_values")
+}
+
+#[derive(Clone)]
+struct CustomField {
+    name: String,
+    label: String,
+    kind: String,
+    options: Vec<String>,
+    required: bool,
+}
+
+async fn custom_defs(c: &mut PgConnection, r: &Res) -> Result<Vec<CustomField>> {
+    let rows: Vec<(String, String, String, Option<String>, bool)> = sqlx::query_as("select name, label, kind, options, required from custom_fields where resource = $1 order by name").bind(r.name).fetch_all(&mut *c).await?;
+    Ok(rows
+        .into_iter()
+        .map(|(name, label, kind, options, required)| CustomField { name, label, kind, required, options: options.unwrap_or_default().split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect() })
+        .collect())
+}
+
+/// Saves a company's own fields, checked against how it defined them. Unknown names are refused rather than stored.
+async fn save_custom(c: &mut PgConnection, r: &Res, id: Uuid, body: &Map<String, Value>, creating: bool) -> Result<()> {
+    if !has_custom(r) {
+        return Ok(());
+    }
+    let defs = custom_defs(c, r).await?;
+    let incoming = match body.get("custom") {
+        Some(Value::Object(m)) => m.clone(),
+        None | Some(Value::Null) => Map::new(),
+        Some(_) => return Err(AppError::BadRequest("custom must be an object.".into())),
+    };
+    if defs.is_empty() && incoming.is_empty() {
+        return Ok(());
+    }
+    let mut data = Map::new();
+    for (k, v) in &incoming {
+        let Some(d) = defs.iter().find(|d| d.name == *k) else { return rule(format!("There is no custom field called '{k}'.")) };
+        let blank = v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty());
+        if blank {
+            if d.required {
+                return rule(format!("{} is required.", d.label));
+            }
+            data.insert(k.clone(), Value::Null);
+            continue;
+        }
+        let text = match v {
+            Value::String(s) => s.clone(),
+            o => o.to_string(),
+        };
+        let clean = match d.kind.as_str() {
+            "number" => {
+                if text.parse::<rust_decimal::Decimal>().is_err() {
+                    return rule(format!("{} must be a number.", d.label));
+                }
+                json!(text)
+            }
+            "date" => {
+                if chrono::NaiveDate::parse_from_str(&text, "%Y-%m-%d").is_err() {
+                    return rule(format!("{} must be a date, YYYY-MM-DD.", d.label));
+                }
+                json!(text)
+            }
+            "bool" => json!(matches!(text.as_str(), "true" | "yes" | "1")),
+            "enum" => {
+                if !d.options.contains(&text) {
+                    return rule(format!("{} must be one of: {}.", d.label, d.options.join(", ")));
+                }
+                json!(text)
+            }
+            _ => json!(text),
+        };
+        data.insert(k.clone(), clean);
+    }
+    if creating {
+        for d in defs.iter().filter(|d| d.required) {
+            if !data.get(&d.name).is_some_and(|v| !v.is_null()) {
+                return rule(format!("{} is required.", d.label));
+            }
+        }
+    }
+    sqlx::query("insert into custom_values (entity, entity_id, data) values ($1,$2,$3) on conflict (tenant_id, entity, entity_id) do update set data = custom_values.data || excluded.data")
+        .bind(r.name)
+        .bind(id)
+        .bind(Value::Object(data))
+        .execute(&mut *c)
+        .await?;
+    Ok(())
 }
 
 /// Each reference column also returns `<col>__label`, the readable name of what it points to.
@@ -103,6 +196,17 @@ fn build_where(r: &Res, q: &HashMap<String, String>) -> ListQuery {
                 binds.push(v.clone());
                 w.push_str(&format!(" and t.{}::text = ${}", fld.name, binds.len()));
             }
+    }
+    // Custom field filters bind both the name and the value, so neither can touch the query's text.
+    if has_custom(r) {
+        for (k, v) in q {
+            if let Some(name) = k.strip_prefix("custom.") {
+                binds.push(name.to_string());
+                binds.push(v.clone());
+                let (a, b) = (binds.len() - 1, binds.len());
+                w.push_str(&format!(" and exists (select 1 from custom_values v where v.entity = '{}' and v.entity_id = t.id and v.data ->> ${a} = ${b})", r.name));
+            }
+        }
     }
     ListQuery { where_sql: w, binds }
 }
@@ -411,6 +515,7 @@ pub async fn create_record(c: &mut PgConnection, ctx: &Ctx, r: &Res, body: Map<S
     let id = insert_row(c, r.table, &obj, &extra).await?;
     save_lines(c, r, id, &body).await?;
     recalc(c, r, id).await?;
+    save_custom(c, r, id, &body, true).await?;
     let after = read_row(c, r, id).await?;
     gl::audit(c, ctx, r.name, Some(id), "create", None, Some(&after)).await?;
     Ok(id)
@@ -432,14 +537,17 @@ pub async fn create(ctx: Ctx, State(st): State<AppState>, Path(name): Path<Strin
     }
     let body = body_map(body)?;
     let mut tx = ctx.begin(&st).await?;
-    guard_admin_write(r, &body)?;
+    guard_admin_write(&ctx, r, &body)?;
     let id = create_record(&mut tx, &ctx, r, body).await?;
     let row = read_row(&mut tx, r, id).await?;
     tx.commit().await?;
     Ok(Json(row))
 }
 
-fn guard_admin_write(r: &Res, body: &Map<String, Value>) -> Result<()> {
+fn guard_admin_write(ctx: &Ctx, r: &Res, body: &Map<String, Value>) -> Result<()> {
+    if r.name == "custom_reports" {
+        crate::designer::validate_saved(ctx, body)?;
+    }
     if r.name == "roles"
         && let Some(Value::Array(p)) = body.get("perms")
             && p.iter().any(|x| !x.is_string()) {
@@ -469,7 +577,7 @@ pub async fn update(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Path
     }
     let body = body_map(body)?;
     let mut tx = ctx.begin(&st).await?;
-    guard_admin_write(r, &body)?;
+    guard_admin_write(&ctx, r, &body)?;
     // Lock first: a concurrent release must not slip between the status check and the write.
     let lock = format!("select to_jsonb(t) ->> 'status' from {} t where t.id = $1{} for update", r.table, fixed_where(r, "t"));
     let status: Option<String> = sqlx::query_scalar(AssertSqlSafe(lock.clone())).bind(id).fetch_one(&mut *tx).await?;
@@ -490,6 +598,7 @@ pub async fn update(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Path
     }
     save_lines(&mut tx, r, id, &body).await?;
     recalc(&mut tx, r, id).await?;
+    save_custom(&mut tx, r, id, &body, false).await?;
     if matches!(r.name, "memberships" | "roles") {
         ensure_admin_remains(&mut tx).await?;
     }
@@ -515,6 +624,7 @@ pub async fn delete(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Path
         sqlx::query("update time_entries set status = 'released', invoice_id = null where invoice_id = $1").bind(id).execute(&mut *tx).await?;
     }
     sqlx::query(AssertSqlSafe(format!("delete from {} t where t.id = $1{}", r.table, fixed_where(r, "t")))).bind(id).execute(&mut *tx).await?;
+    sqlx::query("delete from custom_values where entity = $1 and entity_id = $2").bind(r.name).bind(id).execute(&mut *tx).await?;
     if matches!(r.name, "memberships" | "roles") {
         ensure_admin_remains(&mut tx).await?;
     }
@@ -560,11 +670,19 @@ pub async fn export_csv(ctx: Ctx, State(st): State<AppState>, Path(name): Path<S
     ctx.need(&r.perm("read"))?;
     let mut tx = ctx.begin(&st).await?;
     let (rows, _) = list_rows(&mut tx, r, &q, 100_000, 0).await?;
+    let defs = if has_custom(r) { custom_defs(&mut tx, r).await? } else { vec![] };
     tx.commit().await?;
     let mut w = csv::Writer::from_writer(vec![]);
-    w.write_record(r.fields.iter().map(|f| f.label)).map_err(anyhow::Error::from)?;
+    let headers: Vec<&str> = r.fields.iter().map(|f| f.label).chain(defs.iter().map(|d| d.label.as_str())).collect();
+    w.write_record(&headers).map_err(anyhow::Error::from)?;
     for row in &rows {
-        w.write_record(r.fields.iter().map(|f| csv_cell(row, f))).map_err(anyhow::Error::from)?;
+        let mut cells: Vec<String> = r.fields.iter().map(|f| csv_cell(row, f)).collect();
+        cells.extend(defs.iter().map(|d| match &row["custom"][&d.name] {
+            Value::Null => String::new(),
+            Value::String(s) => csv_safe(s),
+            o => o.to_string(),
+        }));
+        w.write_record(&cells).map_err(anyhow::Error::from)?;
     }
     let body = w.into_inner().map_err(|e| anyhow::anyhow!("csv: {e}"))?;
     Ok(csv_response(r.name, body))
@@ -602,6 +720,8 @@ pub async fn import_csv(ctx: Ctx, State(st): State<AppState>, Path(name): Path<S
         .map(|h| r.fields.iter().find(|f| f.name.eq_ignore_ascii_case(h) || f.label.eq_ignore_ascii_case(h)))
         .collect();
     let mut tx = ctx.begin(&st).await?;
+    let defs = custom_defs(&mut tx, r).await?;
+    let custom_cols: Vec<Option<String>> = headers.iter().map(|h| defs.iter().find(|d| d.name.eq_ignore_ascii_case(h) || d.label.eq_ignore_ascii_case(h)).map(|d| d.name.clone())).collect();
     let mut count = 0;
     for (i, rec) in rd.records().enumerate() {
         let row_no = i + 2;
@@ -618,6 +738,10 @@ pub async fn import_csv(ctx: Ctx, State(st): State<AppState>, Path(name): Path<S
                 _ => json!(cell),
             };
             m.insert(fld.name.to_string(), v);
+        }
+        let custom: Map<String, Value> = rec.iter().zip(custom_cols.iter()).filter_map(|(cell, c)| c.as_ref().filter(|_| !cell.is_empty()).map(|c| (c.clone(), json!(cell)))).collect();
+        if !custom.is_empty() {
+            m.insert("custom".into(), Value::Object(custom));
         }
         create_record(&mut tx, &ctx, r, m).await.map_err(|e| prefix_row(e, row_no))?;
         count += 1;
@@ -697,7 +821,7 @@ pub async fn export_all(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Val
                 out.insert(l.table.to_string(), Value::Array(rows));
             }
     }
-    for table in ["applications", "depreciation_entries", "stock_balances", "numbering", "notes", "fx_revaluation_lines", "invoice_tax_lines", "stock_locations", "stock_move_lots", "stock_layers", "deferral_entries", "pay_run_amounts", "pay_run_statutory"] {
+    for table in ["applications", "depreciation_entries", "stock_balances", "numbering", "notes", "fx_revaluation_lines", "invoice_tax_lines", "stock_locations", "stock_move_lots", "stock_layers", "deferral_entries", "pay_run_amounts", "pay_run_statutory", "custom_values"] {
         let rows: Vec<Value> = sqlx::query_scalar(AssertSqlSafe(format!("select to_jsonb(t) from {table} t"))).fetch_all(&mut *tx).await?;
         out.insert(table.to_string(), Value::Array(rows));
     }

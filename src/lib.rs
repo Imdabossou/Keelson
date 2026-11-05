@@ -8,6 +8,7 @@ pub mod crud;
 pub mod ctx;
 pub mod db;
 pub mod demo;
+pub mod designer;
 pub mod error;
 pub mod files;
 pub mod group;
@@ -80,6 +81,10 @@ pub fn router(state: AppState) -> Router {
         .route("/payroll/settings", get(payroll::get_settings).put(payroll::put_settings))
         .route("/payroll/runs/{id}/fps.xml", get(rti::fps))
         .route("/payroll/eps.xml", get(rti::eps))
+        .route("/designer/datasets", get(designer::datasets))
+        .route("/designer/run", post(designer::run_adhoc))
+        .route("/designer/{id}/run", get(designer::run_saved))
+        .route("/designer/{id}/export.csv", get(designer::export_saved))
         .route("/group/accounts", get(group::accounts))
         .route("/group/companies", get(group::companies))
         .route("/group/report", get(group::report))

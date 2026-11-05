@@ -79,6 +79,10 @@ fn staff_perms(role: &str, perms: &[&str]) -> Vec<String> {
     let mut out: Vec<String> = perms.iter().map(|s| s.to_string()).collect();
     if !matches!(role, "Administrator" | "Customer portal") {
         out.push("approvals.read".into());
+        out.push("reports.read".into());
+        if role == "Accountant" {
+            out.push("reports.write".into());
+        }
         if !perms.contains(&"expenses.*") && role != "Viewer" {
             out.extend(["expenses.read".to_string(), "expenses.write".to_string()]);
         }

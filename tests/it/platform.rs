@@ -642,3 +642,106 @@ async fn sign_up_with_email_must_be_confirmed_first() {
     let b = c.post("/api/auth/resend-verification", json!({"email":"nobody@test.example"})).await;
     assert_eq!(a, b);
 }
+
+#[tokio::test]
+async fn custom_fields_validate_save_export_and_stay_inside_their_company() {
+    let st = state().await;
+    let mut c = company(&st, "GBP").await;
+    c.make("custom_fields", json!({"resource":"customers","name":"region","label":"Sales region","kind":"enum","options":"North, South","required":true,"show_in_list":true})).await;
+    c.make("custom_fields", json!({"resource":"customers","name":"renewal","label":"Renewal date","kind":"date"})).await;
+    c.make("custom_fields", json!({"resource":"customers","name":"score","label":"Score","kind":"number"})).await;
+    let (s, _) = c.call("POST", "/api/r/custom_fields", Some(json!({"resource":"customers","name":"Bad Name; drop","label":"x"}))).await;
+    assert_ne!(s, StatusCode::OK, "names are restricted");
+    let meta = c.get("/api/meta").await;
+    assert_eq!(meta["custom_fields"].as_array().unwrap().len(), 3);
+
+    let (s, v) = c.call("POST", "/api/r/customers", Some(json!({"code":"A","name":"A"}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "required: {v}");
+    assert!(v["error"].as_str().unwrap().contains("Sales region"));
+    for bad in [json!({"region":"East"}), json!({"region":"North","renewal":"soon"}), json!({"region":"North","score":"lots"}), json!({"region":"North","nope":"x"})] {
+        let (s, v) = c.call("POST", "/api/r/customers", Some(json!({"code":"A","name":"A","custom":bad}))).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {v}");
+    }
+    let id = c.make("customers", json!({"code":"A","name":"Alpha","custom":{"region":"North","renewal":"2027-01-31","score":"4.5"}})).await;
+    let row = c.read("customers", &id).await;
+    assert_eq!(row["custom"]["region"], "North");
+
+    // Saving part keeps the rest. Filtering and CSV work both ways.
+    c.call("PUT", &format!("/api/r/customers/{id}"), Some(json!({"custom":{"score":"9"}}))).await;
+    let row = c.read("customers", &id).await;
+    assert_eq!(row["custom"]["score"], "9");
+    assert_eq!(row["custom"]["region"], "North");
+    assert_eq!(c.get("/api/r/customers?custom.region=North").await["total"], 1);
+    assert_eq!(c.get("/api/r/customers?custom.region=South").await["total"], 0);
+    assert_eq!(c.get("/api/r/customers?custom.region=x%27%20or%201%3D1--").await["total"], 0);
+    let csv = c.get("/api/r/customers/export.csv").await;
+    assert!(csv.as_str().unwrap().contains("Sales region"), "{csv}");
+    let req = axum::http::Request::builder().method("POST").uri("/api/r/customers/import").header("cookie", c.cookie.clone().unwrap()).header("host", "erp.test").body(axum::body::Body::from("Code,Name,Sales region\nB,Beta,South\n")).unwrap();
+    use tower::ServiceExt;
+    assert_eq!(c.app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(c.get("/api/r/customers?custom.region=South").await["total"], 1);
+
+    // Another company has its own fields and cannot read these.
+    let mut other = company(&st, "GBP").await;
+    assert!(other.get("/api/meta").await["custom_fields"].as_array().unwrap().is_empty());
+    let oid = other.make("customers", json!({"code":"Z","name":"Z"})).await;
+    assert_eq!(other.read("customers", &oid).await["custom"], json!({}));
+    assert_eq!(other.get("/api/r/customers?custom.region=North").await["total"], 0);
+    let n: i64 = sqlx::query_scalar("select count(*) from custom_values").fetch_one(&st.pool).await.unwrap();
+    assert_eq!(n, 0, "no company set, nothing visible");
+    // Deleting a record takes its values with it.
+    c.call("DELETE", &format!("/api/r/customers/{id}"), None).await;
+    assert_eq!(c.get("/api/r/customers?custom.region=North").await["total"], 0);
+}
+
+#[tokio::test]
+async fn report_designer_builds_grouped_reports_within_a_roles_rights() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let other = w.c.make("customers", json!({"code":"C2","name":"Second"})).await;
+    for (party, amount) in [(&w.customer, "100"), (&w.customer, "50"), (&other, "30")] {
+        let i = w.c.make("ar_invoices", json!({"party_id":party,"lines":[{"description":"W","qty":"1","unit_price":amount}]})).await;
+        w.c.act("ar_invoices", &i, "release", json!({})).await;
+    }
+    let def = json!({"dataset":"sales_invoices","columns":[{"key":"customer"},{"key":"net_base","agg":"sum"},{"key":"number","agg":"count"}],"sort":"net_base","descending":true});
+    let out = w.c.post("/api/designer/run", def.clone()).await;
+    let rows = out["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["c0"], "Customer One");
+    assert_eq!(num(&rows[0]["c1"]), d("150"));
+    assert_eq!(rows[0]["c2"], 2);
+    assert_eq!(out["columns"][1]["label"], "Total net, base currency");
+
+    let filtered = w.c.post("/api/designer/run", json!({"dataset":"sales_invoices","columns":[{"key":"number"},{"key":"net_base"}],"filters":[{"key":"net_base","op":"gt","value":"40"},{"key":"customer","op":"contains","value":"one"}]})).await;
+    assert_eq!(filtered["rows"].as_array().unwrap().len(), 2);
+    // Bad values are refused plainly, and an attempt at SQL is just a value that matches nothing.
+    let (s, _) = w.c.call("POST", "/api/designer/run", Some(json!({"dataset":"sales_invoices","columns":[{"key":"number"}],"filters":[{"key":"net_base","op":"gt","value":"not a number"}]}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let inj = w.c.post("/api/designer/run", json!({"dataset":"sales_invoices","columns":[{"key":"number"}],"filters":[{"key":"customer","op":"eq","value":"x' or '1'='1"}]})).await;
+    assert_eq!(inj["rows"].as_array().unwrap().len(), 0);
+
+    // Saved and rerun. Only one company's data ever appears.
+    let id = w.c.make("custom_reports", json!({"name":"By customer","dataset":"sales_invoices","definition":def})).await;
+    assert_eq!(w.c.get(&format!("/api/designer/{id}/run")).await["rows"].as_array().unwrap().len(), 2);
+    let csv = w.c.get(&format!("/api/designer/{id}/export.csv")).await;
+    assert!(csv.as_str().unwrap().contains("Customer One"), "{csv}");
+    assert!(w.c.get("/api/meta").await["custom_reports"].as_array().unwrap().iter().any(|r| r["name"] == "By customer"));
+    let (s, _) = w.c.call("POST", "/api/r/custom_reports", Some(json!({"name":"Broken","dataset":"x","definition":{"dataset":"users","columns":[{"key":"email"}]}}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    let mut b = world(&st).await;
+    let (s, _) = b.c.call("GET", &format!("/api/designer/{id}/run"), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert!(b.c.post("/api/designer/run", json!({"dataset":"sales_invoices","columns":[{"key":"number"}]})).await["rows"].as_array().unwrap().is_empty());
+
+    // Someone without ledger rights cannot get at it through the designer, or through a saved report.
+    let gl_report = w.c.make("custom_reports", json!({"name":"Ledger","dataset":"ledger","definition":{"dataset":"ledger","columns":[{"key":"account"},{"key":"net","agg":"sum"}]}})).await;
+    let mut sales = invite_user(&st, &mut w.c, "Sales").await;
+    let sets = sales.get("/api/designer/datasets").await;
+    assert!(sets["rows"].as_array().unwrap().iter().all(|s| s["key"] != "ledger"), "not offered");
+    let (s, _) = sales.call("POST", "/api/designer/run", Some(json!({"dataset":"ledger","columns":[{"key":"account"}]}))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = sales.call("GET", &format!("/api/designer/{gl_report}/run"), None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "a saved report does not widen anyone's rights");
+    let (s, _) = sales.call("POST", "/api/r/custom_reports", Some(json!({"name":"Mine","dataset":"sales_orders","definition":{"dataset":"sales_orders","columns":[{"key":"number"}]}}))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "only some roles may save");
+}

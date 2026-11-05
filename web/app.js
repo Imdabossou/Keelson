@@ -57,6 +57,12 @@ const nice = (s) => (s == null ? '' : String(s).replace(/_/g, ' ').replace(/^./,
 const today = () => { const d = new Date(); return new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10); };
 const res = (n) => state.meta.resources.find((r) => r.name === n);
 const NUMERIC = new Set(['money', 'qty', 'decimal', 'int']);
+// A company's own fields on a screen, shaped like built-in ones, reading and writing rec.custom.
+const customFields = (r) => (state.meta.custom_fields || []).filter((c) => c.resource === r.name).map((c) => ({
+  name: c.name, label: c.label, required: c.required, list: c.show_in_list, custom: true,
+  kind: { number: 'decimal', bool: 'bool', date: 'date', enum: 'enum' }[c.kind] || 'text',
+  options: (c.options || '').split(',').map((x) => x.trim()).filter(Boolean),
+}));
 
 function can(perm) {
   if (state.meta && state.meta.read_only && !perm.endsWith('.read')) return false;
@@ -261,6 +267,7 @@ function shell(content, { title, tag, actions, back }) {
     if (!term) nav.append(navLink('#/', 'Home', cur === '#/' ? '#/' : ''));
     if (!term) nav.lastChild.classList.add('home');
     for (const mod of m.modules) {
+      if (mod.key === 'reports') continue;
       const rs = m.resources.filter((r) => r.module === mod.key && r.nav && (!term || r.title.toLowerCase().includes(term)));
       const reps = m.reports.filter((r) => r.module === mod.key && (!term || r.title.toLowerCase().includes(term)));
       if (!rs.length && !reps.length) continue;
@@ -273,6 +280,13 @@ function shell(content, { title, tag, actions, back }) {
       rs.forEach((r) => det.append(h('a', { href: `#/r/${r.name}`, class: cur === `#/r/${r.name}` || cur.startsWith(`#/r/${r.name}/`) ? 'on' : '' }, r.title)));
       if (reps.length) det.append(h('div', { class: 'sub' }, 'Reports'));
       reps.forEach((r) => det.append(navLink(`#/report/${r.name}`, r.title, cur.split('?')[0])));
+      nav.append(det);
+    }
+    if (can('reports.read') && !term) {
+      const det = h('details', { open: cur.startsWith('#/designer') });
+      det.append(h('summary', {}, 'Custom reports'));
+      (m.custom_reports || []).forEach((x) => det.append(navLink(`#/designer/${x.id}`, x.name, cur)));
+      det.append(navLink('#/designer/new', 'New report', cur));
       nav.append(det);
     }
   };
@@ -308,10 +322,12 @@ function shell(content, { title, tag, actions, back }) {
 function listScreen(r, query) {
   const params = { q: query.get('q') || '', sort: query.get('sort') || '', dir: query.get('dir') || '', offset: Number(query.get('offset') || 0) };
   const limit = 50;
-  const cols = r.fields.filter((f) => f.list);
+  const extras = customFields(r).filter((c) => c.list);
+  const cols = [...r.fields.filter((f) => f.list), ...extras];
   const tbody = h('tbody');
   const head = h('tr', {}, cols.map((f) => {
     const sorted = params.sort === f.name;
+    if (f.custom) return h('th', { class: NUMERIC.has(f.kind) ? 'n' : '', scope: 'col' }, f.label);
     return h('th', { class: 'sort' + (NUMERIC.has(f.kind) ? ' n' : '') + (sorted ? ' sorted' + (params.dir === 'desc' ? '' : ' asc') : ''), scope: 'col',
       onclick: () => { const dir = sorted && params.dir !== 'desc' ? 'desc' : 'asc'; update({ sort: f.name, dir, offset: 0 }); } }, f.label);
   }));
@@ -323,7 +339,7 @@ function listScreen(r, query) {
     const d = await api('GET', `/r/${r.name}` + qs({ q: params.q, sort: params.sort, dir: params.dir, limit, offset: params.offset }));
     tbody.replaceChildren(...d.rows.map((row) => {
       return h('tr', { class: 'link', tabindex: 0, onclick: () => go(`#/r/${r.name}/${row.id}`), onkeydown: (e) => { if (e.key === 'Enter') go(`#/r/${r.name}/${row.id}`); } },
-        cols.map((f) => h('td', { class: NUMERIC.has(f.kind) ? 'n' : '' }, f.name === 'status' || f.name === 'stage' ? statusTag(row[f.name]) : displayCell(f, row))));
+        cols.map((f) => h('td', { class: NUMERIC.has(f.kind) ? 'n' : '' }, f.name === 'status' || f.name === 'stage' ? statusTag(row[f.name]) : displayCell(f, f.custom ? (row.custom || {}) : row))));
     }));
     if (!d.rows.length) {
       tbody.append(h('tr', {}, h('td', { colspan: cols.length }, h('div', { class: 'empty' },
@@ -379,6 +395,9 @@ async function recordScreen(r, id) {
     if (['subtotal', 'tax_total', 'total'].includes(f.name)) return;
     grid.append(field(f, rec, !editable || f.readonly, onHeaderChange, { pickerParams: pickerFor(f) }));
   });
+
+  rec.custom ??= {};
+  customFields(r).forEach((f) => grid.append(field(f, rec.custom, !editable, onHeaderChange)));
 
   // Lines
   let linesPanel = null;
@@ -730,6 +749,71 @@ function twoFactorPanel() {
   return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Two-factor sign-in')), body);
 }
 
+// ---------- report designer
+async function designerScreen(id) {
+  const started = renderToken;
+  const { rows: sets } = await api('GET', '/designer/datasets');
+  const saved = id && id !== 'new' ? await api('GET', `/r/custom_reports/${id}`) : null;
+  if (started !== renderToken) return;
+  const writable = can('reports.write');
+  if (!sets.length) return notFound();
+  const d = saved ? saved.definition : { dataset: sets[0].key, columns: [], filters: [] };
+  const v = { name: saved ? saved.name : '' };
+  const holder = h('div', {}, h('div', { class: 'empty' }, 'Choose columns, then run the report.'));
+  const builder = h('div', { class: 'panel-body' });
+  const OPS = [['eq', 'is'], ['ne', 'is not'], ['contains', 'contains'], ['gt', 'above'], ['ge', 'from'], ['lt', 'below'], ['le', 'up to']];
+  const AGGS = [['', 'Show each'], ['sum', 'Total'], ['avg', 'Average'], ['min', 'Lowest'], ['max', 'Highest'], ['count', 'Count']];
+  const draw = () => {
+    const set = sets.find((x) => x.key === d.dataset) || sets[0];
+    d.dataset = set.key;
+    const colRows = set.columns.map((c) => {
+      const chosen = d.columns.find((x) => x.key === c.key);
+      const id2 = 'dc' + (++uid);
+      return h('tr', {}, h('td', {}, h('input', { type: 'checkbox', id: id2, checked: !!chosen, onchange: (e) => {
+        if (e.target.checked) d.columns.push({ key: c.key }); else d.columns = d.columns.filter((x) => x.key !== c.key);
+        draw();
+      } }), ' ', h('label', { for: id2 }, c.label)),
+      h('td', {}, chosen ? h('select', { 'aria-label': `How to show ${c.label}`, onchange: (e) => { chosen.agg = e.target.value || null; } },
+        AGGS.filter(([a]) => c.kind !== 'text' || a === '' || a === 'count').map(([a, t]) => h('option', { value: a, selected: (chosen.agg || '') === a }, t))) : null));
+    });
+    const filterRows = (d.filters || []).map((f, i) => h('div', { class: 'toolbar' },
+      h('select', { 'aria-label': 'Filter column', onchange: (e) => { f.key = e.target.value; } }, set.columns.map((c) => h('option', { value: c.key, selected: c.key === f.key }, c.label))),
+      h('select', { 'aria-label': 'Filter test', onchange: (e) => { f.op = e.target.value; } }, OPS.map(([o, t]) => h('option', { value: o, selected: o === f.op }, t))),
+      h('input', { type: 'text', 'aria-label': 'Filter value', value: f.value || '', oninput: (e) => { f.value = e.target.value; } }),
+      h('button', { class: 'mini', type: 'button', onclick: () => { d.filters.splice(i, 1); draw(); } }, 'Remove')));
+    builder.replaceChildren(
+      h('div', { class: 'form-grid' },
+        h('div', { class: 'field' }, h('label', {}, 'Data'), h('select', { 'aria-label': 'Data', onchange: (e) => { d.dataset = e.target.value; d.columns = []; d.filters = []; d.sort = null; draw(); } }, sets.map((x) => h('option', { value: x.key, selected: x.key === d.dataset }, x.title)))),
+        h('div', { class: 'field' }, h('label', {}, 'Sort by'), h('select', { 'aria-label': 'Sort by', onchange: (e) => { d.sort = e.target.value || null; } }, h('option', { value: '' }, 'First column'), d.columns.map((c) => h('option', { value: c.key, selected: c.key === d.sort }, set.columns.find((x) => x.key === c.key).label)))),
+        field({ name: 'descending', label: 'Largest or latest first', kind: 'bool' }, d, false)),
+      h('table', { class: 'lines' }, h('thead', {}, h('tr', {}, h('th', {}, 'Columns'), h('th', {}, 'Show as'))), h('tbody', {}, colRows)),
+      h('p', {}, h('button', { class: 'mini', type: 'button', onclick: () => { (d.filters ||= []).push({ key: set.columns[0].key, op: 'eq', value: '' }); draw(); } }, 'Add filter')),
+      filterRows);
+  };
+  draw();
+  const show = (out) => {
+    const kind = (k) => (k === 'money' || k === 'qty' ? 'n' : '');
+    const fmt = (c, v2) => (v2 == null ? '' : c.kind === 'money' ? money(v2) : c.kind === 'qty' ? qty(v2) : c.kind === 'date' ? fmtDate(v2) : String(v2));
+    holder.replaceChildren(h('div', { class: 'panel report' }, h('div', { class: 'table-wrap' }, h('table', {},
+      h('thead', {}, h('tr', {}, out.columns.map((c) => h('th', { class: kind(c.kind), scope: 'col' }, c.label)))),
+      h('tbody', {}, out.rows.length ? out.rows.map((row) => h('tr', {}, out.columns.map((c) => h('td', { class: kind(c.kind) }, fmt(c, row[c.key]))))) : h('tr', {}, h('td', { colspan: out.columns.length }, h('div', { class: 'empty' }, 'Nothing matches.'))))))));
+  };
+  const run = guard(async () => show(await api('POST', '/designer/run', d)));
+  const save = guard(async () => {
+    const body = { name: v.name, dataset: d.dataset, definition: d };
+    if (saved) { await api('PUT', `/r/custom_reports/${id}`, body); await loadSession(); setMsg('Report saved.', 'ok'); }
+    else { const r = await api('POST', '/r/custom_reports', body); await loadSession(); location.hash = `#/designer/${r.id}`; }
+  });
+  const actions = [
+    saved ? h('a', { class: 'btn', href: `/api/designer/${id}/export.csv` }, 'Export') : null,
+    saved && writable ? h('button', { class: 'danger', onclick: guard(async () => { await api('DELETE', `/r/custom_reports/${id}`); await loadSession(); go('#/designer/new'); }) }, 'Delete') : null,
+    writable ? h('button', { onclick: save }, 'Save') : null,
+    h('button', { class: 'primary', onclick: run }, 'Run'),
+  ];
+  shell([h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, field({ name: 'name', label: 'Report name', kind: 'text' }, v, !writable)), builder), h('div', { class: 'files-gap' }, holder)], { title: saved ? saved.name : 'New report', actions });
+  if (saved) run();
+}
+
 // ---------- group reports
 async function groupScreen() {
   const list = await api('GET', '/group/companies');
@@ -1068,6 +1152,7 @@ async function render() {
     if (!seg.length) return await dashboard();
     if (seg[0] === 'settings') return settingsScreen();
     if (seg[0] === 'group') return await groupScreen();
+    if (seg[0] === 'designer') return await designerScreen(seg[1]);
     if (seg[0] === 'report') return reportScreen(seg[1], query);
     if (seg[0] === 'print') return await printView(seg[1], seg[2]);
     if (seg[0] === 'r') {

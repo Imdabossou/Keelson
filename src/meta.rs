@@ -1528,6 +1528,26 @@ fn all() -> Vec<Res> {
         collection_actions: vec![act("depreciate", "Run depreciation", &[], "assets.post").params(vec![date("through", "Through date").req().def("today")])],
         ..base("assets", "Fixed assets", "Fixed asset", "assets", "assets", "code || ' ' || name", "code")
     });
+    // ---------- Customisation
+    v.push(Res {
+        search: vec!["name", "label"],
+        fields: vec![
+            en("resource", "On screen", &[]).req().ls(),
+            text("name", "Field name, lower case").req().ls(),
+            text("label", "Label").req().ls(),
+            en("kind", "Type", &["text", "number", "date", "bool", "enum"]).def("text").ls(),
+            text("options", "Choices, comma separated"),
+            boolean("required", "Required").ls(),
+            boolean("show_in_list", "Show in lists").ls(),
+        ],
+        ..base("custom_fields", "Custom fields", "Custom field", "admin", "custom_fields", "label", "resource, name")
+    });
+    v.push(Res {
+        search: vec!["name"],
+        nav: false,
+        fields: vec![text("name", "Name").req().ls(), text("dataset", "Dataset").req().ls(), f("definition", "Definition", "json").req()],
+        ..base("custom_reports", "Custom reports", "Custom report", "reports", "custom_reports", "name", "name")
+    });
     // ---------- Administration
     v.push(Res {
         search: vec!["name"],
@@ -1581,6 +1601,11 @@ fn all() -> Vec<Res> {
         ],
         ..base("audit_log", "Audit trail", "Audit entry", "admin", "audit_log", "action", "at desc")
     });
+    // Custom fields can go on any screen with records of its own.
+    let names: Vec<&'static str> = v.iter().filter(|r| r.can_edit && r.table != "custom_fields").map(|r| r.name).collect();
+    if let Some(cf) = v.iter_mut().find(|r| r.name == "custom_fields") {
+        cf.fields[0].options = names;
+    }
     v
 }
 
@@ -1666,6 +1691,7 @@ pub const MODULES: &[(&str, &str)] = &[
     ("payroll", "Payroll"),
     ("service", "Field service"),
     ("assets", "Fixed assets"),
+    ("reports", "Custom reports"),
     ("approvals", "Approvals"),
     ("expenses", "Expenses"),
     ("admin", "Administration"),
