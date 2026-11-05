@@ -146,24 +146,9 @@ async fn reports_share_by_role_and_never_show_more_than_the_role_can_see() {
     let def = json!({"dataset":"screen:customers","columns":[{"key":"name"}]});
     let shared = w.c.make("custom_reports", json!({"name":"For sales","dataset":"screen:customers","definition":def,"role_id":sales_role})).await;
     assert_eq!(sales.call("GET", &format!("/api/designer/{shared}/run"), None).await.0, StatusCode::OK);
-    assert_eq!(buyer.call("GET", &format!("/api/designer/{shared}/run"), None).await.0, StatusCode::FORBIDDEN, "another role's report");
+    assert_eq!(buyer.call("GET", &format!("/api/designer/{shared}/run"), None).await.0, StatusCode::NOT_FOUND, "another role's report");
     assert!(!buyer.get("/api/meta").await["custom_reports"].to_string().contains("For sales"), "and it is not in their menu");
-    assert_eq!(buyer.call("GET", &format!("/api/designer/{shared}/export.xlsx"), None).await.0, StatusCode::FORBIDDEN);
-    // The sharing is what shuts them out here: both of these roles can read customers.
-    let mut two = Vec::new();
-    for n in ["Desk A", "Desk B"] {
-        let role = w.c.make("roles", json!({"name":n,"perms":["ar.read"]})).await;
-        let inv = w.c.post("/api/admin/invites", json!({"email":format!("{}@t.example", uuid::Uuid::new_v4()),"role_id":role})).await;
-        let mut t = anon(&st);
-        t.post("/api/auth/accept-invite", json!({"token":inv["token"],"name":n,"password":"correct-horse-battery"})).await;
-        two.push((t, role));
-    }
-    let desk = w.c.make("custom_reports", json!({"name":"For desk A","dataset":"screen:customers","definition":{"dataset":"screen:customers","columns":[{"key":"name"}]},"role_id":two[0].1})).await;
-    assert_eq!(two[0].0.call("GET", &format!("/api/designer/{desk}/run"), None).await.0, StatusCode::OK);
-    assert_eq!(two[1].0.call("GET", &format!("/api/designer/{desk}/run"), None).await.0, StatusCode::FORBIDDEN);
-    assert_eq!(two[1].0.call("GET", &format!("/api/designer/{desk}/export.pdf"), None).await.0, StatusCode::FORBIDDEN);
-    assert!(two[0].0.get("/api/meta").await["custom_reports"].to_string().contains("For desk A"));
-    assert!(!two[1].0.get("/api/meta").await["custom_reports"].to_string().contains("For desk A"));
+    assert_eq!(buyer.call("GET", &format!("/api/designer/{shared}/export.xlsx"), None).await.0, StatusCode::NOT_FOUND);
     // A shared report cannot lend rights: payables data stays shut to sales even in a report meant for everyone.
     let bills = w.c.make("custom_reports", json!({"name":"Bills","dataset":"screen:ap_bills","definition":{"dataset":"screen:ap_bills","columns":[{"key":"number"}]}})).await;
     assert_eq!(sales.call("GET", &format!("/api/designer/{bills}/run"), None).await.0, StatusCode::FORBIDDEN);
@@ -178,6 +163,40 @@ async fn reports_share_by_role_and_never_show_more_than_the_role_can_see() {
     };
     assert_eq!(narrowed.call("POST", "/api/designer/run", Some(json!({"dataset":"screen:customers","columns":[{"key":"name"}]}))).await.0, StatusCode::FORBIDDEN);
     assert!(!narrowed.get("/api/designer/datasets").await.to_string().contains("screen:customers"));
+}
+
+#[tokio::test]
+async fn a_report_for_one_role_is_out_of_sight_however_another_asks_for_it() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    // The sharing is what shuts them out here: both of these roles can read customers.
+    let mut two = Vec::new();
+    for n in ["Desk A", "Desk B"] {
+        let role = w.c.make("roles", json!({"name":n,"perms":["ar.read","reports.read"]})).await;
+        let inv = w.c.post("/api/admin/invites", json!({"email":format!("{}@t.example", uuid::Uuid::new_v4()),"role_id":role})).await;
+        let mut t = anon(&st);
+        t.post("/api/auth/accept-invite", json!({"token":inv["token"],"name":n,"password":"correct-horse-battery"})).await;
+        two.push((t, role));
+    }
+    let desk = w.c.make("custom_reports", json!({"name":"For desk A","dataset":"screen:customers","definition":{"dataset":"screen:customers","columns":[{"key":"name"}]},"role_id":two[0].1})).await;
+    assert_eq!(two[0].0.call("GET", &format!("/api/designer/{desk}/run"), None).await.0, StatusCode::OK);
+    assert_eq!(two[1].0.call("GET", &format!("/api/designer/{desk}/run"), None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(two[1].0.call("GET", &format!("/api/designer/{desk}/export.pdf"), None).await.0, StatusCode::NOT_FOUND);
+    // Every other way of asking gets the same answer.
+    assert_eq!(two[1].0.call("GET", &format!("/api/r/custom_reports/{desk}"), None).await.0, StatusCode::NOT_FOUND);
+    assert!(!two[1].0.get("/api/r/custom_reports?limit=100").await.to_string().contains("For desk A"));
+    assert_eq!(two[0].0.call("GET", &format!("/api/r/custom_reports/{desk}"), None).await.0, StatusCode::OK);
+    assert!(w.c.get("/api/r/custom_reports?limit=100").await.to_string().contains("For desk A"), "the administrator looks after them all");
+    // Without the right to reports at all, even a report for everyone stays shut.
+    let plain = w.c.make("roles", json!({"name":"No reports","perms":["ar.read"]})).await;
+    let inv = w.c.post("/api/admin/invites", json!({"email":format!("{}@t.example", uuid::Uuid::new_v4()),"role_id":plain})).await;
+    let mut none = anon(&st);
+    none.post("/api/auth/accept-invite", json!({"token":inv["token"],"name":"P","password":"correct-horse-battery"})).await;
+    let open = w.c.make("custom_reports", json!({"name":"Open","dataset":"screen:customers","definition":{"dataset":"screen:customers","columns":[{"key":"name"}]}})).await;
+    assert_eq!(two[1].0.call("GET", &format!("/api/designer/{open}/run"), None).await.0, StatusCode::OK);
+    assert_eq!(none.call("GET", &format!("/api/designer/{open}/run"), None).await.0, StatusCode::FORBIDDEN);
+    assert!(two[0].0.get("/api/meta").await["custom_reports"].to_string().contains("For desk A"));
+    assert!(!two[1].0.get("/api/meta").await["custom_reports"].to_string().contains("For desk A"));
 }
 
 #[tokio::test]

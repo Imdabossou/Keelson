@@ -533,15 +533,11 @@ pub async fn run_adhoc(ctx: Ctx, State(st): State<AppState>, Json(def): Json<Def
     Ok(Json(out))
 }
 
-/// A report shared with one role is for that role, and administrators.
+/// A saved report, if this person may have it.
 async fn visible(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<(Value, String)> {
-    let r = sqlx::query("select definition, name, role_id from custom_reports where id = $1").bind(id).fetch_optional(&mut *c).await?.ok_or(AppError::NotFound)?;
-    if let Some(role) = r.get::<Option<Uuid>, _>("role_id") {
-        let mine: Option<Uuid> = sqlx::query_scalar("select role_id from memberships where user_id = $1").bind(ctx.user_id).fetch_optional(&mut *c).await?;
-        if mine != Some(role) && !ctx.perms.iter().any(|p| p == "*") {
-            return Err(AppError::Forbidden("This report is shared with another role.".into()));
-        }
-    }
+    ctx.need("reports.read")?;
+    // Reports shared with another role are out of reach here: the database leaves them out.
+    let r = sqlx::query("select definition, name from custom_reports where id = $1").bind(id).fetch_optional(&mut *c).await?.ok_or(AppError::NotFound)?;
     Ok((r.get("definition"), r.get("name")))
 }
 
