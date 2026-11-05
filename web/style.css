@@ -326,3 +326,14 @@ textarea:disabled { resize: none; }
 .more-details { margin-top: 10px; }
 .more-details > summary { cursor: pointer; color: var(--muted); font-size: 13px; padding: 4px 0; }
 .more-details > .form-grid { margin-top: 8px; }
+/* On a phone each line is a small form of its own, instead of a table to scroll sideways. */
+@media (max-width: 640px) {
+  table.lines thead { display: none; }
+  table.lines, table.lines tbody { display: block; }
+  table.lines tr { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 6px 10px; padding: 10px; border-bottom: 1px solid var(--line-strong); }
+  table.lines td { display: block; height: auto; padding: 0; border: 0; min-width: 0; }
+  table.lines td.wide-col { grid-column: 1 / -1; }
+  table.lines td::before { content: attr(data-label); display: block; font-size: 12px; color: var(--muted); margin-bottom: 2px; }
+  table.lines input:not([type=checkbox]), table.lines select { min-width: 0; width: 100%; }
+  table.lines .wide-col { min-width: 0; }
+}

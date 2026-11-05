@@ -163,7 +163,10 @@ async function act(page, label, { dialog = false } = {}) {
 
   // Settings shows the connected-service panels without script errors.
   await page.goto(BASE + '/#/settings');
-  await page.waitForSelector('text=Plan and billing');
+  // Running it yourself there is no plan to show, so only a hosted service has this panel.
+  const selfHosted = await page.evaluate(() => fetch('/api/me').then((r) => r.json()).then((m) => m.self_hosted));
+  if (selfHosted) assert.equal(await page.locator('text=Plan and billing').count(), 0, 'no billing when running it yourself');
+  else await page.waitForSelector('text=Plan and billing');
   await page.waitForSelector('text=Two-factor sign-in');
   await page.waitForSelector('text=Single sign-on');
   await page.waitForTimeout(400);

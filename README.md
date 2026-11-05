@@ -106,6 +106,10 @@ set `SECURE_COOKIES=true`, and set `PUBLIC_ORIGIN` to that address.
 | `GOCARDLESS_*` | Optional bank feeds. Statement files and the feed API work without it |
 | `ALLOW_PRIVATE_URLS` | Default `false`. Lets single sign-on reach private network addresses. Only for closed deployments |
 
+## Running it for yourself
+
+The compose file sets `SELF_HOSTED=true`, so there are no plans, trial or limit on users, and no billing screens. It is small: the server used about 25 MB of memory in testing, and PostgreSQL is the larger part. To stop strangers creating companies on your server, set `ALLOW_SIGNUP=false` once yours exists.
+
 ## Running it as a service
 
 Sign-in, roles and limits are per company. Plans are in the `plans` table, and adding users is limited by

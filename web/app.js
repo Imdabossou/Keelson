@@ -821,7 +821,7 @@ async function recordScreen(r, id) {
         } });
         if (f.name === 'amount' || f.name === 'tax_amount') { node.value = money(line[f.name], rec.currency); }
         inputs[f.name] = node;
-        tr.append(h('td', { class: f.kind === 'ref' || f.name === 'description' ? 'wide-col' : '' }, node));
+        tr.append(h('td', { class: f.kind === 'ref' || f.name === 'description' ? 'wide-col' : '', 'data-label': f.label }, node));
       });
       if (lineEditable) tr.append(h('td', { class: 'del' }, h('button', { class: 'mini', type: 'button', 'aria-label': 'Remove line', onclick: () => { rec.lines.splice(rec.lines.indexOf(line), 1); tr.remove(); dirty(); } }, '×')));
       return tr;
