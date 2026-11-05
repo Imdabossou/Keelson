@@ -1944,6 +1944,7 @@ fn all() -> Vec<Res> {
         recalc: Some("so"),
         printable: true,
         fields: vec![
+            f("from_portal", "Ordered online", "bool").ro(),
             text("number", "Number").ro().ls(),
             en("order_type", "Type", &["quote", "order"]).def("order").ls(),
             rf("party_id", "Customer", "customers").req().ls(),
@@ -2498,7 +2499,7 @@ fn all() -> Vec<Res> {
             rf("account_id", "Customer", "customers").ls(),
             rf("contact_id", "Contact", "contacts"),
             en("priority", "Priority", &["low", "normal", "high", "urgent"]).def("normal").ls(),
-            rf("assigned_to", "Assigned to, blank to follow the rules", "employees").ls(),
+            rf("assigned_to", "Assigned to", "employees").ls(),
             f("due_at", "Due", "date").ro().ls(),
             f("resolved_at", "Resolved", "date").ro(),
             en("status", "Status", &["open", "waiting", "resolved", "closed"]).def("open").ls(),
@@ -2542,7 +2543,7 @@ fn all() -> Vec<Res> {
         &["name", "company", "email"],
         vec![
             text("name", "Name").req().ls(),
-            rf("assigned_to", "Assigned to, blank to follow the rules", "employees").ls(),
+            rf("assigned_to", "Assigned to", "employees").ls(),
             text("company", "Company").ls(),
             text("email", "Email").ls(),
             text("phone", "Phone"),
@@ -2576,7 +2577,7 @@ fn all() -> Vec<Res> {
         fields: vec![
             text("number", "Number").ro().ls(),
             text("name", "Name").req().ls(),
-            rf("assigned_to", "Assigned to, blank to follow the rules", "employees").ls(),
+            rf("assigned_to", "Assigned to", "employees").ls(),
             rf("account_id", "Customer", "customers").ls(),
             rf("campaign_id", "From campaign", "campaigns"),
             en("stage", "Stage", &["prospect", "qualified", "proposal", "negotiation", "won", "lost"]).def("prospect").ls(),

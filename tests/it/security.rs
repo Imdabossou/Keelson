@@ -230,3 +230,13 @@ async fn screens_only_return_columns_someone_decided_they_should() {
     }
     assert!(bad.is_empty(), "undeclared columns are returned by these screens: {bad:?}");
 }
+
+/// One stray bracket stops the whole app loading, and nothing else here runs the JavaScript.
+#[test]
+fn the_web_app_at_least_parses() {
+    let Ok(out) = std::process::Command::new("node").args(["--check", concat!(env!("CARGO_MANIFEST_DIR"), "/web/app.js")]).output() else {
+        eprintln!("node isn't installed, so this was skipped");
+        return;
+    };
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}

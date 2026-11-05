@@ -186,7 +186,13 @@ async fn customers_order_only_what_is_offered_at_the_companys_price() {
     let o = &rows["rows"][0];
     assert_eq!(o["party_id"], customer.as_str());
     assert_eq!(o["reference"], "PO-1");
-    assert_eq!(b.get("/api/portal/summary").await["orders"].as_array().unwrap().len(), 0, "drafts stay out of their list until confirmed");
+    let mine = b.get("/api/portal/summary").await;
+    assert_eq!(mine["orders"].as_array().unwrap().len(), 1, "they can see what they asked for: {mine}");
+    assert_eq!(mine["orders"][0]["number"], "SO-000001");
+    // A draft staff are working on, that they didn't place, stays out of it.
+    let inhouse = w.c.make("sales_orders", json!({"party_id":customer,"lines":[{"item_id":on,"qty":"1"}]})).await;
+    assert_eq!(b.get("/api/portal/summary").await["orders"].as_array().unwrap().len(), 1);
+    w.c.call("DELETE", &format!("/api/r/sales_orders/{inhouse}"), None).await;
     // Things they can't do.
     for bad in [json!({"lines":[]}), json!({"lines":[{"item_id":off,"qty":"1"}]}), json!({"lines":[{"item_id":on,"qty":"0"}]}), json!({"lines":[{"item_id":on,"qty":"-5"}]}), json!({"lines":[{"item_id":on,"qty":"1"}],"ship_to_id":uuid::Uuid::new_v4()})] {
         let (s, m) = b.call("POST", "/api/portal/orders", Some(bad.clone())).await;

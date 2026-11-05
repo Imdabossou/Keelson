@@ -39,7 +39,7 @@ pub async fn summary(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>
     .await?;
     let orders: Vec<Value> = sqlx::query_scalar(
         "select jsonb_build_object('number',number,'order_type',order_type,'date',date,'currency',currency,'total',total,'status',status,'reference',reference)
-         from sales_orders where party_id=$1 and status <> 'draft' order by date desc, number desc limit 100",
+         from sales_orders where party_id=$1 and (status <> 'draft' or from_portal) order by date desc, number desc limit 100",
     )
     .bind(party)
     .fetch_all(&mut *tx)
@@ -258,6 +258,7 @@ pub async fn place_order(ctx: Ctx, State(st): State<AppState>, Json(b): Json<Por
     st.limiter.hit(&format!("portal-order:{customer}"), 30, Duration::from_secs(3600))?;
     let mut tx = ctx.begin(&st).await?;
     let id = make_portal_order(&mut tx, &ctx, customer, &b).await?;
+    sqlx::query("update sales_orders set from_portal = true where id = $1").bind(id).execute(&mut *tx).await?;
     let row = crate::crud::read_row(&mut tx, crate::crud::res("sales_orders")?, id).await?;
     crate::webhooks::emit(&mut tx, "sales_orders", "create", id, &row).await?;
     // Goes straight through if the company says so, nobody has to sign it off, and nothing stops it. If something does, staff see it as a draft.

@@ -581,7 +581,7 @@ function listScreen(r, query) {
   const drawBulk = () => {
     const rows = rowsNow.filter((x) => selected.has(x.id));
     const fit = bulkActions.filter((a) => rows.length && rows.some((x) => (!a.when.length || a.when.includes(x.status)) && actionFits(a, x)));
-    bulkBar.replaceChildren(h('span', { class: 'muted' }, selected.size ? `${selected.size} selected` : 'Select rows to act on several at once'), ...fit.map((a) => h('button', { class: 'mini', onclick: runBulk(a) }, a.label)), selected.size && massFields.length ? h('button', { class: 'mini', onclick: runMass }, 'Change a field') : null);
+    bulkBar.replaceChildren(h('span', { class: 'muted' }, selected.size ? `${selected.size} selected` : 'Select rows to act on several at once'), ...fit.map((a) => h('button', { class: 'mini', onclick: runBulk(a) }, a.label)), ...(selected.size && massFields.length ? [h('button', { class: 'mini', onclick: runMass }, 'Change a field')] : []));
   };
   const load = guard(async () => {
     const d = await api('GET', `/r/${r.name}` + qs({ q: params.q, sort: params.sort, dir: params.dir, limit, offset: params.offset, ...filtersOnly() }));
@@ -1826,7 +1826,7 @@ async function portalOrderPanel() {
     review.replaceChildren(h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Item'), h('th', { class: 'num' }, 'Quantity'), h('th', { class: 'num' }, 'Price'), h('th', { class: 'num' }, 'Amount'))),
       h('tbody', {}, p.lines.map((l) => h('tr', {}, h('td', {}, l.item), h('td', { class: 'num' }, String(Number(l.qty))), h('td', { class: 'num' }, money(l.unit_price)), h('td', { class: 'num' }, money(l.amount))))))),
       h('p', {}, `Net ${money(p.subtotal)}, VAT ${money(p.tax_total)}, total ${money(p.total)} ${p.currency}`),
-      h('button', { class: 'primary', onclick: guard(async () => { const r = await api('POST', '/portal/orders', body()); setMsg(`Order ${r.number} received.`, 'ok'); await render(); }) }, 'Place order'));
+      h('button', { class: 'primary', onclick: guard(async () => { const r = await api('POST', '/portal/orders', body()); await render(); setMsg(`Order ${r.number} received. Thank you.`, 'ok'); }) }, 'Place order'));
   });
   return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Place an order')), h('div', { class: 'panel-body' },
     h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Code'), h('th', {}, 'Item'), h('th', {}, 'In stock'), h('th', { class: 'num' }, 'Quantity'))),
@@ -1843,12 +1843,12 @@ async function portalScreen() {
       h('tbody', {}, d.invoices.map((i) => h('tr', { class: 'link', tabindex: 0, onclick: () => go(`#/portal/invoice/${i.id}`) }, h('td', {}, i.number), h('td', {}, fmtDate(i.date)), h('td', {}, fmtDate(i.due_date)), h('td', { class: 'n' }, `${money(i.total, i.currency)} ${i.currency}`), h('td', { class: 'n' }, money(i.open_balance, i.currency)))))))
       : h('div', { class: 'empty' }, 'No invoices yet.'));
   const orders = h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Orders')),
-    d.orders.length ? h('div', { class: 'table-wrap' }, h('table', {}, h('tbody', {}, d.orders.map((o) => h('tr', {}, h('td', {}, o.number), h('td', {}, fmtDate(o.date)), h('td', {}, statusTag(o.status)), h('td', { class: 'n' }, `${money(o.total, o.currency)} ${o.currency}`)))))) : h('div', { class: 'empty' }, 'No orders yet.'));
+    d.orders.length ? h('div', { class: 'table-wrap' }, h('table', {}, h('tbody', {}, d.orders.map((o) => h('tr', {}, h('td', {}, o.number), h('td', {}, fmtDate(o.date)), h('td', {}, o.status === 'draft' ? h('span', { class: 'tag' }, 'Received') : statusTag(o.status)), h('td', { class: 'n' }, `${money(o.total, o.currency)} ${o.currency}`)))))) : h('div', { class: 'empty' }, 'No orders yet.'));
   const kase = { subject: '', description: '' };
   const help = h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Ask for help')), h('div', { class: 'panel-body' },
     field({ name: 'subject', label: 'What is this about?', kind: 'text' }, kase, false),
     field({ name: 'description', label: 'Details', kind: 'longtext' }, kase, false),
-    h('p', {}, h('button', { onclick: guard(async () => { const r = await api('POST', '/portal/cases', kase); setMsg(`Case ${r.number} raised.`, 'ok'); go('#/'); }) }, 'Send')),
+    h('p', {}, h('button', { onclick: guard(async () => { const r = await api('POST', '/portal/cases', kase); await render(); setMsg(`Case ${r.number} raised.`, 'ok'); }) }, 'Send')),
     h('div', { class: 'log' }, (d.cases || []).map((c) => h('div', {}, `${c.number}: ${c.subject}`, h('div', { class: 'when' }, `${nice(c.status)}, ${fmtDate(c.date)}`), c.resolution ? h('div', {}, c.resolution) : null)))));
   const sent = h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Deliveries')),
     (d.shipments || []).length ? h('div', { class: 'table-wrap' }, h('table', {}, h('tbody', {}, d.shipments.map((x) => h('tr', {}, h('td', {}, x.number), h('td', {}, fmtDate(x.date)), h('td', {}, x.carrier || ''), h('td', {}, x.tracking_number || '')))))) : h('div', { class: 'empty' }, 'Nothing has shipped yet.'));
@@ -1924,7 +1924,7 @@ function mailboxPanel() {
     const save = h('button', { onclick: guard(async () => { await api('PUT', '/admin/mailbox', v); setMsg('Saved. Now connect the mailbox.', 'ok'); await show(); }) }, 'Save app details');
     const connect = m ? h('button', { class: 'primary', onclick: guard(async () => { const r = await api('POST', '/admin/mailbox/connect', {}); location.href = r.url; }) }, m.status === 'connected' ? 'Connect a different mailbox' : 'Connect the mailbox') : null;
     const status = !m ? 'Not set up. Mail goes through the server\u2019s own address, if it has one.' : m.status === 'connected' ? `Sending from ${m.address}.` : m.status === 'needs_reconnecting' ? `${m.address} has stopped allowing access. Connect it again: nothing is being sent until then.` : 'Not connected yet.';
-    body.replaceChildren(
+    body.replaceChildren(...[
       h('p', {}, status), m && m.last_error ? h('p', { class: 'msg error' }, m.last_error) : null,
       d.callback_url ? h('p', {}, 'In your app registration, set the redirect address to:') : h('p', { class: 'when' }, 'Connecting a mailbox needs PUBLIC_ORIGIN to be set on the server.'), d.callback_url ? h('div', { class: 'secret' }, d.callback_url) : null, h('p', {}),
       h('div', { class: 'form-grid' },
@@ -1933,7 +1933,7 @@ function mailboxPanel() {
         h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('div', { class: 'toolbar' }, save, connect))),
       m && m.status === 'connected' ? h('div', { class: 'form-grid' }, field({ name: 'to', label: 'Send a test to', kind: 'text' }, test, false), h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('div', { class: 'toolbar' },
         h('button', { onclick: guard(async () => { await api('POST', '/admin/mailbox/test', { to: test.to }); setMsg('Test sent.', 'ok'); }) }, 'Send test'),
-        h('button', { class: 'danger', onclick: guard(async () => { if (!confirm('Disconnect this mailbox? Mail goes back to the server\u2019s own address, if it has one.')) return; await api('DELETE', '/admin/mailbox'); setMsg('Disconnected.', 'ok'); await show(); }) }, 'Disconnect')))) : null);
+        h('button', { class: 'danger', onclick: guard(async () => { if (!confirm('Disconnect this mailbox? Mail goes back to the server\u2019s own address, if it has one.')) return; await api('DELETE', '/admin/mailbox'); setMsg('Disconnected.', 'ok'); await show(); }) }, 'Disconnect')))) : null].filter(Boolean));
   });
   show();
   return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Company mailbox')), body);
@@ -1955,7 +1955,7 @@ function privacyPanel() {
         await api('POST', `/privacy/${p.kind}/${p.id}/erase`, { confirm: true });
         setMsg('Erased. Look through any notes or documents that name them in free text, which can\u2019t be found automatically.', 'ok');
         draw(rows.filter((x) => x !== p));
-      }) }, 'Erase'))))))) : h('p', { class: 'when' }, 'Nobody found.'));
+      }) }, 'Erase')))))))) : h('p', { class: 'when' }, 'Nobody found.'));
   return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Personal data requests')), h('div', { class: 'panel-body' },
     h('div', { class: 'form-grid' }, field({ name: 'q', label: 'Name or email address', kind: 'text' }, v, false), h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('button', { onclick: guard(async () => { const d = await api('GET', '/privacy/search' + qs({ q: v.q })); draw(d.rows); }) }, 'Find'))),
     results));
