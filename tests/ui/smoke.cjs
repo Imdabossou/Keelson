@@ -294,10 +294,15 @@ async function act(page, label, { dialog = false } = {}) {
   await page.waitForSelector('dialog[open]');
   await page.locator('dialog[open] button[type=submit]').click();
   await page.waitForFunction(() => document.querySelectorAll('svg.flow path.flow-line').length === 3);
-  await page.reload();
   const leadId = await page.evaluate(async () => (await fetch('/api/r/leads?limit=1').then((r) => r.json())).rows[0].id);
-  await page.goto(BASE + `/#/r/leads/${leadId}`);
+  // Changing page while the session is still loading must still draw everything. This raced once, so the gap is forced open.
+  await page.route('**/api/meta', async (route) => { await new Promise((r) => setTimeout(r, 800)); await route.continue(); });
+  const metaAsked = page.waitForRequest('**/api/meta');
+  await page.reload({ waitUntil: 'commit' });
+  await metaAsked;
+  await page.evaluate((id) => { location.hash = `#/r/leads/${id}`; }, leadId);
   await page.waitForSelector('.stages li.on');
+  await page.unroute('**/api/meta');
   assert.strictEqual(await page.locator('.stages li.on').innerText(), 'New');
   await page.getByRole('button', { name: 'Check it' }).click();
   await page.waitForFunction(() => document.querySelector('.stages li.on').textContent === 'Checked');

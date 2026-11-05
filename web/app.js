@@ -679,11 +679,13 @@ async function recordScreen(r, id) {
   const save = async () => {
     if (isNew) {
       const d = await api('POST', `/r/${r.name}`, payload());
+      if (r.name === 'workflows') await loadSession();
       state.dirty = false;
       location.hash = `#/r/${r.name}/${d.id}`;
       return d;
     }
     const d = await api('PUT', `/r/${r.name}/${id}`, payload());
+    if (r.name === 'workflows') await loadSession();
     state.dirty = false;
     return d;
   };
@@ -1525,9 +1527,19 @@ function inviteScreen(token) {
 
 async function afterAuth() { await loadSession(); if (location.hash === '#/') render(); else location.hash = '#/'; }
 
-async function loadSession() {
-  state.me = await api('GET', '/me');
-  state.meta = state.me.tenant ? await api('GET', '/meta') : { modules: [], resources: [], reports: [] };
+// Both arrive together or not at all, and a render that starts during a load waits for that same load.
+// Setting them one at a time let a quick click draw a screen with a user but no menu data.
+let sessionLoad = null;
+function loadSession() {
+  if (!sessionLoad) {
+    sessionLoad = (async () => {
+      const me = await api('GET', '/me');
+      const meta = me.tenant ? await api('GET', '/meta') : { modules: [], resources: [], reports: [] };
+      state.me = me;
+      state.meta = meta;
+    })().finally(() => { sessionLoad = null; });
+  }
+  return sessionLoad;
 }
 
 function notFound() {
