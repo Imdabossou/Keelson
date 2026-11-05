@@ -437,12 +437,14 @@ pub struct EmployerSettings {
     pub accounts_office_ref: Option<String>,
     pub small_employer: Option<bool>,
     pub employment_allowance: Option<bool>,
+    pub rti_sender_id: Option<String>,
+    pub rti_password: Option<String>,
 }
 
 pub async fn get_settings(ctx: Ctx, axum::extract::State(st): axum::extract::State<crate::AppState>) -> Result<axum::Json<serde_json::Value>> {
     ctx.need("payroll.read")?;
     let mut tx = ctx.begin(&st).await?;
-    let v: serde_json::Value = sqlx::query_scalar("select jsonb_build_object('paye_reference', paye_reference, 'accounts_office_ref', accounts_office_ref, 'small_employer', small_employer, 'employment_allowance', employment_allowance) from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
+    let v: serde_json::Value = sqlx::query_scalar("select jsonb_build_object('rti_sender_id', rti_sender_id, 'rti_password_set', rti_password_enc is not null, 'paye_reference', paye_reference, 'accounts_office_ref', accounts_office_ref, 'small_employer', small_employer, 'employment_allowance', employment_allowance) from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
     tx.commit().await?;
     Ok(axum::Json(v))
 }
@@ -458,6 +460,12 @@ pub async fn put_settings(ctx: Ctx, axum::extract::State(st): axum::extract::Sta
         .bind(b.employment_allowance)
         .execute(&mut *tx)
         .await?;
+    if let Some(sender) = b.rti_sender_id {
+        sqlx::query("update tenants set rti_sender_id = nullif(trim($2), '') where id = $1").bind(ctx.tenant_id).bind(sender).execute(&mut *tx).await?;
+    }
+    if let Some(password) = b.rti_password.filter(|p| !p.is_empty()) {
+        sqlx::query("update tenants set rti_password_enc = $2 where id = $1").bind(ctx.tenant_id).bind(st.vault.encrypt(&password)?).execute(&mut *tx).await?;
+    }
     gl::audit(&mut tx, &ctx, "tenants", Some(ctx.tenant_id), "payroll settings", None, None).await?;
     tx.commit().await?;
     Ok(axum::Json(serde_json::json!({"ok": true})))

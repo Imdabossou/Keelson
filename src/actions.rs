@@ -114,6 +114,17 @@ pub async fn run(ctx: Ctx, State(st): State<AppState>, Path((name, id, action)):
         tx.commit().await?;
         return Ok(Json(json!({"message": "Access token saved."})));
     }
+    if action == "submit_fps" {
+        return Ok(Json(crate::rti::submit(&ctx, &st, "fps", Some(id), None).await?));
+    }
+    if r.name == "rti_submissions" && action == "poll" {
+        ctx.need("payroll.post")?;
+        crate::rti::poll_one(&st, ctx.tenant_id, id).await.map_err(|e| AppError::Rule(e.to_string()))?;
+        let mut tx = ctx.begin(&st).await?;
+        let row = crud::read_row(&mut tx, r, id).await?;
+        tx.commit().await?;
+        return Ok(Json(json!({"record": row})));
+    }
     if action == "new_secret" {
         return Ok(Json(crate::webhooks::new_secret(&ctx, &st, id, r).await?));
     }
@@ -366,6 +377,10 @@ pub async fn run_collection(ctx: Ctx, State(st): State<AppState>, Path((name, ac
     let a = find_action(&r.collection_actions, &action)?;
     ctx.need(a.perm)?;
     let p = body.map(|b| b.0).unwrap_or(Value::Null);
+    // This talks to an outside service, so it runs outside a database transaction.
+    if r.name == "rti_submissions" && action == "submit_eps" {
+        return Ok(Json(crate::rti::submit(&ctx, &st, "eps", None, Some(p_date(&p, "date")?)).await?));
+    }
     let mut tx = ctx.begin(&st).await?;
     let msg = dispatch_collection(&mut tx, &ctx, r.name, &action, &p).await?;
     gl::audit(&mut tx, &ctx, r.name, None, &action, None, Some(&json!({"result": msg}))).await?;

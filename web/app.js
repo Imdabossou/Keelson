@@ -1105,17 +1105,19 @@ function payrollPanel() {
   const body = h('div', { class: 'panel-body' }, 'Loading');
   guard(async () => {
     const v = await api('GET', '/payroll/settings');
-    v.paye_reference ??= ''; v.accounts_office_ref ??= '';
+    v.paye_reference ??= ''; v.accounts_office_ref ??= ''; v.rti_sender_id ??= ''; v.rti_password = '';
     const eps = { date: today() };
     body.replaceChildren(h('div', { class: 'form-grid' },
       field({ name: 'paye_reference', label: 'Employer PAYE reference, like 123/AB456', kind: 'text' }, v, false),
+      field({ name: 'rti_sender_id', label: 'PAYE online user ID', kind: 'text' }, v, false),
+      field({ name: 'rti_password', label: v.rti_password_set ? 'PAYE online password (saved, blank keeps it)' : 'PAYE online password', kind: 'text' }, v, false),
       field({ name: 'accounts_office_ref', label: 'Accounts Office reference', kind: 'text' }, v, false),
       field({ name: 'small_employer', label: 'Small employer (reclaims 109%)', kind: 'bool' }, v, false),
       field({ name: 'employment_allowance', label: 'Claims Employment Allowance', kind: 'bool' }, v, false),
       h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('button', { onclick: guard(async () => { await api('PUT', '/payroll/settings', v); setMsg('Payroll settings saved.', 'ok'); }) }, 'Save payroll settings')),
       field({ name: 'date', label: 'Employer Payment Summary for the tax month of', kind: 'date' }, eps, false),
       h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('button', { onclick: () => { location.href = '/api/payroll/eps.xml' + qs(eps); } }, 'Download EPS file'))),
-      h('p', { class: 'when' }, 'Pay run files are not sent to HMRC from here, and have not been checked against HMRC\u2019s schema.'));
+      h('p', { class: 'when' }, 'Files are checked against HMRC\u2019s 2026 to 2027 schemas. Send them from each pay run, or from HMRC submissions.'));
   })();
   return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Payroll')), body);
 }

@@ -1634,7 +1634,7 @@ fn all() -> Vec<Res> {
     v.push(master(
         // Everyone with a project can see who people are. Pay and personal details are for payroll only.
         Res {
-            hidden: vec!["payroll_active", "annual_salary", "hourly_wage", "tax_code", "tax_reference", "date_of_birth", "gender", "address", "postcode", "student_loan_plan", "postgraduate_loan", "pension_member", "pay_basis", "start_date", "leave_date", "ni_category", "director", "pension_method"],
+            hidden: vec!["payroll_active", "annual_salary", "hourly_wage", "tax_code", "tax_reference", "date_of_birth", "gender", "address", "postcode", "student_loan_plan", "postgraduate_loan", "pension_member", "pay_basis", "start_date", "leave_date", "ni_category", "director", "pension_method", "hours_band", "starter_declaration", "director_from"],
             ..base("employees", "Employees", "Employee", "projects", "employees", "code || ' ' || name", "code")
         },
         &["code", "name", "email"],
@@ -1944,6 +1944,7 @@ fn all() -> Vec<Res> {
             ],
         }),
         actions: vec![
+            act("submit_fps", "Send FPS to HMRC", &["released", "paid"], "payroll.post").confirm("Send this pay run's Full Payment Submission to HMRC? Unless this server is set to live, it goes to HMRC's test service."),
             act("calculate", "Calculate", &["draft"], "payroll.post").primary(),
             act("release", "Release", &["draft"], "payroll.post").confirm("Post this pay run to the ledger? Its figures can no longer change."),
             act("pay", "Record payment", &["released"], "payroll.post").primary().confirm("Record the net pay as paid from the bank?"),
@@ -1976,8 +1977,30 @@ fn all() -> Vec<Res> {
             en("pension_method", "Pension paid by", &["net_pay", "relief_at_source", "salary_sacrifice"]).def("net_pay"),
             en("ni_category", "National Insurance letter", &["A", "B", "C", "D", "E", "F", "H", "I", "J", "K", "L", "M", "N", "S", "V", "X", "Z"]).def("A").ls(),
             boolean("director", "Company director, on the annual method"),
+            date("director_from", "Became a director"),
+            en("hours_band", "Normal weekly hours for HMRC", &["A", "B", "C", "D", "E"]).def("D"),
+            en("starter_declaration", "Starter declaration", &["A", "B", "C"]),
         ],
     ));
+    v.push(Res {
+        search: vec!["period", "irmark"],
+        can_create: false,
+        can_edit: false,
+        can_delete: false,
+        fields: vec![
+            f("created_at", "Sent", "datetime").ro().ls(),
+            en("kind", "What", &["fps", "eps"]).ro().ls(),
+            text("period", "For").ro().ls(),
+            boolean("test", "Test").ro().ls(),
+            status(&["pending", "accepted", "rejected"]),
+            text("irmark", "Receipt mark").ro(),
+            long("message", "HMRC said").ro(),
+        ],
+        hidden: vec!["run_id", "correlation_id", "endpoint", "next_at", "attempts"],
+        actions: vec![act("poll", "Check now", &["pending"], "payroll.post")],
+        collection_actions: vec![act("submit_eps", "Send EPS to HMRC", &[], "payroll.post").confirm("Send the Employer Payment Summary for this tax month to HMRC?").params(vec![date("date", "A date in the tax month").req().def("today")])],
+        ..base("rti_submissions", "HMRC submissions", "HMRC submission", "payroll", "rti_submissions", "period", "created_at desc")
+    });
     v.push(Res {
         search: vec!["code", "name"],
         collection_actions: vec![act("load_uk", "Load UK 2026 to 2027 rates", &[], "payroll.post").confirm("Add UK income tax and National Insurance for 2026 to 2027? Check them against GOV.UK before paying anyone.")],

@@ -322,3 +322,4 @@ async fn a_companys_own_rules_stop_things_raise_tasks_and_send_email() {
     assert_eq!(acct.call("POST", "/api/r/automation_rules", Some(json!({"name":"X","resource":"ar_invoices","action":"release","effect":"block"}))).await.0, StatusCode::FORBIDDEN);
     assert_books_balance(&mut w.c).await;
 }
+
