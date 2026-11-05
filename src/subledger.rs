@@ -89,7 +89,7 @@ pub async fn release_invoice(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resul
         let explicit: Option<Uuid> = l.get("account_id");
         let so_line: Option<Uuid> = l.get("so_line_id");
         let rc_line: Option<Uuid> = l.get("receipt_line_id");
-        if item_type.as_deref() == Some("stock") && explicit.is_none() {
+        if matches!(item_type.as_deref(), Some("stock" | "kit")) && explicit.is_none() {
             if ar && !credit && so_line.is_none() {
                 return rule("Stock items are invoiced from a sales order, so that stock and cost of sales stay right. For a price-only charge, set an account on the line.");
             }
@@ -106,7 +106,7 @@ pub async fn release_invoice(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resul
             .bind(sl)
             .fetch_one(&mut *c)
             .await?;
-            let limit: Decimal = if allowed.get::<String, _>("type") == "stock" || allowed.get::<bool, _>("drop_ship") { allowed.get("shipped_qty") } else { allowed.get("qty") };
+            let limit: Decimal = if matches!(allowed.get::<String, _>("type").as_str(), "stock" | "kit") || allowed.get::<bool, _>("drop_ship") { allowed.get("shipped_qty") } else { allowed.get("qty") };
             if allowed.get::<Decimal, _>("done") + qty > limit {
                 return rule(format!("{desc}: invoicing {qty} is more than has been shipped and not yet invoiced."));
             }
@@ -313,6 +313,7 @@ pub async fn void_invoice(c: &mut PgConnection, ctx: &Ctx, id: Uuid, date: Naive
     .execute(&mut *c)
     .await?;
     sqlx::query("update time_entries set status = 'released', invoice_id = null where invoice_id = $1").bind(id).execute(&mut *c).await?;
+    sqlx::query("update project_milestones set invoice_id = null where invoice_id = $1").bind(id).execute(&mut *c).await?;
     // Its order may have closed itself on this document. What it covered needs billing again, so reopen it.
     let order: Option<Uuid> = sqlx::query_scalar("select source_order_id from invoices where id = $1").bind(id).fetch_one(&mut *c).await?;
     let table = if h.side == "ar" { "sales_orders" } else { "purchase_orders" };

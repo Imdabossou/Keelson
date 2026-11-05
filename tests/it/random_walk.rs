@@ -59,6 +59,12 @@ async fn walk(seed: u64, steps: usize, require_coverage: bool) {
     let wc = c.make("work_centers", json!({"code":"WC","name":"Bench","labor_rate":"17.77","overhead_rate":"3.33"})).await;
     c.make("routing_steps", json!({"bom_id":bom,"work_center_id":wc,"setup_hours":"0.5","run_hours_per_unit":"0.37"})).await;
     let mut payroll_period = 1;
+    let mut received: Vec<String> = vec![];
+    let kit = c.make("items", json!({"sku":"WKIT","name":"Walk kit","type":"kit","sale_price":"75","lines":[{"component_id":w.widget,"qty":"1"}]})).await;
+    let blanket_s = c.make("blanket_sales", json!({"party_id":w.customer,"lines":[{"item_id":w.service,"qty":"100000","unit_price":"12.34"}]})).await;
+    c.act("blanket_sales", &blanket_s, "activate", json!({})).await;
+    let blanket_p = c.make("blanket_purchases", json!({"party_id":w.vendor,"lines":[{"item_id":w.widget,"qty":"100000","unit_price":"4.56"}]})).await;
+    c.act("blanket_purchases", &blanket_p, "activate", json!({})).await;
     let terms = c.make("payment_terms", json!({"code":"SD","name":"Settlement","net_days":30,"discount_days":10,"discount_percent":"2.5"})).await;
     let plist = c.make("price_lists", json!({"code":"PL","name":"List","lines":[{"item_id":w.service,"min_qty":"0","price":"333.33"},{"item_id":w.service,"min_qty":"3","price":"299.99"}]})).await;
     let trade = c.make("customers", json!({"code":"CT","name":"Trade","terms_id":terms,"price_list_id":plist,"discount_percent":"2"})).await;
@@ -73,7 +79,7 @@ async fn walk(seed: u64, steps: usize, require_coverage: bool) {
     let mut unapplied: Vec<(&str, String)> = vec![];
 
     for i in 0..steps {
-        let op = r.random_range(0..34);
+        let op = r.random_range(0..37);
         let item = items[r.random_range(0..items.len())].clone();
         let (q, p, rate) = (pick(&mut r, QTYS), pick(&mut r, PRICES), pick(&mut r, RATES));
         let foreign = r.random_bool(0.4);
@@ -107,11 +113,16 @@ async fn walk(seed: u64, steps: usize, require_coverage: bool) {
                 let d = c.act_raw("purchase_orders", &po, "create_receipt", json!({})).await;
                 if tally.ok("create receipt", &d) {
                     let id = d.1["redirect"]["id"].as_str().unwrap().to_string();
-                    released += tally.ok("release receipt", &c.act_raw("receipts", &id, "release", json!({})).await) as i32;
+                    if tally.ok("release receipt", &c.act_raw("receipts", &id, "release", json!({})).await) {
+                        released += 1;
+                        received.push(po.clone());
+                    }
                 }
             }
             4 => {
-                let Some(po) = pick_id(&mut r, &pos) else { continue };
+                // Mostly what has arrived, so billing is reached however many orders are still waiting.
+                let from = if r.random_bool(0.8) { &received } else { &pos };
+                let Some(po) = pick_id(&mut r, from) else { continue };
                 let d = c.act_raw("purchase_orders", &po, "create_bill", json!({})).await;
                 if tally.ok("create bill", &d) {
                     let id = d.1["redirect"]["id"].as_str().unwrap().to_string();
@@ -317,6 +328,67 @@ async fn walk(seed: u64, steps: usize, require_coverage: bool) {
                     }
                 }
             }
+            34 => {
+                // A count of whatever is on the shelf, with some wrong, some right and some not counted.
+                let d2 = c.call("POST", "/api/r/stock_counts", Some(json!({"warehouse_id":wh}))).await;
+                if tally.ok("stock count", &d2) {
+                    let id = d2.1["id"].as_str().unwrap().to_string();
+                    if tally.ok("start count", &c.act_raw("stock_counts", &id, "start", if r.random_bool(0.5) { json!({"limit":2}) } else { json!({}) }).await) {
+                        let mut row = c.read("stock_counts", &id).await;
+                        if let Some(lines) = row["lines"].as_array_mut() {
+                            for l in lines.iter_mut() {
+                                let expected = num(&l["expected"]);
+                                match r.random_range(0..4) {
+                                    0 => {}
+                                    1 => l["counted"] = json!(expected.to_string()),
+                                    2 => l["counted"] = json!((expected + d("1")).to_string()),
+                                    _ => l["counted"] = json!(((expected - d("1")).max(d("0"))).to_string()),
+                                }
+                            }
+                        }
+                        let saved = c.call("PUT", &format!("/api/r/stock_counts/{id}"), Some(json!({"lines":row["lines"]}))).await;
+                        if tally.ok("save count", &saved) {
+                            tally.ok("release count", &c.act_raw("stock_counts", &id, "release", json!({})).await);
+                        }
+                    }
+                }
+            }
+            35 => {
+                // A kit order, shipped and invoiced like any other.
+                let d2 = c.call("POST", "/api/r/sales_orders", Some(json!({"party_id":w.customer,"warehouse_id":wh,"lines":[{"item_id":kit,"qty":"1"}]}))).await;
+                if tally.ok("kit order", &d2) {
+                    let id = d2.1["id"].as_str().unwrap().to_string();
+                    if tally.ok("confirm kit", &c.act_raw("sales_orders", &id, "confirm", json!({})).await) {
+                        let sh = c.act_raw("sales_orders", &id, "create_shipment", json!({})).await;
+                        if tally.ok("kit shipment", &sh) {
+                            let sid = sh.1["redirect"]["id"].as_str().unwrap().to_string();
+                            if tally.ok("ship kit", &c.act_raw("shipments", &sid, "release", json!({})).await) {
+                                let inv = c.act_raw("sales_orders", &id, "create_invoice", json!({})).await;
+                                if tally.ok("invoice kit", &inv) {
+                                    let iid = inv.1["redirect"]["id"].as_str().unwrap().to_string();
+                                    tally.ok("release kit invoice", &c.act_raw("ar_invoices", &iid, "release", json!({})).await);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            36 => {
+                // Call off a blanket order for a little, on either side, then confirm it.
+                let sales = r.random_bool(0.5);
+                let (res, order, confirm) = if sales { ("blanket_sales", "sales_orders", "confirm") } else { ("blanket_purchases", "purchase_orders", "approve") };
+                let b = if sales { &blanket_s } else { &blanket_p };
+                let call = c.act_raw(res, b, "call_off", json!({})).await;
+                if tally.ok("call off", &call) {
+                    let id = call.1["redirect"]["id"].as_str().unwrap().to_string();
+                    let mut lines = c.read(order, &id).await["lines"].clone();
+                    lines[0]["qty"] = json!("1");
+                    let body = c.call("PUT", &format!("/api/r/{order}/{id}"), Some(json!({"lines":lines,"warehouse_id":w.wh}))).await;
+                    if tally.ok("edit call off", &body) {
+                        tally.ok("confirm call off", &c.act_raw(order, &id, confirm, json!({})).await);
+                    }
+                }
+            }
             33 => {
                 // Undo whatever was settled, and sometimes pay it again later.
                 if r.random_bool(0.5) {
@@ -451,7 +523,7 @@ async fn walk(seed: u64, steps: usize, require_coverage: bool) {
     if !require_coverage {
         return;
     }
-    for step in ["release receipt", "release bill", "release shipment", "release invoice", "release direct", "release direct bill", "release payment", "complete", "release stock move", "post", "apply payment", "void payment", "revalue", "release backdated", "release landed", "release customer return", "release vendor return", "drop po", "release pay run", "pay", "complete service", "release service invoice", "release deferred", "recognize", "release claim", "settle", "release fifo", "write off", "release early", "release run", "undo"] {
+    for step in ["release receipt", "release bill", "release shipment", "release invoice", "release direct", "release direct bill", "release payment", "complete", "release stock move", "post", "apply payment", "void payment", "revalue", "release backdated", "release landed", "release customer return", "release vendor return", "drop po", "release pay run", "pay", "complete service", "release service invoice", "release deferred", "recognize", "release claim", "settle", "release fifo", "write off", "release early", "release run", "undo", "release count", "release kit invoice", "confirm call off"] {
         assert!(tally.0.get(step).is_some_and(|x| x.0 > 0), "seed {seed}: '{step}' never succeeded, so this walk proves little: {:?}", tally.0);
     }
     assert!(released > steps as i32 / 8, "seed {seed}: too few steps did anything ({released}), so this walk proves little");

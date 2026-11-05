@@ -48,7 +48,7 @@ async function act(page, label, { dialog = false } = {}) {
   const fresh = page.locator('table.lines tbody tr').first();
   assert.strictEqual(await fresh.locator('td').nth(1).locator('input').inputValue(), 'Oak wall cabinet', 'description fills from the item');
   assert.strictEqual(Number(await fresh.locator('td').nth(4).locator('input').inputValue()), 385, 'price fills from the item');
-  assert.match(await fresh.locator('td').nth(5).locator('input').inputValue(), /STD/, 'tax fills from the item');
+  assert.match(await fresh.locator('td').nth(6).locator('input').inputValue(), /STD/, 'tax fills from the item');
   await fresh.locator('td').nth(2).locator('input').fill('2');
   await page.locator('.bar-actions button', { hasText: 'Create' }).click();
   await page.waitForSelector('.totals');

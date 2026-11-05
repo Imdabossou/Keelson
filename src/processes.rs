@@ -27,6 +27,8 @@ pub const GATED: &[(&str, &str)] = &[
     ("journals", "post"),
     ("expense_claims", "release"),
     ("payment_runs", "release"),
+    ("requisitions", "approve"),
+    ("project_changes", "approve"),
 ];
 
 fn dec(v: &Value) -> Option<Decimal> {

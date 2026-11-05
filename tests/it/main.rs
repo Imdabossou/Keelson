@@ -3,6 +3,7 @@
 mod accounting;
 mod external;
 mod flows;
+mod operations;
 mod platform;
 mod processes;
 mod random_walk;

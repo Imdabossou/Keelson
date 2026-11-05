@@ -429,6 +429,9 @@ pub async fn recalc(c: &mut PgConnection, r: &Res, id: Uuid) -> Result<()> {
     if kind == "run" {
         return crate::payruns::recalc(c, id).await;
     }
+    if kind == "req" {
+        return crate::operations::recalc_requisition(c, id).await;
+    }
     let (lines, fk, price, hdr) = match kind {
         "ar" => ("invoice_lines", "invoice_id", "sale_price", "invoices"),
         "ap" => ("invoice_lines", "invoice_id", "last_cost", "invoices"),
@@ -482,6 +485,8 @@ pub async fn recalc(c: &mut PgConnection, r: &Res, id: Uuid) -> Result<()> {
     // Selling prices: the customer's list beats the item's usual price, unless someone typed a different one.
     if matches!(kind, "ar" | "so") {
         let factor = if kind == "so" { "l.uom_factor" } else { "1" };
+        // The price on a blanket order was agreed, so a list does not replace it.
+        let unlocked = if kind == "so" { "and l.blanket_line_id is null" } else { "" };
         let base_qty = format!("(l.qty * {factor})");
         sqlx::query(AssertSqlSafe(format!(
             "update {lines} l set unit_price = coalesce((
@@ -491,7 +496,7 @@ pub async fn recalc(c: &mut PgConnection, r: &Res, id: Uuid) -> Result<()> {
                  and (pl.valid_from is null or pl.valid_from <= h.date) and (pl.valid_to is null or pl.valid_to >= h.date)
                order by x.min_qty desc limit 1), l.unit_price)
              from items i, {hdr} h, business_accounts b
-             where l.{fk} = $1 and h.id = $1 and i.id = l.item_id and b.id = h.party_id and (l.unit_price is null or l.unit_price = i.sale_price * {factor})"
+             where l.{fk} = $1 and h.id = $1 and i.id = l.item_id and b.id = h.party_id and (l.unit_price is null or l.unit_price = i.sale_price * {factor}) {unlocked}"
         )))
         .bind(id)
         .execute(&mut *c)

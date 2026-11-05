@@ -7,6 +7,7 @@ use crate::ctx::Ctx;
 use crate::error::{AppError, Result, rule};
 use crate::gl::{self, Journal, Line};
 use crate::meta::{self, Action, Res};
+use crate::operations;
 use crate::orders;
 use crate::stock;
 use crate::subledger::{self, Source};
@@ -191,6 +192,38 @@ pub async fn dispatch(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action
             subledger::adjust(c, ctx, id, "write_off", amount, p_date(p, "date")?, account, None).await?;
         }
         ("payment_runs", "release") => crate::payruns::release(c, ctx, id).await?,
+        ("stock_counts", "start") => operations::start_count(c, id, p.get("limit").and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))).await?,
+        ("stock_counts", "release") => operations::release_count(c, ctx, id).await?,
+        ("requisitions", "approve") => operations::approve_requisition(c, id).await?,
+        ("requisitions", "reject") => {
+            sqlx::query("update requisitions set status = 'rejected', version = version + 1 where id = $1 and status = 'draft'").bind(id).execute(&mut *c).await?;
+        }
+        ("requisitions", "create_orders") => {
+            operations::order_requisition(c, ctx, id).await?;
+        }
+        ("blanket_sales" | "blanket_purchases", "activate") => {
+            let n: i64 = sqlx::query_scalar("select count(*) from blanket_lines where blanket_id = $1").bind(id).fetch_one(&mut *c).await?;
+            if n == 0 {
+                return rule("Add at least one line first.");
+            }
+            sqlx::query("update blanket_orders set status = 'open', version = version + 1 where id = $1").bind(id).execute(&mut *c).await?;
+        }
+        ("blanket_sales" | "blanket_purchases", "close") => {
+            sqlx::query("update blanket_orders set status = 'closed', version = version + 1 where id = $1").bind(id).execute(&mut *c).await?;
+        }
+        ("blanket_sales" | "blanket_purchases", "call_off") => {
+            let (name, order) = operations::call_off(c, ctx, id).await?;
+            return Ok(go(name, order));
+        }
+        ("project_milestones", "bill") => return Ok(go("ar_invoices", operations::bill_milestone(c, ctx, id).await?)),
+        ("project_changes", "approve") => operations::approve_change(c, id).await?,
+        ("cases", "resolve") => operations::resolve_case(c, id, p.get("resolution").and_then(Value::as_str)).await?,
+        ("cases", "reopen") => {
+            sqlx::query("update cases set status = 'open', resolved_at = null, version = version + 1 where id = $1").bind(id).execute(&mut *c).await?;
+        }
+        ("cases", "close") => {
+            sqlx::query("update cases set status = 'closed', version = version + 1 where id = $1").bind(id).execute(&mut *c).await?;
+        }
         ("ar_invoices" | "ap_bills", "void") => subledger::void_invoice(c, ctx, id, p_date(p, "date")?).await?,
         ("ar_invoices" | "ap_bills", "apply_credit") => {
             let amount = p_dec(p, "amount")?.ok_or_else(|| AppError::Rule("Enter an amount.".into()))?;
@@ -1123,6 +1156,9 @@ async fn release_customer_return(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> R
     let mut gl_lines = vec![];
     for l in &lines {
         let item: Uuid = l.get("item_id");
+        if l.get::<bool, _>("restock") && l.get::<String, _>("type") == "kit" {
+            return rule("A kit goes back on the shelf as its parts. Turn off Restock on this line, and put the parts back with a stock adjustment.");
+        }
         if !l.get::<bool, _>("restock") || l.get::<String, _>("type") != "stock" {
             continue;
         }
@@ -1236,6 +1272,9 @@ async fn complete_service(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<(
     let lines = sqlx::query("select l.item_id, l.qty, l.lots, l.bin, i.type from service_order_lines l join items i on i.id = l.item_id where l.order_id = $1 order by l.line_no").bind(id).fetch_all(&mut *c).await?;
     let mut gl_lines = vec![];
     for l in &lines {
+        if l.get::<String, _>("type") == "kit" {
+            return rule("Kits are sold through sales orders. Add the parts themselves to a service order.");
+        }
         if l.get::<String, _>("type") != "stock" {
             continue;
         }

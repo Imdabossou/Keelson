@@ -48,8 +48,9 @@ pub async fn summary(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>
     .bind(party)
     .fetch_all(&mut *tx)
     .await?;
+    let cases: Vec<Value> = sqlx::query_scalar("select jsonb_build_object('number',number,'subject',subject,'status',status,'resolution',resolution,'date',created_at::date) from cases where account_id=$1 order by created_at desc limit 100").bind(party).fetch_all(&mut *tx).await?;
     tx.commit().await?;
-    Ok(Json(json!({"customer": customer, "company": company, "balance": balance, "invoices": invoices, "orders": orders, "service": service})))
+    Ok(Json(json!({"customer": customer, "company": company, "balance": balance, "invoices": invoices, "orders": orders, "service": service, "cases": cases})))
 }
 
 pub async fn invoice(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>) -> Result<Json<Value>> {
@@ -111,6 +112,30 @@ pub async fn service_request(ctx: Ctx, State(st): State<AppState>, Json(b): Json
         .fetch_one(&mut *tx)
         .await?;
     gl::audit(&mut tx, &ctx, "service_orders", Some(id), "portal request", None, None).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"number": number})))
+}
+
+#[derive(Deserialize)]
+pub struct RaiseCase {
+    pub subject: String,
+    pub description: Option<String>,
+}
+
+/// A customer asks for help. They see the status and the answer, never the internal notes.
+pub async fn raise_case(ctx: Ctx, State(st): State<AppState>, Json(b): Json<RaiseCase>) -> Result<Json<Value>> {
+    let party = party(&ctx)?;
+    if ctx.read_only {
+        return Err(AppError::Forbidden("This company is not accepting requests online at the moment.".into()));
+    }
+    let subject = b.subject.trim();
+    if subject.is_empty() {
+        return rule("Say what this is about.");
+    }
+    let mut tx = ctx.begin(&st).await?;
+    let number = gl::next_number(&mut tx, "case", "CAS-").await?;
+    let id: Uuid = sqlx::query_scalar("insert into cases (number, account_id, subject, description) values ($1,$2,$3,$4) returning id").bind(&number).bind(party).bind(subject).bind(b.description.as_deref()).fetch_one(&mut *tx).await?;
+    gl::audit(&mut tx, &ctx, "cases", Some(id), "portal request", None, None).await?;
     tx.commit().await?;
     Ok(Json(json!({"number": number})))
 }

@@ -173,6 +173,8 @@ async fn screens_only_return_columns_someone_decided_they_should() {
         ("business_accounts", &["is_customer", "is_vendor"]),
         ("cash_txns", &["journal_id"]),
         ("stock_docs", &["journal_id"]),
+        ("stock_counts", &["journal_id"]),
+        ("blanket_orders", &["side"]),
         ("shipments", &["journal_id"]),
         ("receipts", &["journal_id"]),
         ("sales_orders", &["opportunity_id"]),

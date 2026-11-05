@@ -278,6 +278,7 @@ function shell(content, { title, tag, actions, back }) {
       // Remembered from clicks only: opening a section because you navigated there should not stick.
       det.append(h('summary', { onclick: () => { try { localStorage.setItem(key, det.open ? '0' : '1'); } catch { /* private mode */ } } }, mod.title));
       rs.forEach((r) => det.append(h('a', { href: `#/r/${r.name}`, class: cur === `#/r/${r.name}` || cur.startsWith(`#/r/${r.name}/`) ? 'on' : '' }, r.title)));
+      if (mod.key === 'inventory' && can('inventory.read')) det.append(navLink('#/scan', 'Scan', cur));
       if (reps.length) det.append(h('div', { class: 'sub' }, 'Reports'));
       reps.forEach((r) => det.append(navLink(`#/report/${r.name}`, r.title, cur.split('?')[0])));
       nav.append(det);
@@ -826,6 +827,37 @@ async function designerScreen(id) {
 }
 
 // ---------- group reports
+// A scanner types the code and presses Enter, so the box keeps focus and the result stays put.
+function scanScreen() {
+  const box = h('input', { type: 'text', 'aria-label': 'Barcode or SKU', autocomplete: 'off', placeholder: 'Scan or type a code' });
+  const picker = h('select', { 'aria-label': 'Add scans to a stock count' }, h('option', { value: '' }, 'Look up only'));
+  const result = h('div', { class: 'panel-body' }, 'Nothing scanned yet.');
+  const known = new Set();
+  const show = (d, counted) => {
+    (d.counts || []).forEach((x) => { if (!known.has(x.id)) { known.add(x.id); picker.append(h('option', { value: x.id }, `Count ${x.number}`)); } });
+    result.replaceChildren(h('div', { class: 'big' }, `${d.sku} ${d.name}`),
+      counted != null ? h('p', {}, `Counted so far: ${qty(counted)} ${d.uom || ''}`) : null,
+      (d.places || []).length
+        ? h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Warehouse'), h('th', {}, 'Bin'), h('th', {}, 'Lot'), h('th', { class: 'n' }, 'On hand'))),
+            h('tbody', {}, d.places.map((p) => h('tr', {}, h('td', {}, p.warehouse), h('td', {}, p.bin || ''), h('td', {}, p.lot || ''), h('td', { class: 'n' }, qty(p.qty)))))))
+        : h('p', { class: 'muted' }, 'None in stock.'));
+  };
+  const scan = guard(async () => {
+    const code = box.value.trim();
+    box.value = '';
+    box.focus();
+    if (!code) return;
+    const d = await api('GET', `/scan/${encodeURIComponent(code)}`);
+    let counted = null;
+    if (picker.value) counted = (await api('POST', `/stock-counts/${picker.value}/scan`, { code })).counted;
+    show(d, counted);
+  });
+  box.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); scan(); } });
+  guard(async () => { const c = await api('GET', '/r/stock_counts?filter.status=counting'); c.rows.forEach((x) => { known.add(x.id); picker.append(h('option', { value: x.id }, `Count ${x.number}`)); }); })();
+  shell([h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, h('div', { class: 'scan-row' }, box, picker))), h('div', { class: 'panel' }, result)], { title: 'Scan' });
+  box.focus();
+}
+
 async function groupScreen() {
   const list = await api('GET', '/group/companies');
   const chosen = new Set(list.rows.map((r) => r.id));
@@ -870,12 +902,18 @@ async function portalScreen() {
       : h('div', { class: 'empty' }, 'No invoices yet.'));
   const orders = h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Orders')),
     d.orders.length ? h('div', { class: 'table-wrap' }, h('table', {}, h('tbody', {}, d.orders.map((o) => h('tr', {}, h('td', {}, o.number), h('td', {}, fmtDate(o.date)), h('td', {}, statusTag(o.status)), h('td', { class: 'n' }, `${money(o.total, o.currency)} ${o.currency}`)))))) : h('div', { class: 'empty' }, 'No orders yet.'));
+  const kase = { subject: '', description: '' };
+  const help = h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Ask for help')), h('div', { class: 'panel-body' },
+    field({ name: 'subject', label: 'What is this about?', kind: 'text' }, kase, false),
+    field({ name: 'description', label: 'Details', kind: 'longtext' }, kase, false),
+    h('p', {}, h('button', { onclick: guard(async () => { const r = await api('POST', '/portal/cases', kase); setMsg(`Case ${r.number} raised.`, 'ok'); go('#/'); }) }, 'Send')),
+    h('div', { class: 'log' }, (d.cases || []).map((c) => h('div', {}, `${c.number}: ${c.subject}`, h('div', { class: 'when' }, `${nice(c.status)}, ${fmtDate(c.date)}`), c.resolution ? h('div', {}, c.resolution) : null)))));
   const req = { description: '' };
   const service = h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Service')), h('div', { class: 'panel-body' },
     field({ name: 'description', label: 'Report a problem', kind: 'longtext' }, req, false),
     h('p', {}, h('button', { onclick: guard(async () => { const r = await api('POST', '/portal/service-requests', req); setMsg(`Request ${r.number} sent.`, 'ok'); }) }, 'Send request')),
     h('div', { class: 'log' }, d.service.map((s) => h('div', {}, `${s.number}: ${s.description || ''}`, h('div', { class: 'when' }, `${nice(s.status)}, ${fmtDate(s.date)}`))))));
-  portalShell([h('div', { class: 'tiles' }, h('div', { class: 'tile' }, h('div', { class: 'k' }, 'Your balance'), h('div', { class: 'v' }, money(d.balance)))), invTable, h('div', { class: 'two' }, orders, service)], `${d.customer}, with ${d.company}`);
+  portalShell([h('div', { class: 'tiles' }, h('div', { class: 'tile' }, h('div', { class: 'k' }, 'Your balance'), h('div', { class: 'v' }, money(d.balance)))), invTable, h('div', { class: 'two' }, orders, service), help], `${d.customer}, with ${d.company}`);
 }
 
 async function portalInvoice(id) {
@@ -1206,6 +1244,7 @@ async function render() {
     if (!seg.length) return await dashboard();
     if (seg[0] === 'settings') return settingsScreen();
     if (seg[0] === 'group') return await groupScreen();
+    if (seg[0] === 'scan') return scanScreen();
     if (seg[0] === 'designer') return await designerScreen(seg[1]);
     if (seg[0] === 'report') return reportScreen(seg[1], query);
     if (seg[0] === 'print') return await printView(seg[1], seg[2]);

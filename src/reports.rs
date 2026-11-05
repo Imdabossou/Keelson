@@ -503,12 +503,31 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
                       when exists (select 1 from boms b where b.item_id = y.item_id and b.active) then 'Make' else 'Buy' end as action
                from (select i.id as item_id, i.sku, i.name,
                  coalesce((select sum(b.qty) from stock_balances b where b.item_id = i.id), 0) as on_hand,
-                 coalesce((select sum((l.qty - l.shipped_qty) * l.uom_factor) from sales_order_lines l join sales_orders o on o.id = l.order_id where l.item_id = i.id and o.status = 'open' and not l.drop_ship), 0) as sales_demand,
+                 coalesce((select sum((l.qty - l.shipped_qty) * l.uom_factor) from sales_order_lines l join sales_orders o on o.id = l.order_id where l.item_id = i.id and o.status = 'open' and not l.drop_ship), 0)
+                 + coalesce((select sum((l.qty - l.shipped_qty) * l.uom_factor * k.qty) from sales_order_lines l join sales_orders o on o.id = l.order_id join kit_components k on k.kit_id = l.item_id where k.component_id = i.id and o.status = 'open' and not l.drop_ship), 0) as sales_demand,
                  coalesce((select sum(bl.qty * p.qty / bm.output_qty) from production_orders p join boms bm on bm.id = p.bom_id join bom_lines bl on bl.bom_id = bm.id where bl.item_id = i.id and p.status = 'draft'), 0) as production_demand,
                  coalesce((select sum((l.qty - l.received_qty) * l.uom_factor) from purchase_order_lines l join purchase_orders o on o.id = l.order_id where l.item_id = i.id and o.status = 'open' and l.so_line_id is null), 0) as on_order,
                  coalesce((select sum(p.qty) from production_orders p join boms bm on bm.id = p.bom_id where bm.item_id = i.id and p.status = 'draft'), 0) as in_production
                from items i where i.type = 'stock' and i.active) y) z
              where z.sales_demand + z.production_demand + z.on_order + z.in_production > 0 order by z.shortfall desc, z.sku".into(),
+        ),
+        "open_cases" => (
+            vec![col("number","Case","text"), col("customer","Customer","text"), col("subject","Subject","text"), col("priority","Priority","text"), col("status","Status","text"), col("due_at","Due","date"), col("overdue","Late","text")],
+            "select c.number, coalesce(b.name, '') as customer, c.subject, c.priority, c.status, c.due_at::date as due_at, case when c.due_at < now() then 'Late' else '' end as overdue
+             from cases c left join business_accounts b on b.id = c.account_id where c.status in ('open','waiting')
+             order by c.due_at".into(),
+        ),
+        "campaign_results" => (
+            vec![col("code","Campaign","text"), col("name","Name","text"), col("members","Reached","qty"), col("responded","Responded","qty"), col("leads","Leads","qty"), col("opportunities","Opportunities","qty"), col("won","Won","money"), col("cost","Cost","money"), col("per_lead","Cost per lead","money")],
+            "select c.code, c.name,
+               (select count(*) from campaign_members m where m.campaign_id = c.id) as members,
+               (select count(*) from campaign_members m where m.campaign_id = c.id and m.responded) as responded,
+               (select count(*) from leads l where l.campaign_id = c.id) as leads,
+               (select count(*) from opportunities o where o.campaign_id = c.id) as opportunities,
+               (select coalesce(sum(o.amount), 0) from opportunities o where o.campaign_id = c.id and o.stage = 'won') as won,
+               c.actual_cost as cost,
+               round(c.actual_cost / nullif((select count(*) from leads l where l.campaign_id = c.id), 0), 2) as per_lead
+             from campaigns c order by c.start_date desc nulls last, c.code".into(),
         ),
         "capacity_load" => (
             vec![col("date","Date","date"), col("work_center","Work center","text"), col("hours","Booked hours","qty"), col("capacity","Hours available","qty"), col("use_pct","Used %","qty")],

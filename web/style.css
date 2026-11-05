@@ -220,3 +220,5 @@ dialog::backdrop { background: rgba(0,0,0,.45); }
   .paper { padding: 18px; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+.scan-row { display: flex; gap: 10px; flex-wrap: wrap; }
+.scan-row input { flex: 1 1 260px; min-width: 0; font-size: 1.1rem; }

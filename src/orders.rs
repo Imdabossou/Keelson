@@ -68,7 +68,7 @@ pub async fn create_shipment(c: &mut PgConnection, id: Uuid) -> Result<Uuid> {
     let Some(wh) = wh else { return rule("Set the Ship from warehouse on the order first.") };
     let lines = sqlx::query(
         "select l.id, l.item_id, l.qty - l.shipped_qty - coalesce((select sum(x.qty) from shipment_lines x join shipments s on s.id = x.shipment_id where x.order_line_id = l.id and s.status = 'draft'), 0) as open
-         from sales_order_lines l join items i on i.id = l.item_id where l.order_id = $1 and i.type = 'stock' and not l.drop_ship order by l.line_no",
+         from sales_order_lines l join items i on i.id = l.item_id where l.order_id = $1 and i.type in ('stock','kit') and not l.drop_ship order by l.line_no",
     )
     .bind(id)
     .fetch_all(&mut *c)
@@ -121,12 +121,24 @@ pub async fn release_shipment(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resu
             return rule("This shipment is for more than is left open on the order.");
         }
         let loc = stock::Loc { bin: l.get("bin"), lots: l.get("lots"), expires: None };
-        let value = stock::issue(c, ctx, item, wh, date, qty * l.get::<Decimal, _>("uom_factor"), "shipment", Some(id), &loc).await?.value;
-        sqlx::query("update shipment_lines set value = $2 where id = $1").bind(l.get::<Uuid, _>("id")).bind(value).execute(&mut *c).await?;
+        let base_qty = qty * l.get::<Decimal, _>("uom_factor");
         let cogs = item_gl(c, item, "cogs_account_id", "cogs").await?;
-        let inv = item_gl(c, item, "inventory_account_id", "inventory").await?;
+        // A kit is sold as one thing, and its parts are what leave the shelf.
+        let parts: Vec<(Uuid, Decimal)> = sqlx::query_as("select component_id, qty from kit_components where kit_id = $1 order by line_no").bind(item).fetch_all(&mut *c).await?;
+        let is_kit: bool = sqlx::query_scalar("select type = 'kit' from items where id = $1").bind(item).fetch_one(&mut *c).await?;
+        if is_kit && parts.is_empty() {
+            return rule("This kit has no contents. Add them on the item.");
+        }
+        let moves = if is_kit { parts.into_iter().map(|(p, q)| (p, q * base_qty)).collect() } else { vec![(item, base_qty)] };
+        let mut value = Decimal::ZERO;
+        for (part, part_qty) in moves {
+            let part_loc = if is_kit { stock::Loc { bin: None, lots: None, expires: None } } else { stock::Loc { bin: loc.bin.clone(), lots: loc.lots.clone(), expires: None } };
+            let moved = stock::issue(c, ctx, part, wh, date, part_qty, "shipment", Some(id), &part_loc).await?.value;
+            value += moved;
+            gl_lines.push(Line::new(item_gl(c, part, "inventory_account_id", "inventory").await?, -moved).desc(number.clone()));
+        }
+        sqlx::query("update shipment_lines set value = $2 where id = $1").bind(l.get::<Uuid, _>("id")).bind(value).execute(&mut *c).await?;
         gl_lines.push(Line::new(cogs, value).desc(number.clone()).project(project).party(party));
-        gl_lines.push(Line::new(inv, -value).desc(number.clone()));
     }
     let j = gl::post(c, ctx, Journal { date, description: format!("Shipment {number}"), source: "shipments", source_id: Some(id), lines: gl_lines }).await?;
     sqlx::query("update shipments set status = 'released', journal_id = $2, version = version + 1 where id = $1").bind(id).bind(j).execute(&mut *c).await?;
@@ -141,7 +153,7 @@ pub async fn create_sales_invoice(c: &mut PgConnection, id: Uuid) -> Result<Uuid
     // Anything already on a live invoice, draft or released, is not invoiced twice.
     let rows = sqlx::query(
         "select l.id, l.item_id, l.description, l.unit_price, l.tax_code_id, l.uom, l.discount_percent,
-                (case when i.type = 'stock' or l.drop_ship then l.shipped_qty else l.qty end)
+                (case when i.type in ('stock','kit') or l.drop_ship then l.shipped_qty else l.qty end)
                 - coalesce((select sum(x.qty) from invoice_lines x join invoices v on v.id = x.invoice_id where x.so_line_id = l.id and v.status <> 'void'), 0) as open
          from sales_order_lines l join items i on i.id = l.item_id where l.order_id = $1 order by l.line_no",
     )
@@ -193,7 +205,7 @@ pub async fn refresh_sales_status(c: &mut PgConnection, invoice: Uuid) -> Result
         "update sales_orders o set status = 'closed', version = version + 1 where o.id = $1 and o.status = 'open' and not exists (
            select 1 from sales_order_lines l join items i on i.id = l.item_id
            where l.order_id = o.id and (
-             ((i.type = 'stock' or l.drop_ship) and l.shipped_qty < l.qty)
+             ((i.type in ('stock','kit') or l.drop_ship) and l.shipped_qty < l.qty)
              or l.qty > coalesce((select sum(x.qty) from invoice_lines x join invoices v on v.id = x.invoice_id where x.so_line_id = l.id and v.status = 'released'), 0)))",
     )
     .bind(order)
@@ -334,6 +346,8 @@ pub async fn release_receipt(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resul
             }
             let cogs = item_gl(c, item, "cogs_account_id", "cogs").await?;
             gl_lines.push(Line::new(cogs, value).desc(format!("Drop ship {number}")));
+        } else if l.get::<String, _>("type") == "kit" {
+            return rule("Kits are not bought as kits. Order their parts.");
         } else if l.get::<String, _>("type") == "stock" {
             let Some(wh) = wh else { return rule("Set the warehouse on this receipt first.") };
             let loc = stock::Loc { bin: l.get("bin"), lots: l.get("lots"), expires: l.get("expires_on") };
