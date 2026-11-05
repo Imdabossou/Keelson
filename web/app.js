@@ -512,7 +512,9 @@ function listScreen(r, query) {
   const filtersOnly = () => Object.fromEntries(filterKeys.filter((k) => params[k]).map((k) => [k, params[k]]));
   const selected = new Set();
   const bulkActions = r.actions.filter((a) => canAct(r, a) && !['email', 'pay_link', 'duplicate', 'make_recurring'].includes(a.name));
-  const canBulk = bulkActions.length > 0 && r.fields.some((f) => f.name === 'status');
+  // A few at once, one field at a time. The server checks each record just as if it were edited by hand.
+  const massFields = r.can_edit && screenRight('screen', r.name) !== 'view' && (can(`${r.module}.write`) || can(`${r.module}.*`) || screenRight('screen', r.name) === 'full') ? r.fields.filter((f) => !f.readonly && ['ref', 'enum', 'bool', 'date'].includes(f.kind) && !f.name.endsWith('_currency') && f.name !== 'status') : [];
+  const canBulk = (bulkActions.length > 0 && r.fields.some((f) => f.name === 'status')) || massFields.length > 0;
   const limit = 50;
   const extras = customFields(r).filter((c) => c.list);
   const cols = [...r.fields.filter((f) => f.list), ...extras];
@@ -553,10 +555,33 @@ function listScreen(r, query) {
     await load();
     setMsg(refused.length ? `${done} done, ${refused.length} refused. ${refused.slice(0, 3).join(' ')}${refused.length > 3 ? ' And others.' : ''}` : `${done} done.`, refused.length ? 'error' : 'ok');
   });
+  const runMass = guard(async () => {
+    const ids = [...selected];
+    const pick = { field: massFields[0].name, value: '' };
+    const box = h('div', {});
+    const drawValue = () => { const f = massFields.find((x) => x.name === pick.field); pick.value = f.kind === 'bool' ? false : ''; box.replaceChildren(field({ ...f, name: 'value', required: false }, pick, false)); };
+    drawValue();
+    const ok = await dialog(`Change a field: ${ids.length} selected`, () => [
+      h('div', { class: 'field' }, h('label', {}, 'Field'), h('select', { 'aria-label': 'Field to change', onchange: (e) => { pick.field = e.target.value; drawValue(); } }, massFields.map((f) => h('option', { value: f.name }, f.label)))),
+      box,
+    ], 'Change them');
+    if (!ok) return;
+    let done = 0;
+    const refused = [];
+    for (const id of ids) {
+      try { await api('PUT', `/r/${r.name}/${id}`, { [pick.field]: pick.value === '' ? null : pick.value }); done += 1; } catch (e) {
+        const row = rowsNow.find((x) => x.id === id);
+        refused.push(`${row ? nameOfRow(row) : id}: ${e.message}`);
+      }
+    }
+    selected.clear();
+    await load();
+    setMsg(refused.length ? `${done} changed, ${refused.length} refused. ${refused.slice(0, 3).join(' ')}${refused.length > 3 ? ' And others.' : ''}` : `${done} changed.`, refused.length ? 'error' : 'ok');
+  });
   const drawBulk = () => {
     const rows = rowsNow.filter((x) => selected.has(x.id));
     const fit = bulkActions.filter((a) => rows.length && rows.some((x) => (!a.when.length || a.when.includes(x.status)) && actionFits(a, x)));
-    bulkBar.replaceChildren(h('span', { class: 'muted' }, selected.size ? `${selected.size} selected` : 'Select rows to act on several at once'), ...fit.map((a) => h('button', { class: 'mini', onclick: runBulk(a) }, a.label)));
+    bulkBar.replaceChildren(h('span', { class: 'muted' }, selected.size ? `${selected.size} selected` : 'Select rows to act on several at once'), ...fit.map((a) => h('button', { class: 'mini', onclick: runBulk(a) }, a.label)), selected.size && massFields.length ? h('button', { class: 'mini', onclick: runMass }, 'Change a field') : null);
   };
   const load = guard(async () => {
     const d = await api('GET', `/r/${r.name}` + qs({ q: params.q, sort: params.sort, dir: params.dir, limit, offset: params.offset, ...filtersOnly() }));
@@ -766,6 +791,7 @@ async function recordScreen(r, id) {
   const onHeaderChange = (f, v) => {
     dirty();
     syncLines();
+    if (f && ['name', 'email', 'phone'].includes(f.name)) checkSimilar();
     // A monthly pay date decides its tax month, so the two can't drift apart while a run is being set up.
     if (r.name === 'pay_runs' && f && f.name === 'pay_date' && v && String(rec.periods_per_year) === '12') {
       const d = new Date(v);
@@ -774,6 +800,13 @@ async function recordScreen(r, id) {
       if (box) box.value = rec.period_no;
     }
   };
+  // Only ever a warning, in its own spot so nothing on the form moves.
+  const similarNote = h('div', { class: 'when similar-note', 'aria-live': 'polite' });
+  const checkSimilar = guard(async () => {
+    if (!isNew || !['customers', 'vendors', 'contacts', 'leads'].includes(r.name)) return;
+    const d = await api('GET', `/similar/${r.name}` + qs({ name: rec.name, email: rec.email, phone: rec.phone }));
+    similarNote.replaceChildren(...(d.rows.length ? ['Already on file: ', ...d.rows.flatMap((x, i) => [i ? ', ' : '', h('a', { href: `#/r/${r.name}/${x.id}` }, x.name)])] : []));
+  });
   const grid = h('div', { class: 'form-grid' });
   const pickerFor = (f) => {
     if (['ar_invoices', 'ap_bills'].includes(f.target)) return () => ({ open: 1, party: rec.party_id });
@@ -921,7 +954,7 @@ async function recordScreen(r, id) {
 
   const headerTitle = isNew ? `New ${r.singular.toLowerCase()}` : (rec.number || rec.code || rec.sku || rec.name || rec.subject || r.singular);
   const parts = [
-    h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, grid, moreDetails)),
+    h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, grid, similarNote, moreDetails)),
     linesPanel, totals,
   ];
   if (!isNew && r.name === 'workflows') parts.push(workflowDiagram(rec));
@@ -1883,6 +1916,28 @@ function mailboxPanel() {
   return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Company mailbox')), body);
 }
 
+function privacyPanel() {
+  const results = h('div', {});
+  const v = { q: '' };
+  const draw = (rows) => results.replaceChildren(rows.length ? h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, ['Who', 'Email', 'What', 'Details kept until', ''].map((t) => h('th', {}, t)))), h('tbody', {}, rows.map((p) => h('tr', {},
+    h('td', {}, p.name), h('td', {}, p.email || ''), h('td', {}, nice(p.kind)), h('td', {}, p.kept_until ? fmtDate(p.kept_until) : 'Can go now'),
+    h('td', {}, h('div', { class: 'toolbar' },
+      h('button', { class: 'mini', onclick: guard(async () => {
+        const d = await api('GET', `/privacy/${p.kind}/${p.id}`);
+        const a = h('a', { href: URL.createObjectURL(new Blob([JSON.stringify(d, null, 2)], { type: 'application/json' })), download: 'personal-data.json' });
+        a.click();
+      }) }, 'Download a copy'),
+      h('button', { class: 'mini danger', disabled: !!p.kept_until || !can('admin.write'), onclick: guard(async () => {
+        if (!confirm(`Erase ${p.name}? This can't be undone.`)) return;
+        await api('POST', `/privacy/${p.kind}/${p.id}/erase`, { confirm: true });
+        setMsg('Erased. Look through any notes or documents that name them in free text, which can\u2019t be found automatically.', 'ok');
+        draw(rows.filter((x) => x !== p));
+      }) }, 'Erase'))))))) : h('p', { class: 'when' }, 'Nobody found.'));
+  return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Personal data requests')), h('div', { class: 'panel-body' },
+    h('div', { class: 'form-grid' }, field({ name: 'q', label: 'Name or email address', kind: 'text' }, v, false), h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('button', { onclick: guard(async () => { const d = await api('GET', '/privacy/search' + qs({ q: v.q })); draw(d.rows); }) }, 'Find'))),
+    results));
+}
+
 function hmrcPanel() {
   const body = h('div', { class: 'panel-body' }, 'Loading');
   guard(async () => {
@@ -2004,6 +2059,7 @@ function settingsScreen() {
         const list = [...days].sort();
         try { await api('POST', '/admin/company', { working_days: list }); await loadSession(); setMsg('Saved.'); } catch (err) { e.target.checked = !e.target.checked; throw err; }
       }) }), ' ' + name)))) : null,
+      can('admin.write') ? h('div', { class: 'field' }, h('label', {}, 'Keep financial records for this many years'), h('input', { type: 'number', min: 1, max: 50, 'aria-label': 'Keep financial records for this many years', value: state.meta.retention_years, onchange: guard(async (e) => { await api('POST', '/admin/company', { retention_years: Number(e.target.value) }); await loadSession(); setMsg('Saved.', 'ok'); }) })) : null,
       can('admin.write') ? h('div', { class: 'field check' }, h('input', { type: 'checkbox', id: 'tsapprove', checked: !!state.meta.timesheet_approval, onchange: guard(async (e) => { await api('POST', '/admin/company', { timesheet_approval: e.target.checked }); await loadSession(); setMsg('Saved.'); }) }), h('label', { for: 'tsapprove' }, 'Time has to be approved before it counts')) : null,
       can('admin.write') ? field({ name: 'default_tax_code_id', label: 'Usual tax for new items, customers and vendors', kind: 'ref', target: 'tax_codes' }, usualTax, false, guard(async () => { if (usualTax.default_tax_code_id) { await api('POST', '/admin/company', { default_tax_code_id: usualTax.default_tax_code_id }); await loadSession(); setMsg('Saved.', 'ok'); } })) : null,
       can('admin.write') ? h('div', { class: 'field check' }, h('input', { type: 'checkbox', id: 'req2fa', checked: !!t.require_2fa, onchange: guard(async (e) => {
@@ -2038,7 +2094,7 @@ function settingsScreen() {
   if (can('admin.read') && t && !state.me.self_hosted) panels.push(billingPanel());
   if (can('gl.read') && t) panels.push(hmrcPanel());
   if (can('payroll.read') && t) panels.push(payrollPanel());
-  if (can('admin.write')) panels.push(brandingPanel(), mailboxPanel(), onlinePaymentsPanel(), ssoPanel(), portalInvitePanel());
+  if (can('admin.write')) panels.push(brandingPanel(), mailboxPanel(), onlinePaymentsPanel(), ssoPanel(), portalInvitePanel(), privacyPanel());
   if (can('admin.write')) {
     const inv = { email: '', role_id: null };
     const linkBox = h('div', { class: 'secret', hidden: true });

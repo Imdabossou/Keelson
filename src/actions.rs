@@ -287,7 +287,15 @@ pub async fn dispatch(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action
             let open: Decimal = sqlx::query_scalar("select open_balance from invoices where id = $1").bind(id).fetch_one(&mut *c).await?;
             let amount = p_dec(p, "amount")?.unwrap_or(open);
             let account = p.get("account_id").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok());
-            subledger::adjust(c, ctx, id, "write_off", amount, p_date(p, "date")?, account, None).await?;
+            let reason = p.get("reason_code_id").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok());
+            let reason_goes = match reason {
+                Some(x) => reason_account(c, x, "write_off").await?,
+                None => None,
+            };
+            subledger::adjust(c, ctx, id, "write_off", amount, p_date(p, "date")?, account.or(reason_goes), None).await?;
+            if let Some(x) = reason {
+                sqlx::query("update invoice_adjustments set reason_code_id = $2 where id = (select id from invoice_adjustments where invoice_id = $1 and kind = 'write_off' order by created_at desc, id desc limit 1)").bind(id).bind(x).execute(&mut *c).await?;
+            }
         }
         ("payment_runs", "release") => crate::payruns::release(c, ctx, id).await?,
         ("engineering_changes", "approve") => operations::approve_engineering_change(c, id).await?,
@@ -683,8 +691,17 @@ pub async fn auto_match(c: &mut PgConnection, ctx: &Ctx, p: &Value) -> Result<St
     Ok(format!("Matched {matched} of {} statement lines.", lines.len()))
 }
 
+async fn reason_account(c: &mut PgConnection, reason: Uuid, kind: &str) -> Result<Option<Uuid>> {
+    let r = sqlx::query("select applies_to, account_id, name from reason_codes where id = $1").bind(reason).fetch_optional(&mut *c).await?;
+    let Some(r) = r else { return rule("Choose one of this company's reasons.") };
+    if r.get::<String, _>("applies_to") != kind {
+        return rule(format!("\"{}\" isn't a reason for this.", r.get::<String, _>("name")));
+    }
+    Ok(r.get("account_id"))
+}
+
 async fn release_stock_doc(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
-    let d = sqlx::query("select number, type, status, date, warehouse_id, to_warehouse_id, offset_account_id from stock_docs where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
+    let d = sqlx::query("select number, type, status, date, warehouse_id, to_warehouse_id, offset_account_id, reason_code_id from stock_docs where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
     if d.get::<String, _>("status") != "draft" {
         return rule("Only a draft adjustment can be released.");
     }
@@ -696,7 +713,12 @@ async fn release_stock_doc(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<
         return rule("Add at least one line before releasing.");
     }
     let offset: Option<Uuid> = d.get("offset_account_id");
-    let offset = match offset {
+    // A reason can say where its adjustments belong. An account chosen on the document itself comes first.
+    let reason_account = match d.get::<Option<Uuid>, _>("reason_code_id") {
+        Some(reason) => reason_account(c, reason, "stock").await?,
+        None => None,
+    };
+    let offset = match offset.or(reason_account) {
         Some(o) => o,
         None => gl::default_account(c, "inventory_adjustment").await?,
     };

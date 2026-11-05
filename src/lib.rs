@@ -3,6 +3,8 @@ pub mod actions;
 pub mod bank_holidays;
 pub mod people;
 pub mod print_agent;
+pub mod privacy;
+pub mod tidy;
 pub mod printing;
 pub mod as2;
 pub mod auth;
@@ -178,6 +180,10 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/mailbox/connect", post(mailbox::connect))
         .route("/admin/mailbox/test", post(mailbox::test))
         .route("/mailbox/callback", get(mailbox::callback))
+        .route("/privacy/search", get(privacy::search))
+        .route("/privacy/{kind}/{id}", get(privacy::export))
+        .route("/privacy/{kind}/{id}/erase", post(privacy::erase))
+        .route("/similar/{res}", get(tidy::similar))
         .route("/print-agent/jobs", get(printing::next_jobs))
         .route("/print-agent/jobs/{id}/pdf", get(printing::job_pdf))
         .route("/print-agent/jobs/{id}/done", post(printing::job_done))

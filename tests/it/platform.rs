@@ -562,7 +562,8 @@ async fn two_factor_guards_sign_in_and_cannot_be_replayed() {
     let (s, _) = c.call("POST", "/api/auth/2fa/enable", Some(json!({"code":"000000"}))).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(c.get("/api/me").await["two_factor"], false, "not on until a real code proves the device");
-    let en = c.post("/api/auth/2fa/enable", json!({"code":totp_now(&secret)})).await;
+    let used = totp_now(&secret);
+    let en = c.post("/api/auth/2fa/enable", json!({"code":used})).await;
     let codes: Vec<String> = en["recovery_codes"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
     assert_eq!(codes.len(), 10);
 
@@ -577,7 +578,7 @@ async fn two_factor_guards_sign_in_and_cannot_be_replayed() {
     let (s, _) = l.call("POST", "/api/auth/2fa/verify", Some(json!({"challenge":ch,"code":"123456"}))).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
     // The code that enabled it was already used, so it cannot sign in too: replay is refused.
-    let (s, _) = l.call("POST", "/api/auth/2fa/verify", Some(json!({"challenge":ch,"code":totp_now(&secret)}))).await;
+    let (s, _) = l.call("POST", "/api/auth/2fa/verify", Some(json!({"challenge":ch,"code":used}))).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "a used code cannot be replayed");
     // A recovery code works, once.
     let mut r = anon(&st);

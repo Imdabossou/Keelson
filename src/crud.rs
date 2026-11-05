@@ -745,6 +745,7 @@ pub async fn create_record(c: &mut PgConnection, ctx: &Ctx, r: &Res, mut body: M
     save_custom(c, r, id, &body, true).await?;
     let after = read_row(c, r, id).await?;
     gl::audit(c, ctx, r.name, Some(id), "create", None, Some(&after)).await?;
+    crate::tidy::assign(c, r, id).await?;
     Ok(id)
 }
 

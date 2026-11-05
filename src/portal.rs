@@ -137,6 +137,7 @@ pub async fn raise_case(ctx: Ctx, State(st): State<AppState>, Json(b): Json<Rais
     let number = gl::next_number(&mut tx, "case", "CAS-").await?;
     let id: Uuid = sqlx::query_scalar("insert into cases (number, account_id, subject, description) values ($1,$2,$3,$4) returning id").bind(&number).bind(party).bind(subject).bind(b.description.as_deref()).fetch_one(&mut *tx).await?;
     gl::audit(&mut tx, &ctx, "cases", Some(id), "portal request", None, None).await?;
+    crate::tidy::assign(&mut tx, crate::crud::res("cases")?, id).await?;
     tx.commit().await?;
     Ok(Json(json!({"number": number})))
 }

@@ -20,6 +20,8 @@ mod people;
 mod planning;
 mod platform;
 mod printing;
+mod privacy;
+mod tidy;
 mod platform2;
 mod processes;
 mod random_walk;

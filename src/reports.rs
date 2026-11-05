@@ -855,6 +855,26 @@ pub async fn build(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
         "lot_trace" => lot_trace(c, q).await,
         "rfq_comparison" => rfq_comparison(c, q).await,
         "cis_return" => cis_return(c, q).await,
+        "possible_duplicates" => {
+            let rows: Vec<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("select to_jsonb(x) from ({}) x", crate::tidy::DUPLICATES_SQL))).fetch_all(&mut *c).await?;
+            Ok(json!({"columns": [col("kind","What","text"), col("matched_on","Why","text"), col("match","Looks like","text"), col("records","Records","qty")], "rows": rows}))
+        }
+        "by_reason" => {
+            let (from, to) = (p_date(q, "from", year_start())?, p_date(q, "to", today())?);
+            let rows: Vec<Value> = sqlx::query_scalar(
+                "select to_jsonb(x) from (
+                   select r.code, r.name, r.applies_to, count(distinct d.id) as documents, coalesce(sum(abs(m.value)), 0) as value
+                   from reason_codes r join stock_docs d on d.reason_code_id = r.id and d.status = 'released' and d.date between $1 and $2 left join stock_moves m on m.source = 'stock_docs' and m.source_id = d.id group by r.code, r.name, r.applies_to
+                   union all select r.code, r.name, r.applies_to, count(*), coalesce(sum(a.amount), 0) from reason_codes r join invoice_adjustments a on a.reason_code_id = r.id and a.date between $1 and $2 group by r.code, r.name, r.applies_to
+                   union all select r.code, r.name, r.applies_to, count(*), coalesce(sum(i.total), 0) from reason_codes r join invoices i on i.reason_code_id = r.id and i.doc_type = 'credit' and i.status <> 'draft' and i.date between $1 and $2 group by r.code, r.name, r.applies_to
+                   order by 1) x",
+            )
+            .bind(from)
+            .bind(to)
+            .fetch_all(&mut *c)
+            .await?;
+            Ok(json!({"columns": [col("code","Code","text"), col("name","Reason","text"), col("applies_to","Used for","text"), col("documents","Documents","qty"), col("value","Value","money")], "rows": rows}))
+        }
         "holiday_balances" => {
             let rows = crate::people::holiday_rows(c, p_date(q, "as_of", today())?, None).await?;
             Ok(json!({"columns": [col("code","Code","text"), col("name","Employee","text"), col("unit","In","text"), col("earned","Earned this year","qty"), col("adjusted","Adjusted","qty"), col("taken","Taken","qty"), col("booked","Booked","qty"), col("left","Left","qty")], "rows": rows}))

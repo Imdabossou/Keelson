@@ -477,6 +477,7 @@ pub struct CompanySettings {
     pub year_start_month: Option<i32>,
     pub vat_scheme: Option<String>,
     pub holiday_year_month: Option<i32>,
+    pub retention_years: Option<i32>,
     pub working_days: Option<Vec<i32>>,
     pub timesheet_approval: Option<bool>,
 }
@@ -513,6 +514,13 @@ pub async fn company_settings(ctx: Ctx, State(state): State<AppState>, Json(b): 
             return rule("Choose a month from 1 to 12.");
         }
         sqlx::query("update tenants set holiday_year_month = $2 where id = $1").bind(ctx.tenant_id).bind(month).execute(&mut *tx).await?;
+    }
+    if let Some(years) = b.retention_years {
+        if !(1..=50).contains(&years) {
+            return rule("Choose from 1 to 50 years.");
+        }
+        sqlx::query("update tenants set retention_years = $2 where id = $1").bind(ctx.tenant_id).bind(years).execute(&mut *tx).await?;
+        crate::gl::audit(&mut tx, &ctx, "tenants", Some(ctx.tenant_id), "retention", None, Some(&json!({"retention_years": years}))).await?;
     }
     if let Some(days) = &b.working_days {
         if days.is_empty() || days.iter().any(|d| !(1..=7).contains(d)) {

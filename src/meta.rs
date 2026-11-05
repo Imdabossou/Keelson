@@ -304,7 +304,7 @@ fn invoice(side: &'static str) -> Res {
         .params(vec![date("date", "Date").req().def("today"), date("due_date", "Now due")]);
     let write_off = act("write_off", "Write off", &["released"], if ar { "ar.post" } else { "ap.post" })
         .confirm("Write this off? It stops being owed, and the ledger records why.")
-        .params(vec![money("amount", "Amount, blank for all that is open"), date("date", "Date").req().def("today"), rf("account_id", "Account, blank for the usual one", "accounts")]);
+        .params(vec![money("amount", "Amount, blank for all that is open"), date("date", "Date").req().def("today"), rf("account_id", "Account, blank for the usual one", "accounts"), rf("reason_code_id", "Reason", "reason_codes")]);
     let apply = act("apply_credit", "Apply credit", &["released"], if ar { "ar.post" } else { "ap.post" }).params(vec![
         rf("invoice_id", "Open invoice", if ar { "ar_invoices" } else { "ap_bills" }).req(),
         money("amount", "Amount").req(),
@@ -326,6 +326,7 @@ fn invoice(side: &'static str) -> Res {
         rf("branch_id", "Branch", "branches"),
         rf("terms_id", "Terms", "payment_terms"),
         rf("salesperson_id", "Salesperson", "employees"),
+        rf("reason_code_id", "Reason for a credit note", "reason_codes"),
         text("reference", if ar { "Customer reference" } else { "Vendor reference" }),
         long("notes", "Notes"),
         money("subtotal", "Subtotal").ro(),
@@ -1079,6 +1080,7 @@ fn all() -> Vec<Res> {
         can_edit: false,
         can_delete: false,
         fields: vec![
+            f("on_behalf_of", "Decided while covering for", "text").ro(),
             text("doc_number", "Document").ro().ls(),
             text("entity", "Type").ro().ls(),
             money("amount", "Amount").ro().ls(),
@@ -1816,6 +1818,7 @@ fn all() -> Vec<Res> {
             rf("warehouse_id", "Warehouse", "warehouses").req().ls(),
             rf("to_warehouse_id", "To warehouse", "warehouses").ls(),
             rf("offset_account_id", "Offset account", "accounts"),
+            rf("reason_code_id", "Reason", "reason_codes"),
             long("notes", "Notes"),
             status(&["draft", "released"]),
         ],
@@ -2358,6 +2361,40 @@ fn all() -> Vec<Res> {
         ..base("holiday_adjustments", "Holiday adjustments", "Holiday adjustment", "projects", "holiday_adjustments", "date::text", "date desc")
     });
     v.push(Res {
+        search: vec!["code", "name"],
+        fields: vec![
+            text("code", "Code").req().ls(),
+            text("name", "Name").req().ls(),
+            en("applies_to", "Used for", &["stock", "write_off", "credit"]).req().ls(),
+            rf("account_id", "Account, blank for the usual one", "accounts").ls(),
+            boolean("active", "Active").def("true").ls(),
+        ],
+        ..base("reason_codes", "Reasons", "Reason", "gl", "reason_codes", "code || ' ' || name", "code")
+    });
+    v.push(Res {
+        hidden: vec!["turn"],
+        fields: vec![
+            en("resource", "For new", &["cases", "leads", "opportunities"]).req().ls(),
+            text("field", "When this field, blank for all").ls(),
+            en("op", "Is", &["eq", "ne", "gt", "lt", "contains"]).def("eq").ls(),
+            text("value", "This value").ls(),
+            int("priority", "Order, lowest first").def("100").ls(),
+            boolean("active", "Active").def("true").ls(),
+        ],
+        lines: Some(Lines { table: "assignment_rule_people", fk: "rule_id", show_when: None, title: "Goes to, taking turns", fixed: false, fields: vec![rf("employee_id", "Person", "employees").req()] }),
+        ..base("assignment_rules", "Assignment rules", "Assignment rule", "crm", "assignment_rules", "resource", "resource, priority")
+    });
+    v.push(Res {
+        fields: vec![
+            rf("from_membership_id", "Covering for", "memberships").req().ls(),
+            rf("to_membership_id", "Who decides instead", "memberships").req().ls(),
+            date("from_date", "From").req().ls(),
+            date("to_date", "To").req().ls(),
+            boolean("active", "Active").def("true").ls(),
+        ],
+        ..base("approval_delegates", "Approval cover", "Approval cover", "admin", "approval_delegates", "from_date::text", "from_date desc")
+    });
+    v.push(Res {
         search: vec!["name"],
         hidden: vec!["token_hash"],
         can_create: false,
@@ -2460,7 +2497,7 @@ fn all() -> Vec<Res> {
             rf("account_id", "Customer", "customers").ls(),
             rf("contact_id", "Contact", "contacts"),
             en("priority", "Priority", &["low", "normal", "high", "urgent"]).def("normal").ls(),
-            rf("assigned_to", "Assigned to", "employees").ls(),
+            rf("assigned_to", "Assigned to, blank to follow the rules", "employees").ls(),
             f("due_at", "Due", "date").ro().ls(),
             f("resolved_at", "Resolved", "date").ro(),
             en("status", "Status", &["open", "waiting", "resolved", "closed"]).def("open").ls(),
@@ -2504,6 +2541,7 @@ fn all() -> Vec<Res> {
         &["name", "company", "email"],
         vec![
             text("name", "Name").req().ls(),
+            rf("assigned_to", "Assigned to, blank to follow the rules", "employees").ls(),
             text("company", "Company").ls(),
             text("email", "Email").ls(),
             text("phone", "Phone"),
@@ -2537,6 +2575,7 @@ fn all() -> Vec<Res> {
         fields: vec![
             text("number", "Number").ro().ls(),
             text("name", "Name").req().ls(),
+            rf("assigned_to", "Assigned to, blank to follow the rules", "employees").ls(),
             rf("account_id", "Customer", "customers").ls(),
             rf("campaign_id", "From campaign", "campaigns"),
             en("stage", "Stage", &["prospect", "qualified", "proposal", "negotiation", "won", "lost"]).def("prospect").ls(),
@@ -3070,8 +3109,8 @@ fn all() -> Vec<Res> {
 
 /// What most people never need to see on a form to get their work done.
 const MORE_DETAILS: &[(&str, &[&str])] = &[
-    ("ar_invoices", &["rate", "branch_id", "salesperson_id", "retainage_percent", "retained", "discount_date", "discount_amount"]),
-    ("ap_bills", &["rate", "branch_id", "retainage_percent", "retained", "discount_date", "discount_amount"]),
+    ("ar_invoices", &["reason_code_id", "rate", "branch_id", "salesperson_id", "retainage_percent", "retained", "discount_date", "discount_amount"]),
+    ("ap_bills", &["reason_code_id", "rate", "branch_id", "retainage_percent", "retained", "discount_date", "discount_amount"]),
     ("sales_orders", &["rate", "branch_id", "project_id", "salesperson_id", "priority"]),
     ("purchase_orders", &["rate", "branch_id", "project_id"]),
     ("items", &["variant_of", "attributes", "std_cost", "tax_category", "revenue_account_id", "expense_account_id", "cogs_account_id", "inventory_account_id", "last_counted_on"]),
@@ -3165,6 +3204,8 @@ pub static REPORTS: LazyLock<Vec<Report>> = LazyLock::new(|| {
         rep("contract_renewals", "Contracts coming to an end", "ar", vec![]),
         rep("cis_return", "CIS monthly return figures", "ap", range()),
         rep("holiday_balances", "Holiday balances", "projects", asof()),
+        rep("possible_duplicates", "Possible duplicates", "crm", vec![]),
+        rep("by_reason", "Adjustments by reason", "gl", range()),
         rep("machine_utilisation", "Machine use", "manufacturing", range()),
         rep("rfq_comparison", "Vendor quotes side by side", "purchasing", vec![rf("rfq_id", "Request", "rfqs").req()]),
         rep("short_with_substitutes", "Short items and their substitutes", "inventory", vec![]),

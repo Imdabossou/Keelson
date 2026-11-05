@@ -28,6 +28,8 @@ pub async fn migrate(admin_url: &str, app_url: &str) -> anyhow::Result<()> {
         format!("grant usage on schema public to {role}"),
         format!("grant select, insert, update, delete on all tables in schema public to {role}"),
         format!("revoke update, delete on audit_log, stock_moves from {role}"),
+        // Only to wipe a person's details from an entry. A trigger refuses anything else.
+        format!("grant update (before, after) on audit_log to {role}"),
         format!("revoke insert, update, delete on plans, currencies from {role}"),
         format!("grant execute on all functions in schema public to {role}"),
         format!("grant usage on all sequences in schema public to {role}"),

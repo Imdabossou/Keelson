@@ -120,8 +120,22 @@ pub async fn decide(c: &mut PgConnection, ctx: &Ctx, id: Uuid, approve: bool, co
         return rule("Someone else must decide this: you asked for it.");
     }
     let mine: Uuid = sqlx::query_scalar("select role_id from memberships where user_id = $1").bind(ctx.user_id).fetch_one(&mut *c).await?;
-    if mine != row.get::<Uuid, _>("role_id") && !ctx.perms.iter().any(|p| p == "*") {
-        return Err(AppError::Forbidden("Your role cannot decide this request.".into()));
+    let wanted: Uuid = row.get("role_id");
+    // Someone covering for a person with the right role can decide, for the dates agreed. It says so on the record.
+    let mut standing_in: Option<String> = None;
+    if mine != wanted && !ctx.perms.iter().any(|p| p == "*") {
+        standing_in = sqlx::query_scalar(
+            "select u.name from approval_delegates d join memberships f on f.id = d.from_membership_id join memberships t on t.id = d.to_membership_id join users u on u.id = f.user_id
+             where d.active and current_date between d.from_date and d.to_date and t.user_id = $1 and t.active and f.role_id = $2 and f.user_id <> $3 limit 1",
+        )
+        .bind(ctx.user_id)
+        .bind(wanted)
+        .bind(row.get::<Uuid, _>("requested_by"))
+        .fetch_optional(&mut *c)
+        .await?;
+        if standing_in.is_none() {
+            return Err(AppError::Forbidden("Your role cannot decide this request.".into()));
+        }
     }
     // Two signatures have to come from two people, or the chain means nothing.
     let (entity_id, action, doc_version, amount, step): (Uuid, String, i32, Decimal, i32) = (row.get("entity_id"), row.get("action"), row.get("doc_version"), row.get("amount"), row.get("step"));
@@ -137,12 +151,13 @@ pub async fn decide(c: &mut PgConnection, ctx: &Ctx, id: Uuid, approve: bool, co
     if approve && signed_before {
         return rule("You have already approved an earlier step of this. Someone else must approve this one.");
     }
-    sqlx::query("update approval_requests set status = $2, decided_by_name = $3, decided_by = $5, decided_at = now(), comment = $4, version = version + 1 where id = $1")
+    sqlx::query("update approval_requests set status = $2, decided_by_name = $3, decided_by = $5, decided_at = now(), comment = $4, on_behalf_of = $6, version = version + 1 where id = $1")
         .bind(id)
         .bind(if approve { "approved" } else { "rejected" })
         .bind(&ctx.user_name)
         .bind(comment)
         .bind(ctx.user_id)
+        .bind(&standing_in)
         .execute(&mut *c)
         .await?;
     // The next person's request goes straight into their queue.
