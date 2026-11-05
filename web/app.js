@@ -721,6 +721,17 @@ function themeControl() {
   } }, ['system', 'light', 'dark'].map((o) => h('option', { value: o, selected: o === cur }, o === 'system' ? 'Match this device' : nice(o))));
 }
 
+function signInsPanel() {
+  const body = h('div', { class: 'log' });
+  const WORDS = { signed_in: 'Signed in', wrong_password: 'Wrong password', wrong_code: 'Wrong code', password_changed: 'Password changed', signed_out_everywhere: 'Signed out everywhere' };
+  guard(async () => {
+    const d = await api('GET', '/auth/events');
+    body.replaceChildren(...(d.rows.length ? d.rows.slice(0, 10).map((e) => h('div', {}, WORDS[e.kind] || nice(e.kind), h('div', { class: 'when' }, `${fmtDateTime(e.at)}${e.ip && e.ip !== 'direct' ? ', from ' + e.ip : ''}`))) : [h('div', { class: 'when' }, 'Nothing yet.')]));
+  })();
+  return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Recent sign-ins'),
+    h('button', { class: 'mini', onclick: guard(async () => { await api('POST', '/auth/logout-all', {}); state.me = null; go('#/login'); }) }, 'Sign out everywhere')), h('div', { class: 'panel-body' }, body));
+}
+
 function twoFactorPanel() {
   const body = h('div', { class: 'panel-body' });
   const showOff = () => {
@@ -992,7 +1003,7 @@ function settingsScreen() {
       h('div', { class: 'field' }, h('label', {}, ' '), h('button', { onclick: guard(async () => { await api('POST', '/auth/password', pw); setMsg('Password changed. Other devices are signed out.', 'ok'); }) }, 'Change password')))
   )));
   panels[0].querySelectorAll('input[aria-label$="password"]').forEach((i) => { i.type = 'password'; i.autocomplete = 'off'; });
-  if (!state.me.sso) panels.push(twoFactorPanel());
+  if (!state.me.sso) panels.push(twoFactorPanel(), signInsPanel());
   if (t) {
     panels.push(h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Company')), h('div', { class: 'panel-body' }, h('div', { class: 'form-grid' },
       h('div', { class: 'field' }, h('label', {}, 'Name'), h('div', { class: 'value' }, t.name)),
@@ -1120,7 +1131,11 @@ function resetScreen(token) {
 function inviteScreen(token) {
   const v = { token };
   authBox('Join your team', [authField('Your name (new accounts)', 'text', v, 'name', { required: false, autocomplete: 'name' }), authField('Password', 'password', v, 'password', { autocomplete: 'new-password' })], 'Accept invitation',
-    async () => { await api('POST', '/auth/accept-invite', v); await afterAuth(); });
+    async () => {
+      const d = await api('POST', '/auth/accept-invite', v);
+      if (d.sign_in) { location.hash = '#/login'; return; }
+      await afterAuth();
+    });
 }
 
 async function afterAuth() { await loadSession(); if (location.hash === '#/') render(); else location.hash = '#/'; }

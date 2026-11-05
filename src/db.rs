@@ -30,6 +30,7 @@ pub async fn migrate(admin_url: &str, app_url: &str) -> anyhow::Result<()> {
         format!("revoke update, delete on audit_log, stock_moves from {role}"),
         format!("revoke insert, update, delete on plans, currencies from {role}"),
         format!("grant execute on all functions in schema public to {role}"),
+        format!("grant usage on all sequences in schema public to {role}"),
     ] {
         sqlx::query(AssertSqlSafe(stmt.clone())).execute(&admin).await?;
     }
@@ -62,7 +63,8 @@ pub async fn user_tx(pool: &PgPool, user: Option<Uuid>) -> Result<Tx> {
 /// A transaction that can only see and change rows of one tenant.
 pub async fn tenant_tx(pool: &PgPool, tenant: Uuid, user: Uuid) -> Result<Tx> {
     let mut tx = pool.begin().await?;
-    sqlx::query("select set_config('app.tenant_id', $1, true), set_config('app.user_id', $2, true)")
+    // One company's heavy report must not hold a connection forever.
+    sqlx::query("select set_config('app.tenant_id', $1, true), set_config('app.user_id', $2, true), set_config('statement_timeout', '120s', true)")
         .bind(tenant.to_string())
         .bind(user.to_string())
         .execute(&mut *tx)

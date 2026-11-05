@@ -61,6 +61,19 @@ pub async fn safe_client(url: &str, allow_private: bool) -> Result<(Client, Url)
     Ok((client, parsed))
 }
 
+/// Reads a JSON answer from an address a customer chose, up to a sensible size, so nobody can answer with gigabytes.
+pub async fn read_json(mut res: reqwest::Response) -> Option<serde_json::Value> {
+    const MAX: usize = 1024 * 1024;
+    let mut buf = Vec::new();
+    while let Some(chunk) = res.chunk().await.ok()? {
+        if buf.len() + chunk.len() > MAX {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

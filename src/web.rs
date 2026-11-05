@@ -41,6 +41,21 @@ pub async fn security_headers(req: Request, next: Next) -> Response {
     r
 }
 
+/// Keeps one sign-in or token from swamping the server. Unsigned callers have their own limits at sign-in.
+pub async fn rate_limit(State(st): State<AppState>, req: Request, next: Next) -> Response {
+    let limit = st.cfg.api_rate_per_minute;
+    if limit > 0 {
+        let h = req.headers();
+        let credential = h.get(header::AUTHORIZATION).or_else(|| h.get(header::COOKIE)).and_then(|v| v.to_str().ok());
+        if let Some(c) = credential
+            && let Err(e) = st.limiter.hit(&format!("api:{}", crate::auth::sha256_hex(c)), limit, std::time::Duration::from_secs(60))
+        {
+            return e.into_response();
+        }
+    }
+    next.run(req).await
+}
+
 pub async fn healthz(State(st): State<AppState>) -> Result<Json<Value>> {
     sqlx::query("select 1").execute(&st.pool).await?;
     Ok(Json(json!({"status": "ok"})))
@@ -52,7 +67,8 @@ pub async fn meta(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>> {
     let reports: Vec<&meta::Report> = meta::REPORTS.iter().filter(|r| ctx.can(&format!("{}.read", r.module))).collect();
     let currencies: Value = sqlx::query_scalar("select jsonb_object_agg(code, decimals) from currencies").fetch_one(&st.pool).await?;
     let mut tx = ctx.begin(&st).await?;
-    let custom: Vec<Value> = sqlx::query_scalar("select jsonb_build_object('resource', resource, 'name', name, 'label', label, 'kind', kind, 'options', options, 'required', required, 'show_in_list', show_in_list) from custom_fields order by name").fetch_all(&mut *tx).await?;
+    // Customers in the portal see none of how a company has set itself up.
+    let custom: Vec<Value> = sqlx::query_scalar("select jsonb_build_object('resource', resource, 'name', name, 'label', label, 'kind', kind, 'options', options, 'required', required, 'show_in_list', show_in_list) from custom_fields where $1 order by name").bind(ctx.party_id.is_none()).fetch_all(&mut *tx).await?;
     let saved: Vec<Value> = if ctx.can("reports.read") { sqlx::query_scalar("select jsonb_build_object('id', id, 'name', name) from custom_reports order by name").fetch_all(&mut *tx).await? } else { vec![] };
     tx.commit().await?;
     Ok(Json(json!({

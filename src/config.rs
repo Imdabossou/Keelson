@@ -27,6 +27,8 @@ pub struct Config {
     pub gocardless_secret_id: Option<String>,
     pub gocardless_secret_key: Option<String>,
     pub gocardless_api_base: Option<String>,
+    /// Requests a minute per sign-in or token. Zero turns the limit off.
+    pub api_rate_per_minute: u32,
 }
 
 fn opt(name: &str) -> Option<String> {
@@ -63,6 +65,7 @@ impl Config {
             gocardless_secret_id: opt("GOCARDLESS_SECRET_ID"),
             gocardless_secret_key: opt("GOCARDLESS_SECRET_KEY"),
             gocardless_api_base: opt("GOCARDLESS_API_BASE"),
+            api_rate_per_minute: std::env::var("API_RATE_PER_MINUTE").ok().and_then(|s| s.parse().ok()).unwrap_or(1200),
         })
     }
 }

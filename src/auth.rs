@@ -297,6 +297,9 @@ pub async fn login(State(state): State<AppState>, headers: HeaderMap, Json(b): J
     };
     let ok = verify_password(b.password, hash).await;
     let Some(user) = id.filter(|_| ok) else {
+        if let Some(u) = id {
+            record_event(&state, u, "wrong_password", &headers).await;
+        }
         return Err(AppError::Rule("Email or password is wrong.".into()));
     };
     // Only someone with the right password learns any of this.
@@ -309,6 +312,7 @@ pub async fn login(State(state): State<AppState>, headers: HeaderMap, Json(b): J
         sqlx::query("insert into login_challenges (token_hash, user_id, expires_at) values ($1,$2, now() + interval '5 minutes')").bind(sha256_hex(&challenge)).bind(user).execute(&state.pool).await?;
         return Ok(Json(json!({"two_factor": true, "challenge": challenge})).into_response());
     }
+    record_event(&state, user, "signed_in", &headers).await;
     finish_login(&state, user).await
 }
 
@@ -321,6 +325,32 @@ async fn finish_login(state: &AppState, user: Uuid) -> Result<Response> {
     tx.commit().await?;
     let token = start_session(state, user, tenant).await?;
     Ok(with_cookie(state, &token, json!({"ok": true})))
+}
+
+async fn record_event(state: &AppState, user: Uuid, kind: &str, headers: &HeaderMap) {
+    let ip = client_ip(state, headers);
+    let done = sqlx::query("insert into auth_events (user_id, kind, ip) values ($1,$2,$3)").bind(user).bind(kind).bind(ip).execute(&state.pool).await;
+    if let Err(e) = done {
+        tracing::error!("could not record a sign-in event: {e}");
+    }
+}
+
+/// A person's own recent sign-ins, so they can spot one that was not them.
+pub async fn events(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>> {
+    let su = ctx::session_user(&state, &headers).await?;
+    let rows: Vec<Value> = sqlx::query_scalar("select jsonb_build_object('kind', kind, 'ip', ip, 'at', at) from auth_events where user_id = $1 order by at desc limit 30").bind(su.user_id).fetch_all(&state.pool).await?;
+    Ok(Json(json!({"rows": rows})))
+}
+
+pub async fn logout_all(State(state): State<AppState>, headers: HeaderMap) -> Result<Response> {
+    ctx::check_origin(&state, &axum::http::Method::POST, &headers)?;
+    let su = ctx::session_user(&state, &headers).await?;
+    su.need_full_session()?;
+    sqlx::query("delete from sessions where user_id = $1").bind(su.user_id).execute(&state.pool).await?;
+    record_event(&state, su.user_id, "signed_out_everywhere", &headers).await;
+    let mut r = Json(json!({"ok": true})).into_response();
+    r.headers_mut().insert(header::SET_COOKIE, set_cookie(&state, "", 0));
+    Ok(r)
 }
 
 fn now_secs() -> u64 {
@@ -357,10 +387,13 @@ pub async fn totp_verify(State(state): State<AppState>, headers: HeaderMap, Json
     state.limiter.hit(&format!("2fa:{user}"), 10, Duration::from_secs(300))?;
     let mut tx = state.pool.begin().await?;
     if !check_second_factor(&state, &mut tx, user, &b.code).await? {
+        drop(tx);
+        record_event(&state, user, "wrong_code", &headers).await;
         return rule("That code is not right. Try the next one your app shows.");
     }
     sqlx::query("delete from login_challenges where user_id = $1").bind(user).execute(&mut *tx).await?;
     tx.commit().await?;
+    record_event(&state, user, "signed_in", &headers).await;
     finish_login(&state, user).await
 }
 
@@ -566,6 +599,7 @@ pub async fn change_password(State(state): State<AppState>, headers: HeaderMap, 
     sqlx::query("update users set password_hash = $1 where id = $2").bind(new_hash).bind(su.user_id).execute(&state.pool).await?;
     // Every other session ends: a changed password should lock out whoever had the old one.
     sqlx::query("delete from sessions where user_id = $1 and token_hash <> $2").bind(su.user_id).bind(&su.token_hash).execute(&state.pool).await?;
+    record_event(&state, su.user_id, "password_changed", &headers).await;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -634,9 +668,11 @@ pub async fn accept_invite(State(state): State<AppState>, headers: HeaderMap, Js
     let tenant: Uuid = inv.get("tenant_id");
     let email: String = inv.get("email");
     sqlx::query("select set_config('app.tenant_id', $1, true)").bind(tenant.to_string()).execute(&mut *tx).await?;
-    let existing = sqlx::query("select id, password_hash from users where lower(email) = $1").bind(&email).fetch_optional(&mut *tx).await?;
+    let existing = sqlx::query("select id, password_hash, totp_enabled from users where lower(email) = $1").bind(&email).fetch_optional(&mut *tx).await?;
+    let mut needs_second_factor = false;
     let user: Uuid = match existing {
         Some(r) => {
+            needs_second_factor = r.get("totp_enabled");
             // An existing account proves itself with its own password, so an invite link alone can't take it over.
             if !verify_password(b.password.clone(), r.get("password_hash")).await {
                 return rule("This email already has an account. Enter that account's password to join.");
@@ -663,6 +699,10 @@ pub async fn accept_invite(State(state): State<AppState>, headers: HeaderMap, Js
         .await?;
     sqlx::query("update invites set accepted_at = now() where id = $1").bind(inv.get::<Uuid, _>("id")).execute(&mut *tx).await?;
     tx.commit().await?;
+    // A password alone is not a sign-in for someone with two-factor on, however it arrived.
+    if needs_second_factor {
+        return Ok(Json(json!({"ok": true, "sign_in": true})).into_response());
+    }
     let token = start_session(&state, user, Some(tenant)).await?;
     Ok(with_cookie(&state, &token, json!({"ok": true})))
 }

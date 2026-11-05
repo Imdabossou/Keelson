@@ -587,7 +587,8 @@ pub async fn update(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Path
     let before = read_row(&mut tx, r, id).await?;
     let obj = clean(&r.fields, &body, false)?;
     let version = body.get("version").and_then(Value::as_i64);
-    if !obj.is_empty() || version.is_some() {
+    // Any change at all moves the version on, since an approval is for one exact version.
+    if !obj.is_empty() || version.is_some() || body.contains_key("lines") || body.contains_key("custom") {
         let cols = obj.keys().cloned().collect::<Vec<_>>().join(", ");
         let set = if obj.is_empty() { String::new() } else { format!("({cols}) = (select {cols} from jsonb_populate_record(null::{}, $3)), ", r.table) };
         let sql = format!("update {} set {set}version = version + 1 where id = $1 and ($2::int is null or version = $2)", r.table);
@@ -810,7 +811,8 @@ pub async fn export_all(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Val
             continue;
         }
         let mut hidden = String::from("to_jsonb(t)");
-        for h in &r.hidden {
+        // A company's export holds everything of theirs, but never secrets or their hashes.
+        for h in r.hidden.iter().filter(|h| h.ends_with("_enc") || h.ends_with("_hash")) {
             hidden = format!("({hidden} - '{h}')");
         }
         let rows: Vec<Value> = sqlx::query_scalar(AssertSqlSafe(format!("select {hidden} from {} t", r.table))).fetch_all(&mut *tx).await?;

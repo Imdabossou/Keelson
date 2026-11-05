@@ -92,7 +92,7 @@ async fn discover(st: &AppState, issuer: &str) -> Result<Discovery> {
     if !res.status().is_success() {
         return Err(bad());
     }
-    let doc: Value = res.json().await.map_err(|_| bad())?;
+    let doc = net::read_json(res).await.ok_or_else(bad)?;
     if doc["issuer"].as_str().map(|s| s.trim_end_matches('/')) != Some(issuer) {
         return Err(bad());
     }
@@ -224,7 +224,7 @@ async fn finish(st: &AppState, headers: &HeaderMap, q: &HashMap<String, String>)
     if !res.status().is_success() {
         return Err(AppError::Rule(format!("token endpoint answered {}", res.status())));
     }
-    let tokens: Value = res.json().await.map_err(|_| AppError::Rule("token answer was not json".into()))?;
+    let tokens = net::read_json(res).await.ok_or_else(|| AppError::Rule("token answer was not json".into()))?;
     let id_token = tokens["id_token"].as_str().ok_or_else(|| AppError::Rule("no id token".into()))?;
     let now = chrono::Utc::now().timestamp();
     let claims = check_claims(id_token, &issuer, &client_id, row.get("nonce"), now)?;

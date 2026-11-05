@@ -1201,7 +1201,11 @@ fn all() -> Vec<Res> {
         ],
     ));
     v.push(master(
-        base("employees", "Employees", "Employee", "projects", "employees", "code || ' ' || name", "code"),
+        // Everyone with a project can see who people are. Pay and personal details are for payroll only.
+        Res {
+            hidden: vec!["annual_salary", "hourly_wage", "tax_code", "tax_reference", "date_of_birth", "gender", "address", "postcode", "student_loan_plan", "postgraduate_loan", "pension_member", "pay_basis", "start_date", "leave_date"],
+            ..base("employees", "Employees", "Employee", "projects", "employees", "code || ' ' || name", "code")
+        },
         &["code", "name", "email"],
         vec![
             text("code", "Code").req().ls(),

@@ -55,6 +55,8 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/signup", post(auth::signup))
         .route("/auth/login", post(auth::login))
         .route("/auth/logout", post(auth::logout))
+        .route("/auth/logout-all", post(auth::logout_all))
+        .route("/auth/events", get(auth::events))
         .route("/auth/switch", post(auth::switch))
         .route("/auth/company", post(auth::new_company))
         .route("/auth/password", post(auth::change_password))
@@ -121,7 +123,8 @@ pub fn router(state: AppState) -> Router {
         .route("/r/{res}/{id}/history", get(crud::history))
         .route("/r/{res}/{id}/notes", post(crud::add_note))
         .route("/r/{res}/{id}/attachments", get(files::list).post(files::upload))
-        .route("/attachments/{id}", get(files::download).merge(delete(files::remove)));
+        .route("/attachments/{id}", get(files::download).merge(delete(files::remove)))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), web::rate_limit));
     Router::new()
         .nest("/api", api)
         .route("/healthz", get(web::healthz))
@@ -131,5 +134,7 @@ pub fn router(state: AppState) -> Router {
         .layer(tower_http::limit::RequestBodyLimitLayer::new(8 * 1024 * 1024))
         .layer(tower_http::compression::CompressionLayer::new())
         .layer(tower_http::trace::TraceLayer::new_for_http())
+        // A bug in one request answers that request with an error and leaves everything else running.
+        .layer(tower_http::catch_panic::CatchPanicLayer::new())
         .with_state(state)
 }
