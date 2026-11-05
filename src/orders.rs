@@ -33,6 +33,10 @@ pub async fn confirm_sales(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<
         return rule("Add at least one line before confirming.");
     }
     let party: Uuid = r.get("party_id");
+    let hold: bool = sqlx::query_scalar("select on_hold from business_accounts where id = $1").bind(party).fetch_one(&mut *c).await?;
+    if hold {
+        return rule("This customer is on hold. Take them off hold on their record to confirm orders.");
+    }
     let limit: Option<Decimal> = sqlx::query_scalar("select credit_limit from business_accounts where id = $1").bind(party).fetch_one(&mut *c).await?;
     if let Some(limit) = limit {
         let rate = gl::resolve_rate(c, ctx, &r.get::<String, _>("currency"), r.get("date"), None).await?;
@@ -53,9 +57,12 @@ pub async fn confirm_sales(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<
 }
 
 pub async fn create_shipment(c: &mut PgConnection, id: Uuid) -> Result<Uuid> {
-    let o = sqlx::query("select status, party_id, warehouse_id, number from sales_orders where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
+    let o = sqlx::query("select o.status, o.party_id, o.warehouse_id, o.number, b.on_hold from sales_orders o join business_accounts b on b.id = o.party_id where o.id = $1 for update of o").bind(id).fetch_one(&mut *c).await?;
     if o.get::<String, _>("status") != "open" {
         return rule("Only an open order can be shipped.");
+    }
+    if o.get::<bool, _>("on_hold") {
+        return rule("This customer is on hold, so nothing ships to them.");
     }
     let wh: Option<Uuid> = o.get("warehouse_id");
     let Some(wh) = wh else { return rule("Set the Ship from warehouse on the order first.") };
@@ -133,7 +140,7 @@ pub async fn create_sales_invoice(c: &mut PgConnection, id: Uuid) -> Result<Uuid
     }
     // Anything already on a live invoice, draft or released, is not invoiced twice.
     let rows = sqlx::query(
-        "select l.id, l.item_id, l.description, l.unit_price, l.tax_code_id, l.uom,
+        "select l.id, l.item_id, l.description, l.unit_price, l.tax_code_id, l.uom, l.discount_percent,
                 (case when i.type = 'stock' or l.drop_ship then l.shipped_qty else l.qty end)
                 - coalesce((select sum(x.qty) from invoice_lines x join invoices v on v.id = x.invoice_id where x.so_line_id = l.id and v.status <> 'void'), 0) as open
          from sales_order_lines l join items i on i.id = l.item_id where l.order_id = $1 order by l.line_no",
@@ -159,7 +166,7 @@ pub async fn create_sales_invoice(c: &mut PgConnection, id: Uuid) -> Result<Uuid
     .fetch_one(&mut *c)
     .await?;
     for (i, l) in rows.iter().enumerate() {
-        sqlx::query("insert into invoice_lines (invoice_id, line_no, item_id, description, qty, unit_price, tax_code_id, so_line_id, project_id, uom) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
+        sqlx::query("insert into invoice_lines (invoice_id, line_no, item_id, description, qty, unit_price, tax_code_id, so_line_id, project_id, uom, discount_percent) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)")
             .bind(inv)
             .bind(i as i32 + 1)
             .bind(l.get::<Uuid, _>("item_id"))
@@ -170,6 +177,7 @@ pub async fn create_sales_invoice(c: &mut PgConnection, id: Uuid) -> Result<Uuid
             .bind(l.get::<Uuid, _>("id"))
             .bind(o.get::<Option<Uuid>, _>("project_id"))
             .bind(l.get::<Option<String>, _>("uom"))
+            .bind(l.get::<Option<Decimal>, _>("discount_percent"))
             .execute(&mut *c)
             .await?;
     }

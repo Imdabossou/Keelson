@@ -240,12 +240,23 @@ pub async fn release_invoice(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resul
             h.date + chrono::Duration::days(days.unwrap_or(0) as i64)
         }
     };
-    sqlx::query("update invoices set status = 'released', rate = $2, total_base = $3, open_balance = total, open_base = $3, journal_id = $4, due_date = $5, version = version + 1 where id = $1")
+    // Early settlement terms, from the document's terms or the party's usual ones.
+    let terms = sqlx::query("select discount_days, discount_percent from payment_terms where id = coalesce($1, (select terms_id from business_accounts where id = $2))").bind(h.terms_id).bind(h.party_id).fetch_optional(&mut *c).await?;
+    let (discount_date, discount_amount) = match terms.filter(|t| !credit && t.get::<Decimal, _>("discount_percent") > Decimal::ZERO) {
+        Some(t) => {
+            let dp: i32 = sqlx::query_scalar("select ks_dp($1)").bind(&h.currency).fetch_one(&mut *c).await?;
+            (Some(h.date + chrono::Duration::days(t.get::<i32, _>("discount_days") as i64)), round_dp(total * t.get::<Decimal, _>("discount_percent") / Decimal::ONE_HUNDRED, dp as u32))
+        }
+        None => (None, Decimal::ZERO),
+    };
+    sqlx::query("update invoices set status = 'released', rate = $2, total_base = $3, open_balance = total, open_base = $3, journal_id = $4, due_date = $5, discount_date = $6, discount_amount = $7, version = version + 1 where id = $1")
         .bind(id)
         .bind(rate)
         .bind(total_base)
         .bind(journal)
         .bind(due)
+        .bind(discount_date)
+        .bind(discount_amount)
         .execute(&mut *c)
         .await?;
     if ar {
@@ -356,9 +367,20 @@ pub async fn release_payment(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resul
         .bind(j)
         .execute(&mut *c)
         .await?;
-    let apps = sqlx::query("select invoice_id, amount from payment_lines where payment_id = $1 order by line_no").bind(id).fetch_all(&mut *c).await?;
+    let apps = sqlx::query("select invoice_id, amount, discount from payment_lines where payment_id = $1 order by line_no").bind(id).fetch_all(&mut *c).await?;
     for a in &apps {
-        apply(c, ctx, Source::Payment(id), a.get("invoice_id"), a.get("amount"), p.date).await?;
+        let (invoice, discount): (Uuid, Decimal) = (a.get("invoice_id"), a.get("discount"));
+        apply(c, ctx, Source::Payment(id), invoice, a.get("amount"), p.date).await?;
+        if discount > Decimal::ZERO {
+            let row = sqlx::query("select discount_amount, discount_date from invoices where id = $1").bind(invoice).fetch_one(&mut *c).await?;
+            if row.get::<Option<NaiveDate>, _>("discount_date").is_none_or(|d| p.date > d) {
+                return rule("The early settlement date for this document has passed, or it has no such terms.");
+            }
+            if discount > row.get::<Decimal, _>("discount_amount") {
+                return rule(format!("The discount offered is only {}.", row.get::<Decimal, _>("discount_amount").normalize()));
+            }
+            adjust(c, ctx, invoice, "discount", discount, p.date, None).await?;
+        }
     }
     Ok(())
 }
@@ -397,6 +419,41 @@ async fn clear_revaluation(c: &mut PgConnection, ctx: &Ctx, side: &str, reduces:
     let fx = gl::default_account(c, "fx").await?;
     let amt = -control_sign(side, reduces) * adj;
     gl::post(c, ctx, Journal { date, description: "Clear revaluation of voided document".into(), source: "fx_revaluations", source_id: Some(id), lines: vec![Line::new(control, amt).party(party), Line::new(fx, -amt)] }).await?;
+    Ok(())
+}
+
+/// Settles part of a document with no money moving: a discount taken or a debt given up. It reaches the ledger like a payment does.
+pub async fn adjust(c: &mut PgConnection, ctx: &Ctx, invoice: Uuid, kind: &str, amount: Decimal, date: NaiveDate, account: Option<Uuid>) -> Result<()> {
+    if amount <= Decimal::ZERO {
+        return rule("The amount must be greater than zero.");
+    }
+    let inv: Inv = sqlx::query_as(INV).bind(invoice).fetch_one(&mut *c).await?;
+    if inv.status != "released" || inv.doc_type != "invoice" {
+        return rule(format!("{} is not an open, released invoice.", inv.number));
+    }
+    if amount > inv.open_balance {
+        return rule(format!("{} has only {} left open.", inv.number, inv.open_balance.normalize()));
+    }
+    let base = carrying_base(inv.open_balance, inv.open_base, amount, ctx.base_dp);
+    let control = gl::default_account(c, control_role(&inv.side)).await?;
+    let other = match account {
+        Some(a) => a,
+        None => {
+            let role = match (kind, inv.side.as_str()) {
+                ("discount", "ar") => "discount_allowed",
+                ("discount", _) => "discount_received",
+                (_, "ar") => "bad_debts",
+                _ => "discount_received",
+            };
+            gl::default_account(c, role).await?
+        }
+    };
+    // Receivables fall with a credit to the control account; payables fall with a debit.
+    let control_amt = if inv.side == "ar" { -base } else { base };
+    let label = if kind == "discount" { "Settlement discount" } else { "Written off" };
+    let j = gl::post(c, ctx, Journal { date, description: format!("{label}: {}", inv.number), source: "invoice_adjustments", source_id: Some(invoice), lines: vec![Line::new(control, control_amt).party(inv.party_id).desc(inv.number.clone()), Line::new(other, -control_amt).desc(format!("{label}: {}", inv.number))] }).await?;
+    sqlx::query("insert into invoice_adjustments (invoice_id, kind, date, amount, base, journal_id) values ($1,$2,$3,$4,$5,$6)").bind(invoice).bind(kind).bind(date).bind(amount).bind(base).bind(j).execute(&mut *c).await?;
+    sqlx::query("update invoices set open_balance = open_balance - $2, open_base = open_base - $3, version = version + 1 where id = $1").bind(invoice).bind(amount).bind(base).execute(&mut *c).await?;
     Ok(())
 }
 

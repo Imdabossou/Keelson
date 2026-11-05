@@ -184,6 +184,13 @@ pub async fn dispatch(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action
             sqlx::query("update fiscal_periods set status = 'open', version = version + 1 where id = $1 and status = 'closed'").bind(id).execute(&mut *c).await?;
         }
         ("ar_invoices" | "ap_bills", "release") => subledger::release_invoice(c, ctx, id).await?,
+        ("ar_invoices" | "ap_bills", "write_off") => {
+            let open: Decimal = sqlx::query_scalar("select open_balance from invoices where id = $1").bind(id).fetch_one(&mut *c).await?;
+            let amount = p_dec(p, "amount")?.unwrap_or(open);
+            let account = p.get("account_id").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok());
+            subledger::adjust(c, ctx, id, "write_off", amount, p_date(p, "date")?, account).await?;
+        }
+        ("payment_runs", "release") => crate::payruns::release(c, ctx, id).await?,
         ("ar_invoices" | "ap_bills", "void") => subledger::void_invoice(c, ctx, id, p_date(p, "date")?).await?,
         ("ar_invoices" | "ap_bills", "apply_credit") => {
             let amount = p_dec(p, "amount")?.ok_or_else(|| AppError::Rule("Enter an amount.".into()))?;
@@ -285,6 +292,7 @@ pub async fn dispatch_collection(c: &mut PgConnection, ctx: &Ctx, res: &str, act
         ("assets", "depreciate") => depreciate(c, ctx, p_date(p, "through")?).await,
         ("fx_revaluations", "run") => revalue(c, ctx, p_date(p, "date")?).await,
         ("payroll_rates", "load_uk") => crate::payroll::load_uk_rates(c).await,
+        ("payment_runs", "propose") => crate::payruns::propose(c, p_uuid(p, "bank_account_id")?, p_date(p, "date")?, p_date(p, "through")?).await,
         ("dunning_letters", "run") => crate::documents::dunning_run(c, p_date(p, "date")?).await,
         ("recurring_templates", "run_due") => crate::processes::run_due(c, ctx, p_date(p, "through")?, None).await,
         ("deferrals", "recognize") => crate::processes::recognize(c, ctx, p_date(p, "through")?).await,

@@ -7,4 +7,5 @@ mod platform;
 mod processes;
 mod random_walk;
 mod security;
+mod settlement;
 mod support;

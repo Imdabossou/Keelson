@@ -295,7 +295,7 @@ pub async fn invoice_pdf(c: &mut PgConnection, tenant: Uuid, id: Uuid) -> Result
         Col { label: "Amount", x: 465.0, width: 90.0, right: true },
     ];
     s.table_head(&cols);
-    let lines = sqlx::query("select coalesce(l.description, i.name, '') as description, l.qty, l.uom, coalesce(l.unit_price, 0) as price, l.tax_amount, l.amount from invoice_lines l left join items i on i.id = l.item_id where l.invoice_id = $1 order by l.line_no").bind(id).fetch_all(&mut *c).await?;
+    let lines = sqlx::query("select coalesce(l.description, i.name, '') || case when coalesce(l.discount_percent, 0) > 0 then ' (less ' || trim_scale(l.discount_percent) || '%)' else '' end as description, l.qty, l.uom, coalesce(l.unit_price, 0) as price, l.tax_amount, l.amount from invoice_lines l left join items i on i.id = l.item_id where l.invoice_id = $1 order by l.line_no").bind(id).fetch_all(&mut *c).await?;
     for l in &lines {
         let qty = fmt_qty(l.get("qty"));
         let qty = match l.get::<Option<String>, _>("uom").filter(|u| u != "each") {

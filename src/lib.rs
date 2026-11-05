@@ -23,6 +23,7 @@ pub mod net;
 pub mod openapi;
 pub mod orders;
 pub mod payroll;
+pub mod payruns;
 pub mod pdf;
 pub mod pay;
 pub mod portal;
@@ -105,6 +106,8 @@ pub fn router(state: AppState) -> Router {
         .route("/portal/invoices/{id}/pdf", get(documents::portal_invoice))
         .route("/admin/branding", get(documents::get_branding).put(documents::put_branding))
         .route("/admin/branding/logo", axum::routing::put(documents::put_logo))
+        .route("/pay-runs/{id}/bacs.csv", get(payruns::bacs_csv))
+        .route("/pay-runs/{id}/sepa.xml", get(payruns::sepa_xml))
         .route("/group/accounts", get(group::accounts))
         .route("/group/companies", get(group::companies))
         .route("/group/report", get(group::report))

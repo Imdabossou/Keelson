@@ -238,6 +238,7 @@ fn invoice_lines_meta(ar: bool) -> Lines {
             rf("tax_code_id", "Tax", "tax_codes"),
             rf("account_id", "Account", "accounts"),
             rf("project_id", "Project", "projects"),
+            dec("discount_percent", "Discount %"),
             int("defer_months", "Spread over months"),
             date("defer_start", "Spread from"),
             money("amount", "Amount").ro(),
@@ -269,6 +270,9 @@ fn invoice(side: &'static str) -> Res {
     let release = act("release", "Release", &["draft"], if ar { "ar.post" } else { "ap.post" }).primary();
     let duplicate = act("duplicate", "Duplicate", &[], if ar { "ar.write" } else { "ap.write" });
     let repeat = recurring_action(if ar { "ar.post" } else { "ap.post" });
+    let write_off = act("write_off", "Write off", &["released"], if ar { "ar.post" } else { "ap.post" })
+        .confirm("Write this off? It stops being owed, and the ledger records why.")
+        .params(vec![money("amount", "Amount, blank for all that is open"), date("date", "Date").req().def("today"), rf("account_id", "Account, blank for the usual one", "accounts")]);
     let apply = act("apply_credit", "Apply credit", &["released"], if ar { "ar.post" } else { "ap.post" }).params(vec![
         rf("invoice_id", "Open invoice", if ar { "ar_invoices" } else { "ap_bills" }).req(),
         money("amount", "Amount").req(),
@@ -291,6 +295,8 @@ fn invoice(side: &'static str) -> Res {
         money("tax_total", "Tax").ro(),
         money("total", "Total").ro().ls(),
         money("open_balance", "Open balance").ro().ls(),
+        date("discount_date", "Settlement discount until").ro(),
+        money("discount_amount", "Settlement discount").ro(),
         status(&["draft", "released", "void"]),
     ];
     doc_status_rules(Res {
@@ -306,9 +312,9 @@ fn invoice(side: &'static str) -> Res {
             vec![Link { label: "PDF", path: "/api/pdf/ap_bills/{id}", when: vec!["draft", "released", "void"] }]
         },
         actions: if ar {
-            vec![release, act("email", "Email", &["released"], "ar.post").params(vec![text("to", "Send to")]), act("pay_link", "Card payment link", &["released"], "ar.post"), apply, void, duplicate, repeat]
+            vec![release, act("email", "Email", &["released"], "ar.post").params(vec![text("to", "Send to")]), act("pay_link", "Card payment link", &["released"], "ar.post"), apply, write_off, void, duplicate, repeat]
         } else {
-            vec![release, apply, void, duplicate, repeat]
+            vec![release, apply, write_off, void, duplicate, repeat]
         },
         printable: true,
         ..base(name, title, singular, module, "invoices", "number", "date desc, number desc")
@@ -346,6 +352,7 @@ fn payment(side: &'static str) -> Res {
             fields: vec![
                 rf("invoice_id", if ar { "Invoice" } else { "Bill" }, if ar { "ar_invoices" } else { "ap_bills" }).req().fill(&[("amount", "open_balance")]),
                 money("amount", "Amount").req(),
+                money("discount", "Discount taken").def("0"),
             ],
         }),
         actions: vec![
@@ -380,6 +387,7 @@ fn order_lines(ar: bool) -> Lines {
         money("tax_amount", "Tax amount").ro(),
     ];
     if ar {
+        fields.insert(4, dec("discount_percent", "Discount %"));
         fields.push(boolean("drop_ship", "Drop ship"));
         fields.push(rf("vendor_id", "Drop ship vendor", "vendors"));
     }
@@ -525,7 +533,13 @@ fn all() -> Vec<Res> {
     v.push(master(
         base("payment_terms", "Payment terms", "Payment term", "gl", "payment_terms", "code", "code"),
         &["code", "name"],
-        vec![text("code", "Code").req().ls(), text("name", "Name").req().ls(), int("net_days", "Days to pay").req().ls()],
+        vec![
+            text("code", "Code").req().ls(),
+            text("name", "Name").req().ls(),
+            int("net_days", "Days to pay").req().ls(),
+            int("discount_days", "Discount if paid within days").ls(),
+            dec("discount_percent", "Discount %").ls(),
+        ],
     ));
     v.push(Res {
         search: vec![],
@@ -624,7 +638,7 @@ fn all() -> Vec<Res> {
         Res { importable: false, ..base("approval_rules", "Approval rules", "Approval rule", "admin", "approval_rules", "resource", "resource, min_amount") },
         &["resource"],
         vec![
-            en("resource", "Document", &["purchase_orders", "sales_orders", "ap_bills", "ar_invoices", "ap_payments", "journals", "expense_claims"]).req().ls(),
+            en("resource", "Document", &["purchase_orders", "sales_orders", "ap_bills", "ar_invoices", "ap_payments", "journals", "expense_claims", "payment_runs"]).req().ls(),
             money("min_amount", "From amount, base currency").req().ls(),
             rf("role_id", "Approved by role", "roles").req().ls(),
             boolean("active", "Active").def("true").ls(),
@@ -727,12 +741,20 @@ fn all() -> Vec<Res> {
     v.push(master(
         Res {
             fixed: vec![("is_customer", "true")],
+            hidden: vec!["bank_name", "sort_code", "account_number", "iban", "bic"],
             lookup_extra: vec!["currency", "terms_id", "tax_code_id"],
             computed: vec![("balance", "(select coalesce(sum(case i.doc_type when 'credit' then -i.open_base else i.open_base end),0) from invoices i where i.party_id = t.id and i.side = 'ar' and i.status = 'released') - (select coalesce(sum(p.unapplied_base),0) from payments p where p.party_id = t.id and p.side = 'ar' and p.status = 'released')")],
             ..base("customers", "Customers", "Customer", "ar", "business_accounts", "code || ' ' || name", "code")
         },
         &["code", "name", "email"],
-        party_fields(vec![money("credit_limit", "Credit limit"), rf("salesperson_id", "Salesperson", "employees"), money("balance", "Balance").ro().ls()]),
+        party_fields(vec![
+            money("credit_limit", "Credit limit"),
+            boolean("on_hold", "On hold").ls(),
+            rf("salesperson_id", "Salesperson", "employees"),
+            rf("price_list_id", "Price list", "price_lists"),
+            dec("discount_percent", "Discount %"),
+            money("balance", "Balance").ro().ls(),
+        ]),
     ));
     if let Some(c) = v.last_mut() {
         c.links = vec![Link { label: "Statement", path: "/api/pdf/statement/{id}", when: vec![""] }];
@@ -769,15 +791,53 @@ fn all() -> Vec<Res> {
         Res {
             fixed: vec![("is_vendor", "true")],
             lookup_extra: vec!["currency", "terms_id", "tax_code_id"],
-            hidden: vec!["credit_limit", "salesperson_id"],
+            hidden: vec!["credit_limit", "salesperson_id", "price_list_id", "discount_percent"],
             computed: vec![("balance", "(select coalesce(sum(case i.doc_type when 'credit' then -i.open_base else i.open_base end),0) from invoices i where i.party_id = t.id and i.side = 'ap' and i.status = 'released') - (select coalesce(sum(p.unapplied_base),0) from payments p where p.party_id = t.id and p.side = 'ap' and p.status = 'released')")],
             ..base("vendors", "Vendors", "Vendor", "ap", "business_accounts", "code || ' ' || name", "code")
         },
         &["code", "name", "email"],
-        party_fields(vec![money("balance", "Balance").ro().ls()]),
+        party_fields(vec![
+            boolean("on_hold", "On hold, leave out of payment runs").ls(),
+            text("bank_name", "Bank name"),
+            text("sort_code", "Sort code"),
+            text("account_number", "Account number"),
+            text("iban", "IBAN"),
+            text("bic", "BIC"),
+            money("balance", "Balance").ro().ls(),
+        ]),
     ));
     v.push(invoice("ap"));
     v.push(payment("ap"));
+    v.push(Res {
+        search: vec!["number"],
+        can_create: false,
+        edit_when: vec!["draft"],
+        delete_when: vec!["draft"],
+        recalc: Some("run"),
+        number: Some(("payment_run", "RUN-")),
+        links: vec![Link { label: "Bank file (CSV)", path: "/api/pay-runs/{id}/bacs.csv", when: vec!["released"] }, Link { label: "Bank file (SEPA)", path: "/api/pay-runs/{id}/sepa.xml", when: vec!["released"] }],
+        fields: vec![
+            text("number", "Number").ro().ls(),
+            rf("bank_account_id", "Pay from", "bank_accounts").ro().ls(),
+            date("date", "Pay date").req().ls(),
+            money("total", "Total").ro().ls(),
+            status(&["draft", "released"]),
+        ],
+        lines: Some(Lines {
+            table: "payment_run_lines",
+            fk: "run_id",
+            title: "Bills to pay",
+            fixed: true,
+            fields: vec![rf("party_id", "Vendor", "vendors").ro(), rf("invoice_id", "Bill", "ap_bills").ro(), money("amount", "Pay").req(), money("discount", "Discount taken").ro()],
+        }),
+        actions: vec![act("release", "Release", &["draft"], "ap.post").primary().confirm("Pay these bills? A payment is recorded for each vendor.")],
+        collection_actions: vec![act("propose", "Propose a run", &[], "ap.post").params(vec![
+            rf("bank_account_id", "Pay from", "bank_accounts").req(),
+            date("date", "Pay date").req().def("today"),
+            date("through", "Due by").req().def("today"),
+        ])],
+        ..base("payment_runs", "Payment runs", "Payment run", "ap", "payment_runs", "number", "date desc, number desc")
+    });
     // ---------- Cash
     v.push(master(
         Res {
@@ -846,6 +906,26 @@ fn all() -> Vec<Res> {
             act("auto_match", "Match automatically", &[], "cash.post").params(vec![rf("bank_account_id", "Bank account", "bank_accounts").req()]),
         ],
         ..base("bank_statement_lines", "Bank statements", "Statement line", "cash", "bank_statement_lines", "description", "date desc")
+    });
+    // ---------- Pricing
+    v.push(Res {
+        search: vec!["code", "name"],
+        fields: vec![
+            text("code", "Code").req().ls(),
+            text("name", "Name").req().ls(),
+            rf("currency", "Only for currency", "currencies").ls(),
+            date("valid_from", "From").ls(),
+            date("valid_to", "To").ls(),
+            boolean("active", "Active").def("true").ls(),
+        ],
+        lines: Some(Lines {
+            table: "price_list_lines",
+            fk: "list_id",
+            title: "Prices, per base unit",
+            fixed: false,
+            fields: vec![rf("item_id", "Item", "items").req(), qty("min_qty", "From quantity").def("0"), dec("price", "Price").req()],
+        }),
+        ..base("price_lists", "Price lists", "Price list", "sales", "price_lists", "code || ' ' || name", "code")
     });
     // ---------- Inventory
     v.push(master(
@@ -1752,6 +1832,7 @@ pub static REPORTS: LazyLock<Vec<Report>> = LazyLock::new(|| {
         }),
         rep("balance_sheet", "Balance sheet", "gl", asof()),
         rep("cash_flow", "Cash flow", "gl", range()),
+        rep("cash_forecast", "Cash forecast", "cash", vec![]),
         rep("general_ledger", "General ledger", "gl", {
             let mut p = vec![rf("account_id", "Account", "accounts").req()];
             p.extend(range());

@@ -309,6 +309,7 @@ async fn aging(c: &mut PgConnection, q: &Q, side: &str) -> Result<Value> {
               (i.total_base
                + coalesce((select sum(f.adjustment) from fx_revaluation_lines f where f.invoice_id = i.id and f.date <= $2), 0)
                - coalesce((select sum(a.base_target) from applications a where a.invoice_id = i.id and a.date <= $2), 0)
+               - coalesce((select sum(a.base) from invoice_adjustments a where a.invoice_id = i.id and a.date <= $2), 0)
                - coalesce((select sum(a.base_source) from applications a where a.credit_id = i.id and a.date <= $2), 0)) as open
            from invoices i where i.side = $1 and i.status = 'released' and i.date <= $2
            union all
@@ -362,6 +363,7 @@ pub async fn customer_statement(c: &mut PgConnection, q: &Q) -> Result<Value> {
            from invoices where side='ar' and status='released' and party_id=$1
            union all select date, number, 'Payment', -round(amount*rate, app_base_dp()) from payments where side='ar' and status='released' and party_id=$1
            union all select a.date, i.number, 'Exchange difference', a.fx_diff from applications a join invoices i on i.id = a.invoice_id where a.side='ar' and i.party_id=$1 and a.fx_diff <> 0
+           union all select a.date, i.number, case a.kind when 'discount' then 'Settlement discount' else 'Written off' end, -a.base from invoice_adjustments a join invoices i on i.id = a.invoice_id where i.side='ar' and i.party_id=$1
            union all select f.date, i.number, 'Revaluation', case when i.doc_type='credit' then -f.adjustment else f.adjustment end from fx_revaluation_lines f join invoices i on i.id = f.invoice_id where i.side='ar' and i.party_id=$1
            union all select f.date, p.number, 'Revaluation', -f.adjustment from fx_revaluation_lines f join payments p on p.id = f.payment_id where p.side='ar' and p.party_id=$1
          ) x where date <= $3 order by date, number",
@@ -651,8 +653,34 @@ async fn p32(c: &mut PgConnection, q: &Q) -> Result<Value> {
     Ok(json!({"columns": [col("month","Tax month","qty"), col("due_by","Pay by, electronically","text"), col("tax","Income tax","money"), col("employee_ni","Employee NI","money"), col("employer_ni","Employer NI","money"), col("loans","Student loans","money"), col("reclaimed","Reclaimed","money"), col("allowance","Employment Allowance","money"), col("due","Due","money")], "rows": out}))
 }
 
+/// Thirteen weeks of money in and out, from what customers and vendors are due to pay and be paid.
+async fn cash_forecast(c: &mut PgConnection) -> Result<Value> {
+    let today = today();
+    let mut bal: Decimal = sqlx::query_scalar("select coalesce(sum(l.debit - l.credit),0)::numeric from journal_lines l join journals j on j.id = l.journal_id where j.status <> 'draft' and j.date <= current_date and l.account_id in (select account_id from bank_accounts)").fetch_one(&mut *c).await?;
+    let mut out = vec![json!({"week": "Cash now", "closing": n(bal), "_style": "total"})];
+    for w in 0..13 {
+        let from = today + chrono::Duration::days(w * 7);
+        let to = from + chrono::Duration::days(6);
+        // The first week carries everything already overdue.
+        let floor = if w == 0 { NaiveDate::from_ymd_opt(1900, 1, 1).expect("valid") } else { from };
+        let row = sqlx::query(
+            "select coalesce(sum(open_base) filter (where side = 'ar'),0)::numeric as money_in, coalesce(sum(open_base) filter (where side = 'ap'),0)::numeric as money_out
+             from invoices where status = 'released' and doc_type = 'invoice' and open_balance > 0 and coalesce(due_date, date) between $1 and $2",
+        )
+        .bind(floor)
+        .bind(to)
+        .fetch_one(&mut *c)
+        .await?;
+        let (i, o): (Decimal, Decimal) = (row.get("money_in"), row.get("money_out"));
+        bal += i - o;
+        out.push(json!({"week": from.to_string(), "money_in": n(i), "money_out": n(o), "closing": n(bal)}));
+    }
+    Ok(json!({"columns": [col("week","Week starting","text"), col("money_in","Due from customers","money"), col("money_out","Due to vendors","money"), col("closing","Cash at end of week","money")], "rows": out}))
+}
+
 async fn build(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
     match name {
+        "cash_forecast" => cash_forecast(c).await,
         "p32" => p32(c, q).await,
         "lot_trace" => lot_trace(c, q).await,
         "trial_balance" => trial_balance(c, q).await,

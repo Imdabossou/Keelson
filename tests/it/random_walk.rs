@@ -59,6 +59,9 @@ async fn walk(seed: u64, steps: usize, require_coverage: bool) {
     let wc = c.make("work_centers", json!({"code":"WC","name":"Bench","labor_rate":"17.77","overhead_rate":"3.33"})).await;
     c.make("routing_steps", json!({"bom_id":bom,"work_center_id":wc,"setup_hours":"0.5","run_hours_per_unit":"0.37"})).await;
     let mut payroll_period = 1;
+    let terms = c.make("payment_terms", json!({"code":"SD","name":"Settlement","net_days":30,"discount_days":10,"discount_percent":"2.5"})).await;
+    let plist = c.make("price_lists", json!({"code":"PL","name":"List","lines":[{"item_id":w.service,"min_qty":"0","price":"333.33"},{"item_id":w.service,"min_qty":"3","price":"299.99"}]})).await;
+    let trade = c.make("customers", json!({"code":"CT","name":"Trade","terms_id":terms,"price_list_id":plist,"discount_percent":"2"})).await;
     let fifo = c.make("items", json!({"sku":"TF","name":"Fifo item","type":"stock","cost_method":"fifo","sale_price":"9"})).await;
     c.make("item_uoms", json!({"item_id":fifo,"uom":"box","factor":"6"})).await;
     c.make("payroll_employees", json!({"code":"P3","name":"Payee three","annual_salary":"44000.77","tax_code":"S1257L","student_loan_plan":"2","postgraduate_loan":true,"pension_member":true})).await;
@@ -70,7 +73,7 @@ async fn walk(seed: u64, steps: usize, require_coverage: bool) {
     let mut unapplied: Vec<(&str, String)> = vec![];
 
     for i in 0..steps {
-        let op = r.random_range(0..30);
+        let op = r.random_range(0..33);
         let item = items[r.random_range(0..items.len())].clone();
         let (q, p, rate) = (pick(&mut r, QTYS), pick(&mut r, PRICES), pick(&mut r, RATES));
         let foreign = r.random_bool(0.4);
@@ -182,7 +185,7 @@ async fn walk(seed: u64, steps: usize, require_coverage: bool) {
                 // Sometimes overpay, leaving cash unapplied.
                 let amount = if r.random_bool(0.2) { part + d("5.55") } else { part };
                 // And sometimes record cash now and apply it later.
-                let later = r.random_bool(0.3);
+                let later = r.random_bool(0.5);
                 let lines = if later { json!([]) } else { json!([{"invoice_id":inv,"amount":part.to_string()}]) };
                 let d2 = c.call("POST", &format!("/api/r/{payres}"), Some(json!({"party_id":row["party_id"],"bank_account_id":bank,"rate": if row["currency"] == "EUR" { Some(rate) } else { None },"amount":amount.to_string(),"lines":lines}))).await;
                 if tally.ok("payment", &d2) {
@@ -208,7 +211,7 @@ async fn walk(seed: u64, steps: usize, require_coverage: bool) {
             }
             13 => {
                 // Voids: of invoices, bills and payments, often refused because something is applied.
-                if !unapplied.is_empty() && r.random_bool(0.5) {
+                if !unapplied.is_empty() && r.random_bool(0.8) {
                     let (res, x) = unapplied.swap_remove(r.random_range(0..unapplied.len()));
                     tally.ok("void payment", &c.act_raw(res, &x, "void", json!({})).await);
                     continue;
@@ -291,6 +294,35 @@ async fn walk(seed: u64, steps: usize, require_coverage: bool) {
                 if tally.ok("box order", &so) { let id = so.1["id"].as_str().unwrap().to_string(); c.act_raw("sales_orders", &id, "confirm", json!({})).await; sos.push(id); }
                 let po = c.call("POST", "/api/r/purchase_orders", Some(json!({"party_id":w.vendor,"warehouse_id":w.wh,"lines":[{"item_id":fifo,"qty":q,"uom":"box","unit_price":p}]}))).await;
                 if tally.ok("box purchase", &po) { let id = po.1["id"].as_str().unwrap().to_string(); c.act_raw("purchase_orders", &id, "approve", json!({})).await; pos.push(id); }
+            }
+            30 => {
+                // Writing off part or all of something, on either side.
+                if r.random_bool(0.5) {
+                    if let Some(x) = pick_id(&mut r, &ar) { tally.ok("write off", &c.act_raw("ar_invoices", &x, "write_off", if r.random_bool(0.5) { json!({"amount":"0.37"}) } else { json!({}) }).await); }
+                } else if let Some(x) = pick_id(&mut r, &ap) { tally.ok("write off", &c.act_raw("ap_bills", &x, "write_off", json!({})).await); }
+            }
+            31 => {
+                // Sold on a price list and customer discount, with settlement terms.
+                let d = c.call("POST", "/api/r/ar_invoices", Some(json!({"party_id":trade,"lines":[{"item_id":w.service,"qty":q,"discount_percent":"7.5"}]}))).await;
+                if tally.ok("trade invoice", &d) {
+                    let id = d.1["id"].as_str().unwrap().to_string();
+                    if tally.ok("release trade", &c.act_raw("ar_invoices", &id, "release", json!({})).await) {
+                        let row = c.read("ar_invoices", &id).await;
+                        let (total, disc) = (num(&row["total"]), num(&row["discount_amount"]));
+                        if disc > d0() && total > disc {
+                            let p = c.call("POST", "/api/r/ar_payments", Some(json!({"party_id":trade,"bank_account_id":w.bank,"amount":(total - disc).to_string(),"lines":[{"invoice_id":id,"amount":(total - disc).to_string(),"discount":disc.to_string()}]}))).await;
+                            if tally.ok("settle early", &p) { let pid = p.1["id"].as_str().unwrap().to_string(); tally.ok("release early", &c.act_raw("ar_payments", &pid, "release", json!({})).await); }
+                        }
+                        ar.push(id);
+                    }
+                }
+            }
+            32 => {
+                let today = chrono::Local::now().date_naive();
+                let m = c.call("POST", "/api/r/payment_runs/actions/propose", Some(json!({"bank_account_id":w.bank,"date":today,"through":today + chrono::Duration::days(60)}))).await;
+                tally.ok("propose run", &m);
+                let list = c.get("/api/r/payment_runs?filter.status=draft").await;
+                if let Some(id) = list["rows"][0]["id"].as_str() { tally.ok("release run", &c.act_raw("payment_runs", id, "release", json!({})).await); }
             }
             17 => {
                 // A backdated receipt or issue, so later issues get recosted.
@@ -411,10 +443,14 @@ async fn walk(seed: u64, steps: usize, require_coverage: bool) {
     if !require_coverage {
         return;
     }
-    for step in ["release receipt", "release bill", "release shipment", "release invoice", "release direct", "release direct bill", "release payment", "complete", "release stock move", "post", "apply payment", "void payment", "revalue", "release backdated", "release landed", "release customer return", "release vendor return", "drop po", "release pay run", "pay", "complete service", "release service invoice", "release deferred", "recognize", "release claim", "settle", "release fifo"] {
+    for step in ["release receipt", "release bill", "release shipment", "release invoice", "release direct", "release direct bill", "release payment", "complete", "release stock move", "post", "apply payment", "void payment", "revalue", "release backdated", "release landed", "release customer return", "release vendor return", "drop po", "release pay run", "pay", "complete service", "release service invoice", "release deferred", "recognize", "release claim", "settle", "release fifo", "write off", "release early", "release run"] {
         assert!(tally.0.get(step).is_some_and(|x| x.0 > 0), "seed {seed}: '{step}' never succeeded, so this walk proves little: {:?}", tally.0);
     }
     assert!(released > steps as i32 / 8, "seed {seed}: too few steps did anything ({released}), so this walk proves little");
+}
+
+fn d0() -> rust_decimal::Decimal {
+    d("0")
 }
 
 fn d_two() -> rust_decimal::Decimal {

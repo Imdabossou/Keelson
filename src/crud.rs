@@ -426,6 +426,9 @@ pub async fn recalc(c: &mut PgConnection, r: &Res, id: Uuid) -> Result<()> {
     if kind == "exp" {
         return crate::processes::recalc_claim(c, id).await;
     }
+    if kind == "run" {
+        return crate::payruns::recalc(c, id).await;
+    }
     let (lines, fk, price, hdr) = match kind {
         "ar" => ("invoice_lines", "invoice_id", "sale_price", "invoices"),
         "ap" => ("invoice_lines", "invoice_id", "last_cost", "invoices"),
@@ -476,11 +479,37 @@ pub async fn recalc(c: &mut PgConnection, r: &Res, id: Uuid) -> Result<()> {
     .bind(id)
     .execute(&mut *c)
     .await?;
+    // Selling prices: the customer's list beats the item's usual price, unless someone typed a different one.
+    if matches!(kind, "ar" | "so") {
+        let factor = if kind == "so" { "l.uom_factor" } else { "1" };
+        let base_qty = format!("(l.qty * {factor})");
+        sqlx::query(AssertSqlSafe(format!(
+            "update {lines} l set unit_price = coalesce((
+               select x.price * {factor} from price_list_lines x join price_lists pl on pl.id = x.list_id
+               where x.list_id = b.price_list_id and x.item_id = l.item_id and x.min_qty <= {base_qty} and pl.active
+                 and (pl.currency is null or pl.currency = h.currency)
+                 and (pl.valid_from is null or pl.valid_from <= h.date) and (pl.valid_to is null or pl.valid_to >= h.date)
+               order by x.min_qty desc limit 1), l.unit_price)
+             from items i, {hdr} h, business_accounts b
+             where l.{fk} = $1 and h.id = $1 and i.id = l.item_id and b.id = h.party_id and (l.unit_price is null or l.unit_price = i.sale_price * {factor})"
+        )))
+        .bind(id)
+        .execute(&mut *c)
+        .await?;
+        sqlx::query(AssertSqlSafe(format!(
+            "update {lines} l set discount_percent = b.discount_percent from {hdr} h, business_accounts b
+             where l.{fk} = $1 and h.id = $1 and b.id = h.party_id and l.discount_percent is null and b.discount_percent > 0"
+        )))
+        .bind(id)
+        .execute(&mut *c)
+        .await?;
+    }
     // Amounts round to the document's own currency: none for yen, three places for dinars.
     let dp = format!("(select ks_dp(currency) from {hdr} where id = $1)");
+    let less = if matches!(kind, "ar" | "ap" | "so") { "(1 - coalesce(l.discount_percent, 0) / 100)" } else { "1" };
     sqlx::query(AssertSqlSafe(format!(
-        "update {lines} l set amount = round(l.qty * coalesce(l.unit_price, 0), {dp}),
-           tax_amount = ks_line_tax(l.tax_code_id, round(l.qty * coalesce(l.unit_price, 0), {dp}), {dp})
+        "update {lines} l set amount = round(l.qty * coalesce(l.unit_price, 0) * {less}, {dp}),
+           tax_amount = ks_line_tax(l.tax_code_id, round(l.qty * coalesce(l.unit_price, 0) * {less}, {dp}), {dp})
          where l.{fk} = $1"
     )))
     .bind(id)
