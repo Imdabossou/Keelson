@@ -618,6 +618,33 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
                    from invoices i join business_accounts b on b.id = i.party_id where i.side='ap' and i.status='released' and i.date between '{from}' and '{to}' group by b.code, b.name order by net desc"),
             )
         }
+        // Who could take a job: holding what it needs on that day. What they have booked that day is beside it.
+        "who_can_do" => {
+            let (order, on) = (p_uuid(q, "order_id")?, p_date(q, "date", today())?);
+            (
+                vec![col("name","Technician","text"), col("skill","Holds","text"), col("expires_on","Until","date"), col("booked","Hours booked that day","qty")],
+                format!("with job as (select o.required_skill_id as skill from service_orders o where o.id = '{order}')
+                   select e.name, s.name as skill, h.expires_on,
+                          coalesce((select round(sum(extract(epoch from a.ends_at - a.starts_at) / 3600)::numeric, 2) from service_appointments a where a.employee_id = e.id and a.status <> 'cancelled' and a.starts_at::date = '{on}'), 0) as booked
+                   from employees e cross join job left join employee_skills h on h.employee_id = e.id and h.skill_id = job.skill left join skills s on s.id = job.skill
+                   where e.active and e.is_technician and (job.skill is null or (h.id is not null and (h.expires_on is null or h.expires_on >= '{on}')))
+                   order by booked, e.name"),
+            )
+        }
+        "due_soon" => {
+            let days: i64 = q.get("days").and_then(|d| d.parse().ok()).filter(|d| (0..=3650).contains(d)).unwrap_or(30);
+            let until = today() + chrono::Duration::days(days);
+            (
+                vec![col("what","What","text"), col("who","Whose","text"), col("detail","Due for","text"), col("due","Due","date")],
+                format!("select * from (
+                     select 'Vehicle' as what, v.registration as who, 'MOT' as detail, v.mot_due as due from vehicles v where v.active and v.mot_due <= '{until}'
+                     union all select 'Vehicle', v.registration, 'Service', v.service_due from vehicles v where v.active and v.service_due <= '{until}'
+                     union all select 'Vehicle', v.registration, 'Insurance', v.insurance_due from vehicles v where v.active and v.insurance_due <= '{until}'
+                     union all select 'Licence', e.name, s.name, h.expires_on from employee_skills h join employees e on e.id = h.employee_id join skills s on s.id = h.skill_id where e.active and h.expires_on <= '{until}'
+                     union all select 'Maintenance', q.code || ' ' || q.name, t.name, m.next_due from maintenance_plans m join equipment q on q.id = m.equipment_id join service_templates t on t.id = m.template_id where m.active and m.next_due <= '{until}'
+                   ) x order by due, what, who"),
+            )
+        }
         "stock_valuation" => (
             vec![col("sku","SKU","text"), col("name","Item","text"), col("warehouse","Warehouse","text"), col("qty","Quantity","qty"), col("avg_cost","Average cost","money"), col("value","Value","money")],
             "select i.sku, i.name, w.code as warehouse, b.qty, case when b.qty > 0 then round(b.value / b.qty, 4) else 0 end as avg_cost, b.value

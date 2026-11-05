@@ -1465,7 +1465,7 @@ fn all() -> Vec<Res> {
             rf("export_scenario_id", "Export to run", "export_scenarios"),
             rf("saved_report_id", "Saved report", "custom_reports"),
             text("email_to", "Email to"),
-            en("action_key", "Job to run", &["recurring_templates.run_due", "contracts.run_due", "deferrals.recognize", "assets.depreciate", "fx_revaluations.run", "dunning_letters.run", "production_orders.schedule_plant", "pension_letters.enrol_due", "requisitions.replenish"]),
+            en("action_key", "Job to run", &["recurring_templates.run_due", "contracts.run_due", "maintenance_plans.run_due", "deferrals.recognize", "assets.depreciate", "fx_revaluations.run", "dunning_letters.run", "production_orders.schedule_plant", "pension_letters.enrol_due", "requisitions.replenish"]),
             en("frequency", "How often", &["hourly", "daily", "weekly", "monthly"]).def("daily").ls(),
             f("next_run_at", "Next run", "datetime").req().ls(),
             boolean("active", "Active").def("true").ls(),
@@ -1685,7 +1685,7 @@ fn all() -> Vec<Res> {
     v.push(master(
         base("bins", "Bins", "Bin", "inventory", "bins", "code", "code"),
         &["code", "description"],
-        vec![rf("warehouse_id", "Warehouse", "warehouses").req().ls(), text("code", "Code").req().ls(), text("description", "Description").ls()],
+        vec![rf("warehouse_id", "Warehouse", "warehouses").req().ls(), text("code", "Code").req().ls(), text("description", "Description").ls(), text("aisle", "Aisle or building").ls(), int("pick_seq", "Order when walking the aisles").ls(), boolean("receiving", "Goods arrive here, to be put away").ls()],
     ));
     v.push(Res {
         search: vec!["number", "notes"],
@@ -1992,6 +1992,7 @@ fn all() -> Vec<Res> {
         ..base("sales_orders", "Sales orders", "Sales order", "sales", "sales_orders", "number", "date desc, number desc")
     }));
     v.push(Res {
+        hidden: vec!["picker_id"],
         search: vec!["number"],
         can_create: false,
         edit_when: vec!["draft"],
@@ -2336,6 +2337,74 @@ fn all() -> Vec<Res> {
     }));
     v.push(Res {
         search: vec!["code", "name"],
+        fields: vec![text("code", "Code").req().ls(), text("name", "Name").req().ls()],
+        ..base("skills", "Skills and licences", "Skill or licence", "service", "skills", "name", "name")
+    });
+    v.push(Res {
+        fields: vec![
+            rf("employee_id", "Technician", "employees").req().ls(),
+            rf("skill_id", "Skill or licence", "skills").req().ls(),
+            text("licence_no", "Licence number").ls(),
+            date("expires_on", "Runs out, if it does").ls(),
+        ],
+        ..base("employee_skills", "Who holds what", "Skill held", "service", "employee_skills", "licence_no", "expires_on nulls last")
+    });
+    v.push(Res {
+        search: vec!["registration", "name"],
+        fields: vec![
+            text("registration", "Registration").req().ls(),
+            text("name", "Description").ls(),
+            date("mot_due", "MOT due").ls(),
+            date("service_due", "Service due").ls(),
+            date("insurance_due", "Insurance due").ls(),
+            boolean("active", "Active").def("true").ls(),
+        ],
+        ..base("vehicles", "Vehicles", "Vehicle", "service", "vehicles", "registration", "registration")
+    });
+    v.push(Res {
+        search: vec!["code", "name"],
+        fields: vec![
+            text("code", "Code").req().ls(),
+            text("name", "Name").req().ls(),
+            rf("required_skill_id", "Needs", "skills").ls(),
+            long("description", "What the job is"),
+        ],
+        lines: Some(Lines { table: "service_template_lines", fk: "template_id", show_when: None, title: "Parts and labour", fixed: false, fields: vec![rf("item_id", "Item", "items").req(), qty("qty", "Quantity").def("1")] }),
+        actions: vec![act("create_order", "New service order from this", &[], "service.post").primary().params(vec![rf("party_id", "Customer", "customers").req(), rf("equipment_id", "Equipment", "equipment"), rf("warehouse_id", "Parts from", "warehouses"), date("date", "Date").req().def("today")])],
+        ..base("service_templates", "Service templates", "Service template", "service", "service_templates", "code || ' ' || name", "code")
+    });
+    v.push(Res {
+        fields: vec![
+            rf("equipment_id", "Equipment", "equipment").req().ls(),
+            rf("template_id", "Job", "service_templates").req().ls(),
+            rf("contract_id", "Under contract", "contracts").ls(),
+            rf("warehouse_id", "Parts from", "warehouses"),
+            int("every_months", "Every this many months").req().ls(),
+            date("next_due", "Next due").req().ls(),
+            boolean("active", "Active").def("true").ls(),
+        ],
+        collection_actions: vec![act("run_due", "Raise everything due", &[], "service.post").params(vec![date("through", "Up to").req().def("today")])],
+        ..base("maintenance_plans", "Maintenance plans", "Maintenance plan", "service", "maintenance_plans", "next_due::text", "next_due")
+    });
+    v.push(Res {
+        can_create: false,
+        can_edit: false,
+        can_delete: false,
+        importable: false,
+        fields: vec![
+            f("created_at", "When", "datetime").ro().ls(),
+            rf("item_id", "Item", "items").ro().ls(),
+            rf("warehouse_id", "Warehouse", "warehouses").ro().ls(),
+            text("from_bin", "From").ro().ls(),
+            text("to_bin", "To").ro().ls(),
+            text("lot", "Lot").ro(),
+            f("qty", "Quantity", "qty").ro().ls(),
+            text("moved_by", "By").ro().ls(),
+        ],
+        ..base("bin_moves", "Moves between bins", "Move between bins", "inventory", "bin_moves", "to_bin", "created_at desc")
+    });
+    v.push(Res {
+        search: vec!["code", "name"],
         fields: vec![text("code", "Code").req().ls(), text("name", "Name").req().ls(), boolean("active", "Active").def("true").ls()],
         ..base("cost_codes", "Cost codes", "Cost code", "projects", "cost_codes", "code || ' ' || name", "code")
     });
@@ -2449,6 +2518,7 @@ fn all() -> Vec<Res> {
             money("cost_rate", "Hourly cost").ls(),
             money("bill_rate", "Hourly bill rate").ls(),
             dec("commission_rate", "Commission %"),
+            boolean("is_technician", "Goes on the technicians' board"),
             boolean("active", "Active").def("true").ls(),
         ],
     ));
@@ -2961,7 +3031,7 @@ fn all() -> Vec<Res> {
         ],
     ));
     if let Some(e) = v.last_mut() {
-        e.hidden = vec!["pension_refund_due"];
+        e.hidden = vec!["pension_refund_due", "is_technician"];
         e.actions = vec![
             act("postpone_pension", "Postpone the pension", &[], "payroll.post").params(vec![date("until", "Until, up to three months").req()]),
             act("opt_out_pension", "Opt out of the pension", &[], "payroll.post").confirm("Record that they have opted out? Within a month of enrolling, the next pay run refunds what was paid.").params(vec![date("date", "Date they asked").req().def("today")]),
@@ -3077,6 +3147,7 @@ fn all() -> Vec<Res> {
             rf("warehouse_id", "Parts from", "warehouses"),
             rf("currency", "Currency", "currencies").def("base"),
             boolean("under_warranty", "Under warranty").ls(),
+            rf("required_skill_id", "Needs", "skills"),
             long("description", "Problem"),
             long("resolution", "What was done"),
             status(&["draft", "open", "completed", "invoiced", "cancelled"]),
@@ -3111,6 +3182,7 @@ fn all() -> Vec<Res> {
         vec![
             rf("order_id", "Service order", "service_orders").req().ls(),
             rf("employee_id", "Technician", "employees").req().ls(),
+            rf("vehicle_id", "Vehicle", "vehicles").ls(),
             f("starts_at", "Starts", "datetime_edit").req().ls(),
             f("ends_at", "Ends", "datetime_edit").req().ls(),
             text("notes", "Notes"),
@@ -3374,6 +3446,8 @@ pub static REPORTS: LazyLock<Vec<Report>> = LazyLock::new(|| {
         rep("bom_costs", "Cost to make", "manufacturing", vec![]),
         rep("where_used", "Where used", "manufacturing", vec![rf("item_id", "Item", "items").req()]),
         rep("master_schedule", "Master schedule", "manufacturing", vec![date("from", "From").req().def("today"), int("months", "Months").def("6")]),
+        rep("who_can_do", "Who can do a job", "service", vec![rf("order_id", "Service order", "service_orders").req(), date("date", "On").req().def("today")]),
+        rep("due_soon", "Coming due", "service", vec![int("days", "Within this many days").def("30")]),
         rep("job_cost", "Job cost", "projects", vec![rf("project_id", "Project", "projects").req()]),
         rep("pipeline", "Sales pipeline", "crm", vec![]),
         rep("mrp", "Material requirements", "manufacturing", vec![]),

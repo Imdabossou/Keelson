@@ -19,6 +19,7 @@ use uuid::Uuid;
 pub const SCHEDULABLE: &[(&str, &str, &str)] = &[
     ("recurring_templates.run_due", "recurring_templates", "run_due"),
     ("contracts.run_due", "contracts", "run_due"),
+    ("maintenance_plans.run_due", "maintenance_plans", "run_due"),
     ("deferrals.recognize", "deferrals", "recognize"),
     ("assets.depreciate", "assets", "depreciate"),
     ("fx_revaluations.run", "fx_revaluations", "run"),

@@ -339,3 +339,13 @@ textarea:disabled { resize: none; }
   table.lines input:not([type=checkbox]), table.lines select { min-width: 0; width: 100%; }
   table.lines .wide-col { min-width: 0; }
 }
+
+.guide-where { font-size: 28px; font-weight: 700; margin-bottom: 4px; }
+.guide-what { margin-bottom: 14px; }
+.board th[scope=row] { white-space: nowrap; }
+.board-cell { vertical-align: top; min-width: 120px; height: 72px; }
+.board-cell.drop-on { background: var(--hover, rgba(127, 127, 127, 0.15)); }
+.board-card { display: block; border: 1px solid var(--line, #ccc); border-radius: 6px; padding: 6px 8px; margin-bottom: 4px; color: var(--ink); text-decoration: none; font-size: 13px; cursor: grab; background: var(--panel, transparent); }
+.board-time { font-weight: 600; }
+.board-waiting { display: flex; flex-wrap: wrap; gap: 8px; }
+.board-waiting .board-card { margin-bottom: 0; min-width: 150px; }

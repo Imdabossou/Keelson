@@ -443,6 +443,8 @@ function shell(content, { title, tag, actions, back }) {
       const work = rs.filter(isWork);
       const setup = rs.filter((r) => !isWork(r));
       if (mod.key === 'inventory' && !off.has('inventory') && can('inventory.read')) det.append(navLink('#/scan', 'Scan', cur));
+      if (mod.key === 'inventory' && !off.has('inventory') && can('inventory.read')) { det.append(navLink('#/pick', 'Pick', cur)); det.append(navLink('#/put-away', 'Put away', cur)); }
+      if (mod.key === 'service' && !off.has('service') && can('service.read')) det.append(navLink('#/board', 'Technicians\u2019 board', cur));
       if (mod.key === 'sales' && !off.has('sales') && can('sales.post')) det.append(navLink('#/pos', 'Till', cur));
       if (mod.key === 'admin' && can('admin.read')) det.append(navLink('#/system', 'System monitor', cur));
       if (mod.key === 'admin' && can('admin.write')) det.append(navLink('#/opening', 'Opening balances', cur));
@@ -1624,6 +1626,94 @@ async function posScreen() {
 }
 
 // A scanner types the code and presses Enter, so the box keeps focus and the result stays put.
+// ---------- guided warehouse work
+async function pickQueueScreen() {
+  const { rows } = await api('GET', '/guided/queue');
+  shell([h('div', { class: 'panel' }, rows.length ? h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, ['Shipment', 'Customer', 'Warehouse', 'Lines', 'Who has it'].map((t) => h('th', {}, t)))),
+    h('tbody', {}, rows.map((r) => h('tr', { class: 'link', tabindex: 0, onclick: () => go(`#/pick/${r.id}`), onkeydown: (e) => { if (e.key === 'Enter') go(`#/pick/${r.id}`); } }, h('td', {}, r.number), h('td', {}, r.customer), h('td', {}, r.warehouse), h('td', {}, String(r.lines)), h('td', {}, r.picker || '')))))) : h('div', { class: 'empty' }, 'Nothing is waiting to be picked.'))], { title: 'Pick' });
+}
+
+async function pickScreen(id) {
+  const big = h('div', { class: 'guide-where' });
+  const what = h('div', { class: 'guide-what' });
+  const v = { bin: '', code: '', lot: '', qty: '' };
+  const boxes = {
+    bin: h('input', { type: 'text', autocomplete: 'off', 'aria-label': 'Bin', placeholder: 'Scan the bin', oninput: (e) => { v.bin = e.target.value; } }),
+    code: h('input', { type: 'text', autocomplete: 'off', 'aria-label': 'Item', placeholder: 'Scan the item', oninput: (e) => { v.code = e.target.value; } }),
+    lot: h('input', { type: 'text', autocomplete: 'off', 'aria-label': 'Lot or serial', placeholder: 'Scan the lot or serial', oninput: (e) => { v.lot = e.target.value; } }),
+    qty: h('input', { type: 'number', min: 0, step: 'any', 'aria-label': 'How many' , oninput: (e) => { v.qty = e.target.value; } }),
+  };
+  const lotField = h('div', { class: 'field' }, h('label', {}, 'Lot or serial'), boxes.lot);
+  const done = h('div', {});
+  const form = h('div', { class: 'form-grid' });
+  const draw = (t, left) => {
+    if (!t) { big.textContent = 'All picked'; what.textContent = ''; form.hidden = true; done.replaceChildren(h('p', {}, 'Nothing left on this shipment.'), h('a', { class: 'btn', href: '#/pick' }, 'Back to the queue')); return; }
+    big.textContent = t.bin ? `Go to ${t.bin}` : 'Not on a shelf';
+    what.textContent = `${t.sku} ${t.name}: ${qty(t.qty)} ${t.uom || ''}${t.lot ? `, lot ${t.lot}` : ''}. ${left} left to do.`;
+    lotField.hidden = t.tracking === 'none';
+    boxes.qty.value = String(Number(t.qty)); v.qty = boxes.qty.value;
+    boxes.bin.value = ''; v.bin = ''; boxes.code.value = ''; v.code = ''; boxes.lot.value = ''; v.lot = '';
+    boxes.bin.focus();
+  };
+  const submit = guard(async () => {
+    const r = await api('POST', `/guided/pick/${id}`, { bin: v.bin, code: v.code, lot: v.lot, qty: v.qty || null });
+    setMsg(`Picked ${qty(r.picked)} of ${r.sku}.`, 'ok');
+    draw(r.next, r.left);
+  });
+  const enterGoes = (from, to) => from.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); if (to) to.focus(); else submit(); } });
+  enterGoes(boxes.bin, boxes.code); enterGoes(boxes.code, null); enterGoes(boxes.lot, null); enterGoes(boxes.qty, null);
+  form.append(h('div', { class: 'field' }, h('label', {}, 'Bin'), boxes.bin), h('div', { class: 'field' }, h('label', {}, 'Item'), boxes.code), lotField, h('div', { class: 'field' }, h('label', {}, 'How many'), boxes.qty), h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('button', { class: 'primary', onclick: submit }, 'Confirm pick')));
+  const d = await api('GET', `/guided/pick/${id}`);
+  shell([h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, big, what, form, done))], { title: `Pick ${d.number} for ${d.customer}`, back: '#/pick' });
+  draw(d.next, d.left);
+}
+
+async function putAwayScreen() {
+  const { rows } = await api('GET', '/guided/put-away');
+  const row = (r) => {
+    const v = { to: r.suggested || '' };
+    const box = h('input', { type: 'text', autocomplete: 'off', 'aria-label': `Put ${r.sku} in which bin`, value: v.to, oninput: (e) => { v.to = e.target.value; } });
+    const q = h('input', { type: 'number', min: 0, step: 'any', 'aria-label': `How many of ${r.sku}`, value: Number(r.qty), class: 'qty-input' });
+    return h('tr', {}, h('td', {}, `${r.sku} ${r.name}`), h('td', {}, r.warehouse), h('td', {}, r.bin), h('td', {}, r.lot || ''), h('td', { class: 'num' }, q), h('td', {}, box), h('td', {}, h('button', { class: 'mini', onclick: guard(async () => { const m = await api('POST', '/guided/move', { location_id: r.id, to_bin: v.to, qty: q.value || null }); await render(); setMsg(`Moved ${qty(m.moved)} to ${m.to}.`, 'ok'); }) }, 'Move')));
+  };
+  shell([h('div', { class: 'panel' }, rows.length ? h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, ['Item', 'Warehouse', 'In', 'Lot', 'How many', 'To', ''].map((t) => h('th', {}, t)))), h('tbody', {}, rows.map(row)))) : h('div', { class: 'empty' }, 'Nothing is waiting to be put away. Mark a bin as where goods arrive, and what lands there shows here.'))], { title: 'Put away' });
+}
+
+// ---------- technicians' board
+async function boardScreen(fromArg) {
+  const monday = (() => { const d = fromArg ? new Date(fromArg) : new Date(); const n = new Date(d - d.getTimezoneOffset() * 60000); n.setUTCDate(n.getUTCDate() - ((n.getUTCDay() + 6) % 7)); return n; })();
+  const iso = (d) => d.toISOString().slice(0, 10);
+  const from = iso(monday);
+  const d = await api('GET', `/service/board${qs({ from })}`);
+  const days = [...Array(7)].map((_, i) => { const x = new Date(monday); x.setUTCDate(x.getUTCDate() + i); return iso(x); });
+  const clock = (t) => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const localDay = (t) => { const x = new Date(t); return iso(new Date(x - x.getTimezoneOffset() * 60000)); };
+  const onDay = (t, day) => { const x = new Date(t); const [y, m, dd] = day.split('-').map(Number); x.setFullYear(y, m - 1, dd); return x.toISOString(); };
+  const refresh = (done) => guard(async () => { try { await done(); await render(); } catch (e) { await render(); throw e; } })();
+  const card = (a) => h('a', { class: 'board-card', href: `#/r/service_appointments/${a.id}`, draggable: 'true', ondragstart: (e) => { e.dataTransfer.setData('text/plain', JSON.stringify({ appointment: a })); } },
+    h('div', { class: 'board-time' }, `${clock(a.starts_at)} to ${clock(a.ends_at)}`), h('div', {}, a.number), h('div', { class: 'muted' }, a.customer), a.registration ? h('div', { class: 'muted' }, a.registration) : null);
+  const drop = (employee, day) => (e) => {
+    e.preventDefault();
+    e.currentTarget.classList.remove('drop-on');
+    const got = JSON.parse(e.dataTransfer.getData('text/plain') || '{}');
+    if (got.appointment) {
+      const a = got.appointment;
+      refresh(() => api('PUT', `/r/service_appointments/${a.id}`, { employee_id: employee, starts_at: onDay(a.starts_at, day), ends_at: onDay(a.ends_at, day) }));
+    } else if (got.order) {
+      const start = new Date(`${day}T09:00:00`);
+      refresh(() => api('POST', '/r/service_appointments', { order_id: got.order, employee_id: employee, starts_at: start.toISOString(), ends_at: new Date(start.getTime() + 2 * 3600000).toISOString() }));
+    }
+  };
+  const cell = (employee, day) => h('td', { class: 'board-cell', 'data-day': day, 'data-employee': employee, ondragover: (e) => { e.preventDefault(); e.currentTarget.classList.add('drop-on'); }, ondragleave: (e) => e.currentTarget.classList.remove('drop-on'), ondrop: drop(employee, day) },
+    d.appointments.filter((a) => a.employee_id === employee && localDay(a.starts_at) === day).map(card));
+  const step = (n) => { const x = new Date(monday); x.setUTCDate(x.getUTCDate() + n); return `#/board/${iso(x)}`; };
+  const waiting = h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Waiting for someone')), h('div', { class: 'panel-body board-waiting' },
+    d.waiting.length ? d.waiting.map((o) => h('a', { class: 'board-card', href: `#/r/service_orders/${o.id}`, draggable: 'true', ondragstart: (e) => { e.dataTransfer.setData('text/plain', JSON.stringify({ order: o.id })); } }, h('div', {}, o.number), h('div', { class: 'muted' }, o.customer), o.skill ? h('div', { class: 'muted' }, `Needs ${o.skill}`) : null)) : h('p', { class: 'when' }, 'Every open job has someone.')));
+  const table = d.technicians.length ? h('div', { class: 'table-wrap' }, h('table', { class: 'board' }, h('thead', {}, h('tr', {}, h('th', {}, 'Technician'), days.map((x) => h('th', {}, new Date(`${x}T12:00:00`).toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' }))))),
+    h('tbody', {}, d.technicians.map((t) => h('tr', {}, h('th', { scope: 'row' }, t.name), days.map((x) => cell(t.id, x))))))) : h('div', { class: 'empty' }, 'Nobody is on the board yet. Tick the box on an employee to add them.');
+  shell([h('div', { class: 'toolbar' }, h('a', { class: 'btn', href: step(-7) }, 'Last week'), h('a', { class: 'btn', href: step(7) }, 'Next week')), waiting, h('div', { class: 'panel' }, table)], { title: 'Technicians\u2019 board' });
+}
+
 function scanScreen() {
   const box = h('input', { type: 'text', 'aria-label': 'Barcode or SKU', autocomplete: 'off', placeholder: 'Scan or type a code' });
   const picker = h('select', { 'aria-label': 'What the scans are for' }, h('option', { value: '' }, 'Look up only'));
@@ -2308,6 +2398,9 @@ async function render() {
     if (seg[0] === 'settings') return settingsScreen();
     if (seg[0] === 'group') return await groupScreen();
     if (seg[0] === 'scan') return scanScreen();
+    if (seg[0] === 'pick') return seg[1] ? await pickScreen(seg[1]) : await pickQueueScreen();
+    if (seg[0] === 'put-away') return await putAwayScreen();
+    if (seg[0] === 'board') return await boardScreen(seg[1]);
     if (seg[0] === 'pos') return posScreen();
     if (seg[0] === 'opening') return openingScreen();
     if (seg[0] === 'receipt' && seg[1]) return receiptScreen(seg[1]);

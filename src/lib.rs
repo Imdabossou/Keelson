@@ -23,8 +23,10 @@ pub mod documents;
 pub mod edi;
 pub mod edi_transport;
 pub mod error;
+pub mod fieldwork;
 pub mod files;
 pub mod group;
+pub mod guided;
 pub mod hmrc;
 pub mod gl;
 pub mod mail;
@@ -185,6 +187,11 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/mailbox/connect", post(mailbox::connect))
         .route("/admin/mailbox/test", post(mailbox::test))
         .route("/mailbox/callback", get(mailbox::callback))
+        .route("/service/board", get(fieldwork::board))
+        .route("/guided/queue", get(guided::queue))
+        .route("/guided/pick/{id}", get(guided::next).post(guided::pick))
+        .route("/guided/put-away", get(guided::put_away_list))
+        .route("/guided/move", post(guided::move_stock))
         .route("/privacy/search", get(privacy::search))
         .route("/privacy/{kind}/{id}", get(privacy::export))
         .route("/privacy/{kind}/{id}/erase", post(privacy::erase))

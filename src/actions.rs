@@ -427,6 +427,7 @@ pub async fn dispatch(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action
         ("project_submittals", "reject") => crate::jobs::decide_submittal(c, id, "rejected", p).await?,
         ("project_submittals", "resubmit") => crate::jobs::resubmit(c, id).await?,
         ("projects", "new_from_template") => return Ok(go("projects", crate::jobs::from_template(c, ctx, id, p).await?)),
+        ("service_templates", "create_order") => return Ok(go("service_orders", crate::fieldwork::create_from_template(c, ctx, id, p).await?)),
         ("disassemblies", "release") => crate::planning::release_disassembly(c, ctx, id).await?,
         ("holiday_requests", "approve") => crate::people::approve_holiday(c, ctx, id).await?,
         ("holiday_requests", "decline") => crate::people::decline_holiday(c, ctx, id).await?,
@@ -548,6 +549,7 @@ pub async fn dispatch_collection(c: &mut PgConnection, ctx: &Ctx, res: &str, act
             let months = p.get("months").and_then(|v| v.as_str().map(str::to_string).or_else(|| Some(v.to_string()))).and_then(|s| s.parse().ok()).filter(|m| (1..=36).contains(m)).unwrap_or(6);
             crate::planning::plan_production(c, ctx, p_date(p, "from")?, months, p_uuid(p, "warehouse_id")?).await
         }
+        ("maintenance_plans", "run_due") => crate::fieldwork::run_due(c, ctx, p_date(p, "through")?).await,
         ("non_working_days", "load_bank_holidays") => crate::people::load_bank_holidays(c, p.get("region").and_then(Value::as_str).unwrap_or("")).await,
         ("pick_waves", "create") => operations::create_wave(c, p_uuid(p, "warehouse_id")?, p_date(p, "date")?).await,
         ("pension_letters", "enrol_due") => crate::payroll::enrol_due(c, p_date(p, "date")?).await,
