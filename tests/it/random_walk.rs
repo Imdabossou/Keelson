@@ -59,6 +59,9 @@ async fn walk(seed: u64, steps: usize, require_coverage: bool) {
     let wc = c.make("work_centers", json!({"code":"WC","name":"Bench","labor_rate":"17.77","overhead_rate":"3.33"})).await;
     c.make("routing_steps", json!({"bom_id":bom,"work_center_id":wc,"setup_hours":"0.5","run_hours_per_unit":"0.37"})).await;
     let mut payroll_period = 1;
+    let fifo = c.make("items", json!({"sku":"TF","name":"Fifo item","type":"stock","cost_method":"fifo","sale_price":"9"})).await;
+    c.make("item_uoms", json!({"item_id":fifo,"uom":"box","factor":"6"})).await;
+    c.make("payroll_employees", json!({"code":"P3","name":"Payee three","annual_salary":"44000.77","tax_code":"S1257L","student_loan_plan":"2","postgraduate_loan":true,"pension_member":true})).await;
     let rep = c.make("employees", json!({"code":"RP","name":"Rep","commission_rate":"7.5"})).await;
 
     let (mut sos, mut pos, mut ar, mut ap, mut credits_ar, mut pays_ar, mut pays_ap, mut journals) = (vec![], vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
@@ -67,7 +70,7 @@ async fn walk(seed: u64, steps: usize, require_coverage: bool) {
     let mut unapplied: Vec<(&str, String)> = vec![];
 
     for i in 0..steps {
-        let op = r.random_range(0..28);
+        let op = r.random_range(0..30);
         let item = items[r.random_range(0..items.len())].clone();
         let (q, p, rate) = (pick(&mut r, QTYS), pick(&mut r, PRICES), pick(&mut r, RATES));
         let foreign = r.random_bool(0.4);
@@ -273,6 +276,22 @@ async fn walk(seed: u64, steps: usize, require_coverage: bool) {
                 let today = chrono::Local::now().date_naive();
                 tally.ok("settle", &c.call("POST", "/api/r/commission_entries/actions/settle", Some(json!({"through":today,"bank_account_id":w.bank}))).await);
             }
+            28 => {
+                // FIFO and box-sized movements.
+                let d = if r.random_bool(0.6) {
+                    c.call("POST", "/api/r/stock_docs", Some(json!({"type":"receipt","warehouse_id":w.wh,"offset_account_id":adj,"lines":[{"item_id":fifo,"qty":q,"unit_cost":p,"uom": if r.random_bool(0.5) { "box" } else { "each" }}]}))).await
+                } else {
+                    c.call("POST", "/api/r/stock_docs", Some(json!({"type": if r.random_bool(0.7) { "issue" } else { "transfer" },"warehouse_id":w.wh,"to_warehouse_id":wh2,"offset_account_id":adj,"lines":[{"item_id":fifo,"qty":q}]}))).await
+                };
+                if tally.ok("fifo doc", &d) { let id = d.1["id"].as_str().unwrap().to_string(); tally.ok("release fifo", &c.act_raw("stock_docs", &id, "release", json!({})).await); }
+            }
+            29 => {
+                // Orders in another unit, through to a shipment.
+                let so = c.call("POST", "/api/r/sales_orders", Some(json!({"party_id":w.customer,"warehouse_id":w.wh,"lines":[{"item_id":fifo,"qty":"1","uom":"box"}]}))).await;
+                if tally.ok("box order", &so) { let id = so.1["id"].as_str().unwrap().to_string(); c.act_raw("sales_orders", &id, "confirm", json!({})).await; sos.push(id); }
+                let po = c.call("POST", "/api/r/purchase_orders", Some(json!({"party_id":w.vendor,"warehouse_id":w.wh,"lines":[{"item_id":fifo,"qty":q,"uom":"box","unit_price":p}]}))).await;
+                if tally.ok("box purchase", &po) { let id = po.1["id"].as_str().unwrap().to_string(); c.act_raw("purchase_orders", &id, "approve", json!({})).await; pos.push(id); }
+            }
             17 => {
                 // A backdated receipt or issue, so later issues get recosted.
                 let when = chrono::Local::now().date_naive() - chrono::Duration::days(r.random_range(1..40));
@@ -392,7 +411,7 @@ async fn walk(seed: u64, steps: usize, require_coverage: bool) {
     if !require_coverage {
         return;
     }
-    for step in ["release receipt", "release bill", "release shipment", "release invoice", "release direct", "release direct bill", "release payment", "complete", "release stock move", "post", "apply payment", "void payment", "revalue", "release backdated", "release landed", "release customer return", "release vendor return", "drop po", "release pay run", "pay", "complete service", "release service invoice", "release deferred", "recognize", "release claim", "settle"] {
+    for step in ["release receipt", "release bill", "release shipment", "release invoice", "release direct", "release direct bill", "release payment", "complete", "release stock move", "post", "apply payment", "void payment", "revalue", "release backdated", "release landed", "release customer return", "release vendor return", "drop po", "release pay run", "pay", "complete service", "release service invoice", "release deferred", "recognize", "release claim", "settle", "release fifo"] {
         assert!(tally.0.get(step).is_some_and(|x| x.0 > 0), "seed {seed}: '{step}' never succeeded, so this walk proves little: {:?}", tally.0);
     }
     assert!(released > steps as i32 / 8, "seed {seed}: too few steps did anything ({released}), so this walk proves little");
@@ -420,17 +439,17 @@ async fn assert_grni(c: &mut Client) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn random_business_days_seed_1() {
-    walk(1, 400, true).await;
+    walk(1, 900, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn random_business_days_seed_2() {
-    walk(2, 400, true).await;
+    walk(2, 900, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn random_business_days_seed_3() {
-    walk(20261104, 400, true).await;
+    walk(20261104, 900, true).await;
 }
 
 /// A longer soak, run by hand: WALK_SEEDS=50 cargo test --test it soak -- --ignored

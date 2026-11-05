@@ -328,6 +328,28 @@ pub async fn recalc(c: &mut PgConnection, r: &Res, id: Uuid) -> Result<()> {
         "so" => ("sales_order_lines", "order_id", "sale_price", "sales_orders"),
         _ => ("purchase_order_lines", "order_id", "last_cost", "purchase_orders"),
     };
+    // Orders can be in any unit the item converts from. Stock always moves in its base unit.
+    if matches!(kind, "so" | "po") {
+        let unknown: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "select i.sku || ' has no conversion for ' || l.uom from {lines} l join items i on i.id = l.item_id
+             where l.{fk} = $1 and l.uom is not null and l.uom <> i.uom and not exists (select 1 from item_uoms u where u.item_id = l.item_id and u.uom = l.uom) limit 1"
+        )))
+        .bind(id)
+        .fetch_optional(&mut *c)
+        .await?;
+        if let Some(m) = unknown {
+            return rule(format!("{m}. Add it under Units of measure."));
+        }
+        sqlx::query(AssertSqlSafe(format!(
+            "update {lines} l set uom = coalesce(l.uom, i.uom),
+               uom_factor = coalesce((select u.factor from item_uoms u where u.item_id = l.item_id and u.uom = l.uom and l.uom <> i.uom), 1),
+               unit_price = coalesce(l.unit_price, i.{price} * coalesce((select u.factor from item_uoms u where u.item_id = l.item_id and u.uom = l.uom and l.uom <> i.uom), 1))
+             from items i where i.id = l.item_id and l.{fk} = $1"
+        )))
+        .bind(id)
+        .execute(&mut *c)
+        .await?;
+    }
     let party = "(select party_id from {hdr} where id = $1)".replace("{hdr}", hdr);
     // A rule for the party's tax zone beats the item's usual tax, unless someone chose a different code on the line.
     sqlx::query(AssertSqlSafe(format!(
@@ -675,7 +697,7 @@ pub async fn export_all(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Val
                 out.insert(l.table.to_string(), Value::Array(rows));
             }
     }
-    for table in ["applications", "depreciation_entries", "stock_balances", "numbering", "notes", "fx_revaluation_lines", "invoice_tax_lines", "stock_locations", "stock_move_lots"] {
+    for table in ["applications", "depreciation_entries", "stock_balances", "numbering", "notes", "fx_revaluation_lines", "invoice_tax_lines", "stock_locations", "stock_move_lots", "stock_layers", "deferral_entries", "pay_run_amounts", "pay_run_statutory"] {
         let rows: Vec<Value> = sqlx::query_scalar(AssertSqlSafe(format!("select to_jsonb(t) from {table} t"))).fetch_all(&mut *tx).await?;
         out.insert(table.to_string(), Value::Array(rows));
     }

@@ -91,6 +91,10 @@ impl Client {
         let v = self.get(&format!("/api/r/{res}/lookup?q={q}")).await;
         v["rows"][0]["id"].as_str().unwrap_or_else(|| panic!("no {res} matching {q}")).to_string()
     }
+    pub async fn put_settings_small(&mut self) {
+        let (s, v) = self.call("PUT", "/api/payroll/settings", Some(json!({"small_employer":true,"employment_allowance":true,"paye_reference":"123/AB456","accounts_office_ref":"123PA00045678"}))).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
     pub async fn report(&mut self, name: &str, qs: &str) -> Vec<Value> {
         self.get(&format!("/api/reports/{name}?{qs}")).await["rows"].as_array().unwrap().clone()
     }
@@ -198,6 +202,14 @@ pub async fn assert_books_balance(c: &mut Client) {
     .await
     .unwrap();
     assert_eq!(off, None, "stock by location does not add up to the stock balance");
+    let layers: Option<String> = sqlx::query_scalar(
+        "select i.sku from stock_balances b join items i on i.id = b.item_id where i.cost_method = 'fifo' and
+           (b.qty, b.value) is distinct from ((select coalesce(sum(l.qty_left),0) from stock_layers l where l.item_id = b.item_id and l.warehouse_id = b.warehouse_id), (select coalesce(sum(l.value_left),0) from stock_layers l where l.item_id = b.item_id and l.warehouse_id = b.warehouse_id)) limit 1",
+    )
+    .fetch_optional(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(layers, None, "FIFO layers do not add up to the stock balance");
     // Balances that only exist on the ledger's say-so must match the records behind them.
     let sum = async |tx: &mut db::Tx, sql: &str| -> Decimal { sqlx::query_scalar::<_, Decimal>(sqlx::AssertSqlSafe(sql.to_string())).fetch_one(&mut **tx).await.unwrap() };
     let deferred = sum(&mut tx, "select coalesce(sum(total_base - recognized), 0)::numeric from deferrals where side = 'ar' and status <> 'cancelled'").await;

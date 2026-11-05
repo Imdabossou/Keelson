@@ -102,7 +102,7 @@ pub async fn release_shipment(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resu
         return rule("The order for this shipment is no longer open.");
     }
     let project: Option<Uuid> = o.get("project_id");
-    let lines = sqlx::query("select id, order_line_id, item_id, qty, lots, bin from shipment_lines where shipment_id = $1 order by line_no").bind(id).fetch_all(&mut *c).await?;
+    let lines = sqlx::query("select s.id, s.order_line_id, s.item_id, s.qty, s.lots, s.bin, o.uom_factor from shipment_lines s join sales_order_lines o on o.id = s.order_line_id where s.shipment_id = $1 order by s.line_no").bind(id).fetch_all(&mut *c).await?;
     if lines.is_empty() {
         return rule("A shipment needs at least one line.");
     }
@@ -114,7 +114,7 @@ pub async fn release_shipment(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resu
             return rule("This shipment is for more than is left open on the order.");
         }
         let loc = stock::Loc { bin: l.get("bin"), lots: l.get("lots"), expires: None };
-        let value = stock::issue(c, ctx, item, wh, date, qty, "shipment", Some(id), &loc).await?.value;
+        let value = stock::issue(c, ctx, item, wh, date, qty * l.get::<Decimal, _>("uom_factor"), "shipment", Some(id), &loc).await?.value;
         sqlx::query("update shipment_lines set value = $2 where id = $1").bind(l.get::<Uuid, _>("id")).bind(value).execute(&mut *c).await?;
         let cogs = item_gl(c, item, "cogs_account_id", "cogs").await?;
         let inv = item_gl(c, item, "inventory_account_id", "inventory").await?;
@@ -133,7 +133,7 @@ pub async fn create_sales_invoice(c: &mut PgConnection, id: Uuid) -> Result<Uuid
     }
     // Anything already on a live invoice, draft or released, is not invoiced twice.
     let rows = sqlx::query(
-        "select l.id, l.item_id, l.description, l.unit_price, l.tax_code_id,
+        "select l.id, l.item_id, l.description, l.unit_price, l.tax_code_id, l.uom,
                 (case when i.type = 'stock' or l.drop_ship then l.shipped_qty else l.qty end)
                 - coalesce((select sum(x.qty) from invoice_lines x join invoices v on v.id = x.invoice_id where x.so_line_id = l.id and v.status <> 'void'), 0) as open
          from sales_order_lines l join items i on i.id = l.item_id where l.order_id = $1 order by l.line_no",
@@ -159,7 +159,7 @@ pub async fn create_sales_invoice(c: &mut PgConnection, id: Uuid) -> Result<Uuid
     .fetch_one(&mut *c)
     .await?;
     for (i, l) in rows.iter().enumerate() {
-        sqlx::query("insert into invoice_lines (invoice_id, line_no, item_id, description, qty, unit_price, tax_code_id, so_line_id, project_id) values ($1,$2,$3,$4,$5,$6,$7,$8,$9)")
+        sqlx::query("insert into invoice_lines (invoice_id, line_no, item_id, description, qty, unit_price, tax_code_id, so_line_id, project_id, uom) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
             .bind(inv)
             .bind(i as i32 + 1)
             .bind(l.get::<Uuid, _>("item_id"))
@@ -169,6 +169,7 @@ pub async fn create_sales_invoice(c: &mut PgConnection, id: Uuid) -> Result<Uuid
             .bind(l.get::<Option<Uuid>, _>("tax_code_id"))
             .bind(l.get::<Uuid, _>("id"))
             .bind(o.get::<Option<Uuid>, _>("project_id"))
+            .bind(l.get::<Option<String>, _>("uom"))
             .execute(&mut *c)
             .await?;
     }
@@ -293,7 +294,7 @@ pub async fn release_receipt(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resul
     }
     let rate = o.get::<Option<Decimal>, _>("rate").unwrap_or(Decimal::ONE);
     let lines = sqlx::query(
-        "select r.id, r.order_line_id, r.item_id, r.qty, r.lots, r.bin, r.expires_on, p.unit_price, p.so_line_id, i.type, i.name from receipt_lines r
+        "select r.id, r.order_line_id, r.item_id, r.qty, r.lots, r.bin, r.expires_on, p.unit_price, p.so_line_id, p.uom_factor, i.type, i.name from receipt_lines r
          join purchase_order_lines p on p.id = r.order_line_id join items i on i.id = r.item_id where r.receipt_id = $1 order by r.line_no",
     )
     .bind(id)
@@ -312,9 +313,10 @@ pub async fn release_receipt(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resul
         if upd.rows_affected() == 0 {
             return rule("This receipt is for more than is left open on the order.");
         }
+        let factor: Decimal = l.get("uom_factor");
         let value = round_dp(qty * price * rate, ctx.base_dp);
         sqlx::query("update receipt_lines set value = $2 where id = $1").bind(l.get::<Uuid, _>("id")).bind(value).execute(&mut *c).await?;
-        sqlx::query("update items set last_cost = $2 where id = $1").bind(item).bind(round_dp(price * rate, 4)).execute(&mut *c).await?;
+        sqlx::query("update items set last_cost = $2 where id = $1").bind(item).bind(round_dp(price * rate / factor, 4)).execute(&mut *c).await?;
         let so_line: Option<Uuid> = l.get("so_line_id");
         if let Some(sl) = so_line {
             // Drop shipped: the goods went straight to the customer, so it is cost of sales and the order line has shipped.
@@ -327,7 +329,7 @@ pub async fn release_receipt(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resul
         } else if l.get::<String, _>("type") == "stock" {
             let Some(wh) = wh else { return rule("Set the warehouse on this receipt first.") };
             let loc = stock::Loc { bin: l.get("bin"), lots: l.get("lots"), expires: l.get("expires_on") };
-            let got = stock::receive(c, ctx, item, wh, date, qty, value, "receipt", Some(id), &loc).await?;
+            let got = stock::receive(c, ctx, item, wh, date, qty * factor, value, "receipt", Some(id), &loc).await?;
             gl_lines.push(Line::new(item_gl(c, item, "inventory_account_id", "inventory").await?, got.stock_value).desc(number.clone()));
             gl_lines.push(Line::new(gl::default_account(c, "ppv").await?, got.variance).desc(format!("Standard cost variance {number}")));
         } else {
@@ -405,7 +407,7 @@ pub async fn create_bill(c: &mut PgConnection, id: Uuid) -> Result<Uuid> {
         return rule("Only an open order can be billed.");
     }
     let rows = sqlx::query(
-        "select r.id, r.item_id, p.description, p.unit_price, p.tax_code_id,
+        "select r.id, r.item_id, p.description, p.unit_price, p.tax_code_id, p.uom,
                 r.qty - coalesce((select sum(x.qty) from invoice_lines x join invoices v on v.id = x.invoice_id where x.receipt_line_id = r.id and v.status <> 'void'), 0) as open
          from receipt_lines r join receipts h on h.id = r.receipt_id join purchase_order_lines p on p.id = r.order_line_id
          where h.order_id = $1 and h.status = 'released' order by h.number, r.line_no",
@@ -431,7 +433,7 @@ pub async fn create_bill(c: &mut PgConnection, id: Uuid) -> Result<Uuid> {
     .fetch_one(&mut *c)
     .await?;
     for (i, l) in rows.iter().enumerate() {
-        sqlx::query("insert into invoice_lines (invoice_id, line_no, item_id, description, qty, unit_price, tax_code_id, receipt_line_id) values ($1,$2,$3,$4,$5,$6,$7,$8)")
+        sqlx::query("insert into invoice_lines (invoice_id, line_no, item_id, description, qty, unit_price, tax_code_id, receipt_line_id, uom) values ($1,$2,$3,$4,$5,$6,$7,$8,$9)")
             .bind(bill)
             .bind(i as i32 + 1)
             .bind(l.get::<Uuid, _>("item_id"))
@@ -440,6 +442,7 @@ pub async fn create_bill(c: &mut PgConnection, id: Uuid) -> Result<Uuid> {
             .bind(l.get::<Option<Decimal>, _>("unit_price"))
             .bind(l.get::<Option<Uuid>, _>("tax_code_id"))
             .bind(l.get::<Uuid, _>("id"))
+            .bind(l.get::<Option<String>, _>("uom"))
             .execute(&mut *c)
             .await?;
     }

@@ -41,15 +41,18 @@ struct ItemInfo {
     label: String,
     tracking: Tracking,
     standard: bool,
+    fifo: bool,
     std_cost: Decimal,
 }
 
 async fn item_info(c: &mut PgConnection, item: Uuid) -> Result<ItemInfo> {
     let r = sqlx::query("select sku || ' ' || name as label, tracking, cost_method, std_cost from items where id = $1").bind(item).fetch_one(&mut *c).await?;
+    let method: String = r.get("cost_method");
     Ok(ItemInfo {
+        fifo: method == "fifo",
         label: r.get("label"),
         tracking: Tracking::parse(r.get("tracking")),
-        standard: r.get::<String, _>("cost_method") == "standard",
+        standard: method == "standard",
         std_cost: r.get("std_cost"),
     })
 }
@@ -229,7 +232,9 @@ async fn receive_inner(c: &mut PgConnection, ctx: &Ctx, item: Uuid, info: &ItemI
     let (q, v) = lock_balance(c, item, wh).await?;
     let mv = record(c, item, wh, date, qty, stock_value, q + qty, v + stock_value, source, source_id, None).await?;
     record_lots(c, mv, &allocs, Decimal::ONE).await?;
-    if !info.standard {
+    if info.fifo {
+        sqlx::query("insert into stock_layers (item_id, warehouse_id, date, qty_left, value_left) values ($1,$2,$3,$4,$5)").bind(item).bind(wh).bind(date).bind(qty).bind(stock_value).execute(&mut *c).await?;
+    } else if !info.standard {
         recost_if_backdated(c, ctx, item, wh, date).await?;
     }
     Ok(Received { stock_value, variance: value - stock_value })
@@ -244,19 +249,45 @@ pub async fn issue(c: &mut PgConnection, ctx: &Ctx, item: Uuid, wh: Uuid, date: 
         return rule(format!("Not enough stock of {}: need {}, have {} at this warehouse.", info.label, qty.normalize(), q.normalize()));
     }
     let allocs = pick(c, &info, item, wh, qty, loc).await?;
-    let value = issue_value(q, v, qty, ctx.base_dp);
+    let value = if info.fifo { consume_layers(c, item, wh, qty, ctx.base_dp).await? } else { issue_value(q, v, qty, ctx.base_dp) };
     let mv = record(c, item, wh, date, -qty, -value, q - qty, v - value, source, source_id, None).await?;
     record_lots(c, mv, &allocs, Decimal::NEGATIVE_ONE).await?;
-    if !info.standard {
+    if !info.standard && !info.fifo {
         recost_if_backdated(c, ctx, item, wh, date).await?;
     }
     Ok(Issued { value, allocs })
+}
+
+/// Takes stock from the oldest layers first. Emptying a layer takes all its value, so rounding leaves nothing behind.
+async fn consume_layers(c: &mut PgConnection, item: Uuid, wh: Uuid, qty: Decimal, dp: u32) -> Result<Decimal> {
+    let layers = sqlx::query("select id, qty_left, value_left from stock_layers where item_id = $1 and warehouse_id = $2 and qty_left > 0 order by date, created_at, id for update").bind(item).bind(wh).fetch_all(&mut *c).await?;
+    let mut need = qty;
+    let mut value = Decimal::ZERO;
+    for l in &layers {
+        if need <= Decimal::ZERO {
+            break;
+        }
+        let (left, val): (Decimal, Decimal) = (l.get("qty_left"), l.get("value_left"));
+        let take = need.min(left);
+        let part = issue_value(left, val, take, dp);
+        sqlx::query("update stock_layers set qty_left = qty_left - $2, value_left = value_left - $3 where id = $1").bind(l.get::<Uuid, _>("id")).bind(take).bind(part).execute(&mut *c).await?;
+        value += part;
+        need -= take;
+    }
+    Ok(value)
 }
 
 /// Adds value to stock with no change in quantity, as landed cost or a standard cost change does.
 pub async fn adjust_value(c: &mut PgConnection, item: Uuid, wh: Uuid, date: NaiveDate, delta: Decimal, source: &str, source_id: Option<Uuid>) -> Result<()> {
     let (q, v) = lock_balance(c, item, wh).await?;
     record(c, item, wh, date, Decimal::ZERO, delta, q, v + delta, source, source_id, None).await?;
+    // For FIFO, it stays with the newest goods, which are the likeliest to be those it belongs to.
+    if item_info(c, item).await?.fifo {
+        let newest: Option<Uuid> = sqlx::query_scalar("select id from stock_layers where item_id = $1 and warehouse_id = $2 and qty_left > 0 order by date desc, created_at desc limit 1").bind(item).bind(wh).fetch_optional(&mut *c).await?;
+        if let Some(id) = newest {
+            sqlx::query("update stock_layers set value_left = value_left + $2 where id = $1").bind(id).bind(delta).execute(&mut *c).await?;
+        }
+    }
     Ok(())
 }
 

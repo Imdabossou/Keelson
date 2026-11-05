@@ -395,6 +395,8 @@ async function recordScreen(r, id) {
         const dis = !lineEditable || f.readonly;
         const node = fieldInput(f, line, dis, () => {
           dirty();
+          // A price is per unit, so changing the unit clears it for the server to work out again.
+          if (f.name === 'uom' && 'unit_price' in line) { line.unit_price = null; if (inputs.unit_price) inputs.unit_price.value = ''; }
           if (inputs.amount && (f.name === 'qty' || f.name === 'unit_price')) {
             const a = (Number(line.qty) || 0) * (Number(line.unit_price) || 0);
             line.amount = a;
@@ -474,6 +476,7 @@ async function recordScreen(r, id) {
   const actions = [
     others.map((a) => h('button', { onclick: act(a) }, a.label)),
     !isNew && r.printable ? h('a', { class: 'btn', href: `#/print/${r.name}/${id}` }, 'Print') : null,
+    !isNew ? (r.links || []).filter((l) => l.when.includes(rec.status)).map((l) => h('a', { class: 'btn', href: l.path.replace('{id}', id) }, l.label)) : null,
     !isNew && r.can_delete && writable && (!r.delete_when.length || r.delete_when.includes(rec.status)) ? h('button', { class: 'danger', onclick: guard(async () => {
       const ok = await dialog(`Delete this ${r.singular.toLowerCase()}?`, () => h('div', {}, 'This cannot be undone.'), 'Delete', () => api('DELETE', `/r/${r.name}/${id}`));
       if (ok) go(`#/r/${r.name}`);
@@ -843,6 +846,25 @@ function hmrcPanel() {
   return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Tax filing')), body);
 }
 
+function payrollPanel() {
+  const body = h('div', { class: 'panel-body' }, 'Loading');
+  guard(async () => {
+    const v = await api('GET', '/payroll/settings');
+    v.paye_reference ??= ''; v.accounts_office_ref ??= '';
+    const eps = { date: today() };
+    body.replaceChildren(h('div', { class: 'form-grid' },
+      field({ name: 'paye_reference', label: 'Employer PAYE reference, like 123/AB456', kind: 'text' }, v, false),
+      field({ name: 'accounts_office_ref', label: 'Accounts Office reference', kind: 'text' }, v, false),
+      field({ name: 'small_employer', label: 'Small employer (reclaims 109%)', kind: 'bool' }, v, false),
+      field({ name: 'employment_allowance', label: 'Claims Employment Allowance', kind: 'bool' }, v, false),
+      h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('button', { onclick: guard(async () => { await api('PUT', '/payroll/settings', v); setMsg('Payroll settings saved.', 'ok'); }) }, 'Save payroll settings')),
+      field({ name: 'date', label: 'Employer Payment Summary for the tax month of', kind: 'date' }, eps, false),
+      h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('button', { onclick: () => { location.href = '/api/payroll/eps.xml' + qs(eps); } }, 'Download EPS file'))),
+      h('p', { class: 'when' }, 'Pay run files are not sent to HMRC from here, and have not been checked against HMRC\u2019s schema.'));
+  })();
+  return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Payroll')), body);
+}
+
 function portalInvitePanel() {
   const v = { customer_id: null, email: '' };
   const link = h('div', { class: 'secret', hidden: true });
@@ -887,6 +909,7 @@ function settingsScreen() {
     h('div', { class: 'field' }, h('label', {}, ' '), h('button', { onclick: guard(async () => { await api('POST', '/auth/company', newCo); await loadSession(); go('#/'); }) }, 'Create company'))))));
   if (can('admin.read') && t) panels.push(billingPanel());
   if (can('gl.read') && t) panels.push(hmrcPanel());
+  if (can('payroll.read') && t) panels.push(payrollPanel());
   if (can('admin.write')) panels.push(ssoPanel(), portalInvitePanel());
   if (can('admin.write')) {
     const inv = { email: '', role_id: null };

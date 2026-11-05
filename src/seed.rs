@@ -43,6 +43,7 @@ const CHART: &[ChartLine] = &[
     ("2200", "Accrued wages", "liability", "Accruals", None, &["labor_accrual"]),
     ("2210", "Net pay owed", "liability", "Accruals", None, &["net_pay"]),
     ("2220", "Payroll taxes owed", "liability", "Tax", None, &["payroll_liability"]),
+    ("2225", "Pension contributions owed", "liability", "Accruals", None, &["pension_liability"]),
     ("2230", "Employee expenses owed", "liability", "Accruals", None, &["employee_expenses"]),
     ("2240", "Commissions owed", "liability", "Accruals", None, &["commission_accrual"]),
     ("2300", "Deferred revenue", "liability", "Accruals", None, &["deferred_revenue"]),

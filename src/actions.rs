@@ -393,7 +393,7 @@ async fn release_stock_doc(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<
     let kind: String = d.get("type");
     let (number, date, wh): (String, NaiveDate, Uuid) = (d.get("number"), d.get("date"), d.get("warehouse_id"));
     let to: Option<Uuid> = d.get("to_warehouse_id");
-    let lines = sqlx::query("select l.item_id, l.qty, l.unit_cost, l.lots, l.bin, l.to_bin, l.expires_on, i.type from stock_doc_lines l join items i on i.id = l.item_id where l.doc_id = $1 order by l.line_no").bind(id).fetch_all(&mut *c).await?;
+    let lines = sqlx::query("select l.item_id, l.qty, l.unit_cost, l.lots, l.bin, l.to_bin, l.expires_on, l.uom, i.type, i.uom as base_uom from stock_doc_lines l join items i on i.id = l.item_id where l.doc_id = $1 order by l.line_no").bind(id).fetch_all(&mut *c).await?;
     if lines.is_empty() {
         return rule("Add at least one line before releasing.");
     }
@@ -404,17 +404,24 @@ async fn release_stock_doc(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<
     };
     let mut gl_lines = vec![];
     for l in &lines {
-        let (item, qty): (Uuid, Decimal) = (l.get("item_id"), l.get("qty"));
+        let (item, doc_qty): (Uuid, Decimal) = (l.get("item_id"), l.get("qty"));
         if l.get::<String, _>("type") != "stock" {
             return rule("Only stock items can be adjusted.");
         }
+        // Costs on the line are per the unit it is written in; stock moves in the item's base unit.
+        let uom: Option<String> = l.get("uom");
+        let factor = match uom.filter(|u| *u != l.get::<String, _>("base_uom")) {
+            Some(u) => sqlx::query_scalar::<_, Decimal>("select factor from item_uoms where item_id = $1 and uom = $2").bind(item).bind(&u).fetch_optional(&mut *c).await?.ok_or_else(|| AppError::Rule(format!("This item has no conversion for {u}. Add it under Units of measure.")))?,
+            None => Decimal::ONE,
+        };
+        let qty = doc_qty * factor;
         let inv = orders::item_gl(c, item, "inventory_account_id", "inventory").await?;
         let loc = stock::Loc { bin: l.get("bin"), lots: l.get("lots"), expires: l.get("expires_on") };
         match kind.as_str() {
             "receipt" => {
                 let cost: Option<Decimal> = l.get("unit_cost");
                 let Some(cost) = cost else { return rule("Enter a unit cost on every line of a stock receipt.") };
-                let value = crate::calc::round_dp(qty * cost, ctx.base_dp);
+                let value = crate::calc::round_dp(doc_qty * cost, ctx.base_dp);
                 let got = stock::receive(c, ctx, item, wh, date, qty, value, "stock_docs", Some(id), &loc).await?;
                 gl_lines.push(Line::new(inv, got.stock_value).desc(number.clone()));
                 gl_lines.push(Line::new(gl::default_account(c, "ppv").await?, got.variance).desc(format!("Standard cost variance {number}")));
@@ -1019,7 +1026,7 @@ async fn release_landed_cost(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resul
     }
     let wh: Option<Uuid> = r.get("warehouse_id");
     let lines = sqlx::query(
-        "select l.item_id, l.qty, l.value, i.type, i.cost_method, p.so_line_id from receipt_lines l join items i on i.id = l.item_id
+        "select l.item_id, l.qty * p.uom_factor as qty, l.value, i.type, i.cost_method, p.so_line_id from receipt_lines l join items i on i.id = l.item_id
          join purchase_order_lines p on p.id = l.order_line_id where l.receipt_id = $1 order by l.line_no",
     )
     .bind(receipt)

@@ -128,6 +128,13 @@ pub struct Lines {
     pub fixed: bool,
 }
 
+#[derive(Serialize, Clone, Debug)]
+pub struct Link {
+    pub label: &'static str,
+    pub path: &'static str,
+    pub when: Vec<&'static str>,
+}
+
 #[derive(Serialize, Clone, Debug, Default)]
 pub struct Res {
     pub name: &'static str,
@@ -160,6 +167,8 @@ pub struct Res {
     pub lines: Option<Lines>,
     pub actions: Vec<Action>,
     pub collection_actions: Vec<Action>,
+    /// Files to download for a record.
+    pub links: Vec<Link>,
     pub edit_when: Vec<&'static str>,
     pub delete_when: Vec<&'static str>,
     pub can_create: bool,
@@ -359,6 +368,7 @@ fn order_lines(ar: bool) -> Lines {
         item,
         text("description", "Description"),
         qty("qty", "Quantity").req().def("1"),
+        text("uom", "Unit"),
         dec("unit_price", "Unit price"),
         rf("tax_code_id", "Tax", "tax_codes"),
         money("amount", "Amount").ro(),
@@ -805,7 +815,7 @@ fn all() -> Vec<Res> {
             text("name", "Name").req().ls(),
             en("type", "Type", &["stock", "nonstock", "service"]).req().def("stock").ls(),
             en("tracking", "Tracking", &["none", "lot", "serial"]).def("none"),
-            en("cost_method", "Costing", &["average", "standard"]).def("average"),
+            en("cost_method", "Costing", &["average", "standard", "fifo"]).def("average"),
             money("std_cost", "Standard cost").ro(),
             text("uom", "Unit").def("each"),
             money("sale_price", "Sale price").ls(),
@@ -837,6 +847,11 @@ fn all() -> Vec<Res> {
         ],
     ));
     v.push(master(
+        base("item_uoms", "Units of measure", "Unit of measure", "inventory", "item_uoms", "uom", "uom"),
+        &["uom"],
+        vec![rf("item_id", "Item", "items").req().ls(), text("uom", "Unit").req().ls(), dec("factor", "Base units in one").req().ls()],
+    ));
+    v.push(master(
         base("bins", "Bins", "Bin", "inventory", "bins", "code", "code"),
         &["code", "description"],
         vec![rf("warehouse_id", "Warehouse", "warehouses").req().ls(), text("code", "Code").req().ls(), text("description", "Description").ls()],
@@ -862,6 +877,7 @@ fn all() -> Vec<Res> {
             fields: vec![
                 rf("item_id", "Item", "items").req().fill(&[("unit_cost", "last_cost")]),
                 qty("qty", "Quantity").req(),
+                text("uom", "Unit"),
                 dec("unit_cost", "Unit cost (receipts)"),
                 text("lots", "Lots or serials"),
                 text("bin", "Bin"),
@@ -1298,6 +1314,8 @@ fn all() -> Vec<Res> {
             int("period_no", "Period number").req().ls(),
             en("periods_per_year", "Pay frequency", &["12", "52", "26", "13"]).def("12").ls(),
             date("pay_date", "Pay date").req().def("today").ls(),
+            date("period_start", "Period from, blank for the pay date's month"),
+            date("period_end", "Period to"),
             rf("bank_account_id", "Pay from", "bank_accounts").req(),
             money("gross", "Gross pay").ro().ls(),
             money("deductions", "Deductions").ro().ls(),
@@ -1313,7 +1331,8 @@ fn all() -> Vec<Res> {
             fields: vec![
                 rf("employee_id", "Employee", "payroll_employees").ro(),
                 f("hours", "Hours", "qty"),
-                money("extra_pay", "Bonus or other pay"),
+                money("extra_pay", "Bonus or adjustment"),
+                money("statutory_pay", "Statutory pay").ro(),
                 money("gross", "Gross").ro(),
                 money("deductions", "Deductions").ro(),
                 money("employer_cost", "Employer cost").ro(),
@@ -1325,6 +1344,7 @@ fn all() -> Vec<Res> {
             act("release", "Release", &["draft"], "payroll.post").confirm("Post this pay run to the ledger? Its figures can no longer change."),
             act("pay", "Record payment", &["released"], "payroll.post").primary().confirm("Record the net pay as paid from the bank?"),
         ],
+        links: vec![Link { label: "FPS file", path: "/api/payroll/runs/{id}/fps.xml", when: vec!["released", "paid"] }],
         ..base("pay_runs", "Pay runs", "Pay run", "payroll", "pay_runs", "number", "pay_date desc, number desc")
     });
     v.push(master(
@@ -1339,7 +1359,16 @@ fn all() -> Vec<Res> {
             money("annual_salary", "Annual salary").ls(),
             money("hourly_wage", "Hourly wage"),
             text("tax_code", "Tax code").ls(),
-            text("tax_reference", "National Insurance or tax number"),
+            text("tax_reference", "National Insurance number"),
+            date("date_of_birth", "Date of birth"),
+            en("gender", "Gender as held by HMRC", &["M", "F"]),
+            long("address", "Address"),
+            text("postcode", "Postcode"),
+            date("start_date", "Started"),
+            date("leave_date", "Left"),
+            en("student_loan_plan", "Student loan plan", &["1", "2", "4", "5"]),
+            boolean("postgraduate_loan", "Has a postgraduate loan"),
+            boolean("pension_member", "In the workplace pension").ls(),
         ],
     ));
     v.push(Res {
@@ -1350,7 +1379,11 @@ fn all() -> Vec<Res> {
             text("name", "Name").req().ls(),
             en("paid_by", "Paid by", &["employee", "employer"]).def("employee").ls(),
             en("method", "Worked out", &["period_bands", "cumulative_bands"]).def("period_bands").ls(),
-            money("allowance_annual", "Yearly allowance").ls(),
+            en("applies_to", "Only for", &["scotland", "plan_1", "plan_2", "plan_4", "plan_5", "postgraduate", "pension"]).ls(),
+            money("allowance_annual", "Yearly allowance"),
+            boolean("pre_tax", "Taken before income tax"),
+            boolean("round_down", "Whole pounds"),
+            boolean("exact_limits", "Loan-style limits"),
             rf("expense_account_id", "Employer cost account", "accounts"),
             rf("liability_account_id", "Owed to account", "accounts"),
             boolean("active", "Active").def("true").ls(),
@@ -1363,6 +1396,34 @@ fn all() -> Vec<Res> {
             fields: vec![money("from_annual", "From").def("0"), money("to_annual", "To, blank for no limit"), dec("rate", "Rate %").req()],
         }),
         ..base("payroll_rates", "Taxes and deductions", "Tax or deduction", "payroll", "payroll_rates", "code", "code")
+    });
+    v.push(master(
+        Res { importable: false, ..base("statutory_absences", "Statutory absences", "Statutory absence", "payroll", "statutory_absences", "kind", "start_date desc") },
+        &["kind", "notes"],
+        vec![
+            rf("employee_id", "Employee", "employees").req().ls(),
+            en("kind", "Type", &["ssp", "smp", "spp", "sap", "shpp", "spbp", "sncp"]).req().ls(),
+            date("start_date", "From").req().ls(),
+            date("end_date", "To").req().ls(),
+            money("average_weekly_earnings", "Average weekly earnings").req().ls(),
+            int("days_per_week", "Working days a week (sick pay)").def("5"),
+            text("notes", "Notes"),
+        ],
+    ));
+    v.push(Res {
+        search: vec!["name"],
+        can_create: false,
+        can_delete: false,
+        fields: vec![
+            en("kind", "Type", &["ssp", "smp", "spp", "sap", "shpp", "spbp", "sncp"]).ro().ls(),
+            text("name", "Name").ro().ls(),
+            money("weekly_rate", "Flat weekly rate").req().ls(),
+            dec("percent", "Percent of earnings").req().ls(),
+            int("first_weeks", "Weeks at the percentage alone").ls(),
+            int("max_weeks", "Most weeks paid").ls(),
+            boolean("recoverable", "Can be reclaimed").ls(),
+        ],
+        ..base("statutory_rates", "Statutory pay rates", "Statutory pay rate", "payroll", "statutory_rates", "name", "kind")
     });
     // ---------- Field service
     v.push(doc_status_rules(Res {
@@ -1583,6 +1644,9 @@ pub static REPORTS: LazyLock<Vec<Report>> = LazyLock::new(|| {
         rep("capacity_load", "Work center load", "manufacturing", vec![]),
         rep("payslips", "Payslips", "payroll", vec![rf("run_id", "Pay run", "pay_runs").req()]),
         rep("payroll_summary", "Payroll year to date", "payroll", vec![date("tax_year_start", "Tax year starts").req()]),
+        rep("p32", "Payments due to HMRC (P32)", "payroll", vec![date("tax_year_start", "Tax year starts").req()]),
+        rep("p60", "End of year figures (P60)", "payroll", vec![date("tax_year_start", "Tax year starts").req()]),
+        rep("pension_assessment", "Pension auto-enrolment", "payroll", vec![date("as_of", "As of").req().def("today")]),
         rep("service_schedule", "Technician schedule", "service", vec![date("from", "From").req().def("today"), date("to", "To").req()]),
         rep("asset_register", "Asset register", "assets", vec![]),
     ]

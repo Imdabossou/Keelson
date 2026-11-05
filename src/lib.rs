@@ -22,6 +22,7 @@ pub mod payroll;
 pub mod portal;
 pub mod processes;
 pub mod reports;
+pub mod rti;
 pub mod secrets;
 pub mod seed;
 pub mod sso;
@@ -76,6 +77,9 @@ pub fn router(state: AppState) -> Router {
         .route("/hmrc/connect", post(hmrc::connect))
         .route("/hmrc/callback", get(hmrc::callback))
         .route("/hmrc/obligations", get(hmrc::obligations))
+        .route("/payroll/settings", get(payroll::get_settings).put(payroll::put_settings))
+        .route("/payroll/runs/{id}/fps.xml", get(rti::fps))
+        .route("/payroll/eps.xml", get(rti::eps))
         .route("/group/accounts", get(group::accounts))
         .route("/group/companies", get(group::companies))
         .route("/group/report", get(group::report))

@@ -1,6 +1,6 @@
 //! Payroll: gross to net, posting and payment. Rates are data, so any country's bands can be entered.
 //! Filing with a tax authority is separate and not done here.
-use crate::calc::{Band, TaxCode, cumulative_tax, noncumulative_tax, parse_tax_code, period_contribution, round_dp};
+use crate::calc::{Band, StatRate, TaxCode, cumulative_tax, is_scottish_code, loan_repayment, noncumulative_tax, parse_tax_code, period_contribution, round_dp, statutory_in_period};
 use crate::ctx::Ctx;
 use crate::error::{AppError, Result, rule};
 use crate::gl::{self, Journal, Line};
@@ -15,11 +15,45 @@ struct Rate {
     employer: bool,
     cumulative: bool,
     allowance: Decimal,
+    applies_to: Option<String>,
+    round_down: bool,
+    exact_limits: bool,
+    pre_tax: bool,
     bands: Vec<Band>,
 }
 
+/// Whether a rate applies to this person, from what is on their record.
+fn applies(rate: &Rate, plan: Option<&str>, postgrad: bool, pension: bool, scottish: bool) -> bool {
+    match rate.applies_to.as_deref() {
+        None => !(rate.cumulative && scottish),
+        Some("scotland") => scottish,
+        Some("pension") => pension,
+        Some("postgraduate") => postgrad,
+        Some(p) => plan.is_some_and(|x| p == format!("plan_{x}")),
+    }
+}
+
+/// The dates a pay run covers: as entered, or the calendar month or the weeks ending on its pay date.
+fn period_dates(pay_date: NaiveDate, periods: i32, start: Option<NaiveDate>, end: Option<NaiveDate>) -> (NaiveDate, NaiveDate) {
+    if let (Some(a), Some(b)) = (start, end) {
+        return (a, b);
+    }
+    if periods == 12 {
+        use chrono::Datelike;
+        let first = pay_date.with_day(1).expect("valid");
+        let next = if pay_date.month() == 12 { NaiveDate::from_ymd_opt(pay_date.year() + 1, 1, 1) } else { NaiveDate::from_ymd_opt(pay_date.year(), pay_date.month() + 1, 1) };
+        return (first, next.expect("valid").pred_opt().expect("valid"));
+    }
+    let weeks = match periods {
+        26 => 2,
+        13 => 4,
+        _ => 1,
+    };
+    (pay_date - chrono::Duration::days(7 * weeks - 1), pay_date)
+}
+
 async fn load_rates(c: &mut PgConnection) -> Result<Vec<Rate>> {
-    let rows = sqlx::query("select id, paid_by, method, allowance_annual from payroll_rates where active order by paid_by desc, code").fetch_all(&mut *c).await?;
+    let rows = sqlx::query("select id, paid_by, method, allowance_annual, applies_to, round_down, exact_limits, pre_tax from payroll_rates where active order by paid_by desc, pre_tax desc, code").fetch_all(&mut *c).await?;
     let mut out = vec![];
     for r in &rows {
         let id: Uuid = r.get("id");
@@ -29,6 +63,10 @@ async fn load_rates(c: &mut PgConnection) -> Result<Vec<Rate>> {
             employer: r.get::<String, _>("paid_by") == "employer",
             cumulative: r.get::<String, _>("method") == "cumulative_bands",
             allowance: r.get("allowance_annual"),
+            applies_to: r.get("applies_to"),
+            round_down: r.get("round_down"),
+            exact_limits: r.get("exact_limits"),
+            pre_tax: r.get("pre_tax"),
             bands: bands.iter().map(|b| Band { from: b.get("from_annual"), to: b.get("to_annual"), rate: b.get("rate") }).collect(),
         });
     }
@@ -37,7 +75,7 @@ async fn load_rates(c: &mut PgConnection) -> Result<Vec<Rate>> {
 
 /// Works out every employee's pay for the run. Safe to repeat until released: entered hours and bonuses stay.
 pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
-    let h = sqlx::query("select status, tax_year_start, period_no, periods_per_year from pay_runs where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
+    let h = sqlx::query("select status, tax_year_start, period_no, periods_per_year, pay_date, period_start, period_end from pay_runs where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
     if h.get::<String, _>("status") != "draft" {
         return rule("Only a draft pay run can be recalculated.");
     }
@@ -45,6 +83,7 @@ pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> 
     if period > periods {
         return rule(format!("Period {period} does not exist in a year of {periods} pay periods."));
     }
+    let (from, to) = period_dates(h.get("pay_date"), periods, h.get("period_start"), h.get("period_end"));
     let rates = load_rates(c).await?;
     if rates.is_empty() {
         return rule("Add taxes and deductions first, or load the UK rates under Taxes and deductions.");
@@ -57,7 +96,7 @@ pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> 
     .execute(&mut *c)
     .await?;
     let lines = sqlx::query(
-        "select l.id, l.employee_id, l.hours, l.extra_pay, e.name, e.pay_basis, e.annual_salary, e.hourly_wage, e.tax_code
+        "select l.id, l.employee_id, l.hours, l.extra_pay, e.name, e.pay_basis, e.annual_salary, e.hourly_wage, e.tax_code, e.student_loan_plan, e.postgraduate_loan, e.pension_member
          from pay_run_lines l join employees e on e.id = l.employee_id where l.run_id = $1 order by e.code",
     )
     .bind(id)
@@ -78,13 +117,39 @@ pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> 
         } else {
             l.get::<Decimal, _>("annual_salary") / Decimal::from(periods)
         };
-        let gross = round_dp(basic + l.get::<Decimal, _>("extra_pay"), dp);
         sqlx::query("delete from pay_run_amounts where line_id = $1").bind(line).execute(&mut *c).await?;
+        sqlx::query("delete from pay_run_statutory where line_id = $1").bind(line).execute(&mut *c).await?;
+        // Statutory pay for any absence overlapping this period. It is taxable pay like any other.
+        let absences = sqlx::query(
+            "select a.id, a.kind, a.start_date, a.end_date, a.average_weekly_earnings, a.days_per_week, s.weekly_rate, s.percent, s.first_weeks, s.max_weeks
+             from statutory_absences a left join statutory_rates s on s.kind = a.kind where a.employee_id = $1 and a.start_date <= $3 and a.end_date >= $2",
+        )
+        .bind(employee)
+        .bind(from)
+        .bind(to)
+        .fetch_all(&mut *c)
+        .await?;
+        let mut statutory = Decimal::ZERO;
+        for a in &absences {
+            let weekly: Option<Decimal> = a.get("weekly_rate");
+            let Some(weekly) = weekly else { return rule("Load the statutory pay rates under Taxes and deductions first.") };
+            let kind: String = a.get("kind");
+            let r = StatRate { weekly, percent: a.get("percent"), first_weeks: a.get("first_weeks"), max_weeks: a.get("max_weeks"), by_qualifying_days: kind == "ssp" };
+            let amount = statutory_in_period(r, a.get("average_weekly_earnings"), a.get("start_date"), a.get("end_date"), from, to, a.get("days_per_week"), dp);
+            if !amount.is_zero() {
+                sqlx::query("insert into pay_run_statutory (line_id, absence_id, kind, amount) values ($1,$2,$3,$4)").bind(line).bind(a.get::<Uuid, _>("id")).bind(&kind).bind(amount).execute(&mut *c).await?;
+                statutory += amount;
+            }
+        }
+        let gross = round_dp(basic + l.get::<Decimal, _>("extra_pay"), dp) + statutory;
+        if gross < Decimal::ZERO {
+            return rule(format!("{name}: adjustments take this period's pay below zero."));
+        }
         let tax_code: Option<String> = l.get("tax_code");
         let (mut ded, mut er) = (Decimal::ZERO, Decimal::ZERO);
         // Pay and tax so far this tax year, from runs already released.
         let ytd = sqlx::query(
-            "select coalesce(sum(l.gross),0)::numeric as gross from pay_run_lines l join pay_runs r on r.id = l.run_id
+            "select coalesce(sum(l.taxable_pay),0)::numeric as gross from pay_run_lines l join pay_runs r on r.id = l.run_id
              where l.employee_id = $1 and r.tax_year_start = $2 and r.status <> 'draft' and r.id <> $3",
         )
         .bind(employee)
@@ -92,8 +157,13 @@ pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> 
         .bind(id)
         .fetch_one(&mut *c)
         .await?;
-        let gross_ytd: Decimal = ytd.get::<Decimal, _>("gross") + gross;
-        for rate in &rates {
+        let plan: Option<String> = l.get("student_loan_plan");
+        let scottish = tax_code.as_deref().is_some_and(is_scottish_code);
+        let (postgrad, pension): (bool, bool) = (l.get("postgraduate_loan"), l.get("pension_member"));
+        let mut taxable = gross;
+        // Pre-tax deductions are ordered first, so income tax sees pay after them.
+        for rate in rates.iter().filter(|r| applies(r, plan.as_deref(), postgrad, pension, scottish)) {
+            let gross_ytd: Decimal = ytd.get::<Decimal, _>("gross") + taxable;
             let amount = if rate.cumulative {
                 let paid: Decimal = sqlx::query_scalar(
                     "select coalesce(sum(a.amount),0)::numeric from pay_run_amounts a join pay_run_lines l on l.id = a.line_id join pay_runs r on r.id = l.run_id
@@ -115,12 +185,19 @@ pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> 
                     Some(TaxCode::Allowance { annual, cumulative: false }) => noncumulative_tax(gross, annual, &rate.bands, periods, dp),
                     Some(TaxCode::Allowance { annual, cumulative: true }) => cumulative_tax(gross_ytd, paid, annual, &rate.bands, period, periods, dp),
                     Some(TaxCode::Addition { annual, cumulative: false }) => noncumulative_tax(gross, -annual, &rate.bands, periods, dp),
-                    Some(TaxCode::Addition { annual, cumulative: true }) => cumulative_tax(gross_ytd, paid, -annual, &rate.bands, period, periods, dp),
+                    // HMRC's regulatory limit: a K code cannot take more than half of pay.
+                    Some(TaxCode::Addition { annual, cumulative: true }) => cumulative_tax(gross_ytd, paid, -annual, &rate.bands, period, periods, dp).min(round_dp(taxable / Decimal::from(2), dp)),
                     None => cumulative_tax(gross_ytd, paid, rate.allowance, &rate.bands, period, periods, dp),
                 }
+            } else if rate.exact_limits {
+                rate.bands.iter().map(|b| loan_repayment(gross, b.from, b.rate, periods)).sum()
             } else {
-                period_contribution(gross, &rate.bands, periods, dp)
+                let v = period_contribution(gross, &rate.bands, periods, dp);
+                if rate.round_down { v.floor() } else { v }
             };
+            if rate.pre_tax {
+                taxable -= amount;
+            }
             if rate.employer {
                 er += amount;
             } else {
@@ -132,13 +209,15 @@ pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> 
         if net < Decimal::ZERO {
             return rule(format!("{name}: deductions come to more than this period's pay. Check their tax code and pay."));
         }
-        sqlx::query("update pay_run_lines set line_no = $2, gross = $3, deductions = $4, employer_cost = $5, net = $6 where id = $1")
+        sqlx::query("update pay_run_lines set line_no = $2, gross = $3, deductions = $4, employer_cost = $5, net = $6, statutory_pay = $7, taxable_pay = $8 where id = $1")
             .bind(line)
             .bind(i as i32 + 1)
             .bind(gross)
             .bind(ded)
             .bind(er)
             .bind(net)
+            .bind(statutory)
+            .bind(taxable)
             .execute(&mut *c)
             .await?;
         t_gross += gross;
@@ -223,20 +302,35 @@ pub async fn load_uk_rates(c: &mut PgConnection) -> Result<String> {
     if exists {
         return rule("The UK rates are already loaded. Edit them under Taxes and deductions.");
     }
-    /// Code, name, who pays, method, allowance, and bands of (from, to, rate).
-    type UkRate = (&'static str, &'static str, &'static str, &'static str, &'static str, &'static [(&'static str, Option<&'static str>, &'static str)]);
-    let rates: &[UkRate] = &[
-        ("PAYE", "Income tax", "employee", "cumulative_bands", "12570", &[("0", Some("37700"), "20"), ("37700", Some("125140"), "40"), ("125140", None, "45")]),
-        ("NI-EE", "Employee National Insurance", "employee", "period_bands", "0", &[("12570", Some("50270"), "8"), ("50270", None, "2")]),
-        ("NI-ER", "Employer National Insurance", "employer", "period_bands", "0", &[("5000", None, "15")]),
+    // Band edges for loans are yearly thresholds, turned into period limits as HMRC publishes them.
+    struct R(&'static str, &'static str, &'static str, &'static str, &'static str, Option<&'static str>, bool, bool, bool, &'static [(&'static str, Option<&'static str>, &'static str)]);
+    let rates = [
+        R("PAYE", "Income tax", "employee", "cumulative_bands", "12570", None, false, false, false, &[("0", Some("37700"), "20"), ("37700", Some("125140"), "40"), ("125140", None, "45")]),
+        R("PAYE-S", "Income tax, Scotland", "employee", "cumulative_bands", "12570", Some("scotland"), false, false, false, &[("0", Some("3967"), "19"), ("3967", Some("16956"), "20"), ("16956", Some("31092"), "21"), ("31092", Some("62430"), "42"), ("62430", Some("125140"), "45"), ("125140", None, "48")]),
+        R("NI-EE", "Employee National Insurance", "employee", "period_bands", "0", None, false, false, false, &[("12570", Some("50270"), "8"), ("50270", None, "2")]),
+        R("NI-ER", "Employer National Insurance", "employer", "period_bands", "0", None, false, false, false, &[("5000", None, "15")]),
+        R("SL-1", "Student loan, plan 1", "employee", "period_bands", "0", Some("plan_1"), true, true, false, &[("26900", None, "9")]),
+        R("SL-2", "Student loan, plan 2", "employee", "period_bands", "0", Some("plan_2"), true, true, false, &[("29385", None, "9")]),
+        R("SL-4", "Student loan, plan 4", "employee", "period_bands", "0", Some("plan_4"), true, true, false, &[("33795", None, "9")]),
+        R("SL-5", "Student loan, plan 5", "employee", "period_bands", "0", Some("plan_5"), true, true, false, &[("25000", None, "9")]),
+        R("PGL", "Postgraduate loan", "employee", "period_bands", "0", Some("postgraduate"), true, true, false, &[("21000", None, "6")]),
+        R("PEN-EE", "Pension, employee", "employee", "period_bands", "0", Some("pension"), false, false, true, &[("6240", Some("50270"), "5")]),
+        R("PEN-ER", "Pension, employer", "employer", "period_bands", "0", Some("pension"), false, false, false, &[("6240", Some("50270"), "3")]),
     ];
-    for (code, name, paid_by, method, allowance, bands) in rates {
-        let id: Uuid = sqlx::query_scalar("insert into payroll_rates (code, name, paid_by, method, allowance_annual) values ($1,$2,$3,$4,$5::numeric) returning id")
+    let pension_owed = gl::default_account(c, "pension_liability").await?;
+    for R(code, name, paid_by, method, allowance, applies_to, round_down, exact, pre_tax, bands) in &rates {
+        let owed = if applies_to == &Some("pension") { Some(pension_owed) } else { None };
+        let id: Uuid = sqlx::query_scalar("insert into payroll_rates (code, name, paid_by, method, allowance_annual, applies_to, round_down, exact_limits, pre_tax, liability_account_id) values ($1,$2,$3,$4,$5::numeric,$6,$7,$8,$9,$10) returning id")
             .bind(code)
             .bind(name)
             .bind(paid_by)
             .bind(method)
             .bind(allowance)
+            .bind(applies_to)
+            .bind(round_down)
+            .bind(exact)
+            .bind(pre_tax)
+            .bind(owed)
             .fetch_one(&mut *c)
             .await?;
         for (i, (from, to, rate)) in bands.iter().enumerate() {
@@ -250,5 +344,58 @@ pub async fn load_uk_rates(c: &mut PgConnection) -> Result<String> {
                 .await?;
         }
     }
-    Ok("Loaded UK income tax and National Insurance for 2026 to 2027. Check them against GOV.UK before paying anyone.".into())
+    // Weekly rates and percentages from GOV.UK for 2026 to 2027. Week limits are set in law, not on that page.
+    for (kind, name, weekly, percent, first, max, recoverable) in [
+        ("ssp", "Statutory Sick Pay", "123.25", "80", 0, 28, false),
+        ("smp", "Statutory Maternity Pay", "194.32", "90", 6, 39, true),
+        ("sap", "Statutory Adoption Pay", "194.32", "90", 6, 39, true),
+        ("spp", "Statutory Paternity Pay", "194.32", "90", 0, 2, true),
+        ("shpp", "Statutory Shared Parental Pay", "194.32", "90", 0, 37, true),
+        ("spbp", "Statutory Parental Bereavement Pay", "194.32", "90", 0, 2, true),
+        ("sncp", "Statutory Neonatal Care Pay", "194.32", "90", 0, 12, true),
+    ] {
+        sqlx::query("insert into statutory_rates (kind, name, weekly_rate, percent, first_weeks, max_weeks, recoverable) values ($1,$2,$3::numeric,$4::numeric,$5,$6,$7)")
+            .bind(kind)
+            .bind(name)
+            .bind(weekly)
+            .bind(percent)
+            .bind(first)
+            .bind(max)
+            .bind(recoverable)
+            .execute(&mut *c)
+            .await?;
+    }
+    Ok("Loaded UK income tax, National Insurance, student loans, pensions and statutory pay for 2026 to 2027. Check them against GOV.UK before paying anyone.".into())
+}
+
+#[derive(serde::Deserialize)]
+pub struct EmployerSettings {
+    pub paye_reference: Option<String>,
+    pub accounts_office_ref: Option<String>,
+    pub small_employer: Option<bool>,
+    pub employment_allowance: Option<bool>,
+}
+
+pub async fn get_settings(ctx: Ctx, axum::extract::State(st): axum::extract::State<crate::AppState>) -> Result<axum::Json<serde_json::Value>> {
+    ctx.need("payroll.read")?;
+    let mut tx = ctx.begin(&st).await?;
+    let v: serde_json::Value = sqlx::query_scalar("select jsonb_build_object('paye_reference', paye_reference, 'accounts_office_ref', accounts_office_ref, 'small_employer', small_employer, 'employment_allowance', employment_allowance) from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(axum::Json(v))
+}
+
+pub async fn put_settings(ctx: Ctx, axum::extract::State(st): axum::extract::State<crate::AppState>, axum::Json(b): axum::Json<EmployerSettings>) -> Result<axum::Json<serde_json::Value>> {
+    ctx.need("payroll.post")?;
+    let mut tx = ctx.begin(&st).await?;
+    sqlx::query("update tenants set paye_reference = coalesce($2, paye_reference), accounts_office_ref = coalesce($3, accounts_office_ref), small_employer = coalesce($4, small_employer), employment_allowance = coalesce($5, employment_allowance) where id = $1")
+        .bind(ctx.tenant_id)
+        .bind(b.paye_reference)
+        .bind(b.accounts_office_ref)
+        .bind(b.small_employer)
+        .bind(b.employment_allowance)
+        .execute(&mut *tx)
+        .await?;
+    gl::audit(&mut tx, &ctx, "tenants", Some(ctx.tenant_id), "payroll settings", None, None).await?;
+    tx.commit().await?;
+    Ok(axum::Json(serde_json::json!({"ok": true})))
 }

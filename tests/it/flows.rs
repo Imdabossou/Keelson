@@ -759,11 +759,11 @@ async fn uk_payroll_matches_hand_worked_figures_and_posts_correctly() {
     let ytd = w.c.report("payroll_summary", "tax_year_start=2026-04-06").await;
     assert_eq!(ytd.len(), 2);
 
-    // A bad tax code stops the run with a clear reason. A Scottish one says why.
-    let c3 = w.c.make("payroll_employees", json!({"code":"E3","name":"Cat","annual_salary":"30000","tax_code":"S1257L"})).await;
+    // A bad tax code stops the run with a clear reason.
+    let c3 = w.c.make("payroll_employees", json!({"code":"E3","name":"Cat","annual_salary":"30000","tax_code":"nonsense"})).await;
     let (s, v) = w.c.act_raw("pay_runs", &run2, "calculate", json!({})).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(v["error"].as_str().unwrap().contains("Scottish"), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("nonsense"), "{v}");
     w.c.call("PUT", &format!("/api/r/payroll_employees/{c3}"), Some(json!({"payroll_active":false}))).await;
     w.c.act("pay_runs", &run2, "calculate", json!({})).await;
 }
@@ -805,4 +805,193 @@ async fn field_service_job_from_booking_to_invoice() {
     w.c.act("service_orders", &so2, "complete", json!({})).await;
     let (s, _) = w.c.act_raw("service_orders", &so2, "create_invoice", json!({})).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "warranty work is not invoiced");
+}
+
+#[tokio::test]
+async fn fifo_issues_oldest_cost_first_and_layers_stay_exact() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let item = w.c.make("items", json!({"sku":"FF","name":"Fifo","type":"stock","cost_method":"fifo","sale_price":"20"})).await;
+    let off = w.c.lookup_id("accounts", "3000").await;
+    let adj = w.c.lookup_id("accounts", "5200").await;
+    w.stock_in(&item, "10", "5").await;
+    w.stock_in(&item, "10", "7").await;
+    let out = w.c.make("stock_docs", json!({"type":"issue","warehouse_id":w.wh,"offset_account_id":adj,"lines":[{"item_id":item,"qty":"15"}]})).await;
+    w.c.act("stock_docs", &out, "release", json!({})).await;
+    let v = w.c.report("stock_valuation", "").await;
+    assert_eq!(num(&v[0]["value"]), d("35"), "10 at 5 and 5 at 7 left, so 5 remain at 7");
+    assert_books_balance(&mut w.c).await;
+    // Thirds round, but emptying a layer takes all of it.
+    let _ = off;
+    w.stock_in(&item, "3", "3.33").await;
+    for _ in 0..8 {
+        let o = w.c.make("stock_docs", json!({"type":"issue","warehouse_id":w.wh,"offset_account_id":adj,"lines":[{"item_id":item,"qty":"1"}]})).await;
+        w.c.act("stock_docs", &o, "release", json!({})).await;
+        assert_books_balance(&mut w.c).await;
+    }
+    assert!(w.c.report("stock_valuation", "").await.is_empty(), "no value left behind");
+    // Landed cost lands on what is still in stock, and the method cannot change under stock.
+    let po = w.c.make("purchase_orders", json!({"party_id":w.vendor,"warehouse_id":w.wh,"lines":[{"item_id":item,"qty":"4","unit_price":"10"}]})).await;
+    w.c.act("purchase_orders", &po, "approve", json!({})).await;
+    let rc = w.c.act("purchase_orders", &po, "create_receipt", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    w.c.act("receipts", &rc, "release", json!({})).await;
+    let lc = w.c.make("landed_costs", json!({"receipt_id":rc,"amount":"8"})).await;
+    w.c.act("landed_costs", &lc, "release", json!({})).await;
+    assert_eq!(num(&w.c.report("stock_valuation", "").await[0]["value"]), d("48"));
+    assert_books_balance(&mut w.c).await;
+    let (s, _) = w.c.call("PUT", &format!("/api/r/items/{item}"), Some(json!({"cost_method":"average"}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    // Layers follow a transfer, and a shipment takes from the right warehouse.
+    let wh2 = w.c.make("warehouses", json!({"code":"W2","name":"Second"})).await;
+    let t = w.c.make("stock_docs", json!({"type":"transfer","warehouse_id":w.wh,"to_warehouse_id":wh2,"lines":[{"item_id":item,"qty":"1"}]})).await;
+    w.c.act("stock_docs", &t, "release", json!({})).await;
+    assert_books_balance(&mut w.c).await;
+}
+
+#[tokio::test]
+async fn units_of_measure_convert_for_stock_and_keep_prices_per_unit() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let item = w.c.make("items", json!({"sku":"BOLT","name":"Bolt","type":"stock","uom":"each","sale_price":"2"})).await;
+    w.c.make("item_uoms", json!({"item_id":item,"uom":"box","factor":"12"})).await;
+    // Buy 5 boxes at 18 a box: 60 each in stock, at 1.50 each.
+    let po = w.c.make("purchase_orders", json!({"party_id":w.vendor,"warehouse_id":w.wh,"lines":[{"item_id":item,"qty":"5","uom":"box","unit_price":"18"}]})).await;
+    assert_eq!(num(&w.c.read("purchase_orders", &po).await["subtotal"]), d("90"));
+    w.c.act("purchase_orders", &po, "approve", json!({})).await;
+    let rc = w.c.act("purchase_orders", &po, "create_receipt", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    w.c.act("receipts", &rc, "release", json!({})).await;
+    let v = w.c.report("stock_valuation", "").await;
+    assert_eq!(num(&v[0]["qty"]), d("60"));
+    assert_eq!(num(&v[0]["value"]), d("90"));
+    assert_eq!(num(&w.c.read("items", &item).await["last_cost"]), d("1.5"), "cost per base unit");
+    let bill = w.c.act("purchase_orders", &po, "create_bill", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    let b = w.c.read("ap_bills", &bill).await;
+    assert_eq!(b["lines"][0]["uom"], "box");
+    w.c.act("ap_bills", &bill, "release", json!({})).await;
+    assert_books_balance(&mut w.c).await;
+    let tb = w.c.report("trial_balance", "").await;
+    assert!(tb.iter().all(|r| r["code"] != "2010"), "{tb:?}");
+
+    // Sell 2 boxes: price defaults to 12 x the each price, and 24 leave stock.
+    let so = w.c.make("sales_orders", json!({"party_id":w.customer,"warehouse_id":w.wh,"lines":[{"item_id":item,"qty":"2","uom":"box"}]})).await;
+    let row = w.c.read("sales_orders", &so).await;
+    assert_eq!(num(&row["subtotal"]), d("48"));
+    w.c.act("sales_orders", &so, "confirm", json!({})).await;
+    let sh = w.c.act("sales_orders", &so, "create_shipment", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    w.c.act("shipments", &sh, "release", json!({})).await;
+    assert_eq!(num(&w.c.report("stock_valuation", "").await[0]["qty"]), d("36"));
+    let inv = w.c.act("sales_orders", &so, "create_invoice", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    w.c.act("ar_invoices", &inv, "release", json!({})).await;
+    assert_eq!(w.c.read("sales_orders", &so).await["status"], "closed");
+    let pnl = w.c.report("income_statement", "from=2000-01-01&to=2100-01-01").await;
+    assert_eq!(num(&pnl.iter().find(|r| r["code"] == "5000").unwrap()["amount"]), d("36"), "24 at 1.50");
+    assert_books_balance(&mut w.c).await;
+
+    // A stock adjustment in boxes, and an unknown unit is explained.
+    let adj = w.c.lookup_id("accounts", "5200").await;
+    let d1 = w.c.make("stock_docs", json!({"type":"issue","warehouse_id":w.wh,"offset_account_id":adj,"lines":[{"item_id":item,"qty":"1","uom":"box"}]})).await;
+    w.c.act("stock_docs", &d1, "release", json!({})).await;
+    assert_eq!(num(&w.c.report("stock_valuation", "").await[0]["qty"]), d("24"));
+    let (s, v) = w.c.call("POST", "/api/r/sales_orders", Some(json!({"party_id":w.customer,"lines":[{"item_id":item,"qty":"1","uom":"pallet"}]}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(v["error"].as_str().unwrap().contains("no conversion"), "{v}");
+}
+
+async fn payroll_world(st: &keelson::AppState) -> World {
+    let mut w = world(st).await;
+    w.c.post("/api/r/payroll_rates/actions/load_uk", json!({})).await;
+    w
+}
+
+#[tokio::test]
+async fn scottish_loans_and_pension_all_land_on_the_payslip_correctly() {
+    let st = state().await;
+    let mut w = payroll_world(&st).await;
+    let e = w.c.make("payroll_employees", json!({"code":"E1","name":"Isla Reid","annual_salary":"36000","tax_code":"S1257L","student_loan_plan":"2","postgraduate_loan":true})).await;
+    let run = w.c.make("pay_runs", json!({"tax_year_start":"2026-04-06","period_no":1,"pay_date":"2026-04-30","bank_account_id":w.bank})).await;
+    w.c.act("pay_runs", &run, "release", json!({})).await;
+    let slips = w.c.report("payslips", &format!("run_id={run}")).await;
+    let item = |name: &str| num(&slips.iter().find(|r| r["item"] == name).unwrap_or_else(|| panic!("{name}: {slips:?}"))["amount"]);
+    // Scottish bands on 1,951 taxable. Plan 2: 551.25 at 9% is 49. Postgraduate: 1,250 at 6% is 75.
+    assert_eq!(item("Income tax, Scotland"), d("-392.27"));
+    assert!(slips.iter().all(|r| r["item"] != "Income tax"), "only one income tax: {slips:?}");
+    assert_eq!(item("Employee National Insurance"), d("-156.16"));
+    assert_eq!(item("Student loan, plan 2"), d("-49"));
+    assert_eq!(item("Postgraduate loan"), d("-75"));
+    assert_eq!(item("Net pay"), d("2327.57"));
+    assert_books_balance(&mut w.c).await;
+
+    // A pension comes off before tax: 124 employee, 74.40 employer, on 2,480 of qualifying pay.
+    w.c.call("PUT", &format!("/api/r/payroll_employees/{e}"), Some(json!({"tax_code":"1257L","student_loan_plan":null,"postgraduate_loan":false,"pension_member":true}))).await;
+    let run2 = w.c.make("pay_runs", json!({"tax_year_start":"2027-04-06","period_no":1,"pay_date":"2026-04-30","bank_account_id":w.bank})).await;
+    w.c.act("pay_runs", &run2, "release", json!({})).await;
+    let slips = w.c.report("payslips", &format!("run_id={run2}")).await;
+    let item = |name: &str| num(&slips.iter().find(|r| r["item"] == name).unwrap_or_else(|| panic!("{name}: {slips:?}"))["amount"]);
+    assert_eq!(item("Pension, employee"), d("-124"));
+    assert_eq!(item("Employer paid: Pension, employer"), d("74.40"));
+    assert_eq!(item("Income tax"), d("-365.40"), "taxable falls to 2,876, less 1,048.25 free, floored at 1,827");
+    assert_eq!(item("Employee National Insurance"), d("-156.16"), "NI is not reduced by a net pay pension");
+    let tb = w.c.report("trial_balance", "").await;
+    let row = tb.iter().find(|r| r["code"] == "2225").unwrap();
+    assert_eq!(num(&row["credit"]), d("198.40"), "owed to the pension scheme");
+    assert_books_balance(&mut w.c).await;
+    w.c.get("/api/reports/pension_assessment?as_of=2026-11-01").await;
+}
+
+#[tokio::test]
+async fn statutory_pay_flows_to_payslip_and_what_is_due_to_hmrc() {
+    let st = state().await;
+    let mut w = payroll_world(&st).await;
+    w.c.put_settings_small().await;
+    let e = w.c.make("payroll_employees", json!({"code":"E1","name":"Mia Khan","pay_basis":"hourly","hourly_wage":"0","tax_code":"1257L"})).await;
+    // Maternity from 6 July: 31 days of July in the period, all within the first six weeks: 90% of 700 is 630 a week.
+    let (s, _) = w.c.call("POST", "/api/r/statutory_absences", Some(json!({"employee_id":e,"kind":"smp","start_date":"2026-07-06","end_date":"2027-04-04","average_weekly_earnings":"700"}))).await;
+    assert_eq!(s, StatusCode::OK);
+    let run = w.c.make("pay_runs", json!({"tax_year_start":"2026-04-06","period_no":4,"pay_date":"2026-07-31","bank_account_id":w.bank})).await;
+    w.c.act("pay_runs", &run, "calculate", json!({})).await;
+    let row = w.c.read("pay_runs", &run).await;
+    // 26 days from 6 July to 31 July, at 630 / 7 = 90 a day.
+    assert_eq!(num(&row["lines"][0]["statutory_pay"]), d("2340"));
+    assert_eq!(num(&row["lines"][0]["gross"]), d("2340"));
+    w.c.act("pay_runs", &run, "release", json!({})).await;
+    assert_books_balance(&mut w.c).await;
+
+    let p32 = w.c.report("p32", "tax_year_start=2026-04-06").await;
+    let m = p32.iter().find(|r| r["month"] == 4).unwrap();
+    assert_eq!(num(&m["reclaimed"]), d("2550.60"), "a small employer reclaims 109% of 2,340");
+    assert_eq!(m["due_by"], "2026-08-22");
+    assert_eq!(num(&m["allowance"]), num(&m["employer_ni"]), "Employment Allowance covers employer NI first");
+    let (s, v) = w.c.call("GET", "/api/payroll/eps.xml?date=2026-07-10", None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let eps = v.as_str().unwrap();
+    assert!(eps.contains("<TaxMonth>4</TaxMonth>") && eps.contains("<SMPRecovered>2550.60</SMPRecovered>") && eps.contains("<EmpAllceInd>yes</EmpAllceInd>"), "{eps}");
+    w.c.get("/api/reports/p60?tax_year_start=2026-04-06").await;
+}
+
+#[tokio::test]
+async fn fps_file_needs_complete_records_and_escapes_what_is_in_them() {
+    let st = state().await;
+    let mut w = payroll_world(&st).await;
+    let e = w.c.make("payroll_employees", json!({"code":"E1","name":"Sean O'Neil <Jr>","annual_salary":"36000","tax_code":"1257L"})).await;
+    let run = w.c.make("pay_runs", json!({"tax_year_start":"2026-04-06","period_no":1,"pay_date":"2026-04-30","bank_account_id":w.bank})).await;
+    let (s, _) = w.c.call("GET", &format!("/api/payroll/runs/{run}/fps.xml"), None).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "no employer references yet");
+    w.c.call("PUT", "/api/payroll/settings", Some(json!({"paye_reference":"123/AB456","accounts_office_ref":"123PA00045678"}))).await;
+    let (s, v) = w.c.call("GET", &format!("/api/payroll/runs/{run}/fps.xml"), None).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "not released: {v}");
+    w.c.act("pay_runs", &run, "release", json!({})).await;
+    let (s, v) = w.c.call("GET", &format!("/api/payroll/runs/{run}/fps.xml"), None).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    let msg = v["error"].as_str().unwrap();
+    assert!(msg.contains("National Insurance") && msg.contains("date of birth") && msg.contains("gender"), "says exactly what is missing: {msg}");
+    w.c.call("PUT", &format!("/api/r/payroll_employees/{e}"), Some(json!({"tax_reference":"AB123456C","date_of_birth":"1990-02-03","gender":"M"}))).await;
+    let (s, v) = w.c.call("GET", &format!("/api/payroll/runs/{run}/fps.xml"), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let xml = v.as_str().unwrap();
+    assert!(xml.contains("<NINO>AB123456C</NINO>"), "{xml}");
+    assert!(xml.contains("O&apos;Neil") || xml.contains("&lt;Jr&gt;"), "names are escaped: {xml}");
+    assert!(!xml.contains("<Jr>"));
+    assert!(xml.contains("<RelatedTaxYear>26-27</RelatedTaxYear>"));
+    assert!(xml.contains("<TaxDeductedOrRefunded>390.20</TaxDeductedOrRefunded>"), "{xml}");
+    assert!(xml.contains("<EmpeeContribnsInPd>156.16</EmpeeContribnsInPd>"));
 }

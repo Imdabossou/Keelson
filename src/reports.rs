@@ -438,7 +438,7 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
         "reorder" => (
             vec![col("sku","SKU","text"), col("name","Item","text"), col("on_hand","On hand","qty"), col("on_order","On order","qty"), col("reorder_point","Reorder point","qty"), col("shortfall","Shortfall","qty")],
             "select * from (select i.sku, i.name, coalesce((select sum(qty) from stock_balances b where b.item_id = i.id),0) as on_hand,
-               coalesce((select sum(l.qty - l.received_qty) from purchase_order_lines l join purchase_orders o on o.id = l.order_id where l.item_id = i.id and o.status = 'open'),0) as on_order,
+               coalesce((select sum((l.qty - l.received_qty) * l.uom_factor) from purchase_order_lines l join purchase_orders o on o.id = l.order_id where l.item_id = i.id and o.status = 'open'),0) as on_order,
                i.reorder_point from items i where i.active and i.type = 'stock' and i.reorder_point > 0) y
              cross join lateral (select y.reorder_point - y.on_hand - y.on_order as shortfall) z where z.shortfall > 0 order by y.sku".into(),
         ),
@@ -493,9 +493,9 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
                       when exists (select 1 from boms b where b.item_id = y.item_id and b.active) then 'Make' else 'Buy' end as action
                from (select i.id as item_id, i.sku, i.name,
                  coalesce((select sum(b.qty) from stock_balances b where b.item_id = i.id), 0) as on_hand,
-                 coalesce((select sum(l.qty - l.shipped_qty) from sales_order_lines l join sales_orders o on o.id = l.order_id where l.item_id = i.id and o.status = 'open' and not l.drop_ship), 0) as sales_demand,
+                 coalesce((select sum((l.qty - l.shipped_qty) * l.uom_factor) from sales_order_lines l join sales_orders o on o.id = l.order_id where l.item_id = i.id and o.status = 'open' and not l.drop_ship), 0) as sales_demand,
                  coalesce((select sum(bl.qty * p.qty / bm.output_qty) from production_orders p join boms bm on bm.id = p.bom_id join bom_lines bl on bl.bom_id = bm.id where bl.item_id = i.id and p.status = 'draft'), 0) as production_demand,
-                 coalesce((select sum(l.qty - l.received_qty) from purchase_order_lines l join purchase_orders o on o.id = l.order_id where l.item_id = i.id and o.status = 'open' and l.so_line_id is null), 0) as on_order,
+                 coalesce((select sum((l.qty - l.received_qty) * l.uom_factor) from purchase_order_lines l join purchase_orders o on o.id = l.order_id where l.item_id = i.id and o.status = 'open' and l.so_line_id is null), 0) as on_order,
                  coalesce((select sum(p.qty) from production_orders p join boms bm on bm.id = p.bom_id where bm.item_id = i.id and p.status = 'draft'), 0) as in_production
                from items i where i.type = 'stock' and i.active) y) z
              where z.sales_demand + z.production_demand + z.on_order + z.in_production > 0 order by z.shortfall desc, z.sku".into(),
@@ -536,6 +536,34 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
             vec![col("description","Description","text"), col("type","Type","text"), col("total_base","Total","money"), col("recognized","Recognised","money"), col("remaining","Still deferred","money"), col("months_left","Months left","qty")],
             "select description, case side when 'ar' then 'Revenue' else 'Cost' end as type, total_base, recognized, total_base - recognized as remaining, months - months_done as months_left from deferrals where status = 'active' order by start_date".into(),
         ),
+        "p60" => {
+            let start = p_date(q, "tax_year_start", year_start())?;
+            (
+                vec![col("code","Code","text"), col("name","Employee","text"), col("national_insurance","NI number","text"), col("tax_code","Tax code","text"), col("taxable","Taxable pay","money"), col("tax","Income tax","money"), col("employee_ni","Employee NI","money"), col("employer_ni","Employer NI","money"), col("loans","Student loans","money"), col("statutory","Statutory pay","money")],
+                format!("select e.code, e.name, e.tax_reference as national_insurance, e.tax_code, sum(l.taxable_pay) as taxable, sum(l.statutory_pay) as statutory,
+                     coalesce(sum((select sum(a.amount) from pay_run_amounts a join payroll_rates p on p.id = a.rate_id where a.line_id = l.id and p.code like 'PAYE%')),0) as tax,
+                     coalesce(sum((select sum(a.amount) from pay_run_amounts a join payroll_rates p on p.id = a.rate_id where a.line_id = l.id and p.code = 'NI-EE')),0) as employee_ni,
+                     coalesce(sum((select sum(a.amount) from pay_run_amounts a join payroll_rates p on p.id = a.rate_id where a.line_id = l.id and p.code = 'NI-ER')),0) as employer_ni,
+                     coalesce(sum((select sum(a.amount) from pay_run_amounts a join payroll_rates p on p.id = a.rate_id where a.line_id = l.id and (p.code like 'SL-%' or p.code = 'PGL'))),0) as loans
+                   from pay_run_lines l join pay_runs r on r.id = l.run_id join employees e on e.id = l.employee_id
+                   where r.tax_year_start = '{start}' and r.status <> 'draft' group by e.code, e.name, e.tax_reference, e.tax_code order by e.code"),
+            )
+        }
+        "pension_assessment" => {
+            let d = p_date(q, "as_of", today())?;
+            (
+                vec![col("code","Code","text"), col("name","Employee","text"), col("age","Age","qty"), col("annual_pay","Annual pay","money"), col("category","Category","text"), col("in_scheme","In the pension","text"), col("action","What to do","text")],
+                format!("select *, case when category = 'Eligible jobholder' and in_scheme = 'No' then 'Must be enrolled' when category = 'Entitled worker' and in_scheme = 'No' then 'May ask to join' when category = 'Non-eligible jobholder' and in_scheme = 'No' then 'May opt in' when category = 'Date of birth missing' then 'Add their date of birth' else 'No action' end as action
+                   from (select e.code, e.name, extract(year from age('{d}'::date, e.date_of_birth))::int as age,
+                     (case when e.pay_basis = 'salary' then e.annual_salary else e.hourly_wage * 1950 end) as annual_pay,
+                     case when e.pension_member then 'Yes' else 'No' end as in_scheme,
+                     case when e.date_of_birth is null then 'Date of birth missing'
+                          when (case when e.pay_basis = 'salary' then e.annual_salary else e.hourly_wage * 1950 end) < 6240 then 'Entitled worker'
+                          when (case when e.pay_basis = 'salary' then e.annual_salary else e.hourly_wage * 1950 end) >= 10000 and extract(year from age('{d}'::date, e.date_of_birth)) between 22 and 65 then 'Eligible jobholder'
+                          else 'Non-eligible jobholder' end as category
+                   from employees e where e.payroll_active and e.active) x order by code"),
+            )
+        }
         "tax_detail" => (
             vec![col("date","Date","date"), col("number","Document","text"), col("party","Customer or vendor","text"), col("component","Tax","text"), col("net_base","Net","money"), col("tax_base","Tax","money"), col("return_no","On return","text")],
             format!("select l.date, coalesce(i.number, x.number) as number, coalesce(b.name, 'Expense claim') as party, coalesce(l.component, 'No tax') as component, l.net_base, l.tax_base, r.number as return_no
@@ -569,8 +597,55 @@ async fn lot_trace(c: &mut PgConnection, q: &Q) -> Result<Value> {
     Ok(json!({"columns": [col("date","Date","date"), col("sku","SKU","text"), col("name","Item","text"), col("warehouse","Warehouse","text"), col("bin","Bin","text"), col("lot","Lot or serial","text"), col("qty","Quantity","qty"), col("source","Document type","text"), col("number","Document","text")], "rows": rows}))
 }
 
+/// What is due to HMRC each tax month, after reclaims and the Employment Allowance.
+async fn p32(c: &mut PgConnection, q: &Q) -> Result<Value> {
+    let start = p_date(q, "tax_year_start", year_start())?;
+    let t = sqlx::query("select small_employer, employment_allowance from tenants where id = app_tenant()").fetch_one(&mut *c).await?;
+    let pct = crate::rti::recovery_percent(t.get("small_employer")) / Decimal::ONE_HUNDRED;
+    // GOV.UK: the Employment Allowance is 10,500 for 2026 to 2027, set against employer NI until used up.
+    let mut allowance_left = if t.get::<bool, _>("employment_allowance") { Decimal::from(10500) } else { Decimal::ZERO };
+    let mut out = vec![];
+    let mut grand = Decimal::ZERO;
+    for month in 1..=12 {
+        let end = crate::rti::month_end_for(start, month);
+        let first = crate::rti::month_end_for(start, month - 1).succ_opt().expect("valid");
+        let row = sqlx::query(
+            "select coalesce(sum(a.amount) filter (where p.code like 'PAYE%'), 0)::numeric as tax,
+                    coalesce(sum(a.amount) filter (where p.code = 'NI-EE'), 0)::numeric as ee,
+                    coalesce(sum(a.amount) filter (where p.code = 'NI-ER'), 0)::numeric as er,
+                    coalesce(sum(a.amount) filter (where p.code like 'SL-%' or p.code = 'PGL'), 0)::numeric as loans
+             from pay_run_amounts a join payroll_rates p on p.id = a.rate_id join pay_run_lines l on l.id = a.line_id join pay_runs r on r.id = l.run_id
+             where r.tax_year_start = $1 and r.status <> 'draft' and r.pay_date between $2 and $3",
+        )
+        .bind(start)
+        .bind(first)
+        .bind(end)
+        .fetch_one(&mut *c)
+        .await?;
+        let stat: Decimal = sqlx::query_scalar(
+            "select coalesce(sum(s.amount), 0)::numeric from pay_run_statutory s join statutory_rates k on k.kind = s.kind join pay_run_lines l on l.id = s.line_id join pay_runs r on r.id = l.run_id
+             where k.recoverable and r.tax_year_start = $1 and r.status <> 'draft' and r.pay_date between $2 and $3",
+        )
+        .bind(start)
+        .bind(first)
+        .bind(end)
+        .fetch_one(&mut *c)
+        .await?;
+        let (tax, ee, er, loans): (Decimal, Decimal, Decimal, Decimal) = (row.get("tax"), row.get("ee"), row.get("er"), row.get("loans"));
+        let used = allowance_left.min(er);
+        allowance_left -= used;
+        let reclaimed = crate::calc::round_dp(stat * pct, 2);
+        let due = tax + ee + er + loans - reclaimed - used;
+        grand += due;
+        out.push(json!({"month": month, "due_by": format!("{}", crate::rti::month_end_for(start, month) + chrono::Duration::days(17)), "tax": n(tax), "employee_ni": n(ee), "employer_ni": n(er), "loans": n(loans), "reclaimed": n(reclaimed), "allowance": n(used), "due": n(due)}));
+    }
+    out.push(json!({"due_by": "Total", "due": n(grand), "_style": "total"}));
+    Ok(json!({"columns": [col("month","Tax month","qty"), col("due_by","Pay by, electronically","text"), col("tax","Income tax","money"), col("employee_ni","Employee NI","money"), col("employer_ni","Employer NI","money"), col("loans","Student loans","money"), col("reclaimed","Reclaimed","money"), col("allowance","Employment Allowance","money"), col("due","Due","money")], "rows": out}))
+}
+
 async fn build(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
     match name {
+        "p32" => p32(c, q).await,
         "lot_trace" => lot_trace(c, q).await,
         "trial_balance" => trial_balance(c, q).await,
         "income_statement" => income_statement(c, q).await,

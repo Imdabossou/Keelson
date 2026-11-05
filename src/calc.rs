@@ -46,23 +46,31 @@ pub enum TaxCode {
     NoTax,
 }
 
+/// Scottish taxpayers have an S at the start of their code, and their own bands.
+pub fn is_scottish_code(raw: &str) -> bool {
+    raw.trim().to_uppercase().starts_with('S')
+}
+
 pub fn parse_tax_code(raw: &str) -> Result<TaxCode, String> {
     let code = raw.trim().to_uppercase().replace(' ', "");
     let (code, cumulative) = match code.strip_suffix("W1").or(code.strip_suffix("M1")).or(code.strip_suffix('X')) {
         Some(c) => (c.to_string(), false),
         None => (code.clone(), true),
     };
-    if code.starts_with('S') {
-        return Err("Scottish tax codes use different bands. Add a rate set for Scotland before paying on this code.".into());
-    }
     // C marks Welsh taxpayers, whose bands currently match England's.
-    let code = code.strip_prefix('C').unwrap_or(&code);
-    match code {
-        "BR" => return Ok(TaxCode::Flat(Decimal::new(20, 0))),
-        "D0" => return Ok(TaxCode::Flat(Decimal::new(40, 0))),
-        "D1" => return Ok(TaxCode::Flat(Decimal::new(45, 0))),
-        "NT" => return Ok(TaxCode::NoTax),
-        "0T" => return Ok(TaxCode::Allowance { annual: Decimal::ZERO, cumulative }),
+    let scottish = code.starts_with('S');
+    let code = code.strip_prefix(['C', 'S']).unwrap_or(&code);
+    let flat = |r: i64| Ok(TaxCode::Flat(Decimal::new(r, 0)));
+    match (code, scottish) {
+        ("BR", false) | ("BR", true) => return flat(20),
+        ("D0", false) => return flat(40),
+        ("D1", false) => return flat(45),
+        ("D0", true) => return flat(21),
+        ("D1", true) => return flat(42),
+        ("D2", true) => return flat(45),
+        ("D3", true) => return flat(48),
+        ("NT", _) => return Ok(TaxCode::NoTax),
+        ("0T", _) => return Ok(TaxCode::Allowance { annual: Decimal::ZERO, cumulative }),
         _ => {}
     }
     let bad = || format!("'{raw}' is not a tax code this can read.");
@@ -106,6 +114,49 @@ fn band_charge(amount: Decimal, bands: &[Band], part: Decimal, whole: Decimal, r
 /// Contribution on one period's pay, like National Insurance. Yearly limits become period limits to the nearest pound, as HMRC publishes them.
 pub fn period_contribution(gross: Decimal, bands: &[Band], periods: i32, dp: u32) -> Decimal {
     round_dp(band_charge(gross, bands, Decimal::ONE, Decimal::from(periods), true), dp)
+}
+
+/// A student or postgraduate loan repayment. HMRC publishes limits cut to the penny, not rounded, and repayments in whole pounds.
+pub fn loan_repayment(gross: Decimal, annual_threshold: Decimal, rate: Decimal, periods: i32) -> Decimal {
+    let limit = (annual_threshold / Decimal::from(periods)).trunc_with_scale(2);
+    if gross <= limit {
+        return Decimal::ZERO;
+    }
+    ((gross - limit) * rate / Decimal::ONE_HUNDRED).floor()
+}
+
+/// One kind of statutory pay as a rate: a percentage of average earnings for the first weeks, then the lower of that or a flat rate.
+#[derive(Clone, Copy, Debug)]
+pub struct StatRate {
+    pub weekly: Decimal,
+    pub percent: Decimal,
+    pub first_weeks: i32,
+    pub max_weeks: i32,
+    /// Sick pay is by qualifying days in the week; family pay is by calendar days.
+    pub by_qualifying_days: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Statutory pay falling inside a pay period. Each day takes its share of its own week's rate, counted from the absence's first day.
+pub fn statutory_in_period(r: StatRate, awe: Decimal, abs_start: chrono::NaiveDate, abs_end: chrono::NaiveDate, from: chrono::NaiveDate, to: chrono::NaiveDate, days_per_week: i32, dp: u32) -> Decimal {
+    use chrono::Datelike;
+    let pct = awe * r.percent / Decimal::ONE_HUNDRED;
+    let last = abs_end.min(abs_start + chrono::Duration::days(i64::from(r.max_weeks) * 7 - 1));
+    let mut day = abs_start.max(from);
+    let mut total = Decimal::ZERO;
+    while day <= last.min(to) {
+        let week = ((day - abs_start).num_days() / 7) as i32;
+        let weekly = if week < r.first_weeks { pct } else { pct.min(r.weekly) };
+        if r.by_qualifying_days {
+            if (day.weekday().num_days_from_monday() as i32) < days_per_week {
+                total += weekly / Decimal::from(days_per_week);
+            }
+        } else {
+            total += weekly / Decimal::from(7);
+        }
+        day = day.succ_opt().expect("valid date");
+    }
+    round_dp(total, dp)
 }
 
 /// Tax due this period on the cumulative method: tax on all pay so far this year, less tax already paid.
@@ -371,7 +422,13 @@ mod tests {
         assert_eq!(parse_tax_code("NT").unwrap(), TaxCode::NoTax);
         assert_eq!(parse_tax_code("0T").unwrap(), TaxCode::Allowance { annual: d("0"), cumulative: true });
         assert_eq!(parse_tax_code("K100").unwrap(), TaxCode::Addition { annual: d("1009"), cumulative: true });
-        assert!(parse_tax_code("S1257L").unwrap_err().contains("Scottish"));
+        assert_eq!(parse_tax_code("S1257L").unwrap(), TaxCode::Allowance { annual: d("12579"), cumulative: true });
+        assert!(is_scottish_code("S1257L") && is_scottish_code(" sbr ") && !is_scottish_code("1257L") && !is_scottish_code("C1257L"));
+        assert_eq!(parse_tax_code("SBR").unwrap(), TaxCode::Flat(d("20")));
+        assert_eq!(parse_tax_code("SD0").unwrap(), TaxCode::Flat(d("21")));
+        assert_eq!(parse_tax_code("SD1").unwrap(), TaxCode::Flat(d("42")));
+        assert_eq!(parse_tax_code("SD3").unwrap(), TaxCode::Flat(d("48")));
+        assert!(parse_tax_code("D3").is_err(), "only Scottish codes go that far");
         assert!(parse_tax_code("hello").is_err());
         assert!(parse_tax_code("").is_err());
     }
@@ -412,6 +469,58 @@ mod tests {
         assert_eq!(schedule_hours(friday, d("12"), d("8"), &free), vec![(friday, d("8")), (next_monday, d("4"))]);
         let busy = move |x| if x == monday { d("6") } else { d("0") };
         assert_eq!(schedule_hours(monday, d("4"), d("8"), &busy), vec![(monday, d("2")), (monday.succ_opt().unwrap(), d("2"))]);
+    }
+
+    #[test]
+    fn scottish_tax_matches_a_worked_example() {
+        let bands = vec![
+            Band { from: d("0"), to: Some(d("3967")), rate: d("19") },
+            Band { from: d("3967"), to: Some(d("16956")), rate: d("20") },
+            Band { from: d("16956"), to: Some(d("31092")), rate: d("21") },
+            Band { from: d("31092"), to: Some(d("62430")), rate: d("42") },
+            Band { from: d("62430"), to: Some(d("125140")), rate: d("45") },
+            Band { from: d("125140"), to: None, rate: d("48") },
+        ];
+        // 3,000 on S1257L: taxable 1,951. Monthly band tops are 330.58 and 1,413.
+        // 330.58 at 19% is 62.81; 1,082.42 at 20% is 216.48; the last 538 at 21% is 112.98.
+        assert_eq!(cumulative_tax(d("3000"), d("0"), d("12579"), &bands, 1, 12, 2), d("392.27"));
+    }
+
+    #[test]
+    fn loan_repayments_use_hmrc_limits_and_whole_pounds() {
+        // Monthly limits per GOV.UK: plan 1 is 2,241.66, plan 2 is 2,448.75, postgraduate 1,750.
+        assert_eq!(loan_repayment(d("3000"), d("26900"), d("9"), 12), d("68"), "758.34 at 9% is 68.25");
+        assert_eq!(loan_repayment(d("3000"), d("29385"), d("9"), 12), d("49"), "551.25 at 9% is 49.61");
+        assert_eq!(loan_repayment(d("3000"), d("21000"), d("6"), 12), d("75"));
+        assert_eq!(loan_repayment(d("2000"), d("26900"), d("9"), 12), d("0"));
+        // Weekly: plan 5 is 480.76.
+        assert_eq!(loan_repayment(d("600"), d("25000"), d("9"), 52), d("10"), "119.24 at 9% is 10.73");
+    }
+
+    #[test]
+    fn statutory_pay_follows_the_gov_uk_rules() {
+        let dt = |y, m, day| chrono::NaiveDate::from_ymd_opt(y, m, day).unwrap();
+        let ssp = StatRate { weekly: d("123.25"), percent: d("80"), first_weeks: 0, max_weeks: 28, by_qualifying_days: true };
+        let smp = StatRate { weekly: d("194.32"), percent: d("90"), first_weeks: 6, max_weeks: 39, by_qualifying_days: false };
+        // Sick Monday to Friday of one week, five qualifying days, well paid: the flat 123.25.
+        let (mon, fri) = (dt(2026, 11, 2), dt(2026, 11, 6));
+        assert_eq!(statutory_in_period(ssp, d("600"), mon, fri, dt(2026, 11, 1), dt(2026, 11, 30), 5, 2), d("123.25"));
+        // Low earner: 80% of 100 a week is below the flat rate. Paid from the first day, with no waiting days.
+        assert_eq!(statutory_in_period(ssp, d("100"), mon, mon, dt(2026, 11, 1), dt(2026, 11, 30), 5, 2), d("16"));
+        // A weekend inside the absence is not a qualifying day.
+        assert_eq!(statutory_in_period(ssp, d("600"), fri, dt(2026, 11, 9), dt(2026, 11, 1), dt(2026, 11, 30), 5, 2), d("49.30"));
+        // Maternity: 90% of 500 is 450 a week for six weeks, then the lower flat rate.
+        let start = dt(2026, 7, 6);
+        assert_eq!(statutory_in_period(smp, d("500"), start, start + chrono::Duration::days(6), start, start + chrono::Duration::days(6), 5, 2), d("450"));
+        let week7 = start + chrono::Duration::days(42);
+        assert_eq!(statutory_in_period(smp, d("500"), start, dt(2027, 6, 1), week7, week7 + chrono::Duration::days(6), 5, 2), d("194.32"));
+        // Stops after 39 weeks, whatever end date was entered.
+        let after = start + chrono::Duration::days(39 * 7);
+        assert_eq!(statutory_in_period(smp, d("500"), start, dt(2027, 12, 31), after, after + chrono::Duration::days(6), 5, 2), d("0"));
+        // A period splits fairly: two parts add to the whole week.
+        let a = statutory_in_period(smp, d("700"), start, start + chrono::Duration::days(6), start, start + chrono::Duration::days(2), 5, 2);
+        let b = statutory_in_period(smp, d("700"), start, start + chrono::Duration::days(6), start + chrono::Duration::days(3), start + chrono::Duration::days(6), 5, 2);
+        assert_eq!(a + b, d("630"));
     }
 
     #[test]
