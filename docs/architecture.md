@@ -97,3 +97,16 @@ Held amounts are `invoice_adjustments` of kind `retention`, posted to their own 
 ## Rates by National Insurance letter
 
 `payroll_rates.ni_letters` says which letters a rate serves, and the bands are data. Rates that reduce pay (`reduces_pay`) run first, so tax and National Insurance never see the sacrificed amount, while pension contributions stay based on the salary agreed.
+
+## RTI files
+
+`rti::build_fps` writes XML with no whitespace and only canonical escaping, so the text written is already in C14N form and the IRmark is SHA-1 over it. A test proves that with `xmllint --c14n`, and `tests/it/rti.rs` runs HMRC's XSDs and rule stylesheets from `tests/hmrc` on every kind of employee, so CI needs `xmllint` and `xsltproc`. `the_rule_check_can_fail` exists because an earlier version of that check silently found nothing.
+
+## Workflows
+
+Stages live beside documents, in `workflow_positions`, and never touch a document's status or the ledger. `workflow::with_stage` adds `_stage` to what company rules see, which is how a stage can stop an action. A move fires rules for the event `enter:<stage>`.
+
+## Offline scans
+
+The scan screen queues scans in `localStorage` when the browser is offline. Each has an id, recorded in `scan_receipts` in the same transaction as the scan, so a resend after a lost answer counts once.
+

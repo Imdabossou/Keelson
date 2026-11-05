@@ -1456,6 +1456,7 @@ fn all() -> Vec<Res> {
             text("url", "Address, for HTTPS or AS2"),
             text("as2_from", "Our AS2 id"),
             text("as2_to", "Their AS2 id"),
+            long("as2_certificate", "Our AS2 certificate, to sign with"),
             text("sftp_host", "SFTP host"),
             int("sftp_port", "SFTP port").def("22"),
             text("sftp_user", "SFTP user"),

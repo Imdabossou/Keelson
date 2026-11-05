@@ -6,6 +6,7 @@ alter table edi_partners
   add column url text,
   add column as2_from text,
   add column as2_to text,
+  add column as2_certificate text,
   add column sftp_host text,
   add column sftp_port int not null default 22 check (sftp_port between 1 and 65535),
   add column sftp_user text,

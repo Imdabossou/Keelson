@@ -317,6 +317,30 @@ async fn files_go_over_https_and_as2_and_a_refused_receipt_counts_as_refused() {
         assert_eq!(h["content-type"], "application/edifact");
         assert!(body.starts_with("UN"), "{body}");
     }
+    // With a certificate saved, the message goes signed, with one content type, and OpenSSL accepts what arrived.
+    let dir = std::env::temp_dir().join(format!("as2w-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |n: &str| dir.join(n).to_string_lossy().to_string();
+    assert!(std::process::Command::new("openssl").args(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", &path("k.pem"), "-out", &path("c.pem"), "-subj", "/CN=Wire", "-days", "2"]).output().unwrap().status.success());
+    w.c.call("PUT", &format!("/api/r/edi_partners/{p}"), Some(json!({"as2_certificate":std::fs::read_to_string(path("c.pem")).unwrap()}))).await;
+    w.c.act("edi_partners", &p, "set_transport_secret", json!({"secret":std::fs::read_to_string(path("k.pem")).unwrap()})).await;
+    let first = w.c.get("/api/r/edi_messages?filter.send_status=sent").await["rows"][0]["id"].as_str().unwrap().to_string();
+    w.c.act("edi_messages", &first, "resend", json!({})).await;
+    log.lock().unwrap().clear();
+    keelson::edi_transport::send_due(&st, &owner).await.unwrap();
+    {
+        let seen = log.lock().unwrap();
+        let (h, body) = &seen[0];
+        assert_eq!(h.get_all("content-type").iter().count(), 1, "one content type");
+        let kind = h["content-type"].to_str().unwrap();
+        assert!(kind.starts_with("multipart/signed"), "{kind}");
+        std::fs::write(path("m.eml"), format!("Content-Type: {kind}\r\n\r\n{body}")).unwrap();
+        let out = std::process::Command::new("openssl").args(["cms", "-verify", "-in", &path("m.eml"), "-CAfile", &path("c.pem"), "-out", &path("o.bin")]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(h["as2-to"], "PARTNER");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    w.c.call("PUT", &format!("/api/r/edi_partners/{p}"), Some(json!({"as2_certificate":""}))).await;
     // A 200 with a refusal in its receipt is a refusal.
     *reply.lock().unwrap() = "Disposition: automatic-action/MDN-sent-automatically; processed/error: decryption-failed".to_string();
     let m = w.c.get("/api/r/edi_messages?filter.send_status=sent").await["rows"][0]["id"].as_str().unwrap().to_string();
@@ -395,4 +419,40 @@ async fn against_a_real_sftp_server() {
     println!("collect: {r}");
     let refused = w.c.get("/api/r/edi_messages?filter.status=refused").await;
     assert_eq!(w.c.get("/api/r/sales_orders").await["total"], 1, "{refused}");
+}
+
+/// Every signature checked by OpenSSL, which knows nothing of our code.
+#[test]
+fn as2_signatures_verify_with_openssl_and_catch_tampering() {
+    use std::process::Command;
+    let dir = std::env::temp_dir().join(format!("as2-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |n: &str| dir.join(n).to_string_lossy().to_string();
+    let made = Command::new("openssl").args(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", &path("key.pem"), "-out", &path("cert.pem"), "-subj", "/CN=Keelson Test/O=Test & Co", "-days", "2"]).output().unwrap();
+    assert!(made.status.success());
+    let (cert, key) = (std::fs::read_to_string(path("cert.pem")).unwrap(), std::fs::read_to_string(path("key.pem")).unwrap());
+    let content = "ISA*00*line one~\nGS*PO*two~\r\nST*810*0001~\nIEA*1*000000001~\n";
+    let (kind, body) = keelson::as2::sign("application/edi-x12", content, &cert, &key, chrono::Utc::now()).unwrap();
+    assert!(kind.contains("micalg=sha-256"), "{kind}");
+    let write = |name: &str, b: &[u8]| {
+        let mut f = format!("Content-Type: {kind}\r\n\r\n").into_bytes();
+        f.extend_from_slice(b);
+        std::fs::write(path(name), f).unwrap();
+    };
+    write("good.eml", &body);
+    let ok = Command::new("openssl").args(["cms", "-verify", "-in", &path("good.eml"), "-CAfile", &path("cert.pem"), "-out", &path("out.bin")]).output().unwrap();
+    assert!(ok.status.success(), "OpenSSL rejects it: {}", String::from_utf8_lossy(&ok.stderr));
+    let out = std::fs::read(path("out.bin")).unwrap();
+    let shown = String::from_utf8_lossy(&out).replace("\r\n", "\n");
+    assert!(shown.ends_with("ISA*00*line one~\nGS*PO*two~\nST*810*0001~\nIEA*1*000000001~\n"), "the content survives: {shown:?}");
+
+    // One changed character and the signature fails.
+    let tampered = String::from_utf8(body).unwrap().replace("line one", "line 0ne");
+    write("bad.eml", tampered.as_bytes());
+    let bad = Command::new("openssl").args(["cms", "-verify", "-in", &path("bad.eml"), "-CAfile", &path("cert.pem"), "-out", &path("x.bin")]).output().unwrap();
+    assert!(!bad.status.success(), "a changed message must not verify");
+
+    assert!(keelson::as2::sign("x", "y", "not a cert", &key, chrono::Utc::now()).is_err());
+    assert!(keelson::as2::sign("x", "y", &cert, "not a key", chrono::Utc::now()).is_err());
+    std::fs::remove_dir_all(&dir).ok();
 }

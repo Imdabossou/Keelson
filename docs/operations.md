@@ -66,8 +66,17 @@ year, this year and next year; use Generate year for more.
 
 ## Background work
 
-`keelson serve` runs two loops when it has the owner database connection (`DATABASE_ADMIN_URL`): recurring documents every hour, and webhook deliveries and tracking sent to shops every 30 seconds. Without that connection neither runs, and webhooks wait in the queue. Failed deliveries retry up to 8 times, waiting longer each time, then show as failed under Webhook deliveries. Several servers can run together: a delivery is claimed before it is sent.
+`keelson serve` runs two loops when it has the owner database connection (`DATABASE_ADMIN_URL`): recurring documents every hour, and webhook deliveries, EDI files, HMRC polling and tracking sent to shops every 30 seconds. Without that connection neither runs, and webhooks wait in the queue. Failed deliveries retry up to 8 times, waiting longer each time, then show as failed under Webhook deliveries. Several servers can run together: a delivery is claimed before it is sent.
 
 ## Campaign email
 
 Needs SMTP and `PUBLIC_ORIGIN`, because each message carries an unsubscribe link. The company address under Settings is required, and printed in the footer. Whether a company may email a given person, under PECR and UK GDPR or their local law, is for that company: Keelson records who opted out, not who opted in.
+
+## HMRC payroll submissions
+
+`RTI_URL` defaults to HMRC's External Test Service, and messages say they are tests unless `RTI_LIVE=true`. `RTI_VENDOR_ID` is the ID HMRC's Software Developers Support Team issues; it is required to go live. Each company enters its own PAYE online user ID and password under Settings, stored encrypted. Each tax year needs that year's schemas: see `tests/hmrc/README.md`.
+
+## EDI
+
+Each partner is set to `manual`, `https`, `as2` or `sftp`. SFTP refuses any server whose key fingerprint does not match the one saved: use Read the server's key, then check it with the partner by another route. Partner addresses get the same `ALLOW_PRIVATE_URLS` check as any other address a company chooses.
+

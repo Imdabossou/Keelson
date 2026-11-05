@@ -1,4 +1,4 @@
-//! Moves EDI files to and from trading partners: SFTP both ways, HTTPS both ways, and AS2 out.
+//! Moves EDI files to and from trading partners: SFTP both ways, HTTPS both ways, and signed AS2 out.
 //! Files queue in the transaction that made them, so a rolled back document sends nothing, and each attempt commits by itself.
 use crate::AppState;
 use crate::ctx::{self, Ctx};
@@ -158,7 +158,7 @@ async fn deliver(st: &AppState, d: &sqlx::postgres::PgRow) -> std::result::Resul
         kind @ ("https" | "as2") => {
             let url = d.get::<Option<String>, _>("url").ok_or("This partner has no address.")?;
             let (client, parsed) = net::safe_client(&url, st.cfg.allow_private_urls).await.map_err(|e| e.to_string())?;
-            let mut req = client.post(parsed).header("content-type", media).header("user-agent", "Keelson-EDI");
+            let mut req = client.post(parsed).header("user-agent", "Keelson-EDI");
             if kind == "as2" {
                 let (from, to): (Option<String>, Option<String>) = (d.get("as2_from"), d.get("as2_to"));
                 let (Some(from), Some(to)) = (from, to) else { return Err("This partner needs both AS2 identifiers.".to_string()) };
@@ -169,27 +169,46 @@ async fn deliver(st: &AppState, d: &sqlx::postgres::PgRow) -> std::result::Resul
                     .header("Message-ID", format!("<{id}@keelson>"))
                     .header("Subject", name.clone())
                     .header("Disposition-Notification-To", from);
+                // Signed when a certificate is saved, which nearly every real partner will insist on.
+                if let Some(cert) = d.get::<Option<String>, _>("as2_certificate").filter(|c| !c.trim().is_empty()) {
+                    let key = secret_of(st, d.get("secret_enc"))?;
+                    let (kind, body) = crate::as2::sign(media, &content, &cert, &key, chrono::Utc::now())?;
+                    req = req.header("content-type", kind).header("Disposition-Notification-Options", "signed-receipt-protocol=optional,pkcs7-signature; signed-receipt-micalg=optional,sha-256");
+                    let res = req.body(body).send().await.map_err(|_| "The address could not be reached.".to_string())?;
+                    return read_as2_answer(res).await;
+                }
+                req = req.header("content-type", media);
             } else if let Some(enc) = d.get::<Option<String>, _>("secret_enc") {
                 let secret = st.vault.decrypt(&enc).map_err(|_| "The saved secret cannot be read.".to_string())?;
-                req = req.header("x-keelson-signature", signature(&secret, content.as_bytes()));
+                req = req.header("content-type", media).header("x-keelson-signature", signature(&secret, content.as_bytes()));
+            } else {
+                req = req.header("content-type", media);
             }
             let res = req.body(content).send().await.map_err(|_| "The address could not be reached.".to_string())?;
-            let code = res.status();
-            if !code.is_success() {
-                return Err(format!("The address answered {}.", code.as_u16()));
+            if !res.status().is_success() {
+                return Err(format!("The address answered {}.", res.status().as_u16()));
             }
             if kind == "as2" {
-                // A partner can answer 200 and still refuse the message in its receipt.
-                let receipt = res.text().await.unwrap_or_default();
-                let line = receipt.lines().find(|l| l.to_ascii_lowercase().starts_with("disposition:")).unwrap_or("");
-                if line.to_ascii_lowercase().contains("failed") || line.to_ascii_lowercase().contains("error") {
-                    return Err(format!("The partner's receipt says: {}", line.trim()));
-                }
+                return read_as2_answer(res).await;
             }
             Ok(())
         }
         _ => Err("This partner has no way to send files.".to_string()),
     }
+}
+
+/// A partner can answer 200 and still refuse the message in its receipt.
+async fn read_as2_answer(res: reqwest::Response) -> std::result::Result<(), String> {
+    let code = res.status();
+    if !code.is_success() {
+        return Err(format!("The address answered {}.", code.as_u16()));
+    }
+    let receipt = res.text().await.unwrap_or_default();
+    let line = receipt.lines().find(|l| l.to_ascii_lowercase().starts_with("disposition:")).unwrap_or("");
+    if line.to_ascii_lowercase().contains("failed") || line.to_ascii_lowercase().contains("error") {
+        return Err(format!("The partner's receipt says: {}", line.trim()));
+    }
+    Ok(())
 }
 
 /// One sending pass across all companies.
@@ -201,7 +220,7 @@ pub async fn send_due(st: &AppState, owner: &PgPool) -> anyhow::Result<usize> {
         // Claimed by pushing the next try forward, so a second server leaves them alone.
         let ids: Vec<Uuid> = sqlx::query_scalar("update edi_messages set next_at = now() + interval '5 minutes', attempts = attempts + 1 where id in (select id from edi_messages where send_status = 'pending' and next_at <= now() order by created_at limit 50 for update skip locked) returning id").fetch_all(&mut *tx).await?;
         let due = sqlx::query(
-            "select m.id, m.attempts, m.standard, m.doc_type, m.reference, m.content, p.transport, p.url, p.as2_from, p.as2_to, p.sftp_host, p.sftp_port, p.sftp_user, p.sftp_host_key, p.out_dir, p.secret_enc
+            "select m.id, m.attempts, m.standard, m.doc_type, m.reference, m.content, p.transport, p.url, p.as2_from, p.as2_to, p.as2_certificate, p.sftp_host, p.sftp_port, p.sftp_user, p.sftp_host_key, p.out_dir, p.secret_enc
              from edi_messages m join edi_partners p on p.standard = m.standard and p.partner_code = m.partner_code where m.id = any($1)",
         )
         .bind(&ids)
