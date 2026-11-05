@@ -93,3 +93,17 @@ create table payment_run_lines (
 );
 
 select ks_apply_rls();
+
+-- Undoing a settlement leaves the original in place and records the opposite, so past reports do not change.
+alter table applications
+  drop constraint applications_amount_check,
+  add constraint applications_amount_check check (amount <> 0),
+  add column reversed boolean not null default false,
+  add column reverses_id uuid,
+  add foreign key (tenant_id, reverses_id) references applications(tenant_id, id);
+alter table invoice_adjustments
+  drop constraint invoice_adjustments_amount_check,
+  add constraint invoice_adjustments_amount_check check (amount <> 0),
+  add column reversed boolean not null default false,
+  add column payment_id uuid,
+  add foreign key (tenant_id, payment_id) references payments(tenant_id, id);

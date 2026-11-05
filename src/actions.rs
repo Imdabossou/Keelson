@@ -188,7 +188,7 @@ pub async fn dispatch(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action
             let open: Decimal = sqlx::query_scalar("select open_balance from invoices where id = $1").bind(id).fetch_one(&mut *c).await?;
             let amount = p_dec(p, "amount")?.unwrap_or(open);
             let account = p.get("account_id").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok());
-            subledger::adjust(c, ctx, id, "write_off", amount, p_date(p, "date")?, account).await?;
+            subledger::adjust(c, ctx, id, "write_off", amount, p_date(p, "date")?, account, None).await?;
         }
         ("payment_runs", "release") => crate::payruns::release(c, ctx, id).await?,
         ("ar_invoices" | "ap_bills", "void") => subledger::void_invoice(c, ctx, id, p_date(p, "date")?).await?,
@@ -197,6 +197,12 @@ pub async fn dispatch(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action
             subledger::apply(c, ctx, Source::Credit(id), p_uuid(p, "invoice_id")?, amount, p_date(p, "date")?).await?;
         }
         ("ar_payments" | "ap_payments", "release") => subledger::release_payment(c, ctx, id).await?,
+        ("ar_payments" | "ap_payments", "undo") => {
+            subledger::undo_settlements(c, ctx, true, id, p_date(p, "date")?).await?;
+        }
+        ("ar_invoices" | "ap_bills", "undo") => {
+            subledger::undo_settlements(c, ctx, false, id, p_date(p, "date")?).await?;
+        }
         ("ar_payments" | "ap_payments", "void") => subledger::void_payment(c, ctx, id, p_date(p, "date")?).await?,
         ("ar_payments" | "ap_payments", "apply") => {
             let amount = p_dec(p, "amount")?.ok_or_else(|| AppError::Rule("Enter an amount.".into()))?;

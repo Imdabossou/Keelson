@@ -284,7 +284,7 @@ pub async fn void_invoice(c: &mut PgConnection, ctx: &Ctx, id: Uuid, date: Naive
         return rule("Only a released document can be voided.");
     }
     if h.open_balance != h.total {
-        return rule("Payments or credits are applied to this document. Remove them first.");
+        return rule("Payments, credits or write-offs are settled against this document. Use Undo settlements first.");
     }
     let spread: Decimal = sqlx::query_scalar("select coalesce(sum(recognized), 0)::numeric from deferrals where invoice_id = $1").bind(id).fetch_one(&mut *c).await?;
     if !spread.is_zero() {
@@ -379,7 +379,7 @@ pub async fn release_payment(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resul
             if discount > row.get::<Decimal, _>("discount_amount") {
                 return rule(format!("The discount offered is only {}.", row.get::<Decimal, _>("discount_amount").normalize()));
             }
-            adjust(c, ctx, invoice, "discount", discount, p.date, None).await?;
+            adjust(c, ctx, invoice, "discount", discount, p.date, None, Some(id)).await?;
         }
     }
     Ok(())
@@ -391,7 +391,7 @@ pub async fn void_payment(c: &mut PgConnection, ctx: &Ctx, id: Uuid, date: Naive
         return rule("Only a released payment can be voided.");
     }
     if p.unapplied != p.amount {
-        return rule("This payment is applied to documents. Voiding it would reopen them: only an unapplied payment can be voided.");
+        return rule("This payment is applied to documents. Use Undo applications first, which reopens them.");
     }
     if let Some(j) = p.journal_id {
         gl::reverse(c, ctx, j, date).await?;
@@ -423,7 +423,8 @@ async fn clear_revaluation(c: &mut PgConnection, ctx: &Ctx, side: &str, reduces:
 }
 
 /// Settles part of a document with no money moving: a discount taken or a debt given up. It reaches the ledger like a payment does.
-pub async fn adjust(c: &mut PgConnection, ctx: &Ctx, invoice: Uuid, kind: &str, amount: Decimal, date: NaiveDate, account: Option<Uuid>) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+pub async fn adjust(c: &mut PgConnection, ctx: &Ctx, invoice: Uuid, kind: &str, amount: Decimal, date: NaiveDate, account: Option<Uuid>, payment: Option<Uuid>) -> Result<()> {
     if amount <= Decimal::ZERO {
         return rule("The amount must be greater than zero.");
     }
@@ -452,9 +453,78 @@ pub async fn adjust(c: &mut PgConnection, ctx: &Ctx, invoice: Uuid, kind: &str, 
     let control_amt = if inv.side == "ar" { -base } else { base };
     let label = if kind == "discount" { "Settlement discount" } else { "Written off" };
     let j = gl::post(c, ctx, Journal { date, description: format!("{label}: {}", inv.number), source: "invoice_adjustments", source_id: Some(invoice), lines: vec![Line::new(control, control_amt).party(inv.party_id).desc(inv.number.clone()), Line::new(other, -control_amt).desc(format!("{label}: {}", inv.number))] }).await?;
-    sqlx::query("insert into invoice_adjustments (invoice_id, kind, date, amount, base, journal_id) values ($1,$2,$3,$4,$5,$6)").bind(invoice).bind(kind).bind(date).bind(amount).bind(base).bind(j).execute(&mut *c).await?;
+    sqlx::query("insert into invoice_adjustments (invoice_id, kind, date, amount, base, journal_id, payment_id) values ($1,$2,$3,$4,$5,$6,$7)").bind(invoice).bind(kind).bind(date).bind(amount).bind(base).bind(j).bind(payment).execute(&mut *c).await?;
     sqlx::query("update invoices set open_balance = open_balance - $2, open_base = open_base - $3, version = version + 1 where id = $1").bind(invoice).bind(amount).bind(base).execute(&mut *c).await?;
     Ok(())
+}
+
+/// Takes back a wrong or bounced settlement. The original stays on record with its opposite beside it, so reports for past dates do not move.
+pub async fn undo_settlements(c: &mut PgConnection, ctx: &Ctx, on_payment: bool, id: Uuid, date: NaiveDate) -> Result<String> {
+    // Lock whichever we were given first, so two people undoing the same thing take turns.
+    let filter = if on_payment {
+        sqlx::query("select 1 from payments where id = $1 for update").bind(id).execute(&mut *c).await?;
+        "payment_id = $1"
+    } else {
+        sqlx::query("select 1 from invoices where id = $1 for update").bind(id).execute(&mut *c).await?;
+        "(invoice_id = $1 or credit_id = $1)"
+    };
+    let apps = sqlx::query(AssertSqlSafe(format!("select id, side, payment_id, credit_id, invoice_id, amount, base_source, base_target, fx_diff, journal_id from applications where {filter} and not reversed and reverses_id is null order by created_at desc"))).bind(id).fetch_all(&mut *c).await?;
+    for a in &apps {
+        let (invoice, amount, bs, bt): (Uuid, Decimal, Decimal, Decimal) = (a.get("invoice_id"), a.get("amount"), a.get("base_source"), a.get("base_target"));
+        let (payment, credit): (Option<Uuid>, Option<Uuid>) = (a.get("payment_id"), a.get("credit_id"));
+        let mut journal = None;
+        if let Some(j) = a.get::<Option<Uuid>, _>("journal_id") {
+            journal = Some(gl::reverse(c, ctx, j, date).await?);
+        }
+        sqlx::query("insert into applications (side, payment_id, credit_id, invoice_id, date, amount, base_source, base_target, fx_diff, journal_id, reverses_id) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)")
+            .bind(a.get::<String, _>("side"))
+            .bind(payment)
+            .bind(credit)
+            .bind(invoice)
+            .bind(date)
+            .bind(-amount)
+            .bind(-bs)
+            .bind(-bt)
+            .bind(-a.get::<Decimal, _>("fx_diff"))
+            .bind(journal)
+            .bind(a.get::<Uuid, _>("id"))
+            .execute(&mut *c)
+            .await?;
+        sqlx::query("update applications set reversed = true where id = $1").bind(a.get::<Uuid, _>("id")).execute(&mut *c).await?;
+        sqlx::query("update invoices set open_balance = open_balance + $2, open_base = open_base + $3, version = version + 1 where id = $1").bind(invoice).bind(amount).bind(bt).execute(&mut *c).await?;
+        if let Some(p) = payment {
+            sqlx::query("update payments set unapplied = unapplied + $2, unapplied_base = unapplied_base + $3, version = version + 1 where id = $1").bind(p).bind(amount).bind(bs).execute(&mut *c).await?;
+        }
+        if let Some(cr) = credit {
+            sqlx::query("update invoices set open_balance = open_balance + $2, open_base = open_base + $3, version = version + 1 where id = $1").bind(cr).bind(amount).bind(bs).execute(&mut *c).await?;
+        }
+    }
+    // Discounts and write-offs on a document go with it; a payment takes back only the discounts it claimed.
+    let filter = if on_payment { "payment_id = $1" } else { "invoice_id = $1" };
+    let adjs = sqlx::query(AssertSqlSafe(format!("select id, invoice_id, kind, amount, base, journal_id, payment_id from invoice_adjustments where {filter} and not reversed and amount > 0"))).bind(id).fetch_all(&mut *c).await?;
+    for a in &adjs {
+        let (invoice, amount, base): (Uuid, Decimal, Decimal) = (a.get("invoice_id"), a.get("amount"), a.get("base"));
+        let mut journal = None;
+        if let Some(j) = a.get::<Option<Uuid>, _>("journal_id") {
+            journal = Some(gl::reverse(c, ctx, j, date).await?);
+        }
+        sqlx::query("insert into invoice_adjustments (invoice_id, kind, date, amount, base, journal_id, payment_id, reversed) values ($1,$2,$3,$4,$5,$6,$7,true)")
+            .bind(invoice)
+            .bind(a.get::<String, _>("kind"))
+            .bind(date)
+            .bind(-amount)
+            .bind(-base)
+            .bind(journal)
+            .bind(a.get::<Option<Uuid>, _>("payment_id"))
+            .execute(&mut *c)
+            .await?;
+        sqlx::query("update invoice_adjustments set reversed = true where id = $1").bind(a.get::<Uuid, _>("id")).execute(&mut *c).await?;
+        sqlx::query("update invoices set open_balance = open_balance + $2, open_base = open_base + $3, version = version + 1 where id = $1").bind(invoice).bind(amount).bind(base).execute(&mut *c).await?;
+    }
+    if apps.is_empty() && adjs.is_empty() {
+        return rule("There is nothing to undo here.");
+    }
+    Ok(format!("Undid {} settlement{}.", apps.len() + adjs.len(), if apps.len() + adjs.len() == 1 { "" } else { "s" }))
 }
 
 pub enum Source {

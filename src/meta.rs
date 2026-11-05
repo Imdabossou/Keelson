@@ -270,6 +270,9 @@ fn invoice(side: &'static str) -> Res {
     let release = act("release", "Release", &["draft"], if ar { "ar.post" } else { "ap.post" }).primary();
     let duplicate = act("duplicate", "Duplicate", &[], if ar { "ar.write" } else { "ap.write" });
     let repeat = recurring_action(if ar { "ar.post" } else { "ap.post" });
+    let undo = act("undo", "Undo settlements", &["released"], if ar { "ar.post" } else { "ap.post" })
+        .confirm("Take back the payments, credits and write-offs on this document? It reopens, and the money goes back on account.")
+        .params(vec![date("date", "Date").req().def("today")]);
     let write_off = act("write_off", "Write off", &["released"], if ar { "ar.post" } else { "ap.post" })
         .confirm("Write this off? It stops being owed, and the ledger records why.")
         .params(vec![money("amount", "Amount, blank for all that is open"), date("date", "Date").req().def("today"), rf("account_id", "Account, blank for the usual one", "accounts")]);
@@ -312,9 +315,9 @@ fn invoice(side: &'static str) -> Res {
             vec![Link { label: "PDF", path: "/api/pdf/ap_bills/{id}", when: vec!["draft", "released", "void"] }]
         },
         actions: if ar {
-            vec![release, act("email", "Email", &["released"], "ar.post").params(vec![text("to", "Send to")]), act("pay_link", "Card payment link", &["released"], "ar.post"), apply, write_off, void, duplicate, repeat]
+            vec![release, act("email", "Email", &["released"], "ar.post").params(vec![text("to", "Send to")]), act("pay_link", "Card payment link", &["released"], "ar.post"), apply, write_off, undo, void, duplicate, repeat]
         } else {
-            vec![release, apply, write_off, void, duplicate, repeat]
+            vec![release, apply, write_off, undo, void, duplicate, repeat]
         },
         printable: true,
         ..base(name, title, singular, module, "invoices", "number", "date desc, number desc")
@@ -362,6 +365,9 @@ fn payment(side: &'static str) -> Res {
                 money("amount", "Amount").req(),
                 date("date", "Date").req().def("today"),
             ]),
+            act("undo", "Undo applications", &["released"], post)
+                .confirm("Take this payment back off what it settled? Those documents reopen, and any discount it took is reversed.")
+                .params(vec![date("date", "Date").req().def("today")]),
             act("void", "Void", &["released"], post)
                 .confirm("Void this payment? Its ledger entries are reversed.")
                 .params(vec![date("date", "Reversal date").req().def("today")]),

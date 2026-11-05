@@ -161,3 +161,64 @@ async fn payment_run_pays_what_is_due_and_produces_bank_files() {
     assert_eq!(f.len(), 14);
     assert!(num(&f[13]["money_out"]) == d("0") || !f.is_empty());
 }
+
+#[tokio::test]
+async fn a_wrong_or_bounced_settlement_can_be_undone_and_history_stays_true() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let today = chrono::Local::now().date_naive();
+    let terms = w.c.make("payment_terms", json!({"code":"U","name":"U","net_days":30,"discount_days":10,"discount_percent":"2"})).await;
+    let inv = w.c.make("ar_invoices", json!({"party_id":w.customer,"terms_id":terms,"date":today - chrono::Duration::days(3),"lines":[{"description":"W","qty":"1","unit_price":"1000"}]})).await;
+    w.c.act("ar_invoices", &inv, "release", json!({})).await;
+    let pay = w.c.make("ar_payments", json!({"party_id":w.customer,"bank_account_id":w.bank,"date":today - chrono::Duration::days(2),"amount":"980","lines":[{"invoice_id":inv,"amount":"980","discount":"20"}]})).await;
+    w.c.act("ar_payments", &pay, "release", json!({})).await;
+    let (s, v) = w.c.act_raw("ar_payments", &pay, "void", json!({})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("Undo"));
+    // It bounced: undo, then void.
+    w.c.act("ar_payments", &pay, "undo", json!({"date":today})).await;
+    let row = w.c.read("ar_invoices", &inv).await;
+    assert_eq!(num(&row["open_balance"]), d("1000"), "reopened, with the discount taken back too");
+    assert_books_balance(&mut w.c).await;
+    // Yesterday's aged list still shows it settled, because yesterday it was.
+    let yesterday = (today - chrono::Duration::days(1)).to_string();
+    let aging = w.c.report("ar_aging", &format!("as_of={yesterday}")).await;
+    assert!(aging.iter().all(|r| r["party_id"] != json!(w.customer) || num(&r["total"]) == d("0")), "{aging:?}");
+    assert_eq!(w.c.act_raw("ar_payments", &pay, "undo", json!({"date":today})).await.0, StatusCode::UNPROCESSABLE_ENTITY, "not twice");
+    w.c.act("ar_payments", &pay, "void", json!({"date":today})).await;
+    let pnl = w.c.report("income_statement", "from=2000-01-01&to=2100-01-01").await;
+    assert!(pnl.iter().find(|r| r["code"] == "6710").is_none_or(|r| num(&r["amount"]) == d("0")));
+    assert_books_balance(&mut w.c).await;
+
+    // Foreign currency with an exchange difference, a credit note and a write-off on one invoice.
+    let eu = w.c.make("customers", json!({"code":"CE","name":"Euro","currency":"EUR"})).await;
+    let inv2 = w.c.make("ar_invoices", json!({"party_id":eu,"rate":"0.85","lines":[{"description":"W","qty":"1","unit_price":"300"}]})).await;
+    w.c.act("ar_invoices", &inv2, "release", json!({})).await;
+    let pay2 = w.c.make("ar_payments", json!({"party_id":eu,"bank_account_id":w.bank,"rate":"0.9","amount":"100","lines":[{"invoice_id":inv2,"amount":"100"}]})).await;
+    let (s, _) = w.c.act_raw("ar_payments", &pay2, "release", json!({})).await;
+    if s == StatusCode::OK { assert_books_balance(&mut w.c).await; }
+    let cr = w.c.make("ar_invoices", json!({"party_id":eu,"doc_type":"credit","rate":"0.85","lines":[{"description":"W","qty":"1","unit_price":"50"}]})).await;
+    w.c.act("ar_invoices", &cr, "release", json!({})).await;
+    w.c.act("ar_invoices", &cr, "apply_credit", json!({"invoice_id":inv2,"amount":"50"})).await;
+    w.c.act("ar_invoices", &inv2, "write_off", json!({"amount":"10"})).await;
+    assert_books_balance(&mut w.c).await;
+    w.c.act("ar_invoices", &inv2, "undo", json!({"date":today})).await;
+    assert_eq!(num(&w.c.read("ar_invoices", &inv2).await["open_balance"]), d("300"));
+    assert_eq!(num(&w.c.read("ar_invoices", &cr).await["open_balance"]), d("50"), "the credit is free again");
+    assert_books_balance(&mut w.c).await;
+    w.c.act("ar_invoices", &inv2, "void", json!({"date":today})).await;
+    assert_books_balance(&mut w.c).await;
+
+    // A payment run's payment can be taken back too, and the bill paid again.
+    let bill = w.c.make("ap_bills", json!({"party_id":w.vendor,"lines":[{"description":"X","qty":"1","unit_price":"70"}]})).await;
+    w.c.act("ap_bills", &bill, "release", json!({})).await;
+    let m = w.c.post("/api/r/payment_runs/actions/propose", json!({"bank_account_id":w.bank,"date":today,"through":today + chrono::Duration::days(90)})).await;
+    assert!(!m["message"].as_str().unwrap().contains("Nothing"), "{m}");
+    let run = w.c.get("/api/r/payment_runs").await["rows"][0]["id"].as_str().unwrap().to_string();
+    w.c.act("payment_runs", &run, "release", json!({})).await;
+    let paid = w.c.get("/api/r/ap_payments").await["rows"][0]["id"].as_str().unwrap().to_string();
+    w.c.act("ap_payments", &paid, "undo", json!({"date":today})).await;
+    w.c.act("ap_payments", &paid, "void", json!({"date":today})).await;
+    assert_eq!(num(&w.c.read("ap_bills", &bill).await["open_balance"]), d("70"));
+    assert_books_balance(&mut w.c).await;
+}
