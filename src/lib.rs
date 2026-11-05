@@ -129,6 +129,7 @@ pub fn router(state: AppState) -> Router {
         .route("/system/sessions", get(system::sessions))
         .route("/system/sessions/{id}", delete(system::end_session))
         .route("/system/idle", axum::routing::put(system::set_idle))
+        .route("/system/allowed-addresses", get(system::allowed_addresses).put(system::set_allowed_addresses))
         .route("/dashboard/layout", axum::routing::put(reports::save_layout))
         .route("/scan/{code}", get(operations::lookup))
         .route("/stock-counts/{id}/scan", post(operations::scan_count))

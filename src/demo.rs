@@ -43,7 +43,7 @@ pub async fn seed(state: &AppState, email: &str, password: &str) -> Result<()> {
         Signup { name: "Demo Owner".into(), email: email.into(), password: password.into(), company: "Harbour & Vale Joinery Ltd".into(), base_currency: Some("GBP".into()) },
     )
     .await?;
-    let ctx = Ctx { user_id: user, user_name: "Demo Owner".into(), tenant_id: tenant, base_currency: "GBP".into(), base_dp: 2, perms: vec!["*".into()], read_only: false, party_id: None, sso_locked: false, idle_minutes: None };
+    let ctx = Ctx { user_id: user, user_name: "Demo Owner".into(), tenant_id: tenant, base_currency: "GBP".into(), base_dp: 2, perms: vec!["*".into()], read_only: false, party_id: None, sso_locked: false, idle_minutes: None, allowed_ips: vec![] };
     let mut tx = db::tenant_tx(&state.pool, tenant, user).await?;
     let c: &mut PgConnection = &mut tx;
     let today = chrono::Local::now().date_naive();

@@ -161,6 +161,41 @@ fn qualify(label: &str) -> String {
         .join(" || ")
 }
 
+/// Takes out what this role may not see of a record's own fields.
+pub fn redact(ctx: &Ctx, r: &Res, row: &mut Value) {
+    if let Some(o) = row.as_object_mut() {
+        for f in r.fields.iter().filter(|f| ctx.field_hidden(r.name, f.name)) {
+            o.remove(f.name);
+            o.remove(&format!("{}__label", f.name));
+        }
+    }
+}
+
+/// Hidden fields can't be found out by filtering or sorting on them either.
+fn drop_hidden_queries(ctx: &Ctx, r: &Res, q: &mut HashMap<String, String>) {
+    let mut unsearched = vec![];
+    for f in r.fields.iter().filter(|f| ctx.field_hidden(r.name, f.name)) {
+        q.remove(&format!("filter.{}", f.name));
+        if q.get("sort").is_some_and(|s| s == f.name) {
+            q.remove("sort");
+        }
+        unsearched.push(f.name);
+    }
+    // Set here whatever the caller sent, and it can only ever narrow a search.
+    q.insert(UNSEARCHED.to_string(), unsearched.join(","));
+}
+
+const UNSEARCHED: &str = "search.skip";
+
+/// A field this role may only read, or not see, keeps its value whatever is sent.
+fn drop_closed_fields(ctx: &Ctx, r: &Res, body: &mut Map<String, Value>) {
+    for f in &r.fields {
+        if ctx.field_right(r.name, f.name).is_some() {
+            body.remove(f.name);
+        }
+    }
+}
+
 pub fn fixed_where(r: &Res, alias: &str) -> String {
     r.fixed.iter().map(|(c, v)| format!(" and {alias}.{c}::text = '{v}'")).collect()
 }
@@ -187,8 +222,9 @@ fn build_where(r: &Res, q: &HashMap<String, String>) -> ListQuery {
         && !r.search.is_empty() {
             binds.push(format!("%{}%", term.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")));
             let n = binds.len();
-            let ors = r.search.iter().map(|c| format!("t.{c} ilike ${n}")).collect::<Vec<_>>().join(" or ");
-            w.push_str(&format!(" and ({ors})"));
+            let skip: Vec<&str> = q.get(UNSEARCHED).map(|s| s.split(',').collect()).unwrap_or_default();
+            let ors = r.search.iter().filter(|c| !skip.contains(*c)).map(|c| format!("t.{c} ilike ${n}")).collect::<Vec<_>>().join(" or ");
+            w.push_str(&format!(" and ({})", if ors.is_empty() { "false".to_string() } else { ors }));
         }
     for (k, v) in q {
         if let Some(col) = k.strip_prefix("filter.")
@@ -229,14 +265,16 @@ pub async fn list_rows(c: &mut PgConnection, r: &Res, q: &HashMap<String, String
     Ok((rows, total))
 }
 
-pub async fn list(ctx: Ctx, State(st): State<AppState>, Path(name): Path<String>, Query(q): Query<HashMap<String, String>>) -> Result<Json<Value>> {
+pub async fn list(ctx: Ctx, State(st): State<AppState>, Path(name): Path<String>, Query(mut q): Query<HashMap<String, String>>) -> Result<Json<Value>> {
     let r = res(&name)?;
     ctx.need_res(r, "read")?;
+    drop_hidden_queries(&ctx, r, &mut q);
     let limit = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(50i64).clamp(1, 500);
     let offset = q.get("offset").and_then(|v| v.parse().ok()).unwrap_or(0i64).max(0);
     let mut tx = ctx.begin(&st).await?;
-    let (rows, total) = list_rows(&mut tx, r, &q, limit, offset).await?;
+    let (mut rows, total) = list_rows(&mut tx, r, &q, limit, offset).await?;
     tx.commit().await?;
+    rows.iter_mut().for_each(|row| redact(&ctx, r, row));
     Ok(Json(json!({"rows": rows, "total": total})))
 }
 
@@ -254,7 +292,7 @@ pub async fn lookup(ctx: Ctx, State(st): State<AppState>, Path(name): Path<Strin
     }
     let key = if r.table == "currencies" { "code" } else { "id" };
     let label = qualify(r.label_sql);
-    let extras: String = r.lookup_extra.iter().map(|c| format!(", '{c}', r.{c}")).collect();
+    let extras: String = r.lookup_extra.iter().filter(|c| !ctx.field_hidden(r.name, c)).map(|c| format!(", '{c}', r.{c}")).collect();
     let open_extra = if r.table == "invoices" { ", 'open_balance', r.open_balance, 'total', r.total" } else { "" };
     let mut w = format!("true{}", fixed_where(r, "r"));
     if r.table == "invoices" && q.get("open").is_some_and(|v| v == "1") {
@@ -304,8 +342,9 @@ pub async fn get(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Path<(S
     let r = res(&name)?;
     ctx.need_res(r, "read")?;
     let mut tx = ctx.begin(&st).await?;
-    let row = read_row(&mut tx, r, id).await?;
+    let mut row = read_row(&mut tx, r, id).await?;
     tx.commit().await?;
+    redact(&ctx, r, &mut row);
     Ok(Json(row))
 }
 
@@ -541,7 +580,8 @@ fn body_map(v: Value) -> Result<Map<String, Value>> {
     }
 }
 
-pub async fn create_record(c: &mut PgConnection, ctx: &Ctx, r: &Res, body: Map<String, Value>) -> Result<Uuid> {
+pub async fn create_record(c: &mut PgConnection, ctx: &Ctx, r: &Res, mut body: Map<String, Value>) -> Result<Uuid> {
+    drop_closed_fields(ctx, r, &mut body);
     let explicit_currency = body.get("currency").is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
     let mut obj = clean(&r.fields, &body, true)?;
     apply_defaults(r, ctx, &mut obj);
@@ -615,7 +655,8 @@ pub async fn update(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Path
     if !r.can_edit {
         return rule(format!("{} cannot be edited.", r.title));
     }
-    let body = body_map(body)?;
+    let mut body = body_map(body)?;
+    drop_closed_fields(&ctx, r, &mut body);
     let mut tx = ctx.begin(&st).await?;
     guard_admin_write(&ctx, r, &body)?;
     // Lock first: a concurrent release must not slip between the status check and the write.
@@ -708,18 +749,20 @@ pub fn csv_response(filename: &str, body: Vec<u8>) -> Response {
         .into_response()
 }
 
-pub async fn export_csv(ctx: Ctx, State(st): State<AppState>, Path(name): Path<String>, Query(q): Query<HashMap<String, String>>) -> Result<Response> {
+pub async fn export_csv(ctx: Ctx, State(st): State<AppState>, Path(name): Path<String>, Query(mut q): Query<HashMap<String, String>>) -> Result<Response> {
     let r = res(&name)?;
     ctx.need_res(r, "read")?;
     let mut tx = ctx.begin(&st).await?;
+    drop_hidden_queries(&ctx, r, &mut q);
     let (rows, _) = list_rows(&mut tx, r, &q, 100_000, 0).await?;
     let defs = if has_custom(r) { custom_defs(&mut tx, r).await? } else { vec![] };
     tx.commit().await?;
     let mut w = csv::Writer::from_writer(vec![]);
-    let headers: Vec<&str> = r.fields.iter().map(|f| f.label).chain(defs.iter().map(|d| d.label.as_str())).collect();
+    let shown: Vec<&Field> = r.fields.iter().filter(|f| !ctx.field_hidden(r.name, f.name)).collect();
+    let headers: Vec<&str> = shown.iter().map(|f| f.label).chain(defs.iter().map(|d| d.label.as_str())).collect();
     w.write_record(&headers).map_err(anyhow::Error::from)?;
     for row in &rows {
-        let mut cells: Vec<String> = r.fields.iter().map(|f| csv_cell(row, f)).collect();
+        let mut cells: Vec<String> = shown.iter().map(|f| csv_cell(row, f)).collect();
         cells.extend(defs.iter().map(|d| match &row["custom"][&d.name] {
             Value::Null => String::new(),
             Value::String(s) => csv_safe(s),

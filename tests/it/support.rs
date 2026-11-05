@@ -38,6 +38,7 @@ pub struct Client {
     pub cookie: Option<String>,
     pub bearer: Option<String>,
     pub origin: Option<String>,
+    pub forwarded: Option<String>,
 }
 
 pub type Reply = (StatusCode, Value);
@@ -47,6 +48,9 @@ impl Client {
         let mut b = Request::builder().method(method).uri(path).header(header::CONTENT_TYPE, "application/json").header(header::HOST, "erp.test");
         if let Some(c) = &self.cookie {
             b = b.header(header::COOKIE, c);
+        }
+        if let Some(f) = &self.forwarded {
+            b = b.header("x-forwarded-for", f);
         }
         if let Some(t) = &self.bearer {
             b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
@@ -123,7 +127,7 @@ pub async fn company(st: &AppState, currency: &str) -> Client {
 }
 
 pub fn anon(st: &AppState) -> Client {
-    Client { app: router(st.clone()), cookie: None, bearer: None, origin: None }
+    Client { app: router(st.clone()), cookie: None, bearer: None, origin: None, forwarded: None }
 }
 
 /// A company set up with everything a typical scenario needs.

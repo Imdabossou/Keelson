@@ -46,6 +46,14 @@ Back up, then `docker compose up -d --build`. Migrations run at start-up and are
 - **EDI:** add a partner, then paste or post files to Receive EDI file. Moving files to and from partners is not included.
 - **HMRC:** register a developer application, set `HMRC_CLIENT_ID` and `HMRC_CLIENT_SECRET`, and add `/api/hmrc/callback` as its redirect. It uses the sandbox until `HMRC_API_BASE` is set to production, which HMRC only grants after approving the software.
 
+## Address limits
+
+A company can limit where its staff work from, under System monitor. The customer portal is not limited. The list can't be saved unless it includes the address of whoever is saving it, and it needs `TRUST_PROXY`, as the server otherwise can't see addresses. If a company does lock itself out, for example when its address changes, the database owner can clear it:
+
+```sql
+update tenants set allowed_ips = '{}' where id = '<company id>';
+```
+
 ## Scheduled work
 
 Recurring documents raise hourly while the server runs, using the owner connection to list companies. That connection must see every company: a superuser, or a role with `BYPASSRLS`. Whoever created a series must still have ledger posting rights, or it waits.

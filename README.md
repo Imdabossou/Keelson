@@ -35,7 +35,7 @@ before relying on it, and take your accountant's advice before using it for stat
 | Fixed assets | Classes, straight line and reducing balance depreciation, disposal with gain or loss |
 | Tax | Per-line tax, compound and multi-part taxes, reverse charge, zones that choose the code by customer and item category, VAT returns, filing with HMRC Making Tax Digital. Boxes 2, 8 and 9 for Northern Ireland trade in goods with the EU, and the browser details HMRC asks for when filing |
 | Currencies | Each currency's own decimal places: none for yen, three for dinars, as a transaction or base currency |
-| Customising | Custom fields on any screen, with filtering and CSV. A report designer over approved datasets, with grouping, totals, filters and saved reports, which can never exceed a role's rights. Rules a company writes itself: when something happens to a document and a field meets a condition, stop it, raise a task or send an email. Workflows: stages and moves a company draws for a screen, with roles on the moves, and rules that can depend on the stage. Workflows are arranged on a drag-and-drop canvas |
+| Customising | Custom fields on any screen, with filtering and CSV. A report builder inside the app that works on any screen or prepared dataset: groups with subtotals, charts, pivots, questions asked when it runs, click through to the record, PDF, Excel and CSV, shared by role, and never showing more than the reader's role allows. Rules a company writes itself: when something happens to a document and a field meets a condition, stop it, raise a task or send an email. Workflows: stages and moves a company draws for a screen, with roles on the moves, and rules that can depend on the stage. Workflows are arranged on a drag-and-drop canvas |
 | Reports | 37 built in, including trial balance, income statement, balance sheet, cash flow, general ledger, budget against actual, tax detail, aging, statements, bank reconciliation, stock valuation, lot trace, material requirements, work center load, payslips, sales analysis, project profitability, pipeline and asset register. All export to CSV and print |
 | Platform | Many companies per user, invitations, built-in and custom roles, two-factor sign-in, single sign-on with OpenID Connect, email confirmation, password reset, subscription billing through Stripe, API tokens, REST API with an OpenAPI document, audit trail, notes and file attachments on every record, CSV import and export, whole-company data export, optimistic locking, light and dark themes, phone layouts. A home screen each person arranges, with saved reports on it. Installable as an app. Signed outbound webhooks with retries |
 
@@ -93,7 +93,7 @@ set `SECURE_COOKIES=true`, and set `PUBLIC_ORIGIN` to that address.
 | `PUBLIC_ORIGIN` | The public address, used for emailed links and the cross-site check |
 | `SECURE_COOKIES` | Default `true`. Set `false` only for plain HTTP on your own machine |
 | `ALLOW_SIGNUP` | Default `true`. Set `false` to allow joining by invitation only |
-| `TRUST_PROXY` | Default `false`. Turn on only behind a proxy that overwrites client address headers |
+| `TRUST_PROXY` | Default `false`. Turn on only behind a proxy that overwrites client address headers. A company's address limit needs it, and cannot be saved without it |
 | `SMTP_URL`, `MAIL_FROM` | Optional email for confirmation, password resets, invitations and invoices |
 | `ENCRYPTION_KEY` | 64 hex characters. Needed for two-factor sign-in, single sign-on and HMRC. Keep it safe, and do not change it once in use |
 | `STRIPE_*` | Optional subscription billing: secret key, webhook secret, and a price for each plan |
@@ -173,6 +173,8 @@ What a business moving from a mature ERP would still miss:
 - **Native apps.** It installs as an app, scans by camera and keeps counting and packing with no signal. A native Android app is planned once everything else is level. Only scans work offline.
 - **Manufacturing.** Planning is greedy: most urgent first, not an optimal solution, and it does not move hours between orders to rescue a late one.
 - **Workflows.** Stages sit beside a document's status, which still governs the books.
+- **Access rules.** Field rules cover a screen's own fields, in its lists, forms, files and screen-based reports. They do not reach lines on a document, custom fields, or prepared reports, which have their own rights. There are no row limits by branch or customer group yet.
+- **Still not built:** vendor quotes and requests for quotation, consolidation across companies with eliminations, service contracts with renewals and usage billing, project pro forma invoices, item substitutes, sales promotions, manufacturing estimates, a product configurator, machine data collection, point of sale, route planning for field service, shared email templates, and a knowledge base.
 - **Certification.** No SOC 2, ISO 27001, or independent penetration test. The security review so far was by the same author as the code.
 
 Backdated stock is corrected to cost of sales, even where the affected issue was a transfer or production. FIFO items take backdated receipts into the right place for future issues, but do not restate issues already made. Period-end revaluation stands as the new carrying value rather than reversing the next day. Group translation uses closing rates for both reports.

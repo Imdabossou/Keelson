@@ -13,7 +13,7 @@ src/stock.rs       Stock ledger, costing, lots, serials, bins, backdated recosti
 src/payroll.rs     Gross to net, posting and payment.
 src/rti.rs         RTI files and the UK tax calendar.
 src/processes.rs   Approvals, recurring documents, deferrals, expense claims, commissions.
-src/designer.rs    Report designer. Whitelisted datasets only, never SQL from a request.
+src/designer.rs    Report builder. Whitelisted datasets and screens only, never SQL from a request.
 src/bankfiles.rs   Statement formats, feeds and bank rules.
 src/pay.rs         Card payments on invoices, through a company's own Stripe account.
 src/edi.rs         X12 and EDIFACT.
@@ -69,6 +69,10 @@ A request either commits entirely or leaves no trace.
 
 Permissions are `module.read`, `module.write` and `module.post`, with `module.*` and `*` as wildcards. Read sees,
 write edits drafts and master data, post does anything that affects the books.
+
+Roles can also carry `field:<screen>.<field>=none|view`. Hidden fields are taken out of records, lists, files and pickers in `crud.rs`, and filtering, sorting or searching on them is ignored so the value can't be worked out. Read-only fields are dropped from what is written. Screen datasets in the report builder follow the same rule, and refuse a saved report that uses a closed field. Only head fields take a rule: saving a document replaces its lines, so a line field the role could not see would be wiped.
+
+Reports shared with a role are limited by a row policy in the database (`shared_by_role`), so every route gets the same answer. Those who can write reports see them all, and what any report shows still depends on what its reader may read.
 
 ## Settlements are never edited
 

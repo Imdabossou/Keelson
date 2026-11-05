@@ -1313,7 +1313,14 @@ async function systemScreen() {
     h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, ['Who', 'From', 'Last active', 'Signed in', ''].map((t) => h('th', { scope: 'col' }, t)))),
       h('tbody', {}, signIns.rows.map((x) => h('tr', {}, h('td', {}, `${x.name} (${x.email})`), h('td', {}, x.ip && x.ip !== 'direct' ? x.ip : ''), h('td', {}, x.last_seen ? fmtDateTime(x.last_seen) : ''), h('td', {}, fmtDateTime(x.signed_in)),
         h('td', {}, can('admin.write') ? h('button', { class: 'mini', onclick: guard(async () => { await api('DELETE', `/system/sessions/${x.id}`); render(); }) }, 'Sign out') : null)))))));
-  shell([tiles, h('div', { class: 'two' }, queues, held), jobs, sessions], { title: 'System monitor', tag: failing ? statusTag('failed') : null });
+  const allowed = await api('GET', '/system/allowed-addresses');
+  const list = { ranges: allowed.ranges.join('\n') };
+  const addresses = h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Where staff may work from')),
+    h('div', { class: 'panel-body form-grid' }, field({ name: 'ranges', label: 'Addresses or ranges, one a line. Blank for anywhere. The customer portal is not limited.', kind: 'longtext' }, list, !can('admin.write')),
+      h('div', { class: 'field' }, h('label', {}, ' '), h('p', { class: 'muted' }, allowed.you === 'direct' ? 'This server cannot see addresses yet.' : `You are on ${allowed.you}.`),
+        can('admin.write') ? h('button', { onclick: guard(async () => { await api('PUT', '/system/allowed-addresses', { ranges: (list.ranges || '').split('\n') }); setMsg('Saved.', 'ok'); }) }, 'Save addresses') : null)));
+  if (started !== renderToken) return;
+  shell([tiles, h('div', { class: 'two' }, queues, held), jobs, sessions, addresses], { title: 'System monitor', tag: failing ? statusTag('failed') : null });
 }
 
 // Rights screen by screen. A right set here beats the module's, and an administration screen can only be narrowed.
@@ -1338,6 +1345,15 @@ function accessPanel(rec) {
         reps.map((x) => pick('report', x.name, `${x.title} (report)`, [['', 'As the module says'], ['none', 'No access'], ['view', 'Can run']])))));
   });
   body.append(...groups.filter(Boolean));
+  // Fields, one screen at a time: there are thousands of them across all the screens.
+  const fieldRows = h('div', { class: 'access-fields' });
+  const fieldsOf = (x) => {
+    if (!x) { fieldRows.replaceChildren(); return; }
+    fieldRows.replaceChildren(h('table', { class: 'access' }, h('tbody', {}, x.fields.map((f) => pick('field', `${x.name}.${f.name}`, f.label, [['', 'As the screen says'], ['view', 'Read only'], ['none', 'Hidden']])))));
+  };
+  const screensForFields = state.meta.resources.filter((x) => x.nav && x.module !== 'admin');
+  const fieldScreen = h('select', { 'aria-label': 'Screen for field rules', onchange: (e) => fieldsOf(screensForFields.find((x) => x.name === e.target.value)) }, h('option', { value: '' }, 'Choose a screen'), screensForFields.map((x) => h('option', { value: x.name }, x.title)));
+  body.append(h('h3', { class: 'builder-head' }, 'Fields on a screen'), fieldScreen, fieldRows);
   return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Access by screen')), h('div', { class: 'panel-body' }, body));
 }
 
@@ -1706,6 +1722,11 @@ function loadSession() {
     sessionLoad = (async () => {
       const me = await api('GET', '/me');
       const meta = me.tenant ? await api('GET', '/meta') : { modules: [], resources: [], reports: [] };
+      // What a role may not see or change of a screen's fields never reaches its forms or lists.
+      (meta.resources || []).forEach((r) => {
+        const rule = (f) => (meta.field_rules || {})[`${r.name}.${f.name}`];
+        r.fields = r.fields.filter((f) => rule(f) !== 'none').map((f) => (rule(f) === 'view' ? { ...f, readonly: true, required: false } : f));
+      });
       state.me = me;
       state.meta = meta;
     })().finally(() => { sessionLoad = null; });

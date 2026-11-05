@@ -24,9 +24,31 @@ pub struct Ctx {
     /// Set when this session came through single sign-on, which is trusted about this company alone.
     pub sso_locked: bool,
     pub idle_minutes: Option<i32>,
+    /// Address ranges this company's staff may work from. Empty means anywhere.
+    pub allowed_ips: Vec<String>,
 }
 
 impl Ctx {
+    /// A rule the role sets for one field of a screen: `field:items.cost=none` or `view`.
+    pub fn field_right(&self, res: &str, field: &str) -> Option<&str> {
+        self.screen_right("field", &format!("{res}.{field}"))
+    }
+
+    pub fn field_hidden(&self, res: &str, field: &str) -> bool {
+        self.field_right(res, field) == Some("none")
+    }
+
+    /// Out of hours or off site: refused, whatever the credential. Customers in the portal come from anywhere.
+    fn check_address(&self, state: &AppState, headers: &HeaderMap) -> Result<()> {
+        if self.allowed_ips.is_empty() || self.party_id.is_some() {
+            return Ok(());
+        }
+        if crate::system::address_allowed(&auth::client_ip(state, headers), &self.allowed_ips) {
+            return Ok(());
+        }
+        Err(AppError::Forbidden("This company only allows access from its own network addresses.".into()))
+    }
+
     /// A right set for one screen on the role, if any: `screen:items=none`, `view`, `edit` or `full`.
     fn screen_right(&self, kind: &str, name: &str) -> Option<&str> {
         let prefix = format!("{kind}:{name}=");
@@ -158,6 +180,7 @@ pub async fn system(state: &AppState, tenant_id: Uuid, name: &str) -> Result<Ctx
         party_id: None,
         sso_locked: false,
         idle_minutes: None,
+        allowed_ips: vec![],
     })
 }
 
@@ -220,7 +243,7 @@ pub async fn load(state: &AppState, user_id: Uuid, name: String, tenant_id: Uuid
 async fn load_with(state: &AppState, user_id: Uuid, name: String, tenant_id: Uuid, sso: bool) -> Result<Ctx> {
     let mut tx = db::tenant_tx(&state.pool, tenant_id, user_id).await?;
     let row = sqlx::query(
-        "select r.perms, t.session_idle_minutes, t.base_currency, t.status, t.plan_code, t.trial_ends_at < now() as trial_over, ks_dp(t.base_currency) as dp, t.require_2fa,
+        "select r.perms, t.session_idle_minutes, t.allowed_ips, t.base_currency, t.status, t.plan_code, t.trial_ends_at < now() as trial_over, ks_dp(t.base_currency) as dp, t.require_2fa,
                 (select u.totp_enabled from users u where u.id = m.user_id) as has_2fa, m.party_id, t.subscription_status
          from memberships m join roles r on r.id = m.role_id join tenants t on t.id = m.tenant_id
          where m.user_id = $1 and m.active",
@@ -250,6 +273,7 @@ async fn load_with(state: &AppState, user_id: Uuid, name: String, tenant_id: Uui
         party_id: row.get("party_id"),
         sso_locked: sso,
         idle_minutes: row.get("session_idle_minutes"),
+        allowed_ips: row.get("allowed_ips"),
     })
 }
 
@@ -282,7 +306,9 @@ impl FromRequestParts<AppState> for Ctx {
                 .fetch_optional(&state.pool)
                 .await?;
             let name = name.ok_or(AppError::Unauthorized)?;
-            return load(state, user, name, tenant).await;
+            let c = load(state, user, name, tenant).await?;
+            c.check_address(state, &parts.headers)?;
+            return Ok(c);
         }
         check_origin(state, &parts.method, &parts.headers)?;
         let su = session_user(state, &parts.headers).await?;
@@ -290,6 +316,7 @@ impl FromRequestParts<AppState> for Ctx {
         let idle = su.idle_seconds;
         let token_hash = su.token_hash.clone();
         let c = load_with(state, su.user_id, su.name, tenant, su.sso_tenant.is_some()).await?;
+        c.check_address(state, &parts.headers)?;
         // Left alone too long, by this company's own limit: this sign-in is over.
         if let (Some(limit), Some(seconds)) = (c.idle_minutes, idle)
             && seconds > limit as i64 * 60

@@ -195,11 +195,16 @@ fn may_use(ctx: &Ctx, d: &Dataset) -> bool {
     }
 }
 
+/// A column of a screen's dataset is that screen's field, and follows the role's rule for it.
+fn field_closed(ctx: &Ctx, d: &Dataset, key: &str) -> bool {
+    screen_of(d).is_some_and(|r| ctx.field_hidden(r.name, key))
+}
+
 /// The datasets this person may build on.
 pub async fn datasets(ctx: Ctx) -> Json<Value> {
     let rows: Vec<Value> = all_datasets()
         .filter(|d| may_use(&ctx, d))
-        .map(|d| json!({"key": d.key, "title": d.title, "screen": screen_of(d).is_some(), "columns": d.cols.iter().map(|c| json!({"key": c.0, "label": c.1, "kind": c.2})).collect::<Vec<_>>()}))
+        .map(|d| json!({"key": d.key, "title": d.title, "screen": screen_of(d).is_some(), "columns": d.cols.iter().filter(|c| !field_closed(&ctx, d, c.0)).map(|c| json!({"key": c.0, "label": c.1, "kind": c.2})).collect::<Vec<_>>()}))
         .collect();
     Json(json!({"rows": rows}))
 }
@@ -495,6 +500,10 @@ async fn execute(c: &mut PgConnection, ctx: &Ctx, def: &Definition) -> Result<Va
     if !may_use(ctx, d) {
         ctx.need(&format!("{module}.read"))?;
         return Err(AppError::Forbidden("Your role does not allow that data.".into()));
+    }
+    let used = def.columns.iter().map(|c| c.key.as_str()).chain(def.filters.iter().map(|f| f.key.as_str())).chain(def.group_by.iter().map(String::as_str)).chain(def.sort.iter().map(String::as_str)).chain(def.pivot.iter().flat_map(|p| [p.row.as_str(), p.column.as_str(), p.value.as_str()]));
+    if let Some(k) = used.into_iter().find(|k| field_closed(ctx, d, k)) {
+        return Err(AppError::Forbidden(format!("This report uses {k}, which your role cannot see.")));
     }
     let mut q = sqlx::query_scalar::<_, Value>(AssertSqlSafe(sql));
     for b in &binds {

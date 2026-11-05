@@ -136,6 +136,78 @@ pub async fn set_idle(ctx: Ctx, State(st): State<AppState>, Json(b): Json<IdleLi
     Ok(Json(json!({"ok": true})))
 }
 
+/// Whether one address falls in one range: a plain address, or an address and a prefix length.
+pub fn in_range(ip: std::net::IpAddr, range: &str) -> bool {
+    use std::net::IpAddr;
+    let (base, bits) = match range.trim().split_once('/') {
+        Some((b, n)) => (b, n.parse::<u32>().ok()),
+        None => (range.trim(), None),
+    };
+    let Ok(base) = base.parse::<IpAddr>() else { return false };
+    match (ip.to_canonical(), base.to_canonical()) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => {
+            let n = if range.contains('/') { match bits { Some(n) if n <= 32 => n, _ => return false } } else { 32 };
+            let mask = if n == 0 { 0 } else { u32::MAX << (32 - n) };
+            u32::from(a) & mask == u32::from(b) & mask
+        }
+        (IpAddr::V6(a), IpAddr::V6(b)) => {
+            let n = if range.contains('/') { match bits { Some(n) if n <= 128 => n, _ => return false } } else { 128 };
+            let mask = if n == 0 { 0 } else { u128::MAX << (128 - n) };
+            u128::from(a) & mask == u128::from(b) & mask
+        }
+        _ => false,
+    }
+}
+
+/// An address that cannot be read matches nothing, so a limit fails shut.
+pub fn address_allowed(address: &str, ranges: &[String]) -> bool {
+    address.parse().is_ok_and(|ip| ranges.iter().any(|r| in_range(ip, r)))
+}
+
+fn range_is_valid(range: &str) -> bool {
+    let (base, bits) = match range.split_once('/') {
+        Some((b, n)) => (b, Some(n)),
+        None => (range, None),
+    };
+    let Ok(ip) = base.parse::<std::net::IpAddr>() else { return false };
+    bits.is_none_or(|n| n.parse::<u32>().is_ok_and(|n| n <= if ip.is_ipv4() { 32 } else { 128 }))
+}
+
+pub async fn allowed_addresses(ctx: Ctx, State(st): State<AppState>, headers: axum::http::HeaderMap) -> Result<Json<Value>> {
+    ctx.need("admin.read")?;
+    Ok(Json(json!({"ranges": ctx.allowed_ips, "you": crate::auth::client_ip(&st, &headers)})))
+}
+
+#[derive(Deserialize)]
+pub struct AddressList {
+    pub ranges: Vec<String>,
+}
+
+pub async fn set_allowed_addresses(ctx: Ctx, State(st): State<AppState>, headers: axum::http::HeaderMap, Json(b): Json<AddressList>) -> Result<Json<Value>> {
+    ctx.need("admin.write")?;
+    let ranges: Vec<String> = b.ranges.iter().map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect();
+    if ranges.len() > 200 {
+        return rule("That is too many ranges. Use wider ones.");
+    }
+    if let Some(bad) = ranges.iter().find(|r| !range_is_valid(r)) {
+        return rule(format!("{bad} is not an address or range. Write it like 203.0.113.7 or 203.0.113.0/24."));
+    }
+    // The one way to lock a whole company out is to save a list without yourself on it.
+    let you = crate::auth::client_ip(&st, &headers);
+    if !ranges.is_empty() && !address_allowed(&you, &ranges) {
+        return rule(if you.parse::<std::net::IpAddr>().is_ok() {
+            format!("Your own address, {you}, is not on that list, so saving it would lock you out. Add it first.")
+        } else {
+            "This server cannot see visitors' addresses, so a limit would lock everyone out. It has to run behind a proxy with TRUST_PROXY on.".to_string()
+        });
+    }
+    let mut tx = ctx.begin(&st).await?;
+    sqlx::query("update tenants set allowed_ips = $2 where id = $1").bind(ctx.tenant_id).bind(&ranges).execute(&mut *tx).await?;
+    crate::gl::audit(&mut tx, &ctx, "tenants", Some(ctx.tenant_id), "address limit", None, Some(&json!({"ranges": ranges}))).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"ok": true})))
+}
+
 /// Records one piece of background work, so a person can see it ran or why it did not.
 pub async fn record_job(c: &mut PgConnection, kind: &str, name: &str, outcome: std::result::Result<String, String>) -> Result<()> {
     let (status, message) = match outcome {
@@ -144,4 +216,32 @@ pub async fn record_job(c: &mut PgConnection, kind: &str, name: &str, outcome: s
     };
     sqlx::query("insert into job_runs (kind, name, status, message) values ($1,$2,$3,$4)").bind(kind).bind(name).bind(status).bind(message).execute(&mut *c).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::*;
+    fn has(ip: &str, range: &str) -> bool {
+        in_range(ip.parse().unwrap(), range)
+    }
+    #[test]
+    fn ranges_match_what_they_say() {
+        assert!(has("203.0.113.7", "203.0.113.7"));
+        assert!(!has("203.0.113.8", "203.0.113.7"));
+        assert!(has("203.0.113.255", "203.0.113.0/24"));
+        assert!(!has("203.0.114.0", "203.0.113.0/24"));
+        assert!(has("203.0.113.1", "203.0.113.0/31"));
+        assert!(!has("203.0.113.2", "203.0.113.0/31"));
+        assert!(has("203.0.113.1", "203.0.113.0/30"));
+        assert!(has("8.8.8.8", "0.0.0.0/0"));
+        assert!(has("2001:db8::1", "2001:db8::/32"));
+        assert!(!has("2001:db9::1", "2001:db8::/32"));
+        assert!(has("::ffff:203.0.113.7", "203.0.113.0/24"), "a v4 address carried in v6 is the same address");
+        assert!(!has("203.0.113.7", "2001:db8::/32"));
+        assert!(!has("203.0.113.7", "203.0.113.0/33"), "a nonsense range matches nothing");
+        assert!(!has("203.0.113.7", "rubbish"));
+        assert!(!address_allowed("direct", &["0.0.0.0/0".to_string()]), "an unreadable address never passes");
+        assert!(range_is_valid("10.0.0.0/8") && range_is_valid("2001:db8::/32") && range_is_valid("10.0.0.1"));
+        assert!(!range_is_valid("10.0.0.0/33") && !range_is_valid("10.0.0") && !range_is_valid("10.0.0.0/x"));
+    }
 }
