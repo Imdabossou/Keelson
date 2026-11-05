@@ -9,7 +9,7 @@ create function app_lookup() returns text language sql stable as
 $$ select nullif(current_setting('app.lookup_hash', true), '') $$;
 
 -- Every table with a tenant_id column gets forced RLS. Called at the end of each migration.
-create function lw_apply_rls() returns void language plpgsql as $$
+create function ks_apply_rls() returns void language plpgsql as $$
 declare r record;
 begin
   for r in
@@ -158,7 +158,7 @@ create table notes (
 );
 create index notes_entity on notes (tenant_id, entity, entity_id);
 
-select lw_apply_rls();
+select ks_apply_rls();
 
 -- A signed-in user may see their own memberships and the tenants they belong to, before choosing one.
 create policy member_self on memberships for select using (user_id = app_user());
@@ -172,9 +172,9 @@ create policy invite_lookup on invites for select using (token_hash = app_lookup
 create policy token_lookup on api_tokens for select using (token_hash = app_lookup());
 
 -- The audit trail only ever grows.
-create function lw_append_only() returns trigger language plpgsql as $$
+create function ks_append_only() returns trigger language plpgsql as $$
 begin
-  raise exception '% records cannot be changed', tg_table_name using errcode = 'LW001';
+  raise exception '% records cannot be changed', tg_table_name using errcode = 'KS001';
 end $$;
 create trigger audit_append_only before update or delete on audit_log
-  for each row when (pg_trigger_depth() = 0) execute function lw_append_only();
+  for each row when (pg_trigger_depth() = 0) execute function ks_append_only();

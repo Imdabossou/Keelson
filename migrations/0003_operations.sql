@@ -40,7 +40,7 @@ create table stock_moves (
 );
 create index moves_item on stock_moves (tenant_id, item_id, created_at);
 create trigger moves_append_only before update or delete on stock_moves
-  for each row when (pg_trigger_depth() = 0) execute function lw_append_only();
+  for each row when (pg_trigger_depth() = 0) execute function ks_append_only();
 
 create table stock_docs (
   tenant_id uuid not null default app_tenant() references tenants(id) on delete cascade,
@@ -419,4 +419,4 @@ create table depreciation_entries (
   foreign key (tenant_id, journal_id) references journals(tenant_id, id)
 );
 
-select lw_apply_rls();
+select ks_apply_rls();

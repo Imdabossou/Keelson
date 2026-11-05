@@ -1,4 +1,4 @@
-//! LedgerWright: a multi-tenant cloud ERP.
+//! Keelson: a multi-tenant cloud ERP.
 pub mod actions;
 pub mod auth;
 pub mod calc;

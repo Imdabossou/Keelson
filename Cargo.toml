@@ -1,16 +1,16 @@
 [package]
-name = "ledgerwright"
+name = "keelson"
 version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 description = "Multi-tenant cloud ERP: general ledger, receivables, payables, cash, inventory, sales, purchasing, projects, CRM, manufacturing and fixed assets."
-repository = "https://github.com/Imdabossou/LedgerWright"
+repository = "https://github.com/Imdabossou/Keelson"
 
 [lib]
 path = "src/lib.rs"
 
 [[bin]]
-name = "ledgerwright"
+name = "keelson"
 path = "src/main.rs"
 
 [[test]]

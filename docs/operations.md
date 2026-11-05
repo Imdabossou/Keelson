@@ -13,10 +13,10 @@ Two roles, on purpose:
 Everything, including attachments, is in PostgreSQL.
 
 ```sh
-docker compose exec -T db pg_dump -U lw_owner -Fc ledgerwright > ledgerwright-$(date +%F).dump
+docker compose exec -T db pg_dump -U ks_owner -Fc keelson > keelson-$(date +%F).dump
 ```
 
-Restore into an empty database with `pg_restore -U lw_owner -d ledgerwright --no-owner --role=lw_owner`, then start
+Restore into an empty database with `pg_restore -U ks_owner -d keelson --no-owner --role=ks_owner`, then start
 the app so that it reapplies grants. Test a restore before you need one.
 
 ## Upgrades

@@ -87,7 +87,7 @@ pub async fn document() -> Json<Value> {
     }
     Json(json!({
         "openapi": "3.0.3",
-        "info": {"title": "LedgerWright API", "version": env!("CARGO_PKG_VERSION"), "description": "Authenticate with a session cookie or an API token: Authorization: Bearer lw_..."},
+        "info": {"title": "Keelson API", "version": env!("CARGO_PKG_VERSION"), "description": "Authenticate with a session cookie or an API token: Authorization: Bearer ks_..."},
         "security": [{"bearer": []}],
         "paths": paths,
         "components": {"schemas": schemas, "securitySchemes": {"bearer": {"type": "http", "scheme": "bearer"}}}

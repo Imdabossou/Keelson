@@ -20,7 +20,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-pub const COOKIE: &str = "lw_session";
+pub const COOKIE: &str = "ks_session";
 const SESSION_DAYS: i32 = 14;
 
 pub fn sha256_hex(s: &str) -> String {
@@ -352,8 +352,8 @@ pub async fn create_invite(ctx: Ctx, State(state): State<AppState>, Json(b): Jso
     let path = format!("/#/invite/{token}");
     let mut emailed = false;
     if let Some(origin) = state.cfg.public_origin.as_ref().filter(|_| state.mailer.enabled()) {
-        let body = format!("{} has invited you to LedgerWright. Use this link within 7 days to join:\n\n{origin}{path}", ctx.user_name);
-        match state.mailer.send(&email, "You are invited to LedgerWright", body).await {
+        let body = format!("{} has invited you to Keelson. Use this link within 7 days to join:\n\n{origin}{path}", ctx.user_name);
+        match state.mailer.send(&email, "You are invited to Keelson", body).await {
             Ok(()) => emailed = true,
             Err(e) => tracing::error!("invitation email failed: {e:#}"),
         }
@@ -436,8 +436,8 @@ pub async fn forgot(State(state): State<AppState>, headers: HeaderMap, Json(b): 
             .bind(user)
             .execute(&state.pool)
             .await?;
-        let body = format!("Use this link within an hour to choose a new LedgerWright password:\n\n{origin}/#/reset/{token}\n\nIf you did not ask for this, you can ignore this email.");
-        if let Err(e) = state.mailer.send(&email, "Reset your LedgerWright password", body).await {
+        let body = format!("Use this link within an hour to choose a new Keelson password:\n\n{origin}/#/reset/{token}\n\nIf you did not ask for this, you can ignore this email.");
+        if let Err(e) = state.mailer.send(&email, "Reset your Keelson password", body).await {
             tracing::error!("password reset email failed: {e:#}");
         }
     }
@@ -477,7 +477,7 @@ pub async fn create_api_token(ctx: Ctx, State(state): State<AppState>, Json(b): 
     if b.name.trim().is_empty() {
         return rule("Name the token so you can recognise it later.");
     }
-    let token = format!("lw_{}", new_token());
+    let token = format!("ks_{}", new_token());
     let mut tx = ctx.begin(&state).await?;
     sqlx::query("insert into api_tokens (user_id, name, token_hash) values ($1,$2,$3)")
         .bind(ctx.user_id)

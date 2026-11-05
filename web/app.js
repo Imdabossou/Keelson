@@ -1,4 +1,4 @@
-// LedgerWright web client. Screens are drawn from the server's definitions, with no build step.
+// Keelson web client. Screens are drawn from the server's definitions, with no build step.
 // All text reaches the page through textContent, so records can never inject markup.
 
 const $app = document.getElementById('app');
@@ -258,7 +258,7 @@ function shell(content, { title, tag, actions, back }) {
       const reps = m.reports.filter((r) => r.module === mod.key && (!term || r.title.toLowerCase().includes(term)));
       if (!rs.length && !reps.length) continue;
       const isCur = rs.some((r) => cur.startsWith(`#/r/${r.name}`)) || reps.some((r) => cur.startsWith(`#/report/${r.name}`));
-      const key = 'lw-nav-' + mod.key;
+      const key = 'ks-nav-' + mod.key;
       let saved = null; try { saved = localStorage.getItem(key); } catch { /* private mode */ }
       const det = h('details', { open: !!term || isCur || saved === '1' });
       // Remembered from clicks only: opening a section because you navigated there should not stick.
@@ -276,7 +276,7 @@ function shell(content, { title, tag, actions, back }) {
         state.me.companies.map((c) => h('option', { value: c.id, selected: state.me.tenant && c.id === state.me.tenant.id }, c.name)))
     : h('div', { class: 'who' }, state.me.tenant ? state.me.tenant.name : '');
   side.append(
-    h('div', { class: 'side-head' }, h('a', { class: 'wordmark', href: '#/' }, 'LedgerWright')),
+    h('div', { class: 'side-head' }, h('a', { class: 'wordmark', href: '#/' }, 'Keelson')),
     h('div', { class: 'side-search' }, search),
     nav,
     h('div', { class: 'side-foot' }, company,
@@ -681,10 +681,10 @@ async function printView(name, id) {
 
 // ---------- settings
 function themeControl() {
-  let cur = 'system'; try { cur = localStorage.getItem('lw-theme') || 'system'; } catch { /* private mode */ }
+  let cur = 'system'; try { cur = localStorage.getItem('ks-theme') || 'system'; } catch { /* private mode */ }
   return h('select', { 'aria-label': 'Appearance', onchange: (e) => {
     const v = e.target.value;
-    try { if (v === 'system') localStorage.removeItem('lw-theme'); else localStorage.setItem('lw-theme', v); } catch { /* private mode */ }
+    try { if (v === 'system') localStorage.removeItem('ks-theme'); else localStorage.setItem('ks-theme', v); } catch { /* private mode */ }
     if (v === 'system') delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = v;
   } }, ['system', 'light', 'dark'].map((o) => h('option', { value: o, selected: o === cur }, o === 'system' ? 'Match this device' : nice(o))));
 }
@@ -735,7 +735,7 @@ function settingsScreen() {
         tokBox.textContent = d.token; tokBox.hidden = false;
         setMsg('Token created. Copy it now: it is not shown again.', 'ok');
       }) }, 'Create token'))), h('p', {}, tokBox), h('p', {}, h('a', { href: '/api/openapi.json' }, 'API reference (OpenAPI)')))));
-    panels.push(h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Your data')), h('div', { class: 'panel-body' }, h('p', {}, 'Download everything this company has stored as one JSON file.'), h('a', { class: 'btn', href: '/api/admin/export', download: 'ledgerwright-export.json' }, 'Export all data'))));
+    panels.push(h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Your data')), h('div', { class: 'panel-body' }, h('p', {}, 'Download everything this company has stored as one JSON file.'), h('a', { class: 'btn', href: '/api/admin/export', download: 'keelson-export.json' }, 'Export all data'))));
   }
   shell(panels, { title: 'Settings' });
 }
@@ -748,7 +748,7 @@ function authBox(title, fields, submit, onSubmit, alt) {
     msg.textContent = ''; msg.className = 'msg';
     try { await onSubmit(); } catch (err) { msg.textContent = err.message; msg.className = 'msg error'; }
   } }, h('div', { class: 'panel-body' }, h('h1', {}, title), fields, msg, h('button', { class: 'primary', type: 'submit' }, submit)));
-  $app.replaceChildren(h('div', { class: 'auth' }, h('div', { class: 'auth-box' }, h('div', {}, h('span', { class: 'wordmark' }, 'LedgerWright')), form, alt ? h('div', { class: 'auth-alt' }, alt) : null)));
+  $app.replaceChildren(h('div', { class: 'auth' }, h('div', { class: 'auth-box' }, h('div', {}, h('span', { class: 'wordmark' }, 'Keelson')), form, alt ? h('div', { class: 'auth-alt' }, alt) : null)));
 }
 
 function authField(label, type, vals, key, extra = {}) {

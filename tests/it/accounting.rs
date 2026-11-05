@@ -24,14 +24,14 @@ async fn journal_must_balance_and_posted_entries_are_immutable() {
     // Even raw SQL as the application's role cannot change a posted entry.
     let me = c.get("/api/me").await;
     let tenant: uuid::Uuid = me["tenant"]["id"].as_str().unwrap().parse().unwrap();
-    let mut tx = ledgerwright::db::tenant_tx(&st.pool, tenant, me["id"].as_str().unwrap().parse().unwrap()).await.unwrap();
+    let mut tx = keelson::db::tenant_tx(&st.pool, tenant, me["id"].as_str().unwrap().parse().unwrap()).await.unwrap();
     let id: uuid::Uuid = good.parse().unwrap();
     assert!(sqlx::query("update journal_lines set debit = 1 where journal_id = $1").bind(id).execute(&mut *tx).await.is_err());
     drop(tx);
-    let mut tx = ledgerwright::db::tenant_tx(&st.pool, tenant, me["id"].as_str().unwrap().parse().unwrap()).await.unwrap();
+    let mut tx = keelson::db::tenant_tx(&st.pool, tenant, me["id"].as_str().unwrap().parse().unwrap()).await.unwrap();
     assert!(sqlx::query("update journals set date = date + 1 where id = $1").bind(id).execute(&mut *tx).await.is_err());
     drop(tx);
-    let mut tx = ledgerwright::db::tenant_tx(&st.pool, tenant, me["id"].as_str().unwrap().parse().unwrap()).await.unwrap();
+    let mut tx = keelson::db::tenant_tx(&st.pool, tenant, me["id"].as_str().unwrap().parse().unwrap()).await.unwrap();
     assert!(sqlx::query("delete from journals where id = $1").bind(id).execute(&mut *tx).await.is_err());
     drop(tx);
     assert_books_balance(&mut c).await;

@@ -28,7 +28,7 @@ A request either commits entirely or leaves no trace.
 ## Adding a master data screen
 
 1. Add a table in a new migration, with `tenant_id`, `id`, `version`, and composite foreign keys. End with
-   `select lw_apply_rls();`.
+   `select ks_apply_rls();`.
 2. Add a `Res` in `src/meta.rs`. The API, screen, CSV, OpenAPI and search all follow.
 
 ## Adding a workflow action

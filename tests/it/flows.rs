@@ -337,7 +337,7 @@ async fn bank_statement_import_and_auto_match() {
 async fn demo_company_books_balance_after_a_full_year_of_trading() {
     let st = state().await;
     let email = format!("{}@demo.example", uuid::Uuid::new_v4());
-    ledgerwright::demo::seed(&st, &email, "demo-password-123").await.unwrap_or_else(|e| panic!("{e}"));
+    keelson::demo::seed(&st, &email, "demo-password-123").await.unwrap_or_else(|e| panic!("{e}"));
     let mut c = anon(&st);
     c.post("/api/auth/login", json!({"email":email,"password":"demo-password-123"})).await;
     assert_books_balance(&mut c).await;

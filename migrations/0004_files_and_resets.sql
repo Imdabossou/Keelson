@@ -21,4 +21,4 @@ create table password_resets (
   used_at timestamptz
 );
 
-select lw_apply_rls();
+select ks_apply_rls();

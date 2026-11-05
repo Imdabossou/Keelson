@@ -37,7 +37,7 @@ impl From<sqlx::Error> for AppError {
         }
         if let Some(db) = e.as_database_error() {
             let code = db.code().unwrap_or_default().to_string();
-            if code.starts_with("LW") {
+            if code.starts_with("KS") {
                 return AppError::Rule(db.message().to_string());
             }
             match code.as_str() {

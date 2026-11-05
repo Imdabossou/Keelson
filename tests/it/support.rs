@@ -2,7 +2,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
-use ledgerwright::{AppState, auth, config::Config, db, router};
+use keelson::{AppState, auth, config::Config, db, router};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use std::str::FromStr;
@@ -11,10 +11,10 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 pub fn app_url() -> String {
-    std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://lw_app:devapp@127.0.0.1:55432/ledgerwright".into())
+    std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://ks_app:devapp@127.0.0.1:55432/keelson".into())
 }
 pub fn admin_url() -> String {
-    std::env::var("TEST_DATABASE_ADMIN_URL").unwrap_or_else(|_| "postgres://lw_owner:devowner@127.0.0.1:55432/ledgerwright".into())
+    std::env::var("TEST_DATABASE_ADMIN_URL").unwrap_or_else(|_| "postgres://ks_owner:devowner@127.0.0.1:55432/keelson".into())
 }
 
 static MIGRATE: Once = Once::new();
@@ -40,7 +40,7 @@ pub async fn state() -> AppState {
         mail_from: None,
     };
     let pool = db::connect(&cfg.database_url, cfg.db_connections).await.unwrap();
-    AppState { pool, cfg: Arc::new(cfg), limiter: Arc::new(auth::Limiter::default()), mailer: ledgerwright::mail::Mailer::None }
+    AppState { pool, cfg: Arc::new(cfg), limiter: Arc::new(auth::Limiter::default()), mailer: keelson::mail::Mailer::None }
 }
 
 #[derive(Clone)]

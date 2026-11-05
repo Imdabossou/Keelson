@@ -22,7 +22,7 @@ async fn every_tenant_table_has_forced_row_level_security() {
 async fn every_defined_resource_lists_without_error() {
     let st = state().await;
     let mut c = company(&st, "GBP").await;
-    for r in ledgerwright::meta::RESOURCES.iter() {
+    for r in keelson::meta::RESOURCES.iter() {
         let (s, v) = c.call("GET", &format!("/api/r/{}", r.name), None).await;
         assert_eq!(s, StatusCode::OK, "{}: {v}", r.name);
         let (s, v) = c.call("GET", &format!("/api/r/{}/lookup", r.name), None).await;
@@ -86,14 +86,14 @@ async fn audit_trail_records_changes_and_cannot_be_rewritten() {
     assert_eq!(row["history"][0]["action"], "update");
 
     let me = c.get("/api/me").await;
-    let mut tx = ledgerwright::db::tenant_tx(&st.pool, me["tenant"]["id"].as_str().unwrap().parse().unwrap(), me["id"].as_str().unwrap().parse().unwrap()).await.unwrap();
+    let mut tx = keelson::db::tenant_tx(&st.pool, me["tenant"]["id"].as_str().unwrap().parse().unwrap(), me["id"].as_str().unwrap().parse().unwrap()).await.unwrap();
     assert!(sqlx::query("delete from audit_log").execute(&mut *tx).await.is_err(), "the app role has no delete right");
     drop(tx);
-    let mut tx = ledgerwright::db::tenant_tx(&st.pool, me["tenant"]["id"].as_str().unwrap().parse().unwrap(), me["id"].as_str().unwrap().parse().unwrap()).await.unwrap();
+    let mut tx = keelson::db::tenant_tx(&st.pool, me["tenant"]["id"].as_str().unwrap().parse().unwrap(), me["id"].as_str().unwrap().parse().unwrap()).await.unwrap();
     assert!(sqlx::query("update audit_log set action = 'x'").execute(&mut *tx).await.is_err());
 }
 
-async fn invite_user(st: &ledgerwright::AppState, admin: &mut Client, role: &str) -> Client {
+async fn invite_user(st: &keelson::AppState, admin: &mut Client, role: &str) -> Client {
     let roles = admin.get("/api/r/roles?limit=100").await;
     let role_id = roles["rows"].as_array().unwrap().iter().find(|r| r["name"] == role).unwrap()["id"].clone();
     let email = format!("{}@test.example", uuid::Uuid::new_v4());
@@ -176,7 +176,7 @@ async fn api_tokens_work_and_are_stored_hashed() {
     assert_eq!(api.read("branches", &id).await["name"], "Token made");
     let rows = c.get("/api/r/api_tokens").await;
     assert!(rows["rows"][0].get("token_hash").is_none(), "the hash is never returned");
-    api.bearer = Some("lw_wrong".into());
+    api.bearer = Some("ks_wrong".into());
     let (s, _) = api.call("GET", "/api/r/branches", None).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     // Revoking stops it working.
@@ -382,10 +382,10 @@ async fn expired_trial_becomes_read_only() {
     c.get("/api/admin/export").await;
 }
 
-async fn mail_state() -> (ledgerwright::AppState, std::sync::Arc<std::sync::Mutex<Vec<ledgerwright::mail::Sent>>>) {
+async fn mail_state() -> (keelson::AppState, std::sync::Arc<std::sync::Mutex<Vec<keelson::mail::Sent>>>) {
     let mut st = state().await;
     let outbox = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
-    st.mailer = ledgerwright::mail::Mailer::Capture(outbox.clone());
+    st.mailer = keelson::mail::Mailer::Capture(outbox.clone());
     let mut cfg = (*st.cfg).clone();
     cfg.public_origin = Some("https://erp.test".into());
     st.cfg = std::sync::Arc::new(cfg);

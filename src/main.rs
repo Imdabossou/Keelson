@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use ledgerwright::{AppState, auth, config::Config, db, demo, mail, router};
+use keelson::{AppState, auth, config::Config, db, demo, mail, router};
 use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 
@@ -16,8 +16,8 @@ async fn main() -> Result<()> {
             println!("Database is up to date.");
         }
         "seed-demo" => {
-            let email = args.get(1).context("usage: ledgerwright seed-demo <email> <password>")?;
-            let password = args.get(2).context("usage: ledgerwright seed-demo <email> <password>")?;
+            let email = args.get(1).context("usage: keelson seed-demo <email> <password>")?;
+            let password = args.get(2).context("usage: keelson seed-demo <email> <password>")?;
             let state = state(cfg).await?;
             demo::seed(&state, email, password).await.map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("Demo company created. Sign in as {email}.");
@@ -35,7 +35,7 @@ async fn main() -> Result<()> {
             }
         }
         "set-plan" => {
-            let (id, plan) = (args.get(1).context("usage: ledgerwright set-plan <company id> <trial|team|business>")?, args.get(2).context("missing plan")?);
+            let (id, plan) = (args.get(1).context("usage: keelson set-plan <company id> <trial|team|business>")?, args.get(2).context("missing plan")?);
             let pool = owner_pool(&cfg).await?;
             let done = sqlx::query("update tenants set plan_code = $2 where id = $1::uuid").bind(id).bind(plan).execute(&pool).await?;
             if done.rows_affected() == 0 {
@@ -44,7 +44,7 @@ async fn main() -> Result<()> {
             println!("Plan changed.");
         }
         "suspend" | "unsuspend" => {
-            let id = args.get(1).context("usage: ledgerwright suspend <company id>")?;
+            let id = args.get(1).context("usage: keelson suspend <company id>")?;
             let pool = owner_pool(&cfg).await?;
             let status = if command == "suspend" { "suspended" } else { "active" };
             let done = sqlx::query("update tenants set status = $2 where id = $1::uuid").bind(id).bind(status).execute(&pool).await?;
@@ -54,7 +54,7 @@ async fn main() -> Result<()> {
             println!("Company is now {status}.");
         }
         "set-password" => {
-            let email = args.get(1).context("usage: ledgerwright set-password <email>, with the new password in NEW_PASSWORD")?;
+            let email = args.get(1).context("usage: keelson set-password <email>, with the new password in NEW_PASSWORD")?;
             let pw = std::env::var("NEW_PASSWORD").context("put the new password in NEW_PASSWORD, so it stays out of shell history")?;
             if pw.chars().count() < 10 {
                 bail!("use a password of at least 10 characters");

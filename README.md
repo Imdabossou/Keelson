@@ -1,4 +1,4 @@
-# <img src="docs/icon.png" width="36" align="top" alt=""> LedgerWright
+# <img src="docs/icon.png" width="36" align="top" alt=""> Keelson
 
 A multi-tenant cloud ERP: general ledger, receivables, payables, cash, inventory, sales, purchasing,
 projects, CRM, manufacturing and fixed assets, in one self-hostable Rust service backed by PostgreSQL.
@@ -71,7 +71,7 @@ docker compose up -d --build
 Open <http://localhost:8080> and start a free trial. For a company already filled with a year of history:
 
 ```sh
-docker compose exec app ledgerwright seed-demo you@example.com 'choose-a-password'
+docker compose exec app keelson seed-demo you@example.com 'choose-a-password'
 ```
 
 `.env.example` keeps cookies usable over plain `http://localhost`. On a real address, serve it over HTTPS,
@@ -97,10 +97,10 @@ plan. A trial lasts 30 days and then the company becomes read-only: it can still
 Operators manage companies from the command line:
 
 ```sh
-ledgerwright tenants                         # every company, plan and user count
-ledgerwright set-plan <company id> team      # also how a trial is converted
-ledgerwright suspend <company id>            # and unsuspend
-NEW_PASSWORD=... ledgerwright set-password person@example.com
+keelson tenants                         # every company, plan and user count
+keelson set-plan <company id> team      # also how a trial is converted
+keelson suspend <company id>            # and unsuspend
+NEW_PASSWORD=... keelson set-password person@example.com
 ```
 
 Back up with `pg_dump`: everything, including attachments, is in the database. See
@@ -111,8 +111,8 @@ Back up with `pg_dump`: everything, including attachments, is in the database. S
 Every screen is also an API. Create a token under Settings, then:
 
 ```sh
-curl -H "Authorization: Bearer lw_..." https://your-host/api/r/customers
-curl -H "Authorization: Bearer lw_..." -X POST https://your-host/api/r/ar_invoices/<id>/actions/release
+curl -H "Authorization: Bearer ks_..." https://your-host/api/r/customers
+curl -H "Authorization: Bearer ks_..." -X POST https://your-host/api/r/ar_invoices/<id>/actions/release
 ```
 
 `/api/openapi.json` describes every resource, action and report. It is generated from the same definitions as
@@ -136,9 +136,9 @@ Be aware of these before relying on it:
 ## Development
 
 ```sh
-docker run -d --name lw-pg -e POSTGRES_USER=lw_owner -e POSTGRES_PASSWORD=devowner -e POSTGRES_DB=ledgerwright \
+docker run -d --name ks-pg -e POSTGRES_USER=ks_owner -e POSTGRES_PASSWORD=devowner -e POSTGRES_DB=keelson \
   -p 127.0.0.1:55432:5432 postgres:17-alpine
-docker exec lw-pg psql -U lw_owner -d ledgerwright -c "create role lw_app login password 'devapp' nosuperuser nobypassrls"
+docker exec ks-pg psql -U ks_owner -d keelson -c "create role ks_app login password 'devapp' nosuperuser nobypassrls"
 cargo test -- --test-threads=4
 ```
 
@@ -146,7 +146,7 @@ cargo test -- --test-threads=4
 
 ## Licence
 
-LedgerWright is licensed under the [GNU AGPL, version 3 or later](LICENSE). You can use, change and host it,
+Keelson is licensed under the [GNU AGPL, version 3 or later](LICENSE). You can use, change and host it,
 including commercially. If you run a changed version for other people over a network, you must offer them your
 source code. In plain words: it stays open for everyone.
 

@@ -166,12 +166,12 @@ create index jl_account on journal_lines (tenant_id, account_id);
 create index jl_project on journal_lines (tenant_id, project_id) where project_id is not null;
 
 -- Ledger rules live in the database, so no application bug can break them.
-create function lw_journal_guard() returns trigger language plpgsql as $$
+create function ks_journal_guard() returns trigger language plpgsql as $$
 declare d numeric; c numeric;
 begin
   if tg_op = 'DELETE' then
     if old.status <> 'draft' then
-      raise exception 'Posted journals cannot be deleted. Reverse the journal instead.' using errcode = 'LW002';
+      raise exception 'Posted journals cannot be deleted. Reverse the journal instead.' using errcode = 'KS002';
     end if;
     return old;
   end if;
@@ -180,69 +180,69 @@ begin
        and new.credit_total = old.credit_total and new.number = old.number then
       return new;
     end if;
-    raise exception 'Posted journals cannot be changed. Reverse the journal instead.' using errcode = 'LW002';
+    raise exception 'Posted journals cannot be changed. Reverse the journal instead.' using errcode = 'KS002';
   end if;
   if old.status = 'reversed' then
-    raise exception 'Reversed journals cannot be changed.' using errcode = 'LW002';
+    raise exception 'Reversed journals cannot be changed.' using errcode = 'KS002';
   end if;
   if new.status = 'reversed' then
-    raise exception 'Only posted journals can be reversed.' using errcode = 'LW002';
+    raise exception 'Only posted journals can be reversed.' using errcode = 'KS002';
   end if;
   if new.status = 'posted' then
     select coalesce(sum(debit),0), coalesce(sum(credit),0) into d, c
       from journal_lines where journal_id = new.id;
     if d <> c then
-      raise exception 'Journal is out of balance: debits % and credits %.', d, c using errcode = 'LW003';
+      raise exception 'Journal is out of balance: debits % and credits %.', d, c using errcode = 'KS003';
     end if;
     if d = 0 then
-      raise exception 'A journal needs at least one non-zero line.' using errcode = 'LW003';
+      raise exception 'A journal needs at least one non-zero line.' using errcode = 'KS003';
     end if;
     if not exists (select 1 from fiscal_periods p
                    where new.date between p.start_date and p.end_date and p.status = 'open') then
-      raise exception 'No open financial period covers %. Open or create the period first.', new.date using errcode = 'LW004';
+      raise exception 'No open financial period covers %. Open or create the period first.', new.date using errcode = 'KS004';
     end if;
     new.debit_total := d; new.credit_total := c; new.posted_at := now();
   end if;
   return new;
 end $$;
 create trigger journal_guard before update or delete on journals
-  for each row execute function lw_journal_guard();
+  for each row execute function ks_journal_guard();
 
-create function lw_journal_insert_guard() returns trigger language plpgsql as $$
+create function ks_journal_insert_guard() returns trigger language plpgsql as $$
 begin
   if new.status <> 'draft' then
-    raise exception 'Journals must be created as drafts and then posted.' using errcode = 'LW002';
+    raise exception 'Journals must be created as drafts and then posted.' using errcode = 'KS002';
   end if;
   return new;
 end $$;
 create trigger journal_insert_guard before insert on journals
-  for each row execute function lw_journal_insert_guard();
+  for each row execute function ks_journal_insert_guard();
 
-create function lw_journal_line_guard() returns trigger language plpgsql as $$
+create function ks_journal_line_guard() returns trigger language plpgsql as $$
 declare st text; jid uuid;
 begin
   jid := case when tg_op = 'DELETE' then old.journal_id else new.journal_id end;
   select status into st from journals where id = jid;
   -- st is null when the parent draft journal is being deleted by cascade.
   if st is not null and st <> 'draft' then
-    raise exception 'Lines of a posted journal cannot be changed.' using errcode = 'LW002';
+    raise exception 'Lines of a posted journal cannot be changed.' using errcode = 'KS002';
   end if;
   return case when tg_op = 'DELETE' then old else new end;
 end $$;
 create trigger journal_line_guard before insert or update or delete on journal_lines
-  for each row execute function lw_journal_line_guard();
+  for each row execute function ks_journal_line_guard();
 
 -- Refuse to close a period while it still holds unposted documents; refuse overlaps.
-create function lw_period_guard() returns trigger language plpgsql as $$
+create function ks_period_guard() returns trigger language plpgsql as $$
 begin
   if exists (select 1 from fiscal_periods p where p.id <> new.id
              and daterange(p.start_date, p.end_date, '[]') && daterange(new.start_date, new.end_date, '[]')) then
-    raise exception 'Financial periods cannot overlap.' using errcode = 'LW005';
+    raise exception 'Financial periods cannot overlap.' using errcode = 'KS005';
   end if;
   return new;
 end $$;
 create trigger period_guard before insert or update on fiscal_periods
-  for each row execute function lw_period_guard();
+  for each row execute function ks_period_guard();
 
 create table bank_accounts (
   tenant_id uuid not null default app_tenant() references tenants(id) on delete cascade,
@@ -457,4 +457,4 @@ create table budgets (
   foreign key (tenant_id, account_id) references accounts(tenant_id, id)
 );
 
-select lw_apply_rls();
+select ks_apply_rls();
