@@ -132,6 +132,7 @@ async fn payment_run_pays_what_is_due_and_produces_bank_files() {
     // A second proposal does not include what is already in a draft run.
     let m = w.c.post("/api/r/payment_runs/actions/propose", json!({"bank_account_id":w.bank,"date":today,"through":today + chrono::Duration::days(15)})).await;
     assert!(m["message"].as_str().unwrap().contains("Nothing"), "{m}");
+    w.c.act("vendors", &v2, "confirm_bank", json!({})).await;
     w.c.act("payment_runs", &run, "release", json!({})).await;
     assert_eq!(w.c.get("/api/r/ap_payments").await["total"], 1, "one payment per vendor");
     assert_eq!(num(&w.c.read("ap_bills", &bills[0]).await["open_balance"]), d("0"));

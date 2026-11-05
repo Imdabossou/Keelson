@@ -921,12 +921,14 @@ async function designerScreen(id) {
 // A scanner types the code and presses Enter, so the box keeps focus and the result stays put.
 function scanScreen() {
   const box = h('input', { type: 'text', 'aria-label': 'Barcode or SKU', autocomplete: 'off', placeholder: 'Scan or type a code' });
-  const picker = h('select', { 'aria-label': 'Add scans to a stock count' }, h('option', { value: '' }, 'Look up only'));
+  const picker = h('select', { 'aria-label': 'What the scans are for' }, h('option', { value: '' }, 'Look up only'));
+  const addShipment = (x) => { if (!known.has(x.id)) { known.add(x.id); picker.append(h('option', { value: `pack:${x.id}` }, `Pack ${x.number}`)); } };
   const result = h('div', { class: 'panel-body' }, 'Nothing scanned yet.');
   const known = new Set();
-  const show = (d, counted) => {
+  const show = (d, counted, packedNote) => {
     (d.counts || []).forEach((x) => { if (!known.has(x.id)) { known.add(x.id); picker.append(h('option', { value: x.id }, `Count ${x.number}`)); } });
-    const line = counted != null ? [h('p', {}, `Counted so far: ${qty(counted)} ${d.uom || ''}`)] : [];
+    (d.shipments || []).forEach(addShipment);
+    const line = counted != null ? [h('p', {}, `Counted so far: ${qty(counted)} ${d.uom || ''}`)] : packedNote ? [h('p', {}, packedNote)] : [];
     result.replaceChildren(h('div', { class: 'big' }, `${d.sku} ${d.name}`), ...line,
       (d.places || []).length
         ? h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Warehouse'), h('th', {}, 'Bin'), h('th', {}, 'Lot'), h('th', { class: 'n' }, 'On hand'))),
@@ -940,11 +942,15 @@ function scanScreen() {
     if (!code) return;
     const d = await api('GET', `/scan/${encodeURIComponent(code)}`);
     let counted = null;
-    if (picker.value) counted = (await api('POST', `/stock-counts/${picker.value}/scan`, { code })).counted;
-    show(d, counted);
+    let packedNote = null;
+    if (picker.value.startsWith('pack:')) {
+      const r = await api('POST', `/shipments/${picker.value.slice(5)}/pack`, { code });
+      packedNote = `Packed ${qty(r.packed)} of ${qty(r.of)}. ${Number(r.left) ? `${qty(r.left)} left on this shipment.` : 'This shipment is fully packed.'}`;
+    } else if (picker.value) counted = (await api('POST', `/stock-counts/${picker.value}/scan`, { code })).counted;
+    show(d, counted, packedNote);
   });
   box.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); scan(); } });
-  guard(async () => { const c = await api('GET', '/r/stock_counts?filter.status=counting'); c.rows.forEach((x) => { known.add(x.id); picker.append(h('option', { value: x.id }, `Count ${x.number}`)); }); })();
+  guard(async () => { const c = await api('GET', '/r/stock_counts?filter.status=counting'); c.rows.forEach((x) => { known.add(x.id); picker.append(h('option', { value: x.id }, `Count ${x.number}`)); }); const w = await api('GET', '/r/shipments?filter.status=draft'); w.rows.forEach(addShipment); })();
   shell([h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, h('div', { class: 'scan-row' }, box, picker))), h('div', { class: 'panel' }, result)], { title: 'Scan' });
   box.focus();
 }

@@ -113,6 +113,10 @@ pub async fn release_shipment(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resu
     if lines.is_empty() {
         return rule("A shipment needs at least one line.");
     }
+    let unpacked: bool = sqlx::query_scalar("select w.require_packing and exists(select 1 from shipment_lines l where l.shipment_id = $1 and l.packed_qty < l.qty) from warehouses w where w.id = $2").bind(id).bind(wh).fetch_one(&mut *c).await?;
+    if unpacked {
+        return rule("This warehouse checks everything at packing, and some of this shipment has not been scanned.");
+    }
     let mut gl_lines = vec![];
     for l in &lines {
         let (item, qty, ol): (Uuid, Decimal, Uuid) = (l.get("item_id"), l.get("qty"), l.get("order_line_id"));

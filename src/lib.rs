@@ -113,6 +113,7 @@ pub fn router(state: AppState) -> Router {
         .route("/dashboard/layout", axum::routing::put(reports::save_layout))
         .route("/scan/{code}", get(operations::lookup))
         .route("/stock-counts/{id}/scan", post(operations::scan_count))
+        .route("/shipments/{id}/pack", post(operations::scan_pack))
         .route("/portal/cases", post(portal::raise_case))
         .route("/pay-runs/{id}/bacs.csv", get(payruns::bacs_csv))
         .route("/pay-runs/{id}/sepa.xml", get(payruns::sepa_xml))

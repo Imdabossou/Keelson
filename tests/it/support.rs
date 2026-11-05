@@ -220,6 +220,8 @@ pub async fn assert_books_balance(c: &mut Client) {
     assert_eq!(accrued, -gl_balance("2240"), "commissions owed do not match the entries");
     let claims = sum(&mut tx, "select coalesce(sum(total), 0)::numeric from expense_claims where status = 'released'").await;
     assert_eq!(claims, -gl_balance("2230"), "expenses owed do not match released claims");
+    let road = sum(&mut tx, "select coalesce(sum(l.value), 0)::numeric from transfer_order_lines l join transfer_orders t on t.id = l.transfer_id where t.status = 'in_transit'").await;
+    assert_eq!(road, gl_balance("1250"), "stock in transit does not match the transfers on the road");
     let neg: Option<String> = sqlx::query_scalar("select i.sku from stock_balances b join items i on i.id = b.item_id where (b.qty = 0) <> (b.value = 0) and abs(b.value) > 0.01 limit 1").fetch_optional(&mut *tx).await.unwrap();
     assert_eq!(neg, None, "an empty location is holding value");
     drop(tx);

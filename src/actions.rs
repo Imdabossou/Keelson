@@ -199,6 +199,11 @@ pub async fn dispatch(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action
             subledger::adjust(c, ctx, id, "write_off", amount, p_date(p, "date")?, account, None).await?;
         }
         ("payment_runs", "release") => crate::payruns::release(c, ctx, id).await?,
+        ("vendors", "confirm_bank") => operations::confirm_bank(c, ctx, id).await?,
+        ("transfer_orders", "ship") => operations::ship_transfer(c, ctx, id).await?,
+        ("transfer_orders", "receive") => operations::receive_transfer(c, ctx, id, p_date(p, "date")?).await?,
+        ("pick_waves", "picked") => operations::wave_picked(c, id).await?,
+        ("pick_waves", "release") => operations::wave_release(c, ctx, id).await?,
         ("allocation_rules", "run") => {
             crate::depth::run_allocation(c, ctx, id, p_date(p, "from")?, p_date(p, "to")?).await?;
         }
@@ -247,10 +252,12 @@ pub async fn dispatch(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action
         }
         ("ar_payments" | "ap_payments", "release") => subledger::release_payment(c, ctx, id).await?,
         ("ar_payments" | "ap_payments", "undo") => {
-            subledger::undo_settlements(c, ctx, true, id, p_date(p, "date")?).await?;
+            let only = p.get("invoice_id").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok());
+            subledger::undo_settlements(c, ctx, true, id, p_date(p, "date")?, only).await?;
         }
         ("ar_invoices" | "ap_bills", "undo") => {
-            subledger::undo_settlements(c, ctx, false, id, p_date(p, "date")?).await?;
+            let only = p.get("payment_id").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok());
+            subledger::undo_settlements(c, ctx, false, id, p_date(p, "date")?, only).await?;
         }
         ("ar_payments" | "ap_payments", "void") => subledger::void_payment(c, ctx, id, p_date(p, "date")?).await?,
         ("ar_payments" | "ap_payments", "apply") => {
@@ -347,6 +354,7 @@ pub async fn dispatch_collection(c: &mut PgConnection, ctx: &Ctx, res: &str, act
         ("assets", "depreciate") => depreciate(c, ctx, p_date(p, "through")?).await,
         ("fx_revaluations", "run") => revalue(c, ctx, p_date(p, "date")?).await,
         ("payroll_rates", "load_uk") => crate::payroll::load_uk_rates(c).await,
+        ("pick_waves", "create") => operations::create_wave(c, p_uuid(p, "warehouse_id")?, p_date(p, "date")?).await,
         ("requisitions", "replenish") => crate::depth::replenish(c, ctx).await,
         ("payment_runs", "propose") => crate::payruns::propose(c, p_uuid(p, "bank_account_id")?, p_date(p, "date")?, p_date(p, "through")?).await,
         ("dunning_letters", "run") => crate::documents::dunning_run(c, p_date(p, "date")?).await,
@@ -1152,6 +1160,14 @@ async fn release_landed_cost(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resul
 }
 
 /// Takes goods back from a customer. Restocked goods return to inventory at cost, and cost of sales falls by the same.
+/// How many of the item's base unit one of the line's unit holds.
+async fn return_factor(c: &mut PgConnection, item: Uuid, uom: Option<String>, base: String) -> Result<Decimal> {
+    match uom.filter(|u| !u.trim().is_empty() && *u != base) {
+        None => Ok(Decimal::ONE),
+        Some(u) => sqlx::query_scalar::<_, Decimal>("select factor from item_uoms where item_id = $1 and uom = $2").bind(item).bind(&u).fetch_optional(&mut *c).await?.ok_or_else(|| AppError::Rule(format!("This item has no conversion for {u}. Add it under Units of measure."))),
+    }
+}
+
 async fn release_customer_return(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
     let h = sqlx::query("select number, status, warehouse_id, date, party_id from customer_returns where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
     if h.get::<String, _>("status") != "draft" {
@@ -1159,7 +1175,7 @@ async fn release_customer_return(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> R
     }
     let (number, wh, date): (String, Uuid, NaiveDate) = (h.get("number"), h.get("warehouse_id"), h.get("date"));
     let lines = sqlx::query(
-        "select l.id, l.item_id, l.qty, l.restock, l.unit_cost, l.lots, l.bin, i.type, i.last_cost, i.std_cost, i.cost_method,
+        "select l.id, l.item_id, l.qty, l.restock, l.unit_cost, l.lots, l.bin, l.uom, i.uom as base_uom, i.type, i.tracking, i.last_cost, i.std_cost, i.cost_method,
            (select case when b.qty > 0 then b.value / b.qty end from stock_balances b where b.item_id = l.item_id and b.warehouse_id = $2) as avg_cost
          from customer_return_lines l join items i on i.id = l.item_id where l.return_id = $1 order by l.line_no",
     )
@@ -1173,14 +1189,50 @@ async fn release_customer_return(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> R
     let mut gl_lines = vec![];
     for l in &lines {
         let item: Uuid = l.get("item_id");
-        if l.get::<bool, _>("restock") && l.get::<String, _>("type") == "kit" {
-            return rule("A kit goes back on the shelf as its parts. Turn off Restock on this line, and put the parts back with a stock adjustment.");
-        }
-        if !l.get::<bool, _>("restock") || l.get::<String, _>("type") != "stock" {
+        if !l.get::<bool, _>("restock") {
             continue;
         }
-        let qty: Decimal = l.get("qty");
-        let cost = l.get::<Option<Decimal>, _>("unit_cost").or(l.get::<Option<Decimal>, _>("avg_cost")).unwrap_or(l.get("last_cost"));
+        let line_factor = return_factor(c, item, l.get("uom"), l.get("base_uom")).await?;
+        let doc_qty: Decimal = l.get("qty");
+        // A kit goes back on the shelf as its parts, each at what it costs today, and the cost of the sale comes back with them.
+        if l.get::<String, _>("type") == "kit" {
+            let parts = sqlx::query("select k.component_id, k.qty, i.last_cost, (select case when b.qty > 0 then b.value / b.qty end from stock_balances b where b.item_id = k.component_id and b.warehouse_id = $2) as avg_cost from kit_components k join items i on i.id = k.component_id where k.kit_id = $1 order by k.line_no").bind(item).bind(wh).fetch_all(&mut *c).await?;
+            let cogs = orders::item_gl(c, item, "cogs_account_id", "cogs").await?;
+            let mut total = Decimal::ZERO;
+            for p in &parts {
+                let part: Uuid = p.get("component_id");
+                let part_qty = p.get::<Decimal, _>("qty") * doc_qty * line_factor;
+                let cost = p.get::<Option<Decimal>, _>("avg_cost").unwrap_or(p.get("last_cost"));
+                let value = crate::calc::round_dp(part_qty * cost, ctx.base_dp);
+                let got = stock::receive(c, ctx, part, wh, date, part_qty, value, "customer_returns", Some(id), &stock::Loc::default()).await?;
+                gl_lines.push(Line::new(orders::item_gl(c, part, "inventory_account_id", "inventory").await?, got.stock_value).desc(number.clone()));
+                total += got.stock_value;
+            }
+            sqlx::query("update customer_return_lines set value = $2 where id = $1").bind(l.get::<Uuid, _>("id")).bind(total).execute(&mut *c).await?;
+            gl_lines.push(Line::new(cogs, -total).desc(number.clone()));
+            continue;
+        }
+        if l.get::<String, _>("type") != "stock" {
+            continue;
+        }
+        let qty = doc_qty * line_factor;
+        // FIFO and serial items go back at what they left at, when that can be found; the average would blur a cost those methods keep exact.
+        let exact = l.get::<String, _>("cost_method") == "fifo" || l.get::<String, _>("tracking") == "serial";
+        let sold_at: Option<Decimal> = if exact {
+            sqlx::query_scalar(
+                "select s.value / nullif(s.qty * o.uom_factor, 0) from shipment_lines s join shipments h on h.id = s.shipment_id join sales_order_lines o on o.id = s.order_line_id
+                 where s.item_id = $1 and h.party_id = $2 and h.status = 'released' and s.value is not null and ($3::text is null or s.lots = $3) order by h.date desc, h.number desc limit 1",
+            )
+            .bind(item)
+            .bind(h.get::<Uuid, _>("party_id"))
+            .bind(l.get::<Option<String>, _>("lots").filter(|s| !s.trim().is_empty()))
+            .fetch_optional(&mut *c)
+            .await?
+            .flatten()
+        } else {
+            None
+        };
+        let cost = l.get::<Option<Decimal>, _>("unit_cost").map(|u| u / line_factor).or(sold_at).or(l.get::<Option<Decimal>, _>("avg_cost")).unwrap_or(l.get("last_cost"));
         let value = crate::calc::round_dp(qty * cost, ctx.base_dp);
         let loc = stock::Loc { bin: l.get("bin"), lots: l.get("lots"), expires: None };
         let got = stock::receive(c, ctx, item, wh, date, qty, value, "customer_returns", Some(id), &loc).await?;
@@ -1226,7 +1278,7 @@ async fn release_vendor_return(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Res
         return rule("Only a draft return can be released.");
     }
     let (number, wh, date): (String, Uuid, NaiveDate) = (h.get("number"), h.get("warehouse_id"), h.get("date"));
-    let lines = sqlx::query("select id, item_id, qty, unit_price, lots, bin from vendor_return_lines where return_id = $1 order by line_no").bind(id).fetch_all(&mut *c).await?;
+    let lines = sqlx::query("select l.id, l.item_id, l.qty, l.unit_price, l.lots, l.bin, l.uom, i.uom as base_uom from vendor_return_lines l join items i on i.id = l.item_id where l.return_id = $1 order by l.line_no").bind(id).fetch_all(&mut *c).await?;
     if lines.is_empty() {
         return rule("Add at least one line before releasing.");
     }
@@ -1236,7 +1288,8 @@ async fn release_vendor_return(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Res
     for l in &lines {
         let (item, qty, price): (Uuid, Decimal, Decimal) = (l.get("item_id"), l.get("qty"), l.get("unit_price"));
         let loc = stock::Loc { bin: l.get("bin"), lots: l.get("lots"), expires: None };
-        let value = stock::issue(c, ctx, item, wh, date, qty, "vendor_returns", Some(id), &loc).await?.value;
+        let line_factor = return_factor(c, item, l.get("uom"), l.get("base_uom")).await?;
+        let value = stock::issue(c, ctx, item, wh, date, qty * line_factor, "vendor_returns", Some(id), &loc).await?.value;
         sqlx::query("update vendor_return_lines set value = $2 where id = $1").bind(l.get::<Uuid, _>("id")).bind(value).execute(&mut *c).await?;
         let expected = crate::calc::round_dp(qty * price, ctx.base_dp);
         gl_lines.push(Line::new(clearing, expected).desc(number.clone()));

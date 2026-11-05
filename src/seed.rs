@@ -29,6 +29,7 @@ const CHART: &[ChartLine] = &[
     ("1010", "Savings account", "asset", "Cash and bank", None, &[]),
     ("1100", "Trade receivables", "asset", "Receivables", Some("ar"), &["ar"]),
     ("1200", "Inventory", "asset", "Inventory", Some("inventory"), &["inventory"]),
+    ("1250", "Stock in transit", "asset", "Inventory", Some("inventory"), &["in_transit"]),
     ("1210", "Work in progress", "asset", "Inventory", None, &["wip"]),
     ("1400", "Intercompany balances", "asset", "Other current assets", None, &["intercompany"]),
     ("1350", "Prepaid expenses", "asset", "Other current assets", None, &["prepaid_expense"]),

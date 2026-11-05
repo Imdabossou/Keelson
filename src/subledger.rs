@@ -461,7 +461,7 @@ pub async fn adjust(c: &mut PgConnection, ctx: &Ctx, invoice: Uuid, kind: &str, 
 }
 
 /// Takes back a wrong or bounced settlement. The original stays on record with its opposite beside it, so reports for past dates do not move.
-pub async fn undo_settlements(c: &mut PgConnection, ctx: &Ctx, on_payment: bool, id: Uuid, date: NaiveDate) -> Result<String> {
+pub async fn undo_settlements(c: &mut PgConnection, ctx: &Ctx, on_payment: bool, id: Uuid, date: NaiveDate, only: Option<Uuid>) -> Result<String> {
     // Lock whichever we were given first, so two people undoing the same thing take turns.
     let filter = if on_payment {
         sqlx::query("select 1 from payments where id = $1 for update").bind(id).execute(&mut *c).await?;
@@ -470,7 +470,7 @@ pub async fn undo_settlements(c: &mut PgConnection, ctx: &Ctx, on_payment: bool,
         sqlx::query("select 1 from invoices where id = $1 for update").bind(id).execute(&mut *c).await?;
         "(invoice_id = $1 or credit_id = $1)"
     };
-    let apps = sqlx::query(AssertSqlSafe(format!("select id, side, payment_id, credit_id, invoice_id, amount, base_source, base_target, fx_diff, journal_id from applications where {filter} and not reversed and reverses_id is null order by created_at desc"))).bind(id).fetch_all(&mut *c).await?;
+    let apps = sqlx::query(AssertSqlSafe(format!("select id, side, payment_id, credit_id, invoice_id, amount, base_source, base_target, fx_diff, journal_id from applications where {filter} and not reversed and reverses_id is null and ($2::uuid is null or invoice_id = $2 or payment_id = $2 or credit_id = $2) order by created_at desc"))).bind(id).bind(only).fetch_all(&mut *c).await?;
     for a in &apps {
         let (invoice, amount, bs, bt): (Uuid, Decimal, Decimal, Decimal) = (a.get("invoice_id"), a.get("amount"), a.get("base_source"), a.get("base_target"));
         let (payment, credit): (Option<Uuid>, Option<Uuid>) = (a.get("payment_id"), a.get("credit_id"));
@@ -503,7 +503,7 @@ pub async fn undo_settlements(c: &mut PgConnection, ctx: &Ctx, on_payment: bool,
     }
     // Discounts and write-offs on a document go with it; a payment takes back only the discounts it claimed.
     let filter = if on_payment { "payment_id = $1" } else { "invoice_id = $1" };
-    let adjs = sqlx::query(AssertSqlSafe(format!("select id, invoice_id, kind, amount, base, journal_id, payment_id from invoice_adjustments where {filter} and not reversed and amount > 0"))).bind(id).fetch_all(&mut *c).await?;
+    let adjs = sqlx::query(AssertSqlSafe(format!("select id, invoice_id, kind, amount, base, journal_id, payment_id from invoice_adjustments where {filter} and not reversed and amount > 0 and ($2::uuid is null or invoice_id = $2 or payment_id = $2)"))).bind(id).bind(only).fetch_all(&mut *c).await?;
     for a in &adjs {
         let (invoice, amount, base): (Uuid, Decimal, Decimal) = (a.get("invoice_id"), a.get("amount"), a.get("base"));
         let mut journal = None;

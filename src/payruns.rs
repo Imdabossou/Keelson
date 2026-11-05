@@ -65,6 +65,7 @@ pub async fn release(c: &mut PgConnection, ctx: &Ctx, run: Uuid) -> Result<()> {
         return rule("Only a draft run can be released.");
     }
     recalc(c, run).await?;
+    crate::operations::refuse_unconfirmed(c, run).await?;
     let lines = sqlx::query("select id, invoice_id, party_id, amount, discount from payment_run_lines where run_id = $1 order by line_no").bind(run).fetch_all(&mut *c).await?;
     if lines.is_empty() {
         return rule("This run has nothing in it.");
@@ -104,6 +105,8 @@ async fn payees(c: &mut PgConnection, run: Uuid) -> Result<(sqlx::postgres::PgRo
     if r.get::<String, _>("status") != "released" {
         return rule("Release the run before producing the bank file.");
     }
+    // Details can change between release and the file, so this is checked again here.
+    crate::operations::refuse_unconfirmed(c, run).await?;
     let rows = sqlx::query(
         "select b.name, b.sort_code, b.account_number, b.iban, b.bic, sum(l.amount) as amount, string_agg(coalesce(i.reference, i.number), ' ') as reference
          from payment_run_lines l join business_accounts b on b.id = l.party_id join invoices i on i.id = l.invoice_id

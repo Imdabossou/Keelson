@@ -366,6 +366,41 @@ async fn order_pdf(c: &mut PgConnection, tenant: Uuid, id: Uuid, sales: bool) ->
 }
 
 /// A delivery note doubling as a pick list: where to find each thing, and space to tick it.
+/// One walk round the shelves: everything the wave's shipments need, added together and in bin order.
+async fn wave_pdf(c: &mut PgConnection, tenant: Uuid, id: Uuid) -> Result<(String, Vec<u8>)> {
+    let h = sqlx::query("select v.number, v.date, v.warehouse_id, w.name as warehouse, (select count(*) from shipments s where s.wave_id = v.id) as n from pick_waves v join warehouses w on w.id = v.warehouse_id where v.id = $1").bind(id).fetch_one(&mut *c).await?;
+    let brand = branding(c, tenant).await?;
+    let number: String = h.get("number");
+    let mut s = Sheet::new(brand, "Pick list", &number);
+    let facts = vec![("Date".to_string(), fmt_date(h.get("date"))), ("Shipments".to_string(), h.get::<i64, _>("n").to_string())];
+    s.parties("Pick from", &h.get::<String, _>("warehouse"), None, &facts);
+    let cols = [
+        Col { label: "Bin", x: LEFT, width: 70.0, right: false },
+        Col { label: "SKU", x: 115.0, width: 80.0, right: false },
+        Col { label: "Item", x: 200.0, width: 170.0, right: false },
+        Col { label: "For", x: 375.0, width: 110.0, right: false },
+        Col { label: "Quantity", x: 490.0, width: 65.0, right: true },
+    ];
+    s.table_head(&cols);
+    let rows = sqlx::query(
+        "with wanted as (
+           select coalesce(k.component_id, l.item_id) as item, l.qty * o.uom_factor * coalesce(k.qty, 1) as qty, h.number
+           from shipment_lines l join shipments h on h.id = l.shipment_id join sales_order_lines o on o.id = l.order_line_id left join kit_components k on k.kit_id = l.item_id
+           where h.wave_id = $1)
+         select coalesce((select x.bin from stock_locations x where x.item_id = w.item and x.warehouse_id = $2 and x.qty > 0 and x.bin <> '' order by x.expires_on nulls last, x.bin limit 1), '') as bin,
+                i.sku, i.name, sum(w.qty) as qty, string_agg(distinct w.number, ', ') as shipments
+         from wanted w join items i on i.id = w.item group by w.item, i.sku, i.name order by 1, i.sku",
+    )
+    .bind(id)
+    .bind(h.get::<Uuid, _>("warehouse_id"))
+    .fetch_all(&mut *c)
+    .await?;
+    for r in &rows {
+        s.row(&cols, &[r.get::<String, _>("bin"), r.get::<String, _>("sku"), r.get::<String, _>("name"), r.get::<String, _>("shipments"), r.get::<Decimal, _>("qty").normalize().to_string()], false);
+    }
+    Ok((format!("{number}.pdf"), s.done()))
+}
+
 async fn shipment_pdf(c: &mut PgConnection, tenant: Uuid, id: Uuid) -> Result<(String, Vec<u8>)> {
     let h = sqlx::query("select s.number, s.date, s.warehouse_id, s.status, o.reference, b.name as party, b.address, w.name as warehouse from shipments s join sales_orders o on o.id = s.order_id join business_accounts b on b.id = s.party_id join warehouses w on w.id = s.warehouse_id where s.id = $1").bind(id).fetch_one(&mut *c).await?;
     let brand = branding(c, tenant).await?;
@@ -552,6 +587,7 @@ pub async fn document(ctx: Ctx, State(st): State<AppState>, Path((res, id)): Pat
         "sales_orders" => order_pdf(&mut tx, ctx.tenant_id, id, true).await?,
         "purchase_orders" => order_pdf(&mut tx, ctx.tenant_id, id, false).await?,
         "shipments" => shipment_pdf(&mut tx, ctx.tenant_id, id).await?,
+        "pick_waves" => wave_pdf(&mut tx, ctx.tenant_id, id).await?,
         "pay_runs" => payslips_pdf(&mut tx, &ctx, id).await?,
         "dunning_letters" => {
             let (n, _, _, b) = dunning_pdf(&mut tx, &ctx, id).await?;

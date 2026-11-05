@@ -273,7 +273,7 @@ fn invoice(side: &'static str) -> Res {
     let repeat = recurring_action(if ar { "ar.post" } else { "ap.post" });
     let undo = act("undo", "Undo settlements", &["released"], if ar { "ar.post" } else { "ap.post" })
         .confirm("Take back the payments, credits and write-offs on this document? It reopens, and the money goes back on account.")
-        .params(vec![date("date", "Date").req().def("today")]);
+        .params(vec![rf("payment_id", "Only this payment, blank for all", if ar { "ar_payments" } else { "ap_payments" }), date("date", "Date").req().def("today")]);
     let write_off = act("write_off", "Write off", &["released"], if ar { "ar.post" } else { "ap.post" })
         .confirm("Write this off? It stops being owed, and the ledger records why.")
         .params(vec![money("amount", "Amount, blank for all that is open"), date("date", "Date").req().def("today"), rf("account_id", "Account, blank for the usual one", "accounts")]);
@@ -368,7 +368,7 @@ fn payment(side: &'static str) -> Res {
             ]),
             act("undo", "Undo applications", &["released"], post)
                 .confirm("Take this payment back off what it settled? Those documents reopen, and any discount it took is reversed.")
-                .params(vec![date("date", "Date").req().def("today")]),
+                .params(vec![rf("invoice_id", "Only this document, blank for all", if ar { "ar_invoices" } else { "ap_bills" }), date("date", "Date").req().def("today")]),
             act("void", "Void", &["released"], post)
                 .confirm("Void this payment? Its ledger entries are reversed.")
                 .params(vec![date("date", "Reversal date").req().def("today")]),
@@ -750,7 +750,7 @@ fn all() -> Vec<Res> {
     v.push(master(
         Res {
             fixed: vec![("is_customer", "true")],
-            hidden: vec!["bank_name", "sort_code", "account_number", "iban", "bic"],
+            hidden: vec!["bank_name", "sort_code", "account_number", "iban", "bic", "bank_changed_by", "bank_changed_at", "bank_confirmed_by", "bank_confirmed_at"],
             lookup_extra: vec!["currency", "terms_id", "tax_code_id"],
             computed: vec![("balance", "(select coalesce(sum(case i.doc_type when 'credit' then -i.open_base else i.open_base end),0) from invoices i where i.party_id = t.id and i.side = 'ar' and i.status = 'released') - (select coalesce(sum(p.unapplied_base),0) from payments p where p.party_id = t.id and p.side = 'ar' and p.status = 'released')")],
             ..base("customers", "Customers", "Customer", "ar", "business_accounts", "code || ' ' || name", "code")
@@ -800,8 +800,8 @@ fn all() -> Vec<Res> {
         Res {
             fixed: vec![("is_vendor", "true")],
             lookup_extra: vec!["currency", "terms_id", "tax_code_id"],
-            hidden: vec!["credit_limit", "salesperson_id", "price_list_id", "discount_percent"],
-            computed: vec![("balance", "(select coalesce(sum(case i.doc_type when 'credit' then -i.open_base else i.open_base end),0) from invoices i where i.party_id = t.id and i.side = 'ap' and i.status = 'released') - (select coalesce(sum(p.unapplied_base),0) from payments p where p.party_id = t.id and p.side = 'ap' and p.status = 'released')")],
+            hidden: vec!["credit_limit", "salesperson_id", "price_list_id", "discount_percent", "bank_changed_by", "bank_confirmed_by"],
+            computed: vec![("bank_check", "(case when t.bank_changed_at is null then 'No details' when t.bank_confirmed_at is null then 'Waiting for a second person' else 'Confirmed' end)"), ("balance", "(select coalesce(sum(case i.doc_type when 'credit' then -i.open_base else i.open_base end),0) from invoices i where i.party_id = t.id and i.side = 'ap' and i.status = 'released') - (select coalesce(sum(p.unapplied_base),0) from payments p where p.party_id = t.id and p.side = 'ap' and p.status = 'released')")],
             ..base("vendors", "Vendors", "Vendor", "ap", "business_accounts", "code || ' ' || name", "code")
         },
         &["code", "name", "email"],
@@ -812,9 +812,15 @@ fn all() -> Vec<Res> {
             text("account_number", "Account number"),
             text("iban", "IBAN"),
             text("bic", "BIC"),
+            text("bank_check", "Bank details check").ro().ls(),
+            f("bank_changed_at", "Bank details changed", "date").ro(),
+            f("bank_confirmed_at", "Bank details confirmed", "date").ro(),
             money("balance", "Balance").ro().ls(),
         ]),
     ));
+    if let Some(i) = v.last_mut() {
+        i.actions = vec![act("confirm_bank", "Confirm bank details", &[], "ap.post").confirm("Have you checked these details with the vendor, by a route you already trust? Do not use a phone number or email from the request to change them.")];
+    }
     v.push(invoice("ap"));
     v.push(payment("ap"));
     v.push(Res {
@@ -1041,6 +1047,7 @@ fn all() -> Vec<Res> {
             text("name", "Name").req().ls(),
             long("address", "Address"),
             boolean("use_bins", "Uses bins").ls(),
+            boolean("require_packing", "Check everything at packing"),
             text("default_bin", "Default bin"),
             boolean("active", "Active").def("true").ls(),
         ],
@@ -1087,6 +1094,61 @@ fn all() -> Vec<Res> {
             act("release", "Release", &["counting"], "inventory.post").primary().confirm("Book the differences to stock and the ledger? Lines left blank are not changed."),
         ],
         ..base("stock_counts", "Stock counts", "Stock count", "inventory", "stock_counts", "number", "date desc, number desc")
+    });
+    v.push(Res {
+        search: vec!["number", "notes"],
+        number: Some(("transfer_order", "TRF-")),
+        edit_when: vec!["draft", "in_transit"],
+        delete_when: vec!["draft"],
+        fields: vec![
+            text("number", "Number").ro().ls(),
+            rf("from_warehouse_id", "From", "warehouses").req().ls(),
+            rf("to_warehouse_id", "To", "warehouses").req().ls(),
+            date("date", "Ships on").req().def("today").ls(),
+            date("received_on", "Arrived on").ro().ls(),
+            long("notes", "Notes"),
+            status(&["draft", "in_transit", "received"]),
+        ],
+        lines: Some(Lines {
+            table: "transfer_order_lines",
+            fk: "transfer_id",
+            title: "Lines",
+            fixed: false,
+            fields: vec![
+                rf("item_id", "Item", "items").req(),
+                qty("qty", "Quantity").req(),
+                text("lots", "Lots or serials"),
+                text("bin", "From bin"),
+                text("to_bin", "To bin"),
+                qty("received_qty", "Arrived, blank for all"),
+                money("value", "Value").ro(),
+            ],
+        }),
+        hidden: vec!["ship_journal_id", "receive_journal_id"],
+        actions: vec![
+            act("ship", "Ship", &["draft"], "inventory.post").primary(),
+            act("receive", "Receive", &["in_transit"], "inventory.post").primary().confirm("Book this in? Anything short is written off to stock adjustments.").params(vec![date("date", "Arrived on").req().def("today")]),
+        ],
+        ..base("transfer_orders", "Transfers in transit", "Transfer", "inventory", "transfer_orders", "number", "date desc, number desc")
+    });
+    v.push(Res {
+        search: vec!["number"],
+        can_create: false,
+        can_edit: false,
+        delete_when: vec!["open"],
+        links: vec![Link { label: "Pick list", path: "/api/pdf/pick_waves/{id}", when: vec!["open", "picked"] }],
+        fields: vec![
+            text("number", "Number").ro().ls(),
+            rf("warehouse_id", "Warehouse", "warehouses").ro().ls(),
+            date("date", "Date").ro().ls(),
+            status(&["open", "picked", "released"]),
+        ],
+        actions: vec![
+            act("picked", "Mark picked", &["open"], "inventory.post").primary(),
+            act("release", "Release all", &["picked"], "inventory.post").primary().confirm("Release every shipment in this wave? If one cannot go, none will."),
+        ],
+        collection_actions: vec![act("create", "Gather waiting shipments", &[], "inventory.post").params(vec![rf("warehouse_id", "Warehouse", "warehouses").req(), date("date", "Date").req().def("today")])],
+        ..base("pick_waves", "Pick waves", "Pick wave", "inventory", "pick_waves", "number", "date desc, number desc")
     });
     v.push(doc_status_rules(Res {
         search: vec!["number", "notes"],
@@ -1171,6 +1233,7 @@ fn all() -> Vec<Res> {
             fields: vec![
                 rf("item_id", "Item", "items").req().fill(&[("unit_price", "sale_price"), ("tax_code_id", "tax_code_id")]),
                 qty("qty", "Quantity").req().def("1"),
+                text("uom", "Unit"),
                 dec("unit_price", "Credit price"),
                 rf("tax_code_id", "Tax", "tax_codes"),
                 boolean("restock", "Back to stock").def("true"),
@@ -1201,6 +1264,7 @@ fn all() -> Vec<Res> {
             fields: vec![
                 rf("item_id", "Item", "items").req().fill(&[("unit_price", "last_cost"), ("tax_code_id", "tax_code_id")]),
                 qty("qty", "Quantity").req().def("1"),
+                text("uom", "Unit"),
                 dec("unit_price", "Credit expected, base currency"),
                 rf("tax_code_id", "Tax", "tax_codes"),
                 text("lots", "Lots or serials"),
@@ -1260,6 +1324,10 @@ fn all() -> Vec<Res> {
             date("date", "Date").req().ls(),
             text("carrier", "Carrier").ls(),
             text("tracking_number", "Tracking number").ls(),
+            int("packages", "Packages"),
+            dec("weight", "Weight"),
+            rf("wave_id", "Pick wave", "pick_waves").ro(),
+            f("picked_at", "Picked", "date").ro(),
             status(&["draft", "released"]),
         ],
         lines: Some(Lines {
@@ -1267,7 +1335,7 @@ fn all() -> Vec<Res> {
             fk: "shipment_id",
             title: "Lines",
             fixed: true,
-            fields: vec![rf("item_id", "Item", "items").ro(), qty("qty", "Quantity").req(), text("lots", "Lots or serials"), text("bin", "Bin"), money("value", "Cost").ro()],
+            fields: vec![rf("item_id", "Item", "items").ro(), qty("qty", "Quantity").req(), text("lots", "Lots or serials"), text("bin", "Bin"), money("value", "Cost").ro(), qty("packed_qty", "Packed").ro()],
         }),
         links: vec![Link { label: "Pick list", path: "/api/pdf/shipments/{id}", when: vec!["draft"] }, Link { label: "Delivery note", path: "/api/pdf/shipments/{id}", when: vec!["released"] }, Link { label: "EDI file", path: "/api/edi/outbound/shipment/{id}", when: vec!["released"] }],
         actions: vec![act("release", "Release", &["draft"], "inventory.post").primary()],

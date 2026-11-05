@@ -144,8 +144,9 @@ pub async fn lookup(ctx: Ctx, State(st): State<AppState>, Path(code): Path<Strin
     .fetch_all(&mut *tx)
     .await?;
     let counts: Vec<Value> = sqlx::query_scalar("select jsonb_build_object('id', id, 'number', number) from stock_counts where status = 'counting' order by date desc, number desc limit 20").fetch_all(&mut *tx).await?;
+    let shipments: Vec<Value> = sqlx::query_scalar("select jsonb_build_object('id', id, 'number', number) from shipments where status = 'draft' order by date, number limit 50").fetch_all(&mut *tx).await?;
     tx.commit().await?;
-    Ok(Json(json!({"id": id, "sku": item.get::<String, _>("sku"), "name": item.get::<String, _>("name"), "barcode": item.get::<Option<String>, _>("barcode"), "uom": item.get::<String, _>("uom"), "places": places, "counts": counts})))
+    Ok(Json(json!({"shipments": shipments, "id": id, "sku": item.get::<String, _>("sku"), "name": item.get::<String, _>("name"), "barcode": item.get::<Option<String>, _>("barcode"), "uom": item.get::<String, _>("uom"), "places": places, "counts": counts})))
 }
 
 #[derive(Deserialize)]
@@ -333,5 +334,195 @@ pub async fn resolve_case(c: &mut PgConnection, id: Uuid, resolution: Option<&st
         return rule("This case is already resolved.");
     }
     sqlx::query("update cases set status = 'resolved', resolved_at = now(), resolution = coalesce($2, resolution), version = version + 1 where id = $1").bind(id).bind(resolution).execute(&mut *c).await?;
+    Ok(())
+}
+
+// ---------- transfers with stock on the road
+
+/// Stock leaves one warehouse and belongs to neither until it arrives, held on its own ledger account.
+pub async fn ship_transfer(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
+    let t = sqlx::query("select number, status, from_warehouse_id, date from transfer_orders where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
+    if t.get::<String, _>("status") != "draft" {
+        return rule("Only a draft transfer can be shipped.");
+    }
+    let (number, wh, date): (String, Uuid, NaiveDate) = (t.get("number"), t.get("from_warehouse_id"), t.get("date"));
+    let lines = sqlx::query("select l.id, l.item_id, l.qty, l.lots, l.bin, i.type from transfer_order_lines l join items i on i.id = l.item_id where l.transfer_id = $1 order by l.line_no").bind(id).fetch_all(&mut *c).await?;
+    if lines.is_empty() {
+        return rule("Add at least one line before shipping.");
+    }
+    let road = gl::default_account(c, "in_transit").await?;
+    let mut gl_lines = vec![];
+    for l in &lines {
+        if l.get::<String, _>("type") != "stock" {
+            return rule("Only stock items can be transferred.");
+        }
+        let item: Uuid = l.get("item_id");
+        let loc = stock::Loc { bin: l.get("bin"), lots: l.get("lots"), expires: None };
+        let out = stock::issue(c, ctx, item, wh, date, l.get("qty"), "transfer_orders", Some(id), &loc).await?;
+        let allocs: Vec<Value> = out.allocs.iter().map(|a| json!({"bin": a.bin, "lot": a.lot, "qty": a.qty.to_string(), "expires": a.expires})).collect();
+        sqlx::query("update transfer_order_lines set value = $2, allocs = $3 where id = $1").bind(l.get::<Uuid, _>("id")).bind(out.value).bind(json!(allocs)).execute(&mut *c).await?;
+        gl_lines.push(Line::new(road, out.value).desc(number.clone()));
+        gl_lines.push(Line::new(orders::item_gl(c, item, "inventory_account_id", "inventory").await?, -out.value).desc(number.clone()));
+    }
+    let j = gl::post(c, ctx, Journal { date, description: format!("Transfer {number} shipped"), source: "transfer_orders", source_id: Some(id), lines: gl_lines }).await?;
+    sqlx::query("update transfer_orders set status = 'in_transit', ship_journal_id = $2, version = version + 1 where id = $1").bind(id).bind(j).execute(&mut *c).await?;
+    Ok(())
+}
+
+/// What arrived goes on the shelf at what it cost. Anything that never arrived is written off, in the open, on the adjustment account.
+pub async fn receive_transfer(c: &mut PgConnection, ctx: &Ctx, id: Uuid, date: NaiveDate) -> Result<()> {
+    let t = sqlx::query("select number, status, to_warehouse_id, date from transfer_orders where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
+    if t.get::<String, _>("status") != "in_transit" {
+        return rule("Only a transfer on its way can be received.");
+    }
+    let (number, wh): (String, Uuid) = (t.get("number"), t.get("to_warehouse_id"));
+    if date < t.get::<NaiveDate, _>("date") {
+        return rule("It cannot arrive before it left.");
+    }
+    let lines = sqlx::query("select l.id, l.item_id, l.qty, l.received_qty, l.to_bin, l.value, l.allocs, i.sku, i.tracking from transfer_order_lines l join items i on i.id = l.item_id where l.transfer_id = $1 order by l.line_no").bind(id).fetch_all(&mut *c).await?;
+    let road = gl::default_account(c, "in_transit").await?;
+    let lost = gl::default_account(c, "inventory_adjustment").await?;
+    let ppv = gl::default_account(c, "ppv").await?;
+    let mut gl_lines = vec![];
+    for l in &lines {
+        let (item, qty, value): (Uuid, Decimal, Decimal) = (l.get("item_id"), l.get("qty"), l.get("value"));
+        let arrived = l.get::<Option<Decimal>, _>("received_qty").unwrap_or(qty);
+        if arrived > qty {
+            return rule(format!("{}: more arrived than was sent. Record the extra with a stock adjustment.", l.get::<String, _>("sku")));
+        }
+        // Which lot or serial went missing is a question only a person can answer.
+        if arrived < qty && l.get::<String, _>("tracking") != "none" {
+            return rule(format!("{}: it is tracked by lot or serial, so receive it in full and adjust out what is missing.", l.get::<String, _>("sku")));
+        }
+        let allocs: Vec<stock::Alloc> = l.get::<Option<Value>, _>("allocs").and_then(|v| v.as_array().cloned()).unwrap_or_default().iter().filter(|_| arrived == qty).map(|a| stock::Alloc {
+            bin: a["bin"].as_str().unwrap_or("").to_string(),
+            lot: a["lot"].as_str().unwrap_or("").to_string(),
+            qty: a["qty"].as_str().and_then(|s| s.parse().ok()).unwrap_or_default(),
+            expires: a["expires"].as_str().and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()),
+        }).collect();
+        // The last of the value goes with whatever is left, so rounding cannot strand a penny on the road.
+        let kept = if arrived == qty { value } else { round_dp(value * arrived / qty, ctx.base_dp) };
+        if arrived > Decimal::ZERO {
+            let to_bin: Option<String> = l.get("to_bin");
+            let got = stock::receive_transfer(c, ctx, item, wh, date, arrived, kept, "transfer_orders", Some(id), &allocs, to_bin.as_deref()).await?;
+            gl_lines.push(Line::new(orders::item_gl(c, item, "inventory_account_id", "inventory").await?, got.stock_value).desc(number.clone()));
+            gl_lines.push(Line::new(ppv, got.variance).desc(format!("Standard cost variance {number}")));
+        }
+        gl_lines.push(Line::new(road, -kept).desc(number.clone()));
+        if kept != value {
+            gl_lines.push(Line::new(lost, value - kept).desc(format!("Lost in transit {number}")));
+            gl_lines.push(Line::new(road, kept - value).desc(format!("Lost in transit {number}")));
+        }
+        sqlx::query("update transfer_order_lines set received_qty = $2 where id = $1").bind(l.get::<Uuid, _>("id")).bind(arrived).execute(&mut *c).await?;
+    }
+    let j = gl::post(c, ctx, Journal { date, description: format!("Transfer {number} received"), source: "transfer_orders", source_id: Some(id), lines: gl_lines }).await?;
+    sqlx::query("update transfer_orders set status = 'received', received_on = $3, receive_journal_id = $2, version = version + 1 where id = $1").bind(id).bind(j).bind(date).execute(&mut *c).await?;
+    Ok(())
+}
+
+// ---------- picking and packing
+
+/// Gathers the shipments waiting at a warehouse into one walk round the shelves.
+pub async fn create_wave(c: &mut PgConnection, wh: Uuid, date: NaiveDate) -> Result<String> {
+    let waiting: Vec<Uuid> = sqlx::query_scalar("select id from shipments where warehouse_id = $1 and status = 'draft' and wave_id is null order by date, number for update").bind(wh).fetch_all(&mut *c).await?;
+    if waiting.is_empty() {
+        return Ok("No shipments are waiting at that warehouse.".to_string());
+    }
+    let number = gl::next_number(c, "pick_wave", "WAV-").await?;
+    let wave: Uuid = sqlx::query_scalar("insert into pick_waves (number, warehouse_id, date) values ($1,$2,$3) returning id").bind(&number).bind(wh).bind(date).fetch_one(&mut *c).await?;
+    sqlx::query("update shipments set wave_id = $2 where id = any($1)").bind(&waiting).bind(wave).execute(&mut *c).await?;
+    Ok(format!("{number} gathers {} shipment{}.", waiting.len(), if waiting.len() == 1 { "" } else { "s" }))
+}
+
+pub async fn wave_picked(c: &mut PgConnection, id: Uuid) -> Result<()> {
+    let st: String = sqlx::query_scalar("select status from pick_waves where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
+    if st != "open" {
+        return rule("This wave has already been picked.");
+    }
+    sqlx::query("update shipments set picked_at = now() where wave_id = $1").bind(id).execute(&mut *c).await?;
+    sqlx::query("update pick_waves set status = 'picked', version = version + 1 where id = $1").bind(id).execute(&mut *c).await?;
+    Ok(())
+}
+
+/// All or nothing: if one shipment cannot go, the error names it and none have gone.
+pub async fn wave_release(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
+    let st: String = sqlx::query_scalar("select status from pick_waves where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
+    if st != "picked" {
+        return rule("Mark the wave picked before releasing it.");
+    }
+    let list = sqlx::query("select id, number from shipments where wave_id = $1 and status = 'draft' order by number").bind(id).fetch_all(&mut *c).await?;
+    for s in &list {
+        orders::release_shipment(c, ctx, s.get("id")).await.map_err(|e| match e {
+            AppError::Rule(m) => AppError::Rule(format!("{}: {m}", s.get::<String, _>("number"))),
+            o => o,
+        })?;
+    }
+    sqlx::query("update pick_waves set status = 'released', version = version + 1 where id = $1").bind(id).execute(&mut *c).await?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+pub struct ScanPack {
+    pub code: String,
+    pub qty: Option<Decimal>,
+}
+
+/// One scan at the packing bench. Packing what the shipment does not ask for is exactly the mistake this is here to catch.
+pub async fn scan_pack(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>, Json(b): Json<ScanPack>) -> Result<Json<Value>> {
+    ctx.need("inventory.post")?;
+    let mut tx = ctx.begin(&st).await?;
+    let status: String = sqlx::query_scalar("select status from shipments where id = $1 for update").bind(id).fetch_optional(&mut *tx).await?.ok_or(AppError::NotFound)?;
+    if status != "draft" {
+        return rule("That shipment has already gone.");
+    }
+    let qty = b.qty.unwrap_or(Decimal::ONE);
+    if qty <= Decimal::ZERO {
+        return rule("The quantity must be greater than zero.");
+    }
+    let item = find_item(&mut tx, &b.code).await?;
+    let sku: String = item.get("sku");
+    let line = sqlx::query("select id, qty, packed_qty from shipment_lines where shipment_id = $1 and item_id = $2 and packed_qty < qty order by line_no limit 1").bind(id).bind(item.get::<Uuid, _>("id")).fetch_optional(&mut *tx).await?;
+    let Some(line) = line else { return rule(format!("{sku} is not on this shipment, or is already fully packed.")) };
+    let (need, done): (Decimal, Decimal) = (line.get("qty"), line.get("packed_qty"));
+    if done + qty > need {
+        return rule(format!("{sku}: only {} still to pack.", (need - done).normalize()));
+    }
+    sqlx::query("update shipment_lines set packed_qty = packed_qty + $2 where id = $1").bind(line.get::<Uuid, _>("id")).bind(qty).execute(&mut *tx).await?;
+    let left: Decimal = sqlx::query_scalar("select coalesce(sum(qty - packed_qty), 0)::numeric from shipment_lines where shipment_id = $1").bind(id).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"sku": sku, "name": item.get::<String, _>("name"), "packed": done + qty, "of": need, "left": left})))
+}
+
+// ---------- vendor bank details
+
+pub async fn confirm_bank(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
+    let v = sqlx::query("select bank_changed_by, bank_changed_at, bank_confirmed_by from business_accounts where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
+    if v.get::<Option<chrono::DateTime<chrono::Utc>>, _>("bank_changed_at").is_none() {
+        return rule("This vendor has no bank details to confirm.");
+    }
+    if v.get::<Option<Uuid>, _>("bank_confirmed_by").is_some() {
+        return rule("These bank details are already confirmed.");
+    }
+    // Someone working alone has nobody to ask, and locking them out of paying anyone would help nobody.
+    let people: i64 = sqlx::query_scalar("select count(*) from memberships where active and party_id is null").fetch_one(&mut *c).await?;
+    if v.get::<Option<Uuid>, _>("bank_changed_by") == Some(ctx.user_id) && people > 1 {
+        return rule("Someone else must confirm this: you entered these details. Check them with the vendor by a route you already trust, not one from the request.");
+    }
+    sqlx::query("update business_accounts set bank_confirmed_by = $2, bank_confirmed_at = now() where id = $1").bind(id).bind(ctx.user_id).execute(&mut *c).await?;
+    Ok(())
+}
+
+/// Nothing is paid to details nobody has checked. Vendors with no details at all are paid some other way, so they pass.
+pub async fn refuse_unconfirmed(c: &mut PgConnection, run: Uuid) -> Result<()> {
+    let names: Vec<String> = sqlx::query_scalar(
+        "select distinct b.name from payment_run_lines l join business_accounts b on b.id = l.party_id
+         where l.run_id = $1 and b.bank_changed_at is not null and b.bank_confirmed_at is null order by b.name",
+    )
+    .bind(run)
+    .fetch_all(&mut *c)
+    .await?;
+    if !names.is_empty() {
+        return rule(format!("New bank details are waiting for a second person to confirm: {}.", names.join(", ")));
+    }
     Ok(())
 }

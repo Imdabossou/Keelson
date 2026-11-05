@@ -716,7 +716,7 @@ async fn shop_orders_arrive_signed_once_with_customers_and_tax_right() {
 
 // ---------- documents
 
-async fn get_bytes(c: &Client, path: &str) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+pub(crate) async fn get_bytes(c: &Client, path: &str) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
     let req = Request::builder().uri(path).header(header::COOKIE, c.cookie.clone().unwrap()).header(header::HOST, "erp.test").body(axum::body::Body::empty()).unwrap();
     let res = c.app.clone().oneshot(req).await.unwrap();
     let (s, h) = (res.status(), res.headers().clone());
