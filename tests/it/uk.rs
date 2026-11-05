@@ -201,7 +201,7 @@ async fn tracking_goes_back_to_the_shop_once_the_whole_order_has_shipped() {
                     return Err(StatusCode::SERVICE_UNAVAILABLE);
                 }
                 l.lock().unwrap().push(("lookup".into(), Value::Null, h["x-shopify-access-token"].to_str().unwrap().to_string()));
-                Ok(Json(json!({"fulfillment_orders":[{"id":77,"status":"open"},{"id":78,"status":"closed"}]})))
+                Ok(Json(json!({"fulfillment_orders":[{"id":77,"status":"open","line_items":[{"id":701,"line_item_id":5001,"fulfillable_quantity":3}]},{"id":78,"status":"closed","line_items":[{"id":702,"line_item_id":5001,"fulfillable_quantity":0}]}]})))
             }
         }))
         .route("/admin/api/2024-10/fulfillments.json", post(move |Json(b): Json<Value>| { let l = l2.clone(); async move { l.lock().unwrap().push(("fulfil".into(), b, String::new())); Json(json!({})) } }))
@@ -219,20 +219,15 @@ async fn tracking_goes_back_to_the_shop_once_the_whole_order_has_shipped() {
     w.c.act("shop_connections", &conn, "set_shop_token", json!({"token":"tok-1"})).await;
     assert!(!w.c.read("shop_connections", &conn).await.to_string().contains("api_token"), "the token is never shown");
     let path = w.c.read("shop_connections", &conn).await["webhook_path"].as_str().unwrap().to_string();
-    let order = json!({"id":555,"name":"#1001","email":"a@shop.example","currency":"GBP","customer":{"first_name":"A","last_name":"B"},"line_items":[{"sku":"W1","quantity":3,"price":"10.00"}],"shipping_lines":[]}).to_string();
+    let order = json!({"id":555,"name":"#1001","email":"a@shop.example","currency":"GBP","customer":{"first_name":"A","last_name":"B"},"line_items":[{"id":5001,"sku":"W1","quantity":3,"price":"10.00"}],"shipping_lines":[]}).to_string();
     assert_eq!(crate::external::shop_post(&st, &path, "x-shopify-hmac-sha256", "shh", &order).await, StatusCode::OK);
     let so = w.c.get("/api/r/sales_orders").await["rows"][0]["id"].as_str().unwrap().to_string();
-    // Part of it ships: the shop hears nothing yet.
+    // Part of it ships, and the shop hears about exactly that part.
     let sh = w.c.act("sales_orders", &so, "create_shipment", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
     let mut row = w.c.read("shipments", &sh).await;
     row["lines"][0]["qty"] = json!("1");
-    w.c.call("PUT", &format!("/api/r/shipments/{sh}"), Some(json!({"lines":row["lines"]}))).await;
+    w.c.call("PUT", &format!("/api/r/shipments/{sh}"), Some(json!({"lines":row["lines"],"carrier":"Parcel Co","tracking_number":"TRK8"}))).await;
     w.c.act("shipments", &sh, "release", json!({})).await;
-    assert_eq!(w.c.get("/api/r/shop_fulfilments").await["total"], 0);
-    // The rest ships, and it is queued.
-    let sh2 = w.c.act("sales_orders", &so, "create_shipment", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
-    w.c.call("PUT", &format!("/api/r/shipments/{sh2}"), Some(json!({"carrier":"Parcel Co","tracking_number":"TRK9"}))).await;
-    w.c.act("shipments", &sh2, "release", json!({})).await;
     let rows = w.c.get("/api/r/shop_fulfilments").await;
     assert_eq!(rows["total"], 1);
     let f_id = rows["rows"][0]["id"].as_str().unwrap().to_string();
@@ -249,9 +244,20 @@ async fn tracking_goes_back_to_the_shop_once_the_whole_order_has_shipped() {
         let seen = log.lock().unwrap();
         assert_eq!(seen[0].2, "tok-1");
         let sent = &seen[1].1["fulfillment"];
-        assert_eq!(sent["tracking_info"]["number"], "TRK9");
+        assert_eq!(sent["tracking_info"]["number"], "TRK8");
         assert_eq!(sent["tracking_info"]["company"], "Parcel Co");
-        assert_eq!(sent["line_items_by_fulfillment_order"], json!([{"fulfillment_order_id":77}]), "only what is still open");
+        assert_eq!(sent["line_items_by_fulfillment_order"], json!([{"fulfillment_order_id":77,"fulfillment_order_line_items":[{"id":701,"quantity":1}]}]), "only what is on this shipment, from what is still open");
+    }
+    // The rest ships under its own tracking number.
+    let sh2 = w.c.act("sales_orders", &so, "create_shipment", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    w.c.call("PUT", &format!("/api/r/shipments/{sh2}"), Some(json!({"carrier":"Parcel Co","tracking_number":"TRK9"}))).await;
+    w.c.act("shipments", &sh2, "release", json!({})).await;
+    keelson::shop::send_due(&st, &owner).await.unwrap();
+    {
+        let seen = log.lock().unwrap();
+        let sent = &seen.last().unwrap().1["fulfillment"];
+        assert_eq!(sent["tracking_info"]["number"], "TRK9");
+        assert_eq!(sent["line_items_by_fulfillment_order"][0]["fulfillment_order_line_items"][0]["quantity"], 2);
     }
     assert_books_balance(&mut w.c).await;
 
@@ -323,3 +329,193 @@ async fn a_companys_own_rules_stop_things_raise_tasks_and_send_email() {
     assert_books_balance(&mut w.c).await;
 }
 
+
+// Woo has no part shipments: each gets a note, and only the last completes the order.
+#[tokio::test]
+async fn woocommerce_hears_each_shipment_and_completes_on_the_last() {
+    let log: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+    let (l1, l2) = (log.clone(), log.clone());
+    let shop = Router::new()
+        .route("/wp-json/wc/v3/orders/{id}", put(move |Json(b): Json<Value>| { let l = l1.clone(); async move { l.lock().unwrap().push(("status".into(), b)); Json(json!({})) } }))
+        .route("/wp-json/wc/v3/orders/{id}/notes", post(move |Json(b): Json<Value>| { let l = l2.clone(); async move { l.lock().unwrap().push(("note".into(), b)); Json(json!({})) } }));
+    let base = serve(shop).await;
+    let st = private_ok(&state().await);
+    let mut w = world(&st).await;
+    let owner = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&admin_url()).await.unwrap();
+    let widget = w.widget.clone();
+    w.stock_in(&widget, "10", "4").await;
+    let conn = w.c.make("shop_connections", json!({"name":"Woo","platform":"woocommerce","warehouse_id":w.wh,"shop_url":base})).await;
+    w.c.act("shop_connections", &conn, "set_secret", json!({"secret":"s2"})).await;
+    w.c.act("shop_connections", &conn, "set_shop_token", json!({"token":"ck_a:cs_b"})).await;
+    let path = w.c.read("shop_connections", &conn).await["webhook_path"].as_str().unwrap().to_string();
+    let order = json!({"id":901,"number":"901","currency":"GBP","billing":{"first_name":"W","last_name":"X","email":"w2@shop.example"},"line_items":[{"id":1,"sku":"W1","quantity":2,"total":"20.00","price":10}],"shipping_total":"0.00"}).to_string();
+    assert_eq!(crate::external::shop_post(&st, &path, "x-wc-webhook-signature", "s2", &order).await, StatusCode::OK);
+    let so = w.c.get("/api/r/sales_orders").await["rows"][0]["id"].as_str().unwrap().to_string();
+    let sh = w.c.act("sales_orders", &so, "create_shipment", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    let mut row = w.c.read("shipments", &sh).await;
+    row["lines"][0]["qty"] = json!("1");
+    w.c.call("PUT", &format!("/api/r/shipments/{sh}"), Some(json!({"lines":row["lines"],"tracking_number":"T1"}))).await;
+    w.c.act("shipments", &sh, "release", json!({})).await;
+    keelson::shop::send_due(&st, &owner).await.unwrap();
+    assert_eq!(log.lock().unwrap().iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), vec!["note"], "not completed yet");
+    let sh2 = w.c.act("sales_orders", &so, "create_shipment", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    w.c.call("PUT", &format!("/api/r/shipments/{sh2}"), Some(json!({"tracking_number":"T2"}))).await;
+    w.c.act("shipments", &sh2, "release", json!({})).await;
+    keelson::shop::send_due(&st, &owner).await.unwrap();
+    assert_eq!(log.lock().unwrap().iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), vec!["note", "status", "note"]);
+}
+
+async fn salaried(w: &mut World, code: &str, more: Value) -> String {
+    let mut b = json!({"code":code,"name":code,"pay_basis":"salary","annual_salary":"36000","tax_code":"1257L","date_of_birth":"1990-02-03","start_date":"2020-01-01"});
+    for (k, v) in more.as_object().unwrap() {
+        b[k] = v.clone();
+    }
+    w.c.make("payroll_employees", b).await
+}
+
+async fn release_month(w: &mut World, period: i32, date: &str) -> Value {
+    let run = w.c.make("pay_runs", json!({"tax_year_start":"2026-04-06","period_no":period,"pay_date":date,"bank_account_id":w.bank})).await;
+    w.c.act("pay_runs", &run, "release", json!({})).await;
+    w.c.read("pay_runs", &run).await
+}
+
+// Baby due Sunday 10 January 2027. Fifteen weeks back, the qualifying week is 27 September to 3 October 2026.
+// Two monthly paydays fall in the relevant period, 3,000 each: 6,000 x 12 / 2 / 52 = 692.31 a week.
+#[tokio::test]
+async fn statutory_pay_works_out_earnings_and_checks_the_tests() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    w.c.post("/api/r/payroll_rates/actions/load_uk", json!({})).await;
+    let long = salaried(&mut w, "L", json!({})).await;
+    let new = salaried(&mut w, "N", json!({"start_date":"2026-06-01"})).await;
+    let low = salaried(&mut w, "P", json!({"annual_salary":"6000"})).await;
+    for (p, date) in [(4, "2026-07-31"), (5, "2026-08-31"), (6, "2026-09-30"), (7, "2026-10-30")] {
+        release_month(&mut w, p, date).await;
+    }
+    let absence = async |w: &mut World, e: &str, kind: &str, due: Option<&str>| -> String {
+        w.c.make("statutory_absences", json!({"employee_id":e,"kind":kind,"start_date":"2026-12-01","end_date":"2027-03-01","expected_date":due})).await
+    };
+    let a = absence(&mut w, &long, "smp", None).await;
+    assert_eq!(w.c.act_raw("statutory_absences", &a, "check", json!({})).await.0, StatusCode::UNPROCESSABLE_ENTITY, "needs the due date");
+    w.c.call("PUT", &format!("/api/r/statutory_absences/{a}"), Some(json!({"expected_date":"2027-01-10"}))).await;
+    w.c.act("statutory_absences", &a, "check", json!({})).await;
+    let row = w.c.read("statutory_absences", &a).await;
+    assert_eq!(num(&row["average_weekly_earnings"]), d("692.31"), "the October pay is after the qualifying week, so it does not count");
+    assert!(row["eligibility"].as_str().unwrap().starts_with("Passes"), "{row}");
+
+    let b = absence(&mut w, &new, "spp", Some("2027-01-10")).await;
+    w.c.act("statutory_absences", &b, "check", json!({})).await;
+    let why = w.c.read("statutory_absences", &b).await["eligibility"].as_str().unwrap().to_string();
+    assert!(why.contains("26 weeks") && why.contains("2026-04-04"), "3 October less 26 weeks: {why}");
+
+    let c = absence(&mut w, &low, "smp", Some("2027-01-10")).await;
+    w.c.act("statutory_absences", &c, "check", json!({})).await;
+    let row = w.c.read("statutory_absences", &c).await;
+    assert_eq!(num(&row["average_weekly_earnings"]), d("115.38"), "500 a month");
+    assert!(row["eligibility"].as_str().unwrap().contains("below 129"), "{row}");
+
+    // Sick pay has no earnings test, and looks back from the day before.
+    let e = absence(&mut w, &low, "ssp", None).await;
+    w.c.act("statutory_absences", &e, "check", json!({})).await;
+    let row = w.c.read("statutory_absences", &e).await;
+    assert_eq!(num(&row["average_weekly_earnings"]), d("115.38"));
+    assert!(row["eligibility"].as_str().unwrap().starts_with("Passes"));
+    // Adoption has its own rules, and says so rather than guessing.
+    let f = absence(&mut w, &long, "sap", None).await;
+    assert_eq!(w.c.act_raw("statutory_absences", &f, "check", json!({})).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_books_balance(&mut w.c).await;
+}
+
+#[test]
+fn average_earnings_look_back_eight_weeks_from_the_last_payday() {
+    let dt = |s: &str| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+    // Weekly: eight Fridays, and one before that which falls out. 80 x 8 / 8.
+    let mut week = vec![(dt("2026-07-31"), d("999"))];
+    for i in 1..=8 {
+        week.push((dt("2026-07-31") + chrono::Duration::weeks(i), d("80")));
+    }
+    assert_eq!(keelson::payroll::average_weekly(&week, dt("2026-09-26"), 52, 2), d("80"));
+    assert_eq!(keelson::payroll::average_weekly(&[], dt("2026-09-26"), 52, 2), d("0"));
+    assert_eq!(keelson::payroll::qualifying_week(dt("2027-01-13")), (dt("2026-09-27"), dt("2026-10-03")), "any day in the week");
+}
+
+// 3,000 a month, net pay: 124 from them and 74.40 from the employer in month one.
+#[tokio::test]
+async fn enrolling_postponing_and_opting_out_follow_the_rules_and_the_money_comes_back() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    w.c.post("/api/r/payroll_rates/actions/load_uk", json!({})).await;
+    let due = salaried(&mut w, "D", json!({})).await;
+    let young = salaried(&mut w, "Y", json!({"date_of_birth":"2010-01-01"})).await;
+    let little = salaried(&mut w, "L", json!({"annual_salary":"9000"})).await;
+    let waits = salaried(&mut w, "W", json!({})).await;
+    let today = chrono::Local::now().date_naive();
+    let too_far = (today + chrono::Duration::days(120)).to_string();
+    assert_eq!(w.c.act_raw("payroll_employees", &waits, "postpone_pension", json!({"until":too_far})).await.0, StatusCode::UNPROCESSABLE_ENTITY, "three months at most");
+    let until = (today + chrono::Duration::days(60)).to_string();
+    w.c.act("payroll_employees", &waits, "postpone_pension", json!({"until":until})).await;
+    let m = w.c.post("/api/r/pension_letters/actions/enrol_due", json!({"date":"2026-04-10"})).await;
+    assert!(m["message"].as_str().unwrap().contains("Enrolled 1"), "only the one due: the young, the low paid and the postponed wait: {m}");
+    assert_eq!(w.c.read("payroll_employees", &waits).await["pension_member"], false);
+    let _ = (&young, &little);
+    // Letters are kept and print.
+    let letters = w.c.get("/api/r/pension_letters").await;
+    let enrolled = letters["rows"].as_array().unwrap().iter().find(|l| l["kind"] == "enrolled").unwrap()["id"].as_str().unwrap().to_string();
+    let (s, _, pdf) = crate::external::get_bytes(&w.c, &format!("/api/pdf/pension_letters/{enrolled}")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(pdf.starts_with(b"%PDF"));
+    assert_eq!(w.c.read("payroll_employees", &young).await["pension_member"], false, "under 22");
+    assert_eq!(w.c.read("payroll_employees", &little).await["pension_member"], false, "under 10,000");
+    assert!(w.c.post("/api/r/pension_letters/actions/enrol_due", json!({"date":"2026-04-10"})).await["message"].as_str().unwrap().contains("Enrolled 0"), "only once");
+    w.c.call("PUT", &format!("/api/r/payroll_employees/{young}"), Some(json!({"payroll_active":false}))).await;
+    w.c.call("PUT", &format!("/api/r/payroll_employees/{little}"), Some(json!({"payroll_active":false}))).await;
+    w.c.call("PUT", &format!("/api/r/payroll_employees/{waits}"), Some(json!({"payroll_active":false}))).await;
+
+    let first = release_month(&mut w, 1, "2026-04-30").await;
+    let line = first["lines"].as_array().unwrap().iter().find(|l| l["employee_id"] == json!(due)).unwrap().clone();
+    assert_eq!(num(&line["net"]), d("2354.44"));
+    let owed = |tb: &[Value]| tb.iter().find(|r| r["code"] == "2225").map_or(d("0"), |r| num(&r["credit"]) - num(&r["debit"]));
+    assert_eq!(owed(&w.c.report("trial_balance", "as_of=2100-01-01").await), d("198.40"));
+
+    // Opts out in time: it all comes back. Taxable is now 3,124, so year to date 6,000: 3,903 taxed at 20% is 780.60, less 365.40 paid.
+    w.c.act("payroll_employees", &due, "opt_out_pension", json!({"date":"2026-05-01"})).await;
+    let second = release_month(&mut w, 2, "2026-05-29").await;
+    let line = second["lines"].as_array().unwrap().iter().find(|l| l["employee_id"] == json!(due)).unwrap().clone();
+    assert_eq!(num(&line["net"]), d("2552.64"), "3,000 + 124 - 415.20 - 156.16");
+    assert_eq!(owed(&w.c.report("trial_balance", "as_of=2100-01-01").await), d("0"), "nothing left owed to the scheme");
+    assert_books_balance(&mut w.c).await;
+    // Once only, and no more contributions.
+    let third = release_month(&mut w, 3, "2026-06-30").await;
+    let line = third["lines"].as_array().unwrap().iter().find(|l| l["employee_id"] == json!(due)).unwrap().clone();
+    let a = amounts_for(&mut w, line["id"].as_str().unwrap()).await;
+    assert!(a.iter().all(|(c, _)| !c.starts_with("PEN")), "{a:?}");
+    assert_eq!(owed(&w.c.report("trial_balance", "as_of=2100-01-01").await), d("0"));
+    assert!(w.c.post("/api/r/pension_letters/actions/enrol_due", json!({"date":"2026-07-01"})).await["message"].as_str().unwrap().contains("Enrolled 0"), "not put straight back");
+
+    // Stopping later keeps what was paid.
+    let late = salaried(&mut w, "Z", json!({"pension_member":true})).await;
+    sqlx::query("update employees set pension_enrolled_on = '2026-01-01' where id = $1::uuid").bind(&late).execute(&sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&admin_url()).await.unwrap()).await.unwrap();
+    let r = w.c.act("payroll_employees", &late, "opt_out_pension", json!({"date":"2026-07-10"})).await;
+    assert_eq!(r["record"]["pension_refund_due"].as_bool(), None, "not shown");
+    assert_books_balance(&mut w.c).await;
+}
+
+// Appointed 5 October 2026, tax week 27, leaving 26 weeks. Limits from the weekly figures:
+// primary 242 x 26 = 6,292; secondary 96 x 26 = 2,496.
+#[tokio::test]
+async fn a_director_appointed_part_way_through_has_smaller_limits() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    w.c.post("/api/r/payroll_rates/actions/load_uk", json!({})).await;
+    salaried(&mut w, "DIR", json!({"annual_salary":"60000","director":true,"director_from":"2026-10-05"})).await;
+    let mut seen = vec![];
+    for (p, date) in [(7, "2026-10-30"), (8, "2026-11-30")] {
+        let row = release_month(&mut w, p, date).await;
+        let a = amounts_for(&mut w, row["lines"][0]["id"].as_str().unwrap()).await;
+        let sum = |x: &str| a.iter().filter(|(c, _)| c.starts_with(x)).map(|(_, v)| *v).sum::<rust_decimal::Decimal>();
+        seen.push((sum("NI-EE"), sum("NI-ER")));
+    }
+    assert_eq!(seen[0], (d("0"), d("375.60")), "2,504 over at 15%");
+    assert_eq!(seen[1], (d("296.64"), d("750")), "10,000 so far: 3,708 over theirs at 8%, and another 5,000 at 15%");
+    assert_books_balance(&mut w.c).await;
+}

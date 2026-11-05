@@ -366,6 +366,24 @@ async fn order_pdf(c: &mut PgConnection, tenant: Uuid, id: Uuid, sales: bool) ->
 }
 
 /// A delivery note doubling as a pick list: where to find each thing, and space to tick it.
+/// A letter about the workplace pension. The words are a plain starting point: The Pensions Regulator publishes the information that must be given.
+async fn pension_letter_pdf(c: &mut PgConnection, tenant: Uuid, id: Uuid) -> Result<(String, Vec<u8>)> {
+    let l = sqlx::query("select p.kind, p.date, e.name, e.address, e.pension_postponed_until from pension_letters p join employees e on e.id = p.employee_id where p.id = $1").bind(id).fetch_one(&mut *c).await?;
+    let brand = branding(c, tenant).await?;
+    let company = brand.name.clone();
+    let date: NaiveDate = l.get("date");
+    let reference = date.format("%Y%m%d").to_string();
+    let mut s = Sheet::new(brand, "Workplace pension", &reference);
+    s.parties("To", &l.get::<String, _>("name"), l.get::<Option<String>, _>("address").as_deref(), &[("Date".to_string(), fmt_date(date))]);
+    let body = match l.get::<String, _>("kind").as_str() {
+        "enrolled" => format!("{company} has enrolled you into its workplace pension from {}. You pay 5% of your qualifying earnings, including tax relief, and {company} pays 3%. You can opt out within one month of this letter and get back what you have paid. After that you can still stop, and what has been paid stays in your pension.", fmt_date(date)),
+        "postponed" => format!("{company} is postponing your enrolment into its workplace pension until {}. You can ask to join sooner at any time, and {company} will then enrol you.", l.get::<Option<NaiveDate>, _>("pension_postponed_until").map(fmt_date).unwrap_or_default()),
+        _ => format!("You do not currently meet the age and earnings rules to be enrolled automatically into {company}'s workplace pension. You can ask to join at any time."),
+    };
+    s.paragraph(Some("Your workplace pension"), &body);
+    Ok((format!("pension-{reference}.pdf"), s.done()))
+}
+
 /// One walk round the shelves: everything the wave's shipments need, added together and in bin order.
 async fn wave_pdf(c: &mut PgConnection, tenant: Uuid, id: Uuid) -> Result<(String, Vec<u8>)> {
     let h = sqlx::query("select v.number, v.date, v.warehouse_id, w.name as warehouse, (select count(*) from shipments s where s.wave_id = v.id) as n from pick_waves v join warehouses w on w.id = v.warehouse_id where v.id = $1").bind(id).fetch_one(&mut *c).await?;
@@ -588,6 +606,7 @@ pub async fn document(ctx: Ctx, State(st): State<AppState>, Path((res, id)): Pat
         "purchase_orders" => order_pdf(&mut tx, ctx.tenant_id, id, false).await?,
         "shipments" => shipment_pdf(&mut tx, ctx.tenant_id, id).await?,
         "pick_waves" => wave_pdf(&mut tx, ctx.tenant_id, id).await?,
+        "pension_letters" => pension_letter_pdf(&mut tx, ctx.tenant_id, id).await?,
         "pay_runs" => payslips_pdf(&mut tx, &ctx, id).await?,
         "dunning_letters" => {
             let (n, _, _, b) = dunning_pdf(&mut tx, &ctx, id).await?;

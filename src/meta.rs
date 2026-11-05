@@ -1661,7 +1661,7 @@ fn all() -> Vec<Res> {
     v.push(master(
         // Everyone with a project can see who people are. Pay and personal details are for payroll only.
         Res {
-            hidden: vec!["payroll_active", "annual_salary", "hourly_wage", "tax_code", "tax_reference", "date_of_birth", "gender", "address", "postcode", "student_loan_plan", "postgraduate_loan", "pension_member", "pay_basis", "start_date", "leave_date", "ni_category", "director", "pension_method", "hours_band", "starter_declaration", "director_from"],
+            hidden: vec!["payroll_active", "annual_salary", "hourly_wage", "tax_code", "tax_reference", "date_of_birth", "gender", "address", "postcode", "student_loan_plan", "postgraduate_loan", "pension_member", "pay_basis", "start_date", "leave_date", "ni_category", "director", "pension_method", "hours_band", "starter_declaration", "director_from", "pension_enrolled_on", "pension_postponed_until", "pension_opted_out_on", "pension_refund_due"],
             ..base("employees", "Employees", "Employee", "projects", "employees", "code || ' ' || name", "code")
         },
         &["code", "name", "email"],
@@ -2007,8 +2007,18 @@ fn all() -> Vec<Res> {
             date("director_from", "Became a director"),
             en("hours_band", "Normal weekly hours for HMRC", &["A", "B", "C", "D", "E"]).def("D"),
             en("starter_declaration", "Starter declaration", &["A", "B", "C"]),
+            f("pension_enrolled_on", "Enrolled in the pension", "date").ro(),
+            f("pension_postponed_until", "Pension postponed until", "date").ro(),
+            f("pension_opted_out_on", "Opted out of the pension", "date").ro(),
         ],
     ));
+    if let Some(e) = v.last_mut() {
+        e.hidden = vec!["pension_refund_due"];
+        e.actions = vec![
+            act("postpone_pension", "Postpone the pension", &[], "payroll.post").params(vec![date("until", "Until, up to three months").req()]),
+            act("opt_out_pension", "Opt out of the pension", &[], "payroll.post").confirm("Record that they have opted out? Within a month of enrolling, the next pay run refunds what was paid.").params(vec![date("date", "Date they asked").req().def("today")]),
+        ];
+    }
     v.push(Res {
         search: vec!["period", "irmark"],
         can_create: false,
@@ -2064,11 +2074,29 @@ fn all() -> Vec<Res> {
             en("kind", "Type", &["ssp", "smp", "spp", "sap", "shpp", "spbp", "sncp"]).req().ls(),
             date("start_date", "From").req().ls(),
             date("end_date", "To").req().ls(),
-            money("average_weekly_earnings", "Average weekly earnings").req().ls(),
+            money("average_weekly_earnings", "Average weekly earnings").def("0").ls(),
             int("days_per_week", "Working days a week (sick pay)").def("5"),
+            date("expected_date", "Baby due (maternity and paternity pay)"),
+            text("eligibility", "Check result").ro().ls(),
             text("notes", "Notes"),
         ],
     ));
+    if let Some(a) = v.last_mut() {
+        a.actions = vec![act("check", "Work out earnings and check", &[], "payroll.post").primary()];
+    }
+    v.push(Res {
+        can_create: false,
+        can_edit: false,
+        can_delete: false,
+        links: vec![Link { label: "Letter", path: "/api/pdf/pension_letters/{id}", when: vec![""] }],
+        fields: vec![
+            rf("employee_id", "Employee", "payroll_employees").ro().ls(),
+            en("kind", "About", &["enrolled", "postponed", "not_enrolled"]).ro().ls(),
+            date("date", "Date").ro().ls(),
+        ],
+        collection_actions: vec![act("enrol_due", "Enrol everyone who is due", &[], "payroll.post").confirm("Enrol everyone the rules say must be in the pension, and write their letters?").params(vec![date("date", "Enrol from").req().def("today")])],
+        ..base("pension_letters", "Pension letters", "Pension letter", "payroll", "pension_letters", "date::text", "date desc, created_at desc")
+    });
     v.push(Res {
         search: vec!["name"],
         can_create: false,

@@ -4,7 +4,7 @@ use crate::calc::{Band, StatRate, TaxCode, cumulative_tax, is_scottish_code, loa
 use crate::ctx::Ctx;
 use crate::error::{AppError, Result, rule};
 use crate::gl::{self, Journal, Line};
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use rust_decimal::Decimal;
 use sqlx::{PgConnection, Row};
 use std::collections::HashMap;
@@ -57,7 +57,6 @@ fn period_dates(pay_date: NaiveDate, periods: i32, start: Option<NaiveDate>, end
         return (a, b);
     }
     if periods == 12 {
-        use chrono::Datelike;
         let first = pay_date.with_day(1).expect("valid");
         let next = if pay_date.month() == 12 { NaiveDate::from_ymd_opt(pay_date.year() + 1, 1, 1) } else { NaiveDate::from_ymd_opt(pay_date.year(), pay_date.month() + 1, 1) };
         return (first, next.expect("valid").pred_opt().expect("valid"));
@@ -116,7 +115,7 @@ pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> 
     .execute(&mut *c)
     .await?;
     let lines = sqlx::query(
-        "select l.id, l.employee_id, l.hours, l.extra_pay, e.name, e.pay_basis, e.annual_salary, e.hourly_wage, e.tax_code, e.ni_category, e.director, e.pension_method, e.student_loan_plan, e.postgraduate_loan, e.pension_member
+        "select l.id, l.employee_id, l.hours, l.extra_pay, e.name, e.pay_basis, e.annual_salary, e.hourly_wage, e.tax_code, e.ni_category, e.director, e.director_from, e.pension_refund_due, e.pension_enrolled_on, e.pension_method, e.student_loan_plan, e.postgraduate_loan, e.pension_member
          from pay_run_lines l join employees e on e.id = l.employee_id where l.run_id = $1 order by e.code",
     )
     .bind(id)
@@ -182,14 +181,28 @@ pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> 
         let (postgrad, pension): (bool, bool) = (l.get("postgraduate_loan"), l.get("pension_member"));
         let (ni_category, pension_method): (String, String) = (l.get("ni_category"), l.get("pension_method"));
         let director: bool = l.get("director");
-        let who = Who { plan: plan.as_deref(), postgrad, pension, pension_method: &pension_method, scottish, ni_category: &ni_category };
+        // Opting out in time means contributions come back. The pension rates run once more, in reverse, then stop.
+        let refund: bool = l.get("pension_refund_due");
+        let who = Who { plan: plan.as_deref(), postgrad, pension: pension || refund, pension_method: &pension_method, scottish, ni_category: &ni_category };
         let mut taxable = gross;
         // Pay given up for a pension leaves before anything else, so tax and National Insurance never see it.
         let mut pay = gross;
         // Pre-tax deductions are ordered first, so income tax sees pay after them.
         for rate in rates.iter().filter(|r| applies(r, &who)) {
             let gross_ytd: Decimal = ytd.get::<Decimal, _>("gross") + taxable;
-            let amount = if rate.cumulative {
+            let is_pension = rate.applies_to.as_deref().is_some_and(|a| a.starts_with("pension"));
+            let amount = if refund && is_pension {
+                let paid: Decimal = sqlx::query_scalar(
+                    "select coalesce(sum(a.amount),0)::numeric from pay_run_amounts a join pay_run_lines l on l.id = a.line_id join pay_runs r on r.id = l.run_id
+                     where l.employee_id = $1 and a.rate_id = $2 and r.status <> 'draft' and r.id <> $3",
+                )
+                .bind(employee)
+                .bind(rate.id)
+                .bind(id)
+                .fetch_one(&mut *c)
+                .await?;
+                -paid
+            } else if rate.cumulative {
                 let paid: Decimal = sqlx::query_scalar(
                     "select coalesce(sum(a.amount),0)::numeric from pay_run_amounts a join pay_run_lines l on l.id = a.line_id join pay_runs r on r.id = l.run_id
                      where l.employee_id = $1 and a.rate_id = $2 and r.tax_year_start = $3 and r.status <> 'draft' and r.id <> $4",
@@ -226,7 +239,17 @@ pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> 
                 .bind(id)
                 .fetch_one(&mut *c)
                 .await?;
-                (period_contribution(ytd.get::<Decimal, _>("ni_pay") + pay, &rate.bands, 1, dp) - paid).max(Decimal::ZERO)
+                // Appointed part way through the year, the limits shrink to the weeks left, from the weekly figures.
+                let from: Option<NaiveDate> = l.get("director_from");
+                let bands: Vec<Band> = match from.filter(|f| *f > year) {
+                    Some(f) => {
+                        let weeks = Decimal::from(52 - (f - year).num_days() / 7);
+                        let scale = |x: Decimal| round_dp(x / Decimal::from(52), 0) * weeks;
+                        rate.bands.iter().map(|b| Band { from: scale(b.from), to: b.to.map(scale), rate: b.rate }).collect()
+                    }
+                    None => rate.bands.iter().map(|b| Band { from: b.from, to: b.to, rate: b.rate }).collect(),
+                };
+                (period_contribution(ytd.get::<Decimal, _>("ni_pay") + pay, &bands, 1, dp) - paid).max(Decimal::ZERO)
             } else if rate.exact_limits {
                 rate.bands.iter().map(|b| loan_repayment(pay, b.from, b.rate, periods)).sum()
             } else {
@@ -310,6 +333,7 @@ pub async fn release(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
         }
     }
     let j = gl::post(c, ctx, Journal { date, description: format!("Payroll {number}"), source: "pay_runs", source_id: Some(id), lines }).await?;
+    sqlx::query("update employees set pension_refund_due = false where pension_refund_due and id in (select employee_id from pay_run_lines where run_id = $1)").bind(id).execute(&mut *c).await?;
     sqlx::query("update pay_runs set status = 'released', journal_id = $2, version = version + 1 where id = $1").bind(id).bind(j).execute(&mut *c).await?;
     Ok(())
 }
@@ -469,4 +493,111 @@ pub async fn put_settings(ctx: Ctx, axum::extract::State(st): axum::extract::Sta
     gl::audit(&mut tx, &ctx, "tenants", Some(ctx.tenant_id), "payroll settings", None, None).await?;
     tx.commit().await?;
     Ok(axum::Json(serde_json::json!({"ok": true})))
+}
+
+// ---------- statutory pay checks
+
+/// The Sunday-to-Saturday week a date falls in, as statutory pay counts weeks.
+pub fn sunday_of(d: NaiveDate) -> NaiveDate {
+    d - chrono::Duration::days(d.weekday().num_days_from_sunday() as i64)
+}
+
+/// The 15th week before the expected week, for maternity and paternity pay.
+pub fn qualifying_week(expected: NaiveDate) -> (NaiveDate, NaiveDate) {
+    let sunday = sunday_of(expected) - chrono::Duration::weeks(15);
+    (sunday, sunday + chrono::Duration::days(6))
+}
+
+/// Average weekly earnings over the relevant period: the last payday on or before the end date, back to the payday at least eight weeks earlier.
+/// Weekly-type pay divides by weeks; monthly pay is multiplied up to a year, then by 52, as HMRC's calculators do.
+pub fn average_weekly(pays: &[(NaiveDate, Decimal)], end: NaiveDate, periods: i32, dp: u32) -> Decimal {
+    let mut upto: Vec<_> = pays.iter().filter(|p| p.0 <= end).collect();
+    upto.sort_by_key(|p| p.0);
+    let Some(last) = upto.last().map(|p| p.0) else { return Decimal::ZERO };
+    let earlier = last - chrono::Duration::weeks(8);
+    let before = upto.iter().map(|p| p.0).filter(|d| *d <= earlier).max();
+    let inside: Vec<Decimal> = upto.iter().filter(|p| before.is_none_or(|b| p.0 > b)).map(|p| p.1).collect();
+    let total: Decimal = inside.iter().sum();
+    if inside.is_empty() {
+        return Decimal::ZERO;
+    }
+    let yearly = total * Decimal::from(periods) / Decimal::from(inside.len() as i64);
+    round_dp(yearly / Decimal::from(52), dp)
+}
+
+/// Fills in average earnings from pay already run, and says whether the tests are met. A person still decides; adoption and shared parental pay need checking by hand.
+pub async fn check_absence(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<String> {
+    let a = sqlx::query("select a.kind, a.employee_id, a.start_date, a.expected_date, e.start_date as employed_from from statutory_absences a join employees e on e.id = a.employee_id where a.id = $1 for update of a").bind(id).fetch_one(&mut *c).await?;
+    let kind: String = a.get("kind");
+    let start: NaiveDate = a.get("start_date");
+    let employed: Option<NaiveDate> = a.get("employed_from");
+    let (end, needs_service) = match kind.as_str() {
+        "smp" | "spp" => {
+            let Some(expected) = a.get::<Option<NaiveDate>, _>("expected_date") else { return rule("Enter the expected week of childbirth first.") };
+            (qualifying_week(expected).1, true)
+        }
+        "ssp" => (start - chrono::Duration::days(1), false),
+        _ => return rule("This one has its own rules, around the matching date or an earlier absence. Check it by hand with HMRC's calculator."),
+    };
+    let rows = sqlx::query("select r.pay_date, r.periods_per_year, l.gross from pay_run_lines l join pay_runs r on r.id = l.run_id where l.employee_id = $1 and r.status <> 'draft' order by r.pay_date").bind(a.get::<Uuid, _>("employee_id")).fetch_all(&mut *c).await?;
+    let periods = rows.last().map_or(12, |r| r.get::<i32, _>("periods_per_year"));
+    let pays: Vec<(NaiveDate, Decimal)> = rows.iter().map(|r| (r.get("pay_date"), r.get("gross"))).collect();
+    let average = average_weekly(&pays, end, periods, ctx.base_dp);
+    // £129 a week, from GOV.UK's 2026 to 2027 table. Sick pay has no earnings test since April 2026.
+    let lowest = Decimal::from(129);
+    let mut problems = vec![];
+    if needs_service {
+        let latest_start = end - chrono::Duration::weeks(26);
+        if employed.is_none_or(|e| e > latest_start) {
+            problems.push(format!("needs 26 weeks with you by {end}, so a start date on or before {latest_start}"));
+        }
+        if average < lowest {
+            problems.push(format!("average earnings of {average} are below {lowest} a week"));
+        }
+    }
+    let note = if problems.is_empty() { format!("Passes the tests here. Average earnings {average}.") } else { format!("Not eligible as things stand: {}.", problems.join("; ")) };
+    sqlx::query("update statutory_absences set average_weekly_earnings = $2, eligibility = $3, version = version + 1 where id = $1").bind(id).bind(average).bind(&note).execute(&mut *c).await?;
+    Ok(note)
+}
+
+// ---------- auto-enrolment
+
+/// Who the rules say must be enrolled today, enrolled, with their letter. Postponed people wait, and those who left the scheme are not put back.
+pub async fn enrol_due(c: &mut PgConnection, date: NaiveDate) -> Result<String> {
+    let due: Vec<Uuid> = sqlx::query_scalar(
+        "select e.id from employees e where e.payroll_active and e.active and not e.pension_member and e.pension_opted_out_on is null
+           and (e.pension_postponed_until is null or e.pension_postponed_until <= $1)
+           and e.date_of_birth is not null and extract(year from age($1::date, e.date_of_birth)) between 22 and 65
+           and (case when e.pay_basis = 'salary' then e.annual_salary else e.hourly_wage * 1950 end) >= 10000 order by e.code",
+    )
+    .bind(date)
+    .fetch_all(&mut *c)
+    .await?;
+    for e in &due {
+        sqlx::query("update employees set pension_member = true, pension_enrolled_on = $2 where id = $1").bind(e).bind(date).execute(&mut *c).await?;
+        sqlx::query("insert into pension_letters (employee_id, kind, date) values ($1,'enrolled',$2)").bind(e).bind(date).execute(&mut *c).await?;
+    }
+    Ok(format!("Enrolled {} {}.", due.len(), if due.len() == 1 { "person" } else { "people" }))
+}
+
+/// Up to three months' wait, which must be told to the person.
+pub async fn postpone(c: &mut PgConnection, id: Uuid, date: NaiveDate, until: NaiveDate) -> Result<()> {
+    let limit = date.checked_add_months(chrono::Months::new(3)).ok_or_else(|| AppError::Rule("That date is out of range.".into()))?;
+    if until > limit || until <= date {
+        return rule(format!("Postponement can run up to three months: no later than {limit}."));
+    }
+    sqlx::query("update employees set pension_postponed_until = $2 where id = $1").bind(id).bind(until).execute(&mut *c).await?;
+    sqlx::query("insert into pension_letters (employee_id, kind, date) values ($1,'postponed',$2)").bind(id).bind(date).execute(&mut *c).await?;
+    Ok(())
+}
+
+/// Within a month of being enrolled, what was paid comes back through the next pay run. After that, they simply stop, and what was paid stays in the pension.
+pub async fn opt_out(c: &mut PgConnection, id: Uuid, date: NaiveDate) -> Result<String> {
+    let e = sqlx::query("select pension_member, pension_enrolled_on from employees where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
+    if !e.get::<bool, _>("pension_member") {
+        return rule("They are not in the pension.");
+    }
+    let in_time = e.get::<Option<NaiveDate>, _>("pension_enrolled_on").and_then(|d| d.checked_add_months(chrono::Months::new(1))).is_some_and(|l| date <= l);
+    sqlx::query("update employees set pension_member = false, pension_opted_out_on = $2, pension_refund_due = $3 where id = $1").bind(id).bind(date).bind(in_time).execute(&mut *c).await?;
+    Ok(if in_time { "Opted out in time. The next pay run refunds what was paid.".to_string() } else { "Stopped. What was paid stays in the pension.".to_string() })
 }

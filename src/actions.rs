@@ -243,6 +243,13 @@ pub async fn dispatch(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action
             subledger::adjust(c, ctx, id, "write_off", amount, p_date(p, "date")?, account, None).await?;
         }
         ("payment_runs", "release") => crate::payruns::release(c, ctx, id).await?,
+        ("statutory_absences", "check") => {
+            crate::payroll::check_absence(c, ctx, id).await?;
+        }
+        ("payroll_employees", "postpone_pension") => crate::payroll::postpone(c, id, today(), p_date(p, "until")?).await?,
+        ("payroll_employees", "opt_out_pension") => {
+            crate::payroll::opt_out(c, id, p_date(p, "date")?).await?;
+        }
         ("edi_messages", "resend") => {
             sqlx::query("update edi_messages set send_status = 'pending', next_at = now(), attempts = 0, send_error = null where id = $1 and direction = 'out' and send_status in ('failed','sent')").bind(id).execute(&mut *c).await?;
         }
@@ -412,6 +419,7 @@ pub async fn dispatch_collection(c: &mut PgConnection, ctx: &Ctx, res: &str, act
         ("fx_revaluations", "run") => revalue(c, ctx, p_date(p, "date")?).await,
         ("payroll_rates", "load_uk") => crate::payroll::load_uk_rates(c).await,
         ("pick_waves", "create") => operations::create_wave(c, p_uuid(p, "warehouse_id")?, p_date(p, "date")?).await,
+        ("pension_letters", "enrol_due") => crate::payroll::enrol_due(c, p_date(p, "date")?).await,
         ("requisitions", "replenish") => crate::depth::replenish(c, ctx).await,
         ("payment_runs", "propose") => crate::payruns::propose(c, p_uuid(p, "bank_account_id")?, p_date(p, "date")?, p_date(p, "through")?).await,
         ("dunning_letters", "run") => crate::documents::dunning_run(c, p_date(p, "date")?).await,

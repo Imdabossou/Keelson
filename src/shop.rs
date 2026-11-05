@@ -35,6 +35,8 @@ pub struct ShopOrder {
     pub name: String,
     pub currency: Option<String>,
     pub lines: Vec<(String, Decimal, Decimal)>,
+    /// The shop's own id for each line, for telling it later which have gone.
+    pub line_ids: Vec<Option<String>>,
     pub shipping: Decimal,
 }
 
@@ -60,16 +62,18 @@ pub fn read_order(platform: &str, o: &Value) -> std::result::Result<ShopOrder, S
     let name = format!("{} {}", who["first_name"].as_str().unwrap_or(""), who["last_name"].as_str().unwrap_or("")).trim().to_string();
     let name = if name.is_empty() { email.clone().unwrap_or_else(|| "Web customer".into()) } else { name };
     let mut lines = vec![];
+    let mut line_ids = vec![];
     for (i, l) in o["line_items"].as_array().ok_or("The order has no lines.")?.iter().enumerate() {
         let sku = l["sku"].as_str().filter(|s| !s.is_empty()).ok_or(format!("Line {} has no SKU.", i + 1))?;
         let qty = money(&l["quantity"]).ok_or(format!("Line {} has no quantity.", i + 1))?;
         lines.push((sku.to_string(), qty, money(&l["price"]).unwrap_or_default()));
+        line_ids.push(if l["id"].is_null() { None } else { Some(l["id"].to_string().trim_matches('"').to_string()) });
     }
     if lines.is_empty() {
         return Err("The order has no lines.".into());
     }
     let shipping = if woo { money(&o["shipping_total"]).unwrap_or_default() } else { o["shipping_lines"].as_array().map(|a| a.iter().filter_map(|s| money(&s["price"])).sum()).unwrap_or_default() };
-    Ok(ShopOrder { external_id: id, number, email, name, currency: o["currency"].as_str().map(str::to_uppercase), lines, shipping })
+    Ok(ShopOrder { line_ids, external_id: id, number, email, name, currency: o["currency"].as_str().map(str::to_uppercase), lines, shipping })
 }
 
 async fn customer_for(c: &mut PgConnection, o: &ShopOrder) -> Result<Uuid> {
@@ -101,6 +105,9 @@ async fn import(c: &mut PgConnection, ctx: &Ctx, conn: &sqlx::postgres::PgRow, o
     let Value::Object(body) = json!({"party_id": customer, "reference": o.number, "warehouse_id": conn.get::<Option<Uuid>, _>("warehouse_id"), "currency": o.currency, "lines": lines}) else { unreachable!("built above") };
     let res = crud::res("sales_orders")?;
     let so = crud::create_record(c, ctx, res, body).await?;
+    for (i, id) in o.line_ids.iter().enumerate() {
+        sqlx::query("update sales_order_lines set external_line_id = $3 where order_id = $1 and line_no = $2").bind(so).bind(i as i32 + 1).bind(id).execute(&mut *c).await?;
+    }
     if conn.get::<bool, _>("auto_confirm") {
         // A credit limit or similar leaves it as a draft to look at. The sale is still recorded.
         let mut sp = Connection::begin(&mut *c).await?;
@@ -194,11 +201,11 @@ pub async fn stock(ctx: Ctx, State(st): State<AppState>, Query(q): Query<HashMap
 }
 
 // ---------- telling the shop it has gone
-// Sent once the whole order has shipped. Shopify's and WooCommerce's calls follow their documentation, and have only met a stand-in.
+// Sent for each shipment. Shopify's and WooCommerce's calls follow their documentation, and have only met a stand-in.
 
 const MAX_TRIES: i32 = 8;
 
-/// Queued in the shipment's own transaction, so a rolled back shipment tells nobody.
+/// Queued in the shipment's own transaction, so a rolled back shipment tells nobody. Every shipment is reported, with what was on it.
 pub async fn queue_fulfilment(c: &mut PgConnection, order: Uuid, shipment: Uuid) -> Result<()> {
     let short: bool = sqlx::query_scalar(
         "select exists(select 1 from sales_order_lines l join items i on i.id = l.item_id where l.order_id = $1 and i.type in ('stock','kit') and not l.drop_ship and l.shipped_qty < l.qty)",
@@ -206,16 +213,16 @@ pub async fn queue_fulfilment(c: &mut PgConnection, order: Uuid, shipment: Uuid)
     .bind(order)
     .fetch_one(&mut *c)
     .await?;
-    if short {
-        return Ok(());
-    }
     sqlx::query(
-        "insert into shop_fulfilments (connection_id, external_id, shipment_id, carrier, tracking_number)
-         select o.connection_id, o.external_id, s.id, s.carrier, s.tracking_number from shop_orders o join shop_connections k on k.id = o.connection_id, shipments s
+        "insert into shop_fulfilments (connection_id, external_id, shipment_id, carrier, tracking_number, whole, lines)
+         select o.connection_id, o.external_id, s.id, s.carrier, s.tracking_number, $3,
+                (select jsonb_agg(jsonb_build_object('line', x.external_line_id, 'qty', l.qty)) from shipment_lines l join sales_order_lines x on x.id = l.order_line_id where l.shipment_id = s.id and x.external_line_id is not null)
+         from shop_orders o join shop_connections k on k.id = o.connection_id, shipments s
          where o.sales_order_id = $1 and s.id = $2 and k.shop_url is not null and k.api_token_enc is not null",
     )
     .bind(order)
     .bind(shipment)
+    .bind(!short)
     .execute(&mut *c)
     .await?;
     Ok(())
@@ -229,7 +236,7 @@ pub async fn send_due(st: &AppState, owner: &sqlx::PgPool) -> anyhow::Result<usi
         let due = sqlx::query(
             "update shop_fulfilments f set next_at = now() + interval '5 minutes', attempts = f.attempts + 1 from shop_connections k
              where k.id = f.connection_id and f.id in (select id from shop_fulfilments where status = 'pending' and next_at <= now() order by created_at limit 50 for update skip locked)
-             returning f.id, f.attempts, f.external_id, f.carrier, f.tracking_number, k.platform, k.shop_url, k.api_token_enc",
+             returning f.id, f.attempts, f.external_id, f.carrier, f.tracking_number, f.whole, f.lines, k.platform, k.shop_url, k.api_token_enc",
         )
         .fetch_all(&mut *tx)
         .await?;
@@ -264,12 +271,17 @@ async fn tell_shop(st: &AppState, d: &sqlx::postgres::PgRow) -> std::result::Res
     let token = st.vault.decrypt(&d.get::<Option<String>, _>("api_token_enc").unwrap_or_default()).map_err(|_| "The access token cannot be read.".to_string())?;
     let (client, _) = crate::net::safe_client(&base, st.cfg.allow_private_urls).await.map_err(|e| e.to_string())?;
     let (carrier, tracking): (Option<String>, Option<String>) = (d.get("carrier"), d.get("tracking_number"));
+    let whole: bool = d.get("whole");
+    let sent: Vec<Value> = d.get::<Option<Value>, _>("lines").and_then(|v| v.as_array().cloned()).unwrap_or_default();
     let bad = |what: &str| format!("The shop did not answer the {what}.");
     let check = |res: reqwest::Response, what: &str| if res.status().is_success() { Ok(res) } else { Err(format!("The shop answered {} to the {what}.", res.status().as_u16())) };
     if d.get::<String, _>("platform") == "woocommerce" {
         let (key, secret) = token.split_once(':').ok_or("A WooCommerce token is the consumer key and secret, with a colon between them.")?;
-        let res = client.put(format!("{base}/wp-json/wc/v3/orders/{external}")).basic_auth(key, Some(secret)).json(&json!({"status": "completed"})).send().await.map_err(|_| bad("status update"))?;
-        check(res, "status update")?;
+        // WooCommerce has no part shipments: it hears about each by note, and is completed by the last.
+        if whole {
+            let res = client.put(format!("{base}/wp-json/wc/v3/orders/{external}")).basic_auth(key, Some(secret)).json(&json!({"status": "completed"})).send().await.map_err(|_| bad("status update"))?;
+            check(res, "status update")?;
+        }
         if let Some(t) = &tracking {
             let note = format!("Shipped{}. Tracking: {t}", carrier.as_deref().map(|c| format!(" with {c}")).unwrap_or_default());
             let res = client.post(format!("{base}/wp-json/wc/v3/orders/{external}/notes")).basic_auth(key, Some(secret)).json(&json!({"note": note, "customer_note": true})).send().await.map_err(|_| bad("tracking note"))?;
@@ -279,12 +291,38 @@ async fn tell_shop(st: &AppState, d: &sqlx::postgres::PgRow) -> std::result::Res
     }
     let res = client.get(format!("{base}/admin/api/2024-10/orders/{external}/fulfillment_orders.json")).header("X-Shopify-Access-Token", &token).send().await.map_err(|_| bad("fulfilment lookup"))?;
     let found = crate::net::read_json(check(res, "fulfilment lookup")?).await.ok_or("The shop's answer could not be read.")?;
-    let open: Vec<Value> = found["fulfillment_orders"].as_array().into_iter().flatten().filter(|f| f["status"] == "open").map(|f| json!({"fulfillment_order_id": f["id"]})).collect();
+    // Each fulfilment order is told about only the lines of this shipment that it still holds.
+    let mut wanted: std::collections::HashMap<String, Decimal> = Default::default();
+    for l in &sent {
+        if let (Some(id), Some(q)) = (l["line"].as_str(), l["qty"].as_str().and_then(|q| q.parse::<Decimal>().ok()).or_else(|| l["qty"].to_string().parse().ok())) {
+            *wanted.entry(id.to_string()).or_default() += q;
+        }
+    }
+    let mut chunks = vec![];
+    for f in found["fulfillment_orders"].as_array().into_iter().flatten().filter(|f| f["status"] == "open") {
+        let mut items = vec![];
+        for item in f["line_items"].as_array().into_iter().flatten() {
+            let id = item["line_item_id"].to_string();
+            let left: Decimal = item["fulfillable_quantity"].to_string().parse().unwrap_or_default();
+            let Some(q) = wanted.get_mut(&id) else { continue };
+            let take = left.min(*q);
+            if take > Decimal::ZERO {
+                items.push(json!({"id": item["id"], "quantity": take.normalize().to_string().parse::<i64>().unwrap_or(0)}));
+                *q -= take;
+            }
+        }
+        if !items.is_empty() {
+            chunks.push(json!({"fulfillment_order_id": f["id"], "fulfillment_order_line_items": items}));
+        } else if sent.is_empty() && whole {
+            // An order from before line ids were kept: all of it has gone, so all of it is fulfilled.
+            chunks.push(json!({"fulfillment_order_id": f["id"]}));
+        }
+    }
     // Already fulfilled in the shop, perhaps by hand. That is the outcome wanted.
-    if open.is_empty() {
+    if chunks.is_empty() {
         return Ok(());
     }
-    let mut fulfilment = json!({"line_items_by_fulfillment_order": open, "notify_customer": true});
+    let mut fulfilment = json!({"line_items_by_fulfillment_order": chunks, "notify_customer": true});
     if let Some(t) = &tracking {
         fulfilment["tracking_info"] = json!({"number": t, "company": carrier});
     }

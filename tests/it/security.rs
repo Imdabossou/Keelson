@@ -174,6 +174,8 @@ async fn screens_only_return_columns_someone_decided_they_should() {
         ("cash_txns", &["journal_id"]),
         ("stock_docs", &["journal_id"]),
         ("stock_counts", &["journal_id"]),
+        ("pension_letters", &["created_at"]),
+        ("shop_fulfilments", &["whole", "lines"]),
         ("transfer_orders", &["ship_journal_id", "receive_journal_id"]),
         ("blanket_orders", &["side"]),
         ("shipments", &["journal_id"]),
