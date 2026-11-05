@@ -19,17 +19,35 @@ struct Rate {
     round_down: bool,
     exact_limits: bool,
     pre_tax: bool,
+    ni_letters: Option<String>,
+    reduces_pay: bool,
     bands: Vec<Band>,
 }
 
+/// What on someone's record decides which rates apply to them.
+struct Who<'a> {
+    plan: Option<&'a str>,
+    postgrad: bool,
+    pension: bool,
+    pension_method: &'a str,
+    scottish: bool,
+    ni_category: &'a str,
+}
+
 /// Whether a rate applies to this person, from what is on their record.
-fn applies(rate: &Rate, plan: Option<&str>, postgrad: bool, pension: bool, scottish: bool) -> bool {
+fn applies(rate: &Rate, w: &Who) -> bool {
+    if let Some(letters) = &rate.ni_letters {
+        return letters.split(',').any(|l| l.trim() == w.ni_category);
+    }
     match rate.applies_to.as_deref() {
-        None => !(rate.cumulative && scottish),
-        Some("scotland") => scottish,
-        Some("pension") => pension,
-        Some("postgraduate") => postgrad,
-        Some(p) => plan.is_some_and(|x| p == format!("plan_{x}")),
+        None => !(rate.cumulative && w.scottish),
+        Some("scotland") => w.scottish,
+        Some("pension") => w.pension,
+        Some("pension_net") => w.pension && w.pension_method == "net_pay",
+        Some("pension_ras") => w.pension && w.pension_method == "relief_at_source",
+        Some("pension_sacrifice") => w.pension && w.pension_method == "salary_sacrifice",
+        Some("postgraduate") => w.postgrad,
+        Some(p) => w.plan.is_some_and(|x| p == format!("plan_{x}")),
     }
 }
 
@@ -53,7 +71,7 @@ fn period_dates(pay_date: NaiveDate, periods: i32, start: Option<NaiveDate>, end
 }
 
 async fn load_rates(c: &mut PgConnection) -> Result<Vec<Rate>> {
-    let rows = sqlx::query("select id, paid_by, method, allowance_annual, applies_to, round_down, exact_limits, pre_tax from payroll_rates where active order by paid_by desc, pre_tax desc, code").fetch_all(&mut *c).await?;
+    let rows = sqlx::query("select id, paid_by, method, allowance_annual, applies_to, round_down, exact_limits, pre_tax, ni_letters, reduces_pay from payroll_rates where active order by reduces_pay desc, paid_by desc, pre_tax desc, code").fetch_all(&mut *c).await?;
     let mut out = vec![];
     for r in &rows {
         let id: Uuid = r.get("id");
@@ -67,6 +85,8 @@ async fn load_rates(c: &mut PgConnection) -> Result<Vec<Rate>> {
             round_down: r.get("round_down"),
             exact_limits: r.get("exact_limits"),
             pre_tax: r.get("pre_tax"),
+            ni_letters: r.get("ni_letters"),
+            reduces_pay: r.get("reduces_pay"),
             bands: bands.iter().map(|b| Band { from: b.get("from_annual"), to: b.get("to_annual"), rate: b.get("rate") }).collect(),
         });
     }
@@ -96,7 +116,7 @@ pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> 
     .execute(&mut *c)
     .await?;
     let lines = sqlx::query(
-        "select l.id, l.employee_id, l.hours, l.extra_pay, e.name, e.pay_basis, e.annual_salary, e.hourly_wage, e.tax_code, e.student_loan_plan, e.postgraduate_loan, e.pension_member
+        "select l.id, l.employee_id, l.hours, l.extra_pay, e.name, e.pay_basis, e.annual_salary, e.hourly_wage, e.tax_code, e.ni_category, e.director, e.pension_method, e.student_loan_plan, e.postgraduate_loan, e.pension_member
          from pay_run_lines l join employees e on e.id = l.employee_id where l.run_id = $1 order by e.code",
     )
     .bind(id)
@@ -149,7 +169,7 @@ pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> 
         let (mut ded, mut er) = (Decimal::ZERO, Decimal::ZERO);
         // Pay and tax so far this tax year, from runs already released.
         let ytd = sqlx::query(
-            "select coalesce(sum(l.taxable_pay),0)::numeric as gross from pay_run_lines l join pay_runs r on r.id = l.run_id
+            "select coalesce(sum(l.taxable_pay),0)::numeric as gross, coalesce(sum(l.gross),0)::numeric as ni_pay from pay_run_lines l join pay_runs r on r.id = l.run_id
              where l.employee_id = $1 and r.tax_year_start = $2 and r.status <> 'draft' and r.id <> $3",
         )
         .bind(employee)
@@ -160,9 +180,14 @@ pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> 
         let plan: Option<String> = l.get("student_loan_plan");
         let scottish = tax_code.as_deref().is_some_and(is_scottish_code);
         let (postgrad, pension): (bool, bool) = (l.get("postgraduate_loan"), l.get("pension_member"));
+        let (ni_category, pension_method): (String, String) = (l.get("ni_category"), l.get("pension_method"));
+        let director: bool = l.get("director");
+        let who = Who { plan: plan.as_deref(), postgrad, pension, pension_method: &pension_method, scottish, ni_category: &ni_category };
         let mut taxable = gross;
+        // Pay given up for a pension leaves before anything else, so tax and National Insurance never see it.
+        let mut pay = gross;
         // Pre-tax deductions are ordered first, so income tax sees pay after them.
-        for rate in rates.iter().filter(|r| applies(r, plan.as_deref(), postgrad, pension, scottish)) {
+        for rate in rates.iter().filter(|r| applies(r, &who)) {
             let gross_ytd: Decimal = ytd.get::<Decimal, _>("gross") + taxable;
             let amount = if rate.cumulative {
                 let paid: Decimal = sqlx::query_scalar(
@@ -181,22 +206,40 @@ pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> 
                 };
                 match code {
                     Some(TaxCode::NoTax) => Decimal::ZERO,
-                    Some(TaxCode::Flat(p)) => round_dp(gross * p / Decimal::ONE_HUNDRED, dp),
-                    Some(TaxCode::Allowance { annual, cumulative: false }) => noncumulative_tax(gross, annual, &rate.bands, periods, dp),
+                    Some(TaxCode::Flat(p)) => round_dp(taxable * p / Decimal::ONE_HUNDRED, dp),
+                    Some(TaxCode::Allowance { annual, cumulative: false }) => noncumulative_tax(taxable, annual, &rate.bands, periods, dp),
                     Some(TaxCode::Allowance { annual, cumulative: true }) => cumulative_tax(gross_ytd, paid, annual, &rate.bands, period, periods, dp),
-                    Some(TaxCode::Addition { annual, cumulative: false }) => noncumulative_tax(gross, -annual, &rate.bands, periods, dp),
+                    Some(TaxCode::Addition { annual, cumulative: false }) => noncumulative_tax(taxable, -annual, &rate.bands, periods, dp),
                     // HMRC's regulatory limit: a K code cannot take more than half of pay.
                     Some(TaxCode::Addition { annual, cumulative: true }) => cumulative_tax(gross_ytd, paid, -annual, &rate.bands, period, periods, dp).min(round_dp(taxable / Decimal::from(2), dp)),
                     None => cumulative_tax(gross_ytd, paid, rate.allowance, &rate.bands, period, periods, dp),
                 }
+            } else if director && rate.ni_letters.is_some() {
+                // A director's National Insurance is worked out on the year so far, against the yearly limits, not period by period.
+                let paid: Decimal = sqlx::query_scalar(
+                    "select coalesce(sum(a.amount),0)::numeric from pay_run_amounts a join pay_run_lines l on l.id = a.line_id join pay_runs r on r.id = l.run_id
+                     where l.employee_id = $1 and a.rate_id = $2 and r.tax_year_start = $3 and r.status <> 'draft' and r.id <> $4",
+                )
+                .bind(employee)
+                .bind(rate.id)
+                .bind(year)
+                .bind(id)
+                .fetch_one(&mut *c)
+                .await?;
+                (period_contribution(ytd.get::<Decimal, _>("ni_pay") + pay, &rate.bands, 1, dp) - paid).max(Decimal::ZERO)
             } else if rate.exact_limits {
-                rate.bands.iter().map(|b| loan_repayment(gross, b.from, b.rate, periods)).sum()
+                rate.bands.iter().map(|b| loan_repayment(pay, b.from, b.rate, periods)).sum()
             } else {
-                let v = period_contribution(gross, &rate.bands, periods, dp);
+                // Pension contributions follow the salary agreed, even when part of it has been given up to pay them.
+                let base = if rate.applies_to.as_deref().is_some_and(|a| a.starts_with("pension")) { gross } else { pay };
+                let v = period_contribution(base, &rate.bands, periods, dp);
                 if rate.round_down { v.floor() } else { v }
             };
             if rate.pre_tax {
                 taxable -= amount;
+            }
+            if rate.reduces_pay {
+                pay -= amount;
             }
             if rate.employer {
                 er += amount;
@@ -205,6 +248,7 @@ pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> 
             }
             sqlx::query("insert into pay_run_amounts (line_id, rate_id, amount) values ($1,$2,$3)").bind(line).bind(rate.id).bind(amount).execute(&mut *c).await?;
         }
+        let gross = pay;
         let net = gross - ded;
         if net < Decimal::ZERO {
             return rule(format!("{name}: deductions come to more than this period's pay. Check their tax code and pay."));
@@ -307,19 +351,38 @@ pub async fn load_uk_rates(c: &mut PgConnection) -> Result<String> {
     let rates = [
         R("PAYE", "Income tax", "employee", "cumulative_bands", "12570", None, false, false, false, &[("0", Some("37700"), "20"), ("37700", Some("125140"), "40"), ("125140", None, "45")]),
         R("PAYE-S", "Income tax, Scotland", "employee", "cumulative_bands", "12570", Some("scotland"), false, false, false, &[("0", Some("3967"), "19"), ("3967", Some("16956"), "20"), ("16956", Some("31092"), "21"), ("31092", Some("62430"), "42"), ("62430", Some("125140"), "45"), ("125140", None, "48")]),
-        R("NI-EE", "Employee National Insurance", "employee", "period_bands", "0", None, false, false, false, &[("12570", Some("50270"), "8"), ("50270", None, "2")]),
-        R("NI-ER", "Employer National Insurance", "employer", "period_bands", "0", None, false, false, false, &[("5000", None, "15")]),
         R("SL-1", "Student loan, plan 1", "employee", "period_bands", "0", Some("plan_1"), true, true, false, &[("26900", None, "9")]),
         R("SL-2", "Student loan, plan 2", "employee", "period_bands", "0", Some("plan_2"), true, true, false, &[("29385", None, "9")]),
         R("SL-4", "Student loan, plan 4", "employee", "period_bands", "0", Some("plan_4"), true, true, false, &[("33795", None, "9")]),
         R("SL-5", "Student loan, plan 5", "employee", "period_bands", "0", Some("plan_5"), true, true, false, &[("25000", None, "9")]),
         R("PGL", "Postgraduate loan", "employee", "period_bands", "0", Some("postgraduate"), true, true, false, &[("21000", None, "6")]),
-        R("PEN-EE", "Pension, employee", "employee", "period_bands", "0", Some("pension"), false, false, true, &[("6240", Some("50270"), "5")]),
+        R("PEN-EE", "Pension, employee", "employee", "period_bands", "0", Some("pension_net"), false, false, true, &[("6240", Some("50270"), "5")]),
+        // The member pays 80% from net pay, and the scheme claims the other 20% from HMRC, so 5% gross is 4% here.
+        R("PEN-RAS", "Pension, employee, relief at source", "employee", "period_bands", "0", Some("pension_ras"), false, false, false, &[("6240", Some("50270"), "4")]),
         R("PEN-ER", "Pension, employer", "employer", "period_bands", "0", Some("pension"), false, false, false, &[("6240", Some("50270"), "3")]),
     ];
     let pension_owed = gl::default_account(c, "pension_liability").await?;
+    // Thresholds and rates by category letter, from GOV.UK's employer rates for 2026 to 2027.
+    type NiRow<'a> = (&'a str, &'a str, &'a str, &'a str, &'a [(&'a str, Option<&'a str>, &'a str)]);
+    let ni: [NiRow; 6] = [
+        ("NI-EE", "Employee National Insurance", "employee", "A,F,H,M,N,V", &[("12570", Some("50270"), "8"), ("50270", None, "2")]),
+        ("NI-EE-R", "Employee National Insurance, reduced rate", "employee", "B,E,I", &[("12570", Some("50270"), "1.85"), ("50270", None, "2")]),
+        ("NI-EE-D", "Employee National Insurance, deferred", "employee", "D,J,L,Z", &[("12570", None, "2")]),
+        ("NI-ER", "Employer National Insurance", "employer", "A,B,C,J", &[("5000", None, "15")]),
+        ("NI-ER-F", "Employer National Insurance, Freeport or Investment Zone", "employer", "D,E,F,I,K,L,N,S", &[("25000", None, "15")]),
+        ("NI-ER-U", "Employer National Insurance, under 21, apprentice or veteran", "employer", "H,M,V,Z", &[("50270", None, "15")]),
+    ];
+    for (code, name, paid_by, letters, bands) in ni {
+        let id: Uuid = sqlx::query_scalar("insert into payroll_rates (code, name, paid_by, method, allowance_annual, ni_letters) values ($1,$2,$3,'period_bands',0,$4) returning id").bind(code).bind(name).bind(paid_by).bind(letters).fetch_one(&mut *c).await?;
+        for (i, (from, to, rate)) in bands.iter().enumerate() {
+            sqlx::query("insert into payroll_rate_bands (rate_id, line_no, from_annual, to_annual, rate) values ($1,$2,$3::numeric,$4::numeric,$5::numeric)").bind(id).bind(i as i32 + 1).bind(from).bind(to).bind(rate).execute(&mut *c).await?;
+        }
+    }
+    // Pay given up before tax and National Insurance, and paid in by the employer.
+    let sac: Uuid = sqlx::query_scalar("insert into payroll_rates (code, name, paid_by, method, allowance_annual, applies_to, reduces_pay, pre_tax, liability_account_id) values ('PEN-SS','Pension, salary sacrifice','employer','period_bands',0,'pension_sacrifice',true,true,$1) returning id").bind(pension_owed).fetch_one(&mut *c).await?;
+    sqlx::query("insert into payroll_rate_bands (rate_id, line_no, from_annual, to_annual, rate) values ($1,1,6240,50270,5)").bind(sac).execute(&mut *c).await?;
     for R(code, name, paid_by, method, allowance, applies_to, round_down, exact, pre_tax, bands) in &rates {
-        let owed = if applies_to == &Some("pension") { Some(pension_owed) } else { None };
+        let owed = if applies_to.is_some_and(|a| a.starts_with("pension")) { Some(pension_owed) } else { None };
         let id: Uuid = sqlx::query_scalar("insert into payroll_rates (code, name, paid_by, method, allowance_annual, applies_to, round_down, exact_limits, pre_tax, liability_account_id) values ($1,$2,$3,$4,$5::numeric,$6,$7,$8,$9,$10) returning id")
             .bind(code)
             .bind(name)

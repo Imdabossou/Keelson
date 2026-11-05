@@ -2,6 +2,7 @@
 pub mod actions;
 pub mod auth;
 pub mod bankfiles;
+pub mod automation;
 pub mod billing;
 pub mod calc;
 pub mod config;

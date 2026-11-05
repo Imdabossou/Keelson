@@ -1,0 +1,324 @@
+use crate::support::*;
+use axum::http::StatusCode;
+use axum::{Json, Router, routing::{get, post, put}};
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+
+/// (gross, net, employee NI, employer NI, PAYE) for one person on a first-of-year monthly run.
+async fn monthly(w: &mut World, code: &str, body: Value) -> (rust_decimal::Decimal, rust_decimal::Decimal, rust_decimal::Decimal, rust_decimal::Decimal, rust_decimal::Decimal) {
+    let mut b = json!({"code":code,"name":code,"pay_basis":"salary","tax_code":"1257L"});
+    for (k, v) in body.as_object().unwrap() {
+        b[k] = v.clone();
+    }
+    let e = w.c.make("payroll_employees", b).await;
+    let run = w.c.make("pay_runs", json!({"tax_year_start":"2026-04-06","period_no":1,"bank_account_id":w.bank})).await;
+    w.c.act("pay_runs", &run, "calculate", json!({})).await;
+    let row = w.c.read("pay_runs", &run).await;
+    let line = row["lines"].as_array().unwrap().iter().find(|l| l["employee_id"] == json!(e)).unwrap().clone();
+    let slip = w.c.report("payslips", &format!("run_id={run}")).await;
+    let _ = slip;
+    let amounts = amounts_for(w, line["id"].as_str().unwrap()).await;
+    let sum = |prefix: &str| amounts.iter().filter(|(c, _)| c.starts_with(prefix)).map(|(_, a)| *a).sum();
+    let out = (num(&line["gross"]), num(&line["net"]), sum("NI-EE"), sum("NI-ER"), sum("PAYE"));
+    w.c.call("DELETE", &format!("/api/r/pay_runs/{run}"), None).await;
+    w.c.call("PUT", &format!("/api/r/payroll_employees/{e}"), Some(json!({"payroll_active":false}))).await;
+    out
+}
+
+async fn amounts_for(w: &mut World, line: &str) -> Vec<(String, rust_decimal::Decimal)> {
+    let me = w.c.get("/api/me").await;
+    let tenant: uuid::Uuid = me["tenant"]["id"].as_str().unwrap().parse().unwrap();
+    let user: uuid::Uuid = me["id"].as_str().unwrap().parse().unwrap();
+    let pool = keelson::db::connect(&app_url(), 1).await.unwrap();
+    let mut tx = keelson::db::tenant_tx(&pool, tenant, user).await.unwrap();
+    let rows: Vec<(String, rust_decimal::Decimal)> = sqlx::query_as("select r.code, a.amount from pay_run_amounts a join payroll_rates r on r.id = a.rate_id where a.line_id = $1::uuid").bind(line).fetch_all(&mut *tx).await.unwrap();
+    drop(tx);
+    pool.close().await;
+    rows
+}
+
+// Worked by hand from GOV.UK's 2026 to 2027 tables. 36,000 a year is 3,000 a month.
+// Primary threshold 1,048, upper earnings limit 4,189, secondary threshold 417, Freeport 2,083.
+#[tokio::test]
+async fn each_national_insurance_letter_charges_what_the_tables_say() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    w.c.post("/api/r/payroll_rates/actions/load_uk", json!({})).await;
+    let cases = [
+        ("A", "36000", "156.16", "387.45"), // 1,952 at 8%; 2,583 at 15%
+        ("B", "36000", "36.11", "387.45"),  // 1,952 at 1.85%
+        ("C", "36000", "0", "387.45"),      // over state pension age: none for them
+        ("J", "36000", "39.04", "387.45"),  // 1,952 at 2%
+        ("M", "36000", "156.16", "0"),      // under 21: employer pays nothing below 4,189
+        ("H", "36000", "156.16", "0"),
+        ("V", "36000", "156.16", "0"),
+        ("Z", "36000", "39.04", "0"),
+        ("F", "36000", "156.16", "137.55"), // Freeport: 917 at 15%
+        ("I", "36000", "36.11", "137.55"),
+        ("L", "36000", "39.04", "137.55"),
+        ("S", "36000", "0", "137.55"),
+        ("D", "36000", "39.04", "137.55"),
+        ("E", "36000", "36.11", "137.55"),
+        ("K", "36000", "0", "137.55"),
+        ("N", "36000", "156.16", "137.55"),
+        ("X", "36000", "0", "0"),
+    ];
+    for (letter, salary, ee, er) in cases {
+        let got = monthly(&mut w, &format!("E{letter}"), json!({"annual_salary":salary,"ni_category":letter})).await;
+        assert_eq!((got.2, got.3), (d(ee), d(er)), "letter {letter}");
+    }
+    // Over the top: 5,000 a month. 3,141 at 8% and 811 at 2% for them; 811 at 15% from the employer of someone under 21.
+    let top = monthly(&mut w, "TOP", json!({"annual_salary":"60000","ni_category":"M"})).await;
+    assert_eq!((top.2, top.3), (d("267.50"), d("121.65")));
+    let bad = w.c.call("POST", "/api/r/payroll_employees", Some(json!({"code":"Q","name":"Q","ni_category":"Q"}))).await;
+    assert_ne!(bad.0, StatusCode::OK);
+}
+
+// 3,000 a month, pension on 3,000 less 520 at 5%: 124. On code 1257L, 1,048.25 a month is free of tax.
+#[tokio::test]
+async fn the_three_pension_methods_each_come_out_right() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    w.c.post("/api/r/payroll_rates/actions/load_uk", json!({})).await;
+    let net_pay = monthly(&mut w, "NP", json!({"annual_salary":"36000","pension_member":true,"pension_method":"net_pay"})).await;
+    // Taxed on 2,876, so tax on 1,827 at 20% is 365.40. NI on all 3,000.
+    assert_eq!(net_pay.4, d("365.40"));
+    assert_eq!(net_pay.2, d("156.16"));
+    assert_eq!(net_pay.1, d("2354.44"), "3,000 - 124 - 365.40 - 156.16");
+
+    let ras = monthly(&mut w, "RS", json!({"annual_salary":"36000","pension_member":true,"pension_method":"relief_at_source"})).await;
+    // Taxed on all of it: 1,951 at 20%. Pays 99.20, and the scheme claims the rest of the 124.
+    assert_eq!(ras.4, d("390.20"));
+    assert_eq!(ras.1, d("2354.44"), "at the basic rate both methods leave the same in hand: {ras:?}");
+
+    let sac = monthly(&mut w, "SS", json!({"annual_salary":"36000","pension_member":true,"pension_method":"salary_sacrifice"})).await;
+    // Gives up 124 before tax and NI. Pay is 2,876: NI on 1,828, employer NI on 2,459, tax as net pay.
+    assert_eq!(sac.0, d("2876"));
+    assert_eq!(sac.2, d("146.24"));
+    assert_eq!(sac.3, d("368.85"));
+    assert_eq!(sac.4, d("365.40"));
+    assert_eq!(sac.1, d("2364.36"), "more in hand, because NI fell");
+
+    // On a flat code, tax follows taxable pay, not gross.
+    let br = monthly(&mut w, "BR", json!({"annual_salary":"36000","tax_code":"BR","pension_member":true})).await;
+    assert_eq!(br.4, d("575.20"), "20% of 2,876");
+
+    // A real run posts and balances, with the sacrificed amount owed to the pension.
+    let e = w.c.make("payroll_employees", json!({"code":"RUN","name":"Run","pay_basis":"salary","annual_salary":"36000","tax_code":"1257L","pension_member":true,"pension_method":"salary_sacrifice"})).await;
+    let run = w.c.make("pay_runs", json!({"tax_year_start":"2026-04-06","period_no":1,"bank_account_id":w.bank})).await;
+    w.c.act("pay_runs", &run, "release", json!({})).await;
+    let tb = w.c.report("trial_balance", "as_of=2100-01-01").await;
+    let owed = num(&tb.iter().find(|r| r["code"] == "2225").unwrap()["credit"]);
+    assert_eq!(owed, d("198.40"), "124 given up plus 74.40 from the employer on the agreed salary");
+    assert_books_balance(&mut w.c).await;
+    // Relief at source: only what the member actually pays is owed to the scheme.
+    let ras_e = w.c.make("payroll_employees", json!({"code":"RS2","name":"R","pay_basis":"salary","annual_salary":"36000","tax_code":"1257L","pension_member":true,"pension_method":"relief_at_source"})).await;
+    let _ = ras_e;
+    w.c.call("PUT", &format!("/api/r/payroll_employees/{e}"), Some(json!({"payroll_active":false}))).await;
+    let run2 = w.c.make("pay_runs", json!({"tax_year_start":"2026-04-06","period_no":2,"bank_account_id":w.bank})).await;
+    w.c.act("pay_runs", &run2, "release", json!({})).await;
+    let tb = w.c.report("trial_balance", "as_of=2100-01-01").await;
+    assert_eq!(num(&tb.iter().find(|r| r["code"] == "2225").unwrap()["credit"]), d("372.00"), "198.40 + 99.20 + 74.40");
+    assert_books_balance(&mut w.c).await;
+}
+
+// 60,000 a year, 5,000 a month. On the annual method nothing is due until the year's pay passes each threshold.
+#[tokio::test]
+async fn a_directors_national_insurance_follows_the_year() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    w.c.post("/api/r/payroll_rates/actions/load_uk", json!({})).await;
+    w.c.make("payroll_employees", json!({"code":"DIR","name":"Dee","pay_basis":"salary","annual_salary":"60000","tax_code":"1257L","director":true})).await;
+    let mut seen = vec![];
+    for period in 1..=3 {
+        let run = w.c.make("pay_runs", json!({"tax_year_start":"2026-04-06","period_no":period,"bank_account_id":w.bank})).await;
+        w.c.act("pay_runs", &run, "release", json!({})).await;
+        let row = w.c.read("pay_runs", &run).await;
+        let a = amounts_for(&mut w, row["lines"][0]["id"].as_str().unwrap()).await;
+        let sum = |p: &str| a.iter().filter(|(c, _)| c.starts_with(p)).map(|(_, x)| *x).sum::<rust_decimal::Decimal>();
+        seen.push((sum("NI-EE"), sum("NI-ER")));
+    }
+    assert_eq!(seen[0], (d("0"), d("0")), "5,000 so far: at the employer's threshold, under theirs");
+    assert_eq!(seen[1], (d("0"), d("750")), "10,000 so far: 5,000 over the employer's threshold");
+    assert_eq!(seen[2], (d("194.40"), d("750")), "15,000 so far: 2,430 over theirs at 8%");
+    assert_books_balance(&mut w.c).await;
+}
+
+#[tokio::test]
+async fn northern_ireland_goods_reach_boxes_two_eight_and_nine() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let today = chrono::Local::now().date_naive();
+    let acq = w.c.make("tax_codes", json!({"code":"NIA","name":"NI acquisition from the EU","rate":"20","reverse_charge":true,"ni_eu_goods":true})).await;
+    let out = w.c.make("tax_codes", json!({"code":"NIS","name":"NI goods to the EU","rate":"0","ni_eu_goods":true})).await;
+    let rc = w.c.make("tax_codes", json!({"code":"RC","name":"Ordinary reverse charge","rate":"20","reverse_charge":true})).await;
+    for (res, party, price, code) in [("ap_bills", &w.vendor, "1000", &acq), ("ar_invoices", &w.customer, "500", &out), ("ar_invoices", &w.customer, "100", &w.std), ("ap_bills", &w.vendor, "50", &rc)] {
+        let id = w.c.make(res, json!({"party_id":party,"lines":[{"description":"x","qty":"1","unit_price":price,"tax_code_id":code}]})).await;
+        w.c.act(res, &id, "release", json!({})).await;
+    }
+    let ret = w.c.make("tax_returns", json!({"from_date":today,"to_date":today})).await;
+    w.c.act("tax_returns", &ret, "calculate", json!({})).await;
+    let r = w.c.read("tax_returns", &ret).await;
+    assert_eq!(num(&r["box1"]), d("30"), "20 on the sale and 10 ordinary reverse charge; not the acquisition");
+    assert_eq!(num(&r["box2"]), d("200"));
+    assert_eq!(num(&r["box3"]), d("230"));
+    assert_eq!(num(&r["box4"]), d("210"), "200 and 10 reclaimed");
+    assert_eq!(num(&r["box5"]), d("20"));
+    assert_eq!(num(&r["box6"]), d("600"));
+    assert_eq!(num(&r["box7"]), d("1050"));
+    assert_eq!(num(&r["box8"]), d("500"));
+    assert_eq!(num(&r["box9"]), d("1000"));
+    assert_books_balance(&mut w.c).await;
+}
+
+async fn serve(app: Router) -> String {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+fn private_ok(st: &keelson::AppState) -> keelson::AppState {
+    let mut s = st.clone();
+    let mut cfg = (*s.cfg).clone();
+    cfg.allow_private_urls = true;
+    s.cfg = Arc::new(cfg);
+    s
+}
+
+#[tokio::test]
+async fn tracking_goes_back_to_the_shop_once_the_whole_order_has_shipped() {
+    let log: Arc<Mutex<Vec<(String, Value, String)>>> = Arc::default();
+    let fail = Arc::new(Mutex::new(1));
+    let (l1, l2, l3, l4, f) = (log.clone(), log.clone(), log.clone(), log.clone(), fail.clone());
+    let shop = Router::new()
+        .route("/admin/api/2024-10/orders/{id}/fulfillment_orders.json", get(move |h: axum::http::HeaderMap| {
+            let (l, f) = (l1.clone(), f.clone());
+            async move {
+                let mut left = f.lock().unwrap();
+                if *left > 0 {
+                    *left -= 1;
+                    return Err(StatusCode::SERVICE_UNAVAILABLE);
+                }
+                l.lock().unwrap().push(("lookup".into(), Value::Null, h["x-shopify-access-token"].to_str().unwrap().to_string()));
+                Ok(Json(json!({"fulfillment_orders":[{"id":77,"status":"open"},{"id":78,"status":"closed"}]})))
+            }
+        }))
+        .route("/admin/api/2024-10/fulfillments.json", post(move |Json(b): Json<Value>| { let l = l2.clone(); async move { l.lock().unwrap().push(("fulfil".into(), b, String::new())); Json(json!({})) } }))
+        .route("/wp-json/wc/v3/orders/{id}", put(move |h: axum::http::HeaderMap, Json(b): Json<Value>| { let l = l3.clone(); async move { l.lock().unwrap().push(("woo status".into(), b, h["authorization"].to_str().unwrap().to_string())); Json(json!({})) } }))
+        .route("/wp-json/wc/v3/orders/{id}/notes", post(move |Json(b): Json<Value>| { let l = l4.clone(); async move { l.lock().unwrap().push(("woo note".into(), b, String::new())); Json(json!({})) } }));
+    let base = serve(shop).await;
+
+    let st = private_ok(&state().await);
+    let mut w = world(&st).await;
+    let owner = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&admin_url()).await.unwrap();
+    let widget = w.widget.clone();
+    w.stock_in(&widget, "10", "4").await;
+    let conn = w.c.make("shop_connections", json!({"name":"Web","platform":"shopify","warehouse_id":w.wh,"shop_url":base})).await;
+    w.c.act("shop_connections", &conn, "set_secret", json!({"secret":"shh"})).await;
+    w.c.act("shop_connections", &conn, "set_shop_token", json!({"token":"tok-1"})).await;
+    assert!(!w.c.read("shop_connections", &conn).await.to_string().contains("api_token"), "the token is never shown");
+    let path = w.c.read("shop_connections", &conn).await["webhook_path"].as_str().unwrap().to_string();
+    let order = json!({"id":555,"name":"#1001","email":"a@shop.example","currency":"GBP","customer":{"first_name":"A","last_name":"B"},"line_items":[{"sku":"W1","quantity":3,"price":"10.00"}],"shipping_lines":[]}).to_string();
+    assert_eq!(crate::external::shop_post(&st, &path, "x-shopify-hmac-sha256", "shh", &order).await, StatusCode::OK);
+    let so = w.c.get("/api/r/sales_orders").await["rows"][0]["id"].as_str().unwrap().to_string();
+    // Part of it ships: the shop hears nothing yet.
+    let sh = w.c.act("sales_orders", &so, "create_shipment", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    let mut row = w.c.read("shipments", &sh).await;
+    row["lines"][0]["qty"] = json!("1");
+    w.c.call("PUT", &format!("/api/r/shipments/{sh}"), Some(json!({"lines":row["lines"]}))).await;
+    w.c.act("shipments", &sh, "release", json!({})).await;
+    assert_eq!(w.c.get("/api/r/shop_fulfilments").await["total"], 0);
+    // The rest ships, and it is queued.
+    let sh2 = w.c.act("sales_orders", &so, "create_shipment", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    w.c.call("PUT", &format!("/api/r/shipments/{sh2}"), Some(json!({"carrier":"Parcel Co","tracking_number":"TRK9"}))).await;
+    w.c.act("shipments", &sh2, "release", json!({})).await;
+    let rows = w.c.get("/api/r/shop_fulfilments").await;
+    assert_eq!(rows["total"], 1);
+    let f_id = rows["rows"][0]["id"].as_str().unwrap().to_string();
+    // The shop is down: kept, and tried again later.
+    keelson::shop::send_due(&st, &owner).await.unwrap();
+    let row = w.c.read("shop_fulfilments", &f_id).await;
+    assert_eq!(row["status"], "pending");
+    assert!(row["last_error"].as_str().unwrap().contains("503"), "{row}");
+    assert_eq!(keelson::shop::send_due(&st, &owner).await.unwrap(), 0, "not due yet");
+    sqlx::query("update shop_fulfilments set next_at = now() where id = $1::uuid").bind(&f_id).execute(&owner).await.unwrap();
+    assert_eq!(keelson::shop::send_due(&st, &owner).await.unwrap(), 1);
+    assert_eq!(w.c.read("shop_fulfilments", &f_id).await["status"], "sent");
+    {
+        let seen = log.lock().unwrap();
+        assert_eq!(seen[0].2, "tok-1");
+        let sent = &seen[1].1["fulfillment"];
+        assert_eq!(sent["tracking_info"]["number"], "TRK9");
+        assert_eq!(sent["tracking_info"]["company"], "Parcel Co");
+        assert_eq!(sent["line_items_by_fulfillment_order"], json!([{"fulfillment_order_id":77}]), "only what is still open");
+    }
+    assert_books_balance(&mut w.c).await;
+
+    // WooCommerce.
+    log.lock().unwrap().clear();
+    let conn2 = w.c.make("shop_connections", json!({"name":"Woo","platform":"woocommerce","warehouse_id":w.wh,"shop_url":base})).await;
+    w.c.act("shop_connections", &conn2, "set_secret", json!({"secret":"s2"})).await;
+    w.c.act("shop_connections", &conn2, "set_shop_token", json!({"token":"ck_a:cs_b"})).await;
+    let path2 = w.c.read("shop_connections", &conn2).await["webhook_path"].as_str().unwrap().to_string();
+    let woo = json!({"id":900,"number":"900","currency":"GBP","billing":{"first_name":"W","last_name":"X","email":"w@shop.example"},"line_items":[{"sku":"W1","quantity":1,"total":"10.00","price":10}],"shipping_total":"0.00"}).to_string();
+    assert_eq!(crate::external::shop_post(&st, &path2, "x-wc-webhook-signature", "s2", &woo).await, StatusCode::OK);
+    let so2 = w.c.get("/api/r/sales_orders?sort=number&dir=desc").await["rows"][0]["id"].as_str().unwrap().to_string();
+    let sh3 = w.c.act("sales_orders", &so2, "create_shipment", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    w.c.call("PUT", &format!("/api/r/shipments/{sh3}"), Some(json!({"tracking_number":"W1"}))).await;
+    w.c.act("shipments", &sh3, "release", json!({})).await;
+    keelson::shop::send_due(&st, &owner).await.unwrap();
+    let seen = log.lock().unwrap().clone();
+    assert_eq!(seen[0].1["status"], "completed");
+    assert!(seen[0].2.starts_with("Basic "));
+    assert_eq!(seen[1].1["customer_note"], true);
+    assert!(seen[1].1["note"].as_str().unwrap().contains("W1"));
+
+    // A shop address cannot point inside the network when that is not allowed.
+    let safe = state().await;
+    assert!(!safe.cfg.allow_private_urls);
+    sqlx::query("update shop_fulfilments set status = 'pending', next_at = now(), attempts = 0 where external_id = '900'").execute(&owner).await.unwrap();
+    keelson::shop::send_due(&safe, &owner).await.unwrap();
+    let list = w.c.get("/api/r/shop_fulfilments?filter.status=pending").await;
+    assert!(list["rows"][0]["last_error"].as_str().unwrap().contains("cannot be used"), "{list}");
+}
+
+#[tokio::test]
+async fn a_companys_own_rules_stop_things_raise_tasks_and_send_email() {
+    let mut st = state().await;
+    let mut w = world(&st).await;
+    let outbox = Arc::new(Mutex::new(vec![]));
+    st.mailer = keelson::mail::Mailer::Capture(outbox.clone());
+    w.c.app = keelson::router(st.clone());
+    w.c.make("automation_rules", json!({"name":"Needs a reference","resource":"ar_invoices","action":"release","field":"reference","op":"empty","effect":"block","message":"Add the customer's order number first."})).await;
+    w.c.make("automation_rules", json!({"name":"Big sale","resource":"ar_invoices","action":"release","field":"total","op":"gt","value":"900","effect":"task","message":"Thank the customer"})).await;
+    w.c.make("automation_rules", json!({"name":"Tell finance","resource":"ar_invoices","action":"release","field":"total","op":"gt","value":"900","effect":"email","message":"Big invoice","email_to":"fin@t.example"})).await;
+    w.c.make("automation_rules", json!({"name":"Off","resource":"ar_invoices","action":"release","effect":"block","active":false})).await;
+    let inv = w.c.make("ar_invoices", json!({"party_id":w.customer,"lines":[{"description":"x","qty":"1","unit_price":"1000"}]})).await;
+    let (s, v) = w.c.act_raw("ar_invoices", &inv, "release", json!({})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(v["error"].as_str().unwrap().contains("order number"), "{v}");
+    assert_eq!(w.c.read("ar_invoices", &inv).await["status"], "draft");
+    assert!(outbox.lock().unwrap().is_empty(), "stopped, so nobody is told");
+    w.c.call("PUT", &format!("/api/r/ar_invoices/{inv}"), Some(json!({"reference":"PO1"}))).await;
+    w.c.act("ar_invoices", &inv, "release", json!({})).await;
+    let tasks = w.c.get("/api/r/activities").await;
+    assert_eq!(tasks["total"], 1);
+    assert!(tasks["rows"][0]["subject"].as_str().unwrap().starts_with("Thank the customer"));
+    let sent = outbox.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].to, "fin@t.example");
+    assert!(sent[0].subject.contains("Big invoice"));
+    // Below the line, neither fires.
+    let small = w.c.make("ar_invoices", json!({"party_id":w.customer,"reference":"PO2","lines":[{"description":"x","qty":"1","unit_price":"10"}]})).await;
+    w.c.act("ar_invoices", &small, "release", json!({})).await;
+    assert_eq!(w.c.get("/api/r/activities").await["total"], 1);
+    assert_eq!(outbox.lock().unwrap().len(), 1);
+    // Rules are for administrators.
+    let role = w.c.get("/api/r/roles?limit=100").await["rows"].as_array().unwrap().iter().find(|r| r["name"] == "Accountant").unwrap()["id"].clone();
+    let inv2 = w.c.post("/api/admin/invites", json!({"email":format!("{}@t.example", uuid::Uuid::new_v4()),"role_id":role})).await;
+    let mut acct = anon(&st);
+    acct.post("/api/auth/accept-invite", json!({"token":inv2["token"],"name":"A","password":"correct-horse-battery"})).await;
+    assert_eq!(acct.call("POST", "/api/r/automation_rules", Some(json!({"name":"X","resource":"ar_invoices","action":"release","effect":"block"}))).await.0, StatusCode::FORBIDDEN);
+    assert_books_balance(&mut w.c).await;
+}

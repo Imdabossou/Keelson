@@ -573,8 +573,8 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
                 vec![col("code","Code","text"), col("name","Employee","text"), col("national_insurance","NI number","text"), col("tax_code","Tax code","text"), col("taxable","Taxable pay","money"), col("tax","Income tax","money"), col("employee_ni","Employee NI","money"), col("employer_ni","Employer NI","money"), col("loans","Student loans","money"), col("statutory","Statutory pay","money")],
                 format!("select e.code, e.name, e.tax_reference as national_insurance, e.tax_code, sum(l.taxable_pay) as taxable, sum(l.statutory_pay) as statutory,
                      coalesce(sum((select sum(a.amount) from pay_run_amounts a join payroll_rates p on p.id = a.rate_id where a.line_id = l.id and p.code like 'PAYE%')),0) as tax,
-                     coalesce(sum((select sum(a.amount) from pay_run_amounts a join payroll_rates p on p.id = a.rate_id where a.line_id = l.id and p.code = 'NI-EE')),0) as employee_ni,
-                     coalesce(sum((select sum(a.amount) from pay_run_amounts a join payroll_rates p on p.id = a.rate_id where a.line_id = l.id and p.code = 'NI-ER')),0) as employer_ni,
+                     coalesce(sum((select sum(a.amount) from pay_run_amounts a join payroll_rates p on p.id = a.rate_id where a.line_id = l.id and p.code like 'NI-EE%')),0) as employee_ni,
+                     coalesce(sum((select sum(a.amount) from pay_run_amounts a join payroll_rates p on p.id = a.rate_id where a.line_id = l.id and p.code like 'NI-ER%')),0) as employer_ni,
                      coalesce(sum((select sum(a.amount) from pay_run_amounts a join payroll_rates p on p.id = a.rate_id where a.line_id = l.id and (p.code like 'SL-%' or p.code = 'PGL'))),0) as loans
                    from pay_run_lines l join pay_runs r on r.id = l.run_id join employees e on e.id = l.employee_id
                    where r.tax_year_start = '{start}' and r.status <> 'draft' group by e.code, e.name, e.tax_reference, e.tax_code order by e.code"),
@@ -642,8 +642,8 @@ async fn p32(c: &mut PgConnection, q: &Q) -> Result<Value> {
         let first = crate::rti::month_end_for(start, month - 1).succ_opt().expect("valid");
         let row = sqlx::query(
             "select coalesce(sum(a.amount) filter (where p.code like 'PAYE%'), 0)::numeric as tax,
-                    coalesce(sum(a.amount) filter (where p.code = 'NI-EE'), 0)::numeric as ee,
-                    coalesce(sum(a.amount) filter (where p.code = 'NI-ER'), 0)::numeric as er,
+                    coalesce(sum(a.amount) filter (where p.code like 'NI-EE%'), 0)::numeric as ee,
+                    coalesce(sum(a.amount) filter (where p.code like 'NI-ER%'), 0)::numeric as er,
                     coalesce(sum(a.amount) filter (where p.code like 'SL-%' or p.code = 'PGL'), 0)::numeric as loans
              from pay_run_amounts a join payroll_rates p on p.id = a.rate_id join pay_run_lines l on l.id = a.line_id join pay_runs r on r.id = l.run_id
              where r.tax_year_start = $1 and r.status <> 'draft' and r.pay_date between $2 and $3",

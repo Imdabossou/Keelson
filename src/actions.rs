@@ -69,7 +69,7 @@ pub async fn duplicate(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid) -> Re
     crud::create_record(c, ctx, r, body).await
 }
 
-pub async fn run(ctx: Ctx, State(st): State<AppState>, Path((name, id, action)): Path<(String, Uuid, String)>, body: Option<Json<Value>>) -> Result<Json<Value>> {
+pub async fn run(ctx: Ctx, State(st): State<AppState>, Path((name, id, action)): Path<(String, Uuid, String)>, headers: axum::http::HeaderMap, body: Option<Json<Value>>) -> Result<Json<Value>> {
     let r = crud::res(&name)?;
     let a = find_action(&r.actions, &action)?;
     ctx.need(a.perm)?;
@@ -84,7 +84,7 @@ pub async fn run(ctx: Ctx, State(st): State<AppState>, Path((name, id, action)):
         return crate::documents::email_letter(&ctx, &st, id).await;
     }
     if action == "file" {
-        return crate::hmrc::file_return(&ctx, &st, id).await;
+        return crate::hmrc::file_return(&ctx, &st, id, &params, &crate::auth::client_ip(&st, &headers)).await;
     }
     // These talk to an outside service, so they run outside a database transaction.
     if action == "pay_link" {
@@ -101,6 +101,18 @@ pub async fn run(ctx: Ctx, State(st): State<AppState>, Path((name, id, action)):
     }
     if action == "email_members" {
         return crate::depth::email_campaign(&ctx, &st, id).await;
+    }
+    if action == "set_shop_token" {
+        let token = params.get("token").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(|| AppError::Rule("Enter the access token.".into()))?;
+        let enc = st.vault.encrypt(token)?;
+        let mut tx = ctx.begin(&st).await?;
+        let done = sqlx::query("update shop_connections set api_token_enc = $2, version = version + 1 where id = $1").bind(id).bind(enc).execute(&mut *tx).await?;
+        if done.rows_affected() == 0 {
+            return Err(AppError::NotFound);
+        }
+        gl::audit(&mut tx, &ctx, r.name, Some(id), "set access token", None, None).await?;
+        tx.commit().await?;
+        return Ok(Json(json!({"message": "Access token saved."})));
     }
     if action == "new_secret" {
         return Ok(Json(crate::webhooks::new_secret(&ctx, &st, id, r).await?));
@@ -125,12 +137,22 @@ pub async fn run(ctx: Ctx, State(st): State<AppState>, Path((name, id, action)):
         tx.commit().await?;
         return Ok(Json(json!({"record": before, "redirect": null, "message": message})));
     }
+    if let Some(why) = crate::automation::check(&mut tx, r.name, &action, &before).await? {
+        return rule(why);
+    }
     // The row read above honours the resource's fixed filter, so a bill's id can't act through the invoice screen.
     let redirect = dispatch(&mut tx, &ctx, r, id, &action, &params).await?;
     let after = crud::read_row(&mut tx, r, id).await?;
     gl::audit(&mut tx, &ctx, r.name, Some(id), &action, Some(&before), Some(&after)).await?;
     crate::webhooks::emit(&mut tx, r.name, &action, id, &after).await?;
+    let mail = crate::automation::after(&mut tx, &ctx, r.name, &action, id, &after).await?;
     tx.commit().await?;
+    // The action has happened. A mail server's trouble is logged, and does not undo it.
+    for (to, subject, text) in mail {
+        if let Err(e) = st.mailer.send(&to, &subject, text).await {
+            tracing::error!("rule email failed: {e:#}");
+        }
+    }
     Ok(Json(json!({"record": after, "redirect": redirect})))
 }
 
@@ -1153,11 +1175,14 @@ async fn calculate_return(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<(
     sqlx::query("update invoice_tax_lines set return_id = null where return_id = $1").bind(id).execute(&mut *c).await?;
     sqlx::query("update invoice_tax_lines set return_id = $1 where return_id is null and date <= $2").bind(id).bind(to).execute(&mut *c).await?;
     let t = sqlx::query(
-        "select coalesce(sum(tax_base) filter (where side = 'ar' or reverse_charge), 0)::numeric as output,
-                coalesce(sum(tax_base) filter (where side = 'ap'), 0)::numeric as input,
-                coalesce(sum(net_base) filter (where side = 'ar'), 0)::numeric as sales,
-                coalesce(sum(net_base) filter (where side = 'ap'), 0)::numeric as purchases
-         from invoice_tax_lines where return_id = $1",
+        "select coalesce(sum(l.tax_base) filter (where (l.side = 'ar' or l.reverse_charge) and not (l.side = 'ap' and coalesce(t.ni_eu_goods, false))), 0)::numeric as output,
+                coalesce(sum(l.tax_base) filter (where l.side = 'ap' and l.reverse_charge and coalesce(t.ni_eu_goods, false)), 0)::numeric as acquisitions,
+                coalesce(sum(l.tax_base) filter (where l.side = 'ap'), 0)::numeric as input,
+                coalesce(sum(l.net_base) filter (where l.side = 'ar'), 0)::numeric as sales,
+                coalesce(sum(l.net_base) filter (where l.side = 'ap'), 0)::numeric as purchases,
+                coalesce(sum(l.net_base) filter (where l.side = 'ar' and coalesce(t.ni_eu_goods, false)), 0)::numeric as eu_goods_out,
+                coalesce(sum(l.net_base) filter (where l.side = 'ap' and coalesce(t.ni_eu_goods, false)), 0)::numeric as eu_goods_in
+         from invoice_tax_lines l left join tax_codes t on t.id = l.tax_code_id where l.return_id = $1",
     )
     .bind(id)
     .fetch_one(&mut *c)
@@ -1165,12 +1190,17 @@ async fn calculate_return(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<(
     let (output, input, sales, purchases): (Decimal, Decimal, Decimal, Decimal) = (t.get("output"), t.get("input"), t.get("sales"), t.get("purchases"));
     let dp = ctx.base_dp;
     let (b1, b4) = (crate::calc::round_dp(output, dp), crate::calc::round_dp(input, dp));
-    sqlx::query("update tax_returns set box1=$2, box2=0, box3=$2, box4=$3, box5=abs($2-$3), box6=round($4), box7=round($5), box8=0, box9=0, version=version+1 where id=$1")
+    // Northern Ireland's trade in goods with the EU: VAT on acquisitions has its own box, and values are shown again in boxes 8 and 9.
+    let b2 = crate::calc::round_dp(t.get("acquisitions"), dp);
+    sqlx::query("update tax_returns set box1=$2, box2=$6, box3=$2+$6, box4=$3, box5=abs($2+$6-$3), box6=round($4), box7=round($5), box8=round($7), box9=round($8), version=version+1 where id=$1")
         .bind(id)
         .bind(b1)
         .bind(b4)
         .bind(sales)
         .bind(purchases)
+        .bind(b2)
+        .bind(t.get::<Decimal, _>("eu_goods_out"))
+        .bind(t.get::<Decimal, _>("eu_goods_in"))
         .execute(&mut *c)
         .await?;
     Ok(())

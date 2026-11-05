@@ -193,6 +193,106 @@ pub async fn stock(ctx: Ctx, State(st): State<AppState>, Query(q): Query<HashMap
     Ok(Json(json!({"rows": rows})))
 }
 
+// ---------- telling the shop it has gone
+// Sent once the whole order has shipped. Shopify's and WooCommerce's calls follow their documentation, and have only met a stand-in.
+
+const MAX_TRIES: i32 = 8;
+
+/// Queued in the shipment's own transaction, so a rolled back shipment tells nobody.
+pub async fn queue_fulfilment(c: &mut PgConnection, order: Uuid, shipment: Uuid) -> Result<()> {
+    let short: bool = sqlx::query_scalar(
+        "select exists(select 1 from sales_order_lines l join items i on i.id = l.item_id where l.order_id = $1 and i.type in ('stock','kit') and not l.drop_ship and l.shipped_qty < l.qty)",
+    )
+    .bind(order)
+    .fetch_one(&mut *c)
+    .await?;
+    if short {
+        return Ok(());
+    }
+    sqlx::query(
+        "insert into shop_fulfilments (connection_id, external_id, shipment_id, carrier, tracking_number)
+         select o.connection_id, o.external_id, s.id, s.carrier, s.tracking_number from shop_orders o join shop_connections k on k.id = o.connection_id, shipments s
+         where o.sales_order_id = $1 and s.id = $2 and k.shop_url is not null and k.api_token_enc is not null",
+    )
+    .bind(order)
+    .bind(shipment)
+    .execute(&mut *c)
+    .await?;
+    Ok(())
+}
+
+pub async fn send_due(st: &AppState, owner: &sqlx::PgPool) -> anyhow::Result<usize> {
+    let tenants: Vec<Uuid> = sqlx::query_scalar("select distinct tenant_id from shop_fulfilments where status = 'pending' and next_at <= now()").fetch_all(owner).await?;
+    let mut sent = 0;
+    for tenant in tenants {
+        let mut tx = crate::db::tenant_tx(&st.pool, tenant, Uuid::nil()).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        let due = sqlx::query(
+            "update shop_fulfilments f set next_at = now() + interval '5 minutes', attempts = f.attempts + 1 from shop_connections k
+             where k.id = f.connection_id and f.id in (select id from shop_fulfilments where status = 'pending' and next_at <= now() order by created_at limit 50 for update skip locked)
+             returning f.id, f.attempts, f.external_id, f.carrier, f.tracking_number, k.platform, k.shop_url, k.api_token_enc",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        for d in due {
+            let id: Uuid = d.get("id");
+            let attempts: i32 = d.get("attempts");
+            let outcome = tell_shop(st, &d).await;
+            let mut tx = crate::db::tenant_tx(&st.pool, tenant, Uuid::nil()).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            match outcome {
+                Ok(()) => {
+                    sqlx::query("update shop_fulfilments set status = 'sent', last_error = null where id = $1").bind(id).execute(&mut *tx).await?;
+                    sent += 1;
+                }
+                Err(why) => {
+                    let status = if attempts >= MAX_TRIES { "failed" } else { "pending" };
+                    sqlx::query("update shop_fulfilments set status = $2, last_error = $3, next_at = now() + make_interval(mins => $4) where id = $1").bind(id).bind(status).bind(why).bind(attempts * attempts).execute(&mut *tx).await?;
+                }
+            }
+            tx.commit().await?;
+        }
+    }
+    Ok(sent)
+}
+
+async fn tell_shop(st: &AppState, d: &sqlx::postgres::PgRow) -> std::result::Result<(), String> {
+    let external: String = d.get("external_id");
+    if external.is_empty() || !external.chars().all(|c| c.is_ascii_digit()) {
+        return Err("The shop's order number is not one this can send back.".to_string());
+    }
+    let base: String = d.get::<Option<String>, _>("shop_url").unwrap_or_default().trim_end_matches('/').to_string();
+    let token = st.vault.decrypt(&d.get::<Option<String>, _>("api_token_enc").unwrap_or_default()).map_err(|_| "The access token cannot be read.".to_string())?;
+    let (client, _) = crate::net::safe_client(&base, st.cfg.allow_private_urls).await.map_err(|e| e.to_string())?;
+    let (carrier, tracking): (Option<String>, Option<String>) = (d.get("carrier"), d.get("tracking_number"));
+    let bad = |what: &str| format!("The shop did not answer the {what}.");
+    let check = |res: reqwest::Response, what: &str| if res.status().is_success() { Ok(res) } else { Err(format!("The shop answered {} to the {what}.", res.status().as_u16())) };
+    if d.get::<String, _>("platform") == "woocommerce" {
+        let (key, secret) = token.split_once(':').ok_or("A WooCommerce token is the consumer key and secret, with a colon between them.")?;
+        let res = client.put(format!("{base}/wp-json/wc/v3/orders/{external}")).basic_auth(key, Some(secret)).json(&json!({"status": "completed"})).send().await.map_err(|_| bad("status update"))?;
+        check(res, "status update")?;
+        if let Some(t) = &tracking {
+            let note = format!("Shipped{}. Tracking: {t}", carrier.as_deref().map(|c| format!(" with {c}")).unwrap_or_default());
+            let res = client.post(format!("{base}/wp-json/wc/v3/orders/{external}/notes")).basic_auth(key, Some(secret)).json(&json!({"note": note, "customer_note": true})).send().await.map_err(|_| bad("tracking note"))?;
+            check(res, "tracking note")?;
+        }
+        return Ok(());
+    }
+    let res = client.get(format!("{base}/admin/api/2024-10/orders/{external}/fulfillment_orders.json")).header("X-Shopify-Access-Token", &token).send().await.map_err(|_| bad("fulfilment lookup"))?;
+    let found = crate::net::read_json(check(res, "fulfilment lookup")?).await.ok_or("The shop's answer could not be read.")?;
+    let open: Vec<Value> = found["fulfillment_orders"].as_array().into_iter().flatten().filter(|f| f["status"] == "open").map(|f| json!({"fulfillment_order_id": f["id"]})).collect();
+    // Already fulfilled in the shop, perhaps by hand. That is the outcome wanted.
+    if open.is_empty() {
+        return Ok(());
+    }
+    let mut fulfilment = json!({"line_items_by_fulfillment_order": open, "notify_customer": true});
+    if let Some(t) = &tracking {
+        fulfilment["tracking_info"] = json!({"number": t, "company": carrier});
+    }
+    let res = client.post(format!("{base}/admin/api/2024-10/fulfillments.json")).header("X-Shopify-Access-Token", &token).json(&json!({"fulfillment": fulfilment})).send().await.map_err(|_| bad("fulfilment"))?;
+    check(res, "fulfilment")?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

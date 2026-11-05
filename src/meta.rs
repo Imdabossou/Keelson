@@ -526,6 +526,7 @@ fn all() -> Vec<Res> {
             rf("sales_account_id", "Output tax account", "accounts"),
             rf("purchase_account_id", "Input tax account", "accounts"),
             boolean("reverse_charge", "Reverse charge").ls(),
+            boolean("ni_eu_goods", "Northern Ireland goods trade with the EU"),
             boolean("active", "Active").def("true").ls(),
         ],
     ));
@@ -951,6 +952,22 @@ fn all() -> Vec<Res> {
         &["code", "name"],
         vec![text("code", "Code").req().ls(), text("name", "Name").req().ls(), boolean("active", "Active").def("true").ls()],
     ));
+    v.push(Res {
+        search: vec!["name", "resource"],
+        fields: vec![
+            text("name", "Name").req().ls(),
+            text("resource", "Screen, like ar_invoices").req().ls(),
+            text("action", "When this happens, like release").req().ls(),
+            text("field", "Only if this field").ls(),
+            en("op", "Is", &["always", "eq", "ne", "gt", "lt", "empty", "not_empty"]).def("always").ls(),
+            text("value", "This value").ls(),
+            en("effect", "Then", &["block", "task", "email"]).req().ls(),
+            text("message", "Message"),
+            text("email_to", "Email to"),
+            boolean("active", "Active").def("true").ls(),
+        ],
+        ..base("automation_rules", "Rules", "Rule", "admin", "automation_rules", "name", "name")
+    });
     v.push(Res {
         search: vec!["name", "url"],
         hidden: vec!["secret_enc"],
@@ -1397,8 +1414,26 @@ fn all() -> Vec<Res> {
         ..base("edi_messages", "EDI messages", "EDI message", "sales", "edi_messages", "reference", "created_at desc")
     });
     v.push(Res {
+        search: vec!["external_id"],
+        can_create: false,
+        can_edit: false,
+        can_delete: false,
+        fields: vec![
+            text("external_id", "Shop order").ro().ls(),
+            rf("connection_id", "Shop", "shop_connections").ro().ls(),
+            rf("shipment_id", "Shipment", "shipments").ro().ls(),
+            text("carrier", "Carrier").ro(),
+            text("tracking_number", "Tracking number").ro().ls(),
+            en("status", "Status", &["pending", "sent", "failed"]).ro().ls(),
+            int("attempts", "Tries").ro(),
+            text("last_error", "Problem").ro().ls(),
+        ],
+        hidden: vec!["next_at"],
+        ..base("shop_fulfilments", "Tracking sent to shops", "Tracking update", "sales", "shop_fulfilments", "external_id", "created_at desc")
+    });
+    v.push(Res {
         search: vec!["name"],
-        hidden: vec!["secret_enc"],
+        hidden: vec!["secret_enc", "api_token_enc"],
         computed: vec![("webhook_path", "('/api/shop/' || t.tenant_id || '/' || t.id || '/orders')")],
         fields: vec![
             text("name", "Name").req().ls(),
@@ -1406,11 +1441,12 @@ fn all() -> Vec<Res> {
             text("webhook_path", "Send order webhooks to this path").ro().ls(),
             rf("warehouse_id", "Ship from", "warehouses"),
             rf("shipping_item_id", "Item for shipping charges", "items"),
+            text("shop_url", "Shop address, for sending tracking back"),
             boolean("prices_include_tax", "Shop prices include tax"),
             boolean("auto_confirm", "Confirm orders automatically").def("true"),
             boolean("active", "Active").def("true").ls(),
         ],
-        actions: vec![act("set_secret", "Set webhook secret", &[], "sales.write").params(vec![text("secret", "Webhook signing secret").req()])],
+        actions: vec![act("set_shop_token", "Set shop access token", &[], "sales.write").params(vec![text("token", "Shopify token, or WooCommerce key:secret").req()]), act("set_secret", "Set webhook secret", &[], "sales.write").params(vec![text("secret", "Webhook signing secret").req()])],
         ..base("shop_connections", "Web shops", "Web shop", "sales", "shop_connections", "name", "name")
     });
     v.push(Res {
@@ -1598,7 +1634,7 @@ fn all() -> Vec<Res> {
     v.push(master(
         // Everyone with a project can see who people are. Pay and personal details are for payroll only.
         Res {
-            hidden: vec!["payroll_active", "annual_salary", "hourly_wage", "tax_code", "tax_reference", "date_of_birth", "gender", "address", "postcode", "student_loan_plan", "postgraduate_loan", "pension_member", "pay_basis", "start_date", "leave_date"],
+            hidden: vec!["payroll_active", "annual_salary", "hourly_wage", "tax_code", "tax_reference", "date_of_birth", "gender", "address", "postcode", "student_loan_plan", "postgraduate_loan", "pension_member", "pay_basis", "start_date", "leave_date", "ni_category", "director", "pension_method"],
             ..base("employees", "Employees", "Employee", "projects", "employees", "code || ' ' || name", "code")
         },
         &["code", "name", "email"],
@@ -1937,6 +1973,9 @@ fn all() -> Vec<Res> {
             en("student_loan_plan", "Student loan plan", &["1", "2", "4", "5"]),
             boolean("postgraduate_loan", "Has a postgraduate loan"),
             boolean("pension_member", "In the workplace pension").ls(),
+            en("pension_method", "Pension paid by", &["net_pay", "relief_at_source", "salary_sacrifice"]).def("net_pay"),
+            en("ni_category", "National Insurance letter", &["A", "B", "C", "D", "E", "F", "H", "I", "J", "K", "L", "M", "N", "S", "V", "X", "Z"]).def("A").ls(),
+            boolean("director", "Company director, on the annual method"),
         ],
     ));
     v.push(Res {
@@ -1947,7 +1986,9 @@ fn all() -> Vec<Res> {
             text("name", "Name").req().ls(),
             en("paid_by", "Paid by", &["employee", "employer"]).def("employee").ls(),
             en("method", "Worked out", &["period_bands", "cumulative_bands"]).def("period_bands").ls(),
-            en("applies_to", "Only for", &["scotland", "plan_1", "plan_2", "plan_4", "plan_5", "postgraduate", "pension"]).ls(),
+            en("applies_to", "Only for", &["scotland", "plan_1", "plan_2", "plan_4", "plan_5", "postgraduate", "pension", "pension_net", "pension_ras", "pension_sacrifice"]).ls(),
+            text("ni_letters", "Only for National Insurance letters"),
+            boolean("reduces_pay", "Given up from pay, before tax and National Insurance"),
             money("allowance_annual", "Yearly allowance"),
             boolean("pre_tax", "Taken before income tax"),
             boolean("round_down", "Whole pounds"),

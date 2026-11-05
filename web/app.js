@@ -236,13 +236,36 @@ function dialog(title, bodyFn, submitLabel, onSubmit) {
   });
 }
 
+// HMRC asks for these with every filing, to help it spot fraud. They go with the filing and nowhere else.
+function clientDetails() {
+  let device = null;
+  try {
+    device = localStorage.getItem('ks-device');
+    if (!device) {
+      device = [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('');
+      localStorage.setItem('ks-device', device);
+    }
+  } catch { /* private mode: left out rather than made up */ }
+  const off = -new Date().getTimezoneOffset();
+  const abs = Math.abs(off);
+  const pad = (n) => String(n).padStart(2, '0');
+  return {
+    device_id: device,
+    user_agent: navigator.userAgent,
+    do_not_track: String(navigator.doNotTrack === '1'),
+    screens: `width=${screen.width}&height=${screen.height}&scaling-factor=${window.devicePixelRatio}&colour-depth=${screen.colorDepth}`,
+    window_size: `width=${window.innerWidth}&height=${window.innerHeight}`,
+    timezone: `UTC${off < 0 ? '-' : '+'}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`,
+  };
+}
+
 function runAction(r, a, id, rec) {
   const vals = {};
   a.params.forEach((p) => { vals[p.name] = defaultValue(p); });
   const needDialog = a.params.length || a.confirm;
   const perform = async () => {
     const path = id ? `/r/${r.name}/${id}/actions/${a.name}` : `/r/${r.name}/actions/${a.name}`;
-    return api('POST', path, vals);
+    return api('POST', path, a.name === 'file' ? { ...vals, ...clientDetails() } : vals);
   };
   if (!needDialog) return perform();
   const pickerParams = (p) => (['ar_invoices', 'ap_bills'].includes(p.target) ? () => ({ open: 1, party: rec && rec.party_id }) : undefined);

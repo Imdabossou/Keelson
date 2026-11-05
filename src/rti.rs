@@ -87,7 +87,7 @@ pub async fn fps(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>) -> 
     }
     let (pay_date, period, periods, year): (NaiveDate, i32, i32, NaiveDate) = (r.get("pay_date"), r.get("period_no"), r.get("periods_per_year"), r.get("tax_year_start"));
     let lines = sqlx::query(
-        "select l.id, l.employee_id, l.hours, l.gross, l.taxable_pay, e.code, e.name, e.tax_reference, e.date_of_birth, e.gender, e.tax_code, e.start_date, e.leave_date, e.address, e.postcode
+        "select l.id, l.employee_id, l.hours, l.gross, l.taxable_pay, e.ni_category, e.code, e.name, e.tax_reference, e.date_of_birth, e.gender, e.tax_code, e.start_date, e.leave_date, e.address, e.postcode
          from pay_run_lines l join employees e on e.id = l.employee_id where l.run_id = $1 order by e.code",
     )
     .bind(id)
@@ -147,8 +147,11 @@ pub async fn fps(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>) -> 
         let period_tag = if periods == 12 { format!("<MonthNo>{period}</MonthNo>") } else { format!("<WeekNo>{period}</WeekNo>") };
         writeln!(xml, "<Payment><PayFreq>{}</PayFreq><PmtDate>{pay_date}</PmtDate>{period_tag}<PeriodsCovered>1</PeriodsCovered><TaxCode>{}</TaxCode><TaxablePay>{}</TaxablePay><TaxDeductedOrRefunded>{}</TaxDeductedOrRefunded><StudentLoanRecovered>{}</StudentLoanRecovered><PostgradLoanRecovered>{}</PostgradLoanRecovered></Payment>",
             pay_freq(periods), esc(&code.clone().unwrap_or_default()), money(l.get("taxable_pay")), money(amt("PAYE")), money(amt("SL-")), money(amt("PGL"))).ok();
-        writeln!(xml, "<NIlettersAndValues><NIletter>A</NIletter><GrossEarningsForNICsInPd>{}</GrossEarningsForNICsInPd><EmpeeContribnsInPd>{}</EmpeeContribnsInPd><EmpContribnsInPd>{}</EmpContribnsInPd></NIlettersAndValues></Employment></Employee>",
+        let letter: String = l.get("ni_category");
+        if letter != "X" {
+        writeln!(xml, "<NIlettersAndValues><NIletter>{letter}</NIletter><GrossEarningsForNICsInPd>{}</GrossEarningsForNICsInPd><EmpeeContribnsInPd>{}</EmpeeContribnsInPd><EmpContribnsInPd>{}</EmpContribnsInPd></NIlettersAndValues></Employment></Employee>",
             money(l.get("gross")), money(amt("NI-EE")), money(amt("NI-ER"))).ok();
+        }
     }
     xml.push_str("</FullPaymentSubmission>\n</IRenvelope>\n");
     tx.commit().await?;

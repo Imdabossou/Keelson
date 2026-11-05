@@ -401,13 +401,16 @@ async fn vat_return_is_filed_with_hmrc_once() {
     assert_eq!(w.c.read("tax_returns", &ret).await["status"], "final", "a refusal changes nothing");
     *refuse.lock().unwrap() = false;
 
-    let done = w.c.act("tax_returns", &ret, "file", json!({})).await;
+    let done = w.c.act("tax_returns", &ret, "file", json!({"device_id":"abc123","timezone":"UTC+01:00","screens":"width=1&height=2&scaling-factor=1&colour-depth=24\u{1}"})).await;
     assert_eq!(done["record"]["status"], "filed");
     assert_eq!(done["record"]["filing_reference"], "FB-1234");
     let sent = filed.lock().unwrap().clone();
     assert_eq!(sent.len(), 1);
     let (body, headers) = &sent[0];
     assert_eq!(body["periodKey"], "26A1");
+    assert_eq!(headers["gov-client-device-id"], "abc123", "what the browser sent travels with the filing");
+    assert_eq!(headers["gov-client-timezone"], "UTC+01:00");
+    assert!(headers.contains_key("gov-client-screens"));
     assert_eq!(num(&body["vatDueSales"]), d("200.10"));
     assert_eq!(num(&body["netVatDue"]), d("200.10"));
     assert_eq!(body["totalValueSalesExVAT"].to_string(), "1001", "whole pounds, as HMRC requires");
@@ -640,7 +643,7 @@ fn shop_sig(secret: &str, body: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes())
 }
 
-async fn shop_post(st: &keelson::AppState, path: &str, header_name: &str, secret: &str, body: &str) -> StatusCode {
+pub(crate) async fn shop_post(st: &keelson::AppState, path: &str, header_name: &str, secret: &str, body: &str) -> StatusCode {
     let req = Request::builder().method("POST").uri(path).header(header_name, shop_sig(secret, body)).header(header::HOST, "erp.test").body(axum::body::Body::from(body.to_string())).unwrap();
     keelson::router(st.clone()).oneshot(req).await.unwrap().status()
 }

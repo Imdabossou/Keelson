@@ -91,7 +91,7 @@ impl Limiter {
     }
 }
 
-fn client_ip(state: &AppState, headers: &HeaderMap) -> String {
+pub fn client_ip(state: &AppState, headers: &HeaderMap) -> String {
     if state.cfg.trust_proxy {
         if let Some(ip) = headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()) {
             return ip.to_string();

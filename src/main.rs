@@ -87,6 +87,9 @@ async fn main() -> Result<()> {
                         if let Err(e) = keelson::webhooks::deliver_due(&sender, &sender_owner).await {
                             tracing::error!("webhook delivery: {e:#}");
                         }
+                        if let Err(e) = keelson::shop::send_due(&sender, &sender_owner).await {
+                            tracing::error!("shop fulfilment: {e:#}");
+                        }
                     }
                 });
                 let sched = st.clone();

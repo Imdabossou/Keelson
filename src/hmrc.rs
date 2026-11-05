@@ -144,9 +144,32 @@ fn with_headers(req: reqwest::RequestBuilder, token: &str, ctx: &Ctx) -> reqwest
         .header("Accept", "application/vnd.hmrc.1.0+json")
         .header("Gov-Client-Connection-Method", "WEB_APP_VIA_SERVER")
         .header("Gov-Client-User-IDs", format!("keelson={}", ctx.user_id))
-        .header("Gov-Client-Timezone", "UTC+00:00")
         .header("Gov-Vendor-Product-Name", "Keelson")
         .header("Gov-Vendor-Version", format!("keelson={}", env!("CARGO_PKG_VERSION")))
+}
+
+/// What the browser told us about itself when the person pressed File, passed on as HMRC asks. Nothing here is made up: what we do not know is left out.
+fn with_client(mut req: reqwest::RequestBuilder, client: &Value, ip: &str) -> reqwest::RequestBuilder {
+    let clean = |k: &str| client.get(k).and_then(Value::as_str).map(|s| s.chars().filter(|c| c.is_ascii() && !c.is_ascii_control()).take(500).collect::<String>()).filter(|s| !s.is_empty());
+    for (key, header) in [
+        ("device_id", "Gov-Client-Device-ID"),
+        ("user_agent", "Gov-Client-Browser-JS-User-Agent"),
+        ("do_not_track", "Gov-Client-Browser-Do-Not-Track"),
+        ("screens", "Gov-Client-Screens"),
+        ("window_size", "Gov-Client-Window-Size"),
+        ("timezone", "Gov-Client-Timezone"),
+    ] {
+        if let Some(v) = clean(key) {
+            req = req.header(header, v);
+        }
+    }
+    if clean("timezone").is_none() {
+        req = req.header("Gov-Client-Timezone", "UTC+00:00");
+    }
+    if ip != "direct" {
+        req = req.header("Gov-Client-Public-IP", ip.to_string()).header("Gov-Client-Public-IP-Timestamp", chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string());
+    }
+    req
 }
 
 async fn vrn_of(ctx: &Ctx, st: &AppState) -> Result<String> {
@@ -163,7 +186,7 @@ pub async fn obligations(ctx: Ctx, State(st): State<AppState>, Query(q): Query<H
     let today = chrono::Local::now().date_naive();
     let from = q.get("from").cloned().unwrap_or_else(|| (today - chrono::Duration::days(365)).to_string());
     let to = q.get("to").cloned().unwrap_or_else(|| today.to_string());
-    let res = with_headers(reqwest::Client::new().get(format!("{}/organisations/vat/{vrn}/obligations", base(&st))).query(&[("from", from), ("to", to)]), &token, &ctx).send().await.map_err(|e| anyhow::anyhow!("hmrc: {e}"))?;
+    let res = with_client(with_headers(reqwest::Client::new().get(format!("{}/organisations/vat/{vrn}/obligations", base(&st))).query(&[("from", from), ("to", to)]), &token, &ctx), &Value::Null, "direct").send().await.map_err(|e| anyhow::anyhow!("hmrc: {e}"))?;
     if !res.status().is_success() {
         return rule("HMRC did not return the filing periods. Check the VAT number and connection.");
     }
@@ -180,7 +203,7 @@ fn num0(d: Decimal) -> Value {
 
 /// Sends a final return. The answer comes back before anything changes here, so a refusal leaves it ready to retry.
 /// Holding the row's lock through the call stops the same return being filed twice.
-pub async fn file_return(ctx: &Ctx, st: &AppState, id: Uuid) -> Result<Json<Value>> {
+pub async fn file_return(ctx: &Ctx, st: &AppState, id: Uuid, client: &Value, ip: &str) -> Result<Json<Value>> {
     let r = crud::res("tax_returns")?;
     let vrn = vrn_of(ctx, st).await?;
     let token = access_token(ctx, st).await?;
@@ -204,7 +227,7 @@ pub async fn file_return(ctx: &Ctx, st: &AppState, id: Uuid) -> Result<Json<Valu
         "totalAcquisitionsExVAT": num0(row.get("box9")),
         "finalised": true,
     });
-    let res = with_headers(reqwest::Client::new().post(format!("{}/organisations/vat/{vrn}/returns", base(st))).json(&body), &token, ctx).send().await.map_err(|e| anyhow::anyhow!("hmrc: {e}"))?;
+    let res = with_client(with_headers(reqwest::Client::new().post(format!("{}/organisations/vat/{vrn}/returns", base(st))).json(&body), &token, ctx), client, ip).send().await.map_err(|e| anyhow::anyhow!("hmrc: {e}"))?;
     let code = res.status();
     let answer: Value = res.json().await.unwrap_or(Value::Null);
     if !code.is_success() {
