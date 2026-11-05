@@ -78,7 +78,7 @@ pub async fn bom_costs(c: &mut PgConnection) -> Result<Value> {
         let money = |d: Decimal| round_dp(d, 4);
         rows.push(json!({"bom": b.get::<String, _>("code"), "sku": b.get::<String, _>("sku"), "name": b.get::<String, _>("name"), "material": money(r.material), "labour": money(r.labour), "overhead": money(r.overhead), "outside": money(r.outside), "unit_cost": money(r.total()), "held": money(held), "difference": money(r.total() - held)}));
     }
-    Ok(json!({"columns": [col("bom", "Bill", "text"), col("sku", "SKU", "text"), col("name", "Item", "text"), col("material", "Materials", "decimal"), col("labour", "Labour", "decimal"), col("overhead", "Overhead", "decimal"), col("outside", "Outside work", "decimal"), col("unit_cost", "Cost to make one", "decimal"), col("held", "On the books at", "decimal"), col("difference", "Difference", "decimal")], "rows": rows}))
+    Ok(json!({"columns": [col("bom", "Bill", "text"), col("sku", "SKU", "text"), col("name", "Item", "text"), col("material", "Materials", "money"), col("labour", "Labour", "money"), col("overhead", "Overhead", "money"), col("outside", "Outside work", "money"), col("unit_cost", "Cost to make one", "money"), col("held", "On the books at", "money"), col("difference", "Difference", "money")], "rows": rows}))
 }
 
 fn col(key: &str, label: &str, kind: &str) -> Value {
