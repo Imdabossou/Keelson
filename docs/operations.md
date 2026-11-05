@@ -66,7 +66,7 @@ year, this year and next year; use Generate year for more.
 
 ## Background work
 
-`keelson serve` runs two loops when it has the owner database connection (`DATABASE_ADMIN_URL`): recurring documents every hour, and webhook deliveries every 30 seconds. Without that connection neither runs, and webhooks wait in the queue. Failed deliveries retry up to 8 times, waiting longer each time, then show as failed under Webhook deliveries. Several servers can run together: a delivery is claimed before it is sent.
+`keelson serve` runs two loops when it has the owner database connection (`DATABASE_ADMIN_URL`): recurring documents every hour, and webhook deliveries and tracking sent to shops every 30 seconds. Without that connection neither runs, and webhooks wait in the queue. Failed deliveries retry up to 8 times, waiting longer each time, then show as failed under Webhook deliveries. Several servers can run together: a delivery is claimed before it is sent.
 
 ## Campaign email
 

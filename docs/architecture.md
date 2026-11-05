@@ -85,3 +85,15 @@ write edits drafts and master data, post does anything that affects the books.
 ## The service worker
 
 `web/sw.js` only ever stores the app's own files, and returns early for anything under `/api/`, so company data is never kept on a device.
+
+## Bank details
+
+`ks_bank_change` is a trigger on `business_accounts`: any change to sort code, account number, IBAN or BIC clears the confirmation and records who made it, so no code path can skip the second person. Payment runs and bank files both check it.
+
+## Retention
+
+Held amounts are `invoice_adjustments` of kind `retention`, posted to their own accounts. Undoing settlements skips them. `release_retention` reverses them, and aging for past dates still shows what was held then.
+
+## Rates by National Insurance letter
+
+`payroll_rates.ni_letters` says which letters a rate serves, and the bands are data. Rates that reduce pay (`reduces_pay`) run first, so tax and National Insurance never see the sacrificed amount, while pension contributions stay based on the salary agreed.

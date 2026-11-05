@@ -20,23 +20,23 @@ before relying on it, and take your accountant's advice before using it for stat
 |---|---|
 | General ledger | Chart of accounts, journals with draft, post and reverse, financial periods with close and reopen, budgets, branch reporting, exchange rates, period-end revaluation of foreign currency balances. Cost centres on journals and bill or invoice lines, with an income statement for each. Allocations that split an account across others by fixed shares, once per period |
 | Group | Reports across companies, translated into one currency with intercompany balances eliminated, and intercompany postings that land in both sets of books at once |
-| Receivables | Customers, invoices, credit notes, payments, part payments, unapplied cash, credit limits, aging, statements, emailed invoices, card payment links. Early settlement discounts, write-offs, undoing a bounced or wrong settlement, credit hold, branded PDF invoices and statements, overdue letters by level |
-| Payables | Vendors, bills, credit notes, payments, aging, three-way match to receipts with price variance. Payment runs that pick what is due and take any discount, with bank files as CSV or ISO 20022 (pain.001), and undoing a payment |
+| Receivables | Customers, invoices, credit notes, payments, part payments, unapplied cash, credit limits, aging, statements, emailed invoices, card payment links. Early settlement discounts, write-offs, undoing a bounced or wrong settlement, credit hold, branded PDF invoices and statements, overdue letters by level. Retention held back from what is owed until released. Undo one settlement or all of them |
+| Payables | Vendors, bills, credit notes, payments, aging, three-way match to receipts with price variance. Payment runs that pick what is due and take any discount, with bank files as CSV or ISO 20022 (pain.001), and undoing a payment. Retention on bills. New vendor bank details need a second person before any money goes there |
 | Cash | Bank accounts, cash transactions, OFX, camt.053, MT940 and CSV statements, a push API and an open banking adapter for feeds, automatic matching, rules that book the rest, reconciliation report. A 13 week cash forecast |
-| Sales | Quotes, orders, partial shipments, drop shipping, invoicing what has shipped, customer returns, commissions, X12 and EDIFACT with trading partners, Shopify and WooCommerce orders. Price lists with quantity breaks and dates, customer discounts, blanket orders with call-offs, kits, shipment tracking numbers |
+| Sales | Quotes, orders, partial shipments, drop shipping, invoicing what has shipped, customer returns, commissions, X12 and EDIFACT with trading partners, Shopify and WooCommerce orders. Price lists with quantity breaks and dates, customer discounts, blanket orders with call-offs, kits, shipment tracking numbers. Tracking sent back to Shopify or WooCommerce once an order has fully shipped |
 | Purchasing | Orders, partial receipts, goods received not invoiced, billing from receipts, landed cost, vendor returns. Requisitions with approval that become one order per vendor, raised by hand or from reorder points. Blanket orders |
-| Inventory | Stock, non-stock and service items, moving average, standard or FIFO cost, units of measure, multiple warehouses, bins, lots and serial numbers with expiry and full trace, transfers, automatic recosting of backdated movements. Stock counts and cycle counts, barcodes and a scan screen for lookups and counting, item variants, kits |
-| Manufacturing | Multi-level bills of material, routings, work centers, labour and overhead absorbed into stock, forward scheduling against capacity, material requirements planning |
-| Payroll | Gross to net with bands held as data, cumulative tax, payslips, posting and payment. UK rates for 2026 to 2027 load with one click: PAYE tax codes, Scottish income tax, National Insurance, student and postgraduate loans, workplace pensions, statutory pay with reclaims, P32, P60, auto-enrolment report, RTI files |
+| Inventory | Stock, non-stock and service items, moving average, standard or FIFO cost, units of measure, multiple warehouses, bins, lots and serial numbers with expiry and full trace, transfers, automatic recosting of backdated movements. Stock counts and cycle counts, barcodes and a scan screen for lookups and counting, item variants, kits. Transfers with stock in transit on its own ledger account, pick waves that add up one walk round the shelves, a packing check by scanner, returns in any unit and of kits as their parts |
+| Manufacturing | Multi-level bills of material, routings, work centers, labour and overhead absorbed into stock, forward scheduling against capacity, material requirements planning. Units on bills of material, shop floor clocking with scrap, steps done by outside vendors with the cost owed from completion, and work centers that stand in for each other when scheduling |
+| Payroll | Gross to net with bands held as data, cumulative tax, payslips, posting and payment. UK rates for 2026 to 2027 load with one click: PAYE tax codes, Scottish income tax, National Insurance, student and postgraduate loans, workplace pensions, statutory pay with reclaims, P32, P60, auto-enrolment report, RTI files. Every National Insurance letter, the annual method for directors, and pensions by net pay, relief at source or salary sacrifice |
 | Projects | Projects, tasks, budgets, employees, time entry, billing time, profitability. Milestone billing, change orders that move the budget |
 | Field service | Service orders, technician appointments with double-booking protection, equipment and warranty, parts from stock, invoicing |
 | Customers and leads | Leads, conversion to customer, contacts, opportunities, pipeline, activities, quotes from opportunities, and a customer portal showing each customer only their own invoices, orders and service jobs. Support cases with due times by priority, raised by staff or through the portal. Campaigns with results and cost per lead, and email to members with an unsubscribe link |
 | Finance processes | Approval rules by amount, where nobody approves their own and edits void an approval. Recurring invoices, bills and journals that raise themselves. Deferred revenue and prepaid costs released month by month. Expense claims. Approval chains with several steps, where two signatures have to come from two people |
 | Fixed assets | Classes, straight line and reducing balance depreciation, disposal with gain or loss |
-| Tax | Per-line tax, compound and multi-part taxes, reverse charge, zones that choose the code by customer and item category, VAT returns, filing with HMRC Making Tax Digital |
+| Tax | Per-line tax, compound and multi-part taxes, reverse charge, zones that choose the code by customer and item category, VAT returns, filing with HMRC Making Tax Digital. Boxes 2, 8 and 9 for Northern Ireland trade in goods with the EU, and the browser details HMRC asks for when filing |
 | Currencies | Each currency's own decimal places: none for yen, three for dinars, as a transaction or base currency |
-| Customising | Custom fields on any screen, with filtering and CSV. A report designer over approved datasets, with grouping, totals, filters and saved reports, which can never exceed a role's rights |
-| Reports | 35 built in, including trial balance, income statement, balance sheet, cash flow, general ledger, budget against actual, tax detail, aging, statements, bank reconciliation, stock valuation, lot trace, material requirements, work center load, payslips, sales analysis, project profitability, pipeline and asset register. All export to CSV and print |
+| Customising | Custom fields on any screen, with filtering and CSV. A report designer over approved datasets, with grouping, totals, filters and saved reports, which can never exceed a role's rights. Rules a company writes itself: when something happens to a document and a field meets a condition, stop it, raise a task or send an email |
+| Reports | 37 built in, including trial balance, income statement, balance sheet, cash flow, general ledger, budget against actual, tax detail, aging, statements, bank reconciliation, stock valuation, lot trace, material requirements, work center load, payslips, sales analysis, project profitability, pipeline and asset register. All export to CSV and print |
 | Platform | Many companies per user, invitations, built-in and custom roles, two-factor sign-in, single sign-on with OpenID Connect, email confirmation, password reset, subscription billing through Stripe, API tokens, REST API with an OpenAPI document, audit trail, notes and file attachments on every record, CSV import and export, whole-company data export, optimistic locking, light and dark themes, phone layouts. A home screen each person arranges, with saved reports on it. Installable as an app. Signed outbound webhooks with retries |
 
 ## Why the books stay right
@@ -138,7 +138,7 @@ Tests cover all of the below against stand-ins that behave like the outside serv
 
 - **Stripe**: subscription billing, and customers paying invoices by card through the company's own Stripe account. Try with test keys before taking money.
 - **OpenID Connect**: tested with a stand-in provider. Try with yours, such as Microsoft Entra, Google or Okta.
-- **HMRC VAT**: the Making Tax Digital calls default to HMRC's sandbox. Going live needs HMRC to approve the software, and it sends only the fraud prevention headers a server can honestly state. HMRC also expects details from the browser, which is not done yet.
+- **HMRC VAT**: the Making Tax Digital calls default to HMRC's sandbox. Going live needs HMRC to approve the software. Fraud prevention headers now include what the browser reports, but public port, multi-factor and vendor IP details are not sent, and HMRC has never checked any of them.
 - **HMRC RTI**: Full Payment Submission and Employer Payment Summary **files** are produced, from memory of the format. They have not been checked against HMRC's schema or test service, and nothing sends them. Treat them as a starting point, and file through recognised software until they are proven.
 - **Bank feeds**: the GoCardless Bank Account Data adapter. Statement files (OFX, camt.053, MT940, CSV) are parsed from documented formats, but have only met sample files, so try your bank's.
 - **Shopify and WooCommerce**: webhooks and order formats follow their documentation. Try with a development store.
@@ -146,6 +146,7 @@ Tests cover all of the below against stand-ins that behave like the outside serv
 - **SMTP**: delivery through a real mail server.
 - **Bank payment files**: pain.001.001.03 and the CSV are built from the published structure and have not been loaded into a real bank. Banks differ on what they accept, so send a small test run first.
 - **Webhooks**: delivered, signed and retried against a local test receiver only.
+- **Tracking to shops**: Shopify's fulfilment calls and WooCommerce's order calls follow their documentation, and have only met a stand-in.
 - **Installing the app**: the manifest and worker load in Chromium. Installing on a real phone has not been tried.
 
 ## Accountant's checklist
@@ -153,23 +154,26 @@ Tests cover all of the below against stand-ins that behave like the outside serv
 Figures come from official sources, and match hand-worked examples, but **this is not recognised payroll software**. Have an accountant check these before relying on them:
 
 - UK rates load for 2026 to 2027 from the GOV.UK tables, and do not update themselves. The 3% employer and 5% employee pension split is the legal minimum as commonly stated, and worth confirming for your scheme.
-- Pensions are built as a net pay arrangement. Relief at source and salary sacrifice are not.
+- Net pay, relief at source and salary sacrifice are all built, on qualifying earnings at 5% and 3%. Relief at source deducts 4%, leaving the scheme to claim the rest. Salary sacrifice does not check pay stays above the minimum wage.
 - Statutory pay works out rates and reclaims from an average earnings figure you enter. Eligibility checks, and working out that average, are for you. Week limits are from memory of the rules, and editable.
-- Only National Insurance category A is built in. Apprentices, under-21s and directors' annual earnings periods are not.
+- All National Insurance letters use GOV.UK's 2026 to 2027 tables, but nothing checks someone qualifies for a letter, or the time limits on Freeport and Investment Zone rates. The director's annual method assumes a full year: someone appointed part way through needs a shorter earnings period, which is not built.
 - The auto-enrolment report assesses by age and pay. It does not send letters, or handle postponement, and uses 22 to 65 as the age range.
+- Retention takes its share of the total including VAT, and the VAT is reported when the invoice is released. HMRC's rules on when VAT falls due on retentions may mean it should wait. Check this before using it for construction work.
+- A customer return of a FIFO or serial item comes back at what the last matching shipment left at. Lots and serials do not carry their own cost.
 
 ## Known gaps
 
 What a business moving from a mature ERP would still miss:
 
-- **Real use.** No company has run on this. Features exist and tests pass, but nothing has met a year of someone's real, messy trading. This is the largest gap, and code cannot close it.
-- **Other languages and countries.** The interface is English only. Other countries' returns can be worked out from the tax detail, but only UK VAT files directly, and payroll is UK only. Boxes 2, 8 and 9 for Northern Ireland trade stay at zero.
-- **Reversing write-offs through a document's life.** Undo takes back everything on a document at once, not one settlement at a time.
-- **Kits.** A kit's parts cannot be lot or serial picked by hand, and returned kits go back as parts with a stock adjustment.
-- **Warehouse work.** No wave picking, packing stations, or two-step transfers with stock in transit. Scanning is a screen that works with any scanner acting as a keyboard, not a native app.
-- **Depth in places.** No FIFO or serial-level cost in returns, unit conversion on returns and bills of material, shop floor data collection, finite capacity across work centers, subcontracting, retainage, or a workflow editor.
-- **Fulfilment back to shops.** Tracking numbers reach the customer portal and webhooks. Nothing writes them back into Shopify or WooCommerce.
-- **Bank detail changes.** Changing a vendor's bank details is in the audit trail, but needs no second person. Add that to your own controls.
+- **Real use.** No company has run on this. Features exist and tests pass, but nothing has met a year of someone's real, messy trading.
+- **Other languages and countries.** English and the UK only, by choice for now. Other countries' returns can be worked out from the tax detail, but only UK VAT files directly, and payroll rates are UK only.
+- **Sending payroll to HMRC.** The FPS and EPS files are produced, but nothing submits them. File through recognised software such as HMRC's Basic PAYE Tools.
+- **EDI transport.** Files are built, but getting them to a partner (AS2, SFTP, a VAN) is not included.
+- **Mobile.** Installs as an app from the browser and works with any scanner that acts as a keyboard. No native apps, and no working offline with records.
+- **Shops.** Tracking goes back only when the whole order has shipped, not shipment by shipment.
+- **A workflow designer.** Company rules can stop an action, raise a task or send an email. Custom document states and drawn flows are not built.
+- **Manufacturing.** Scheduling takes the earliest finish step by step. It does not optimise across a whole plant, handle engineering change control, or send material to subcontractors.
+- **Payroll eligibility.** Statutory pay needs its average earnings figure entered, and its eligibility checked by a person. Auto-enrolment does not send letters or handle postponement.
 - **Certification.** No SOC 2, ISO 27001, or independent penetration test. The security review so far was by the same author as the code.
 
 Backdated stock is corrected to cost of sales, even where the affected issue was a transfer or production. FIFO items take backdated receipts into the right place for future issues, but do not restate issues already made. Period-end revaluation stands as the new carrying value rather than reversing the next day. Group translation uses closing rates for both reports.
