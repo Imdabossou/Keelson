@@ -63,8 +63,8 @@ pub async fn healthz(State(st): State<AppState>) -> Result<Json<Value>> {
 
 /// The screens, actions and reports the caller's role can reach.
 pub async fn meta(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>> {
-    let resources: Vec<&meta::Res> = meta::RESOURCES.iter().filter(|r| ctx.can(&r.perm("read"))).collect();
-    let reports: Vec<&meta::Report> = meta::REPORTS.iter().filter(|r| ctx.can(&format!("{}.read", r.module))).collect();
+    let resources: Vec<&meta::Res> = meta::RESOURCES.iter().filter(|r| ctx.can_res(r, "read")).collect();
+    let reports: Vec<&meta::Report> = meta::REPORTS.iter().filter(|r| ctx.can_report(r.name, r.module)).collect();
     let currencies: Value = sqlx::query_scalar("select jsonb_object_agg(code, decimals) from currencies").fetch_one(&st.pool).await?;
     let mut tx = ctx.begin(&st).await?;
     // Customers in the portal see none of how a company has set itself up.

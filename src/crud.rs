@@ -231,7 +231,7 @@ async fn list_rows(c: &mut PgConnection, r: &Res, q: &HashMap<String, String>, l
 
 pub async fn list(ctx: Ctx, State(st): State<AppState>, Path(name): Path<String>, Query(q): Query<HashMap<String, String>>) -> Result<Json<Value>> {
     let r = res(&name)?;
-    ctx.need(&r.perm("read"))?;
+    ctx.need_res(r, "read")?;
     let limit = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(50i64).clamp(1, 500);
     let offset = q.get("offset").and_then(|v| v.parse().ok()).unwrap_or(0i64).max(0);
     let mut tx = ctx.begin(&st).await?;
@@ -250,7 +250,7 @@ pub async fn lookup(ctx: Ctx, State(st): State<AppState>, Path(name): Path<Strin
             return Err(AppError::Forbidden("Your role does not allow this.".into()));
         }
     } else {
-        ctx.need(&r.perm("read"))?;
+        ctx.need_res(r, "read")?;
     }
     let key = if r.table == "currencies" { "code" } else { "id" };
     let label = qualify(r.label_sql);
@@ -302,7 +302,7 @@ pub async fn read_row(c: &mut PgConnection, r: &Res, id: Uuid) -> Result<Value> 
 
 pub async fn get(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Path<(String, Uuid)>) -> Result<Json<Value>> {
     let r = res(&name)?;
-    ctx.need(&r.perm("read"))?;
+    ctx.need_res(r, "read")?;
     let mut tx = ctx.begin(&st).await?;
     let row = read_row(&mut tx, r, id).await?;
     tx.commit().await?;
@@ -565,7 +565,7 @@ fn parse_fixed(v: &str) -> Value {
 
 pub async fn create(ctx: Ctx, State(st): State<AppState>, Path(name): Path<String>, Json(body): Json<Value>) -> Result<Json<Value>> {
     let r = res(&name)?;
-    ctx.need(&r.perm("write"))?;
+    ctx.need_res(r, "write")?;
     if !r.can_create {
         return rule(format!("{} are not created directly.", r.title));
     }
@@ -605,7 +605,7 @@ async fn ensure_admin_remains(c: &mut PgConnection) -> Result<()> {
 
 pub async fn update(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Path<(String, Uuid)>, Json(body): Json<Value>) -> Result<Json<Value>> {
     let r = res(&name)?;
-    ctx.need(&r.perm("write"))?;
+    ctx.need_res(r, "write")?;
     if !r.can_edit {
         return rule(format!("{} cannot be edited.", r.title));
     }
@@ -645,7 +645,7 @@ pub async fn update(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Path
 
 pub async fn delete(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Path<(String, Uuid)>) -> Result<Json<Value>> {
     let r = res(&name)?;
-    ctx.need(&r.perm("write"))?;
+    ctx.need_res(r, "write")?;
     if !r.can_delete {
         return rule(format!("{} cannot be deleted.", r.title));
     }
@@ -702,7 +702,7 @@ pub fn csv_response(filename: &str, body: Vec<u8>) -> Response {
 
 pub async fn export_csv(ctx: Ctx, State(st): State<AppState>, Path(name): Path<String>, Query(q): Query<HashMap<String, String>>) -> Result<Response> {
     let r = res(&name)?;
-    ctx.need(&r.perm("read"))?;
+    ctx.need_res(r, "read")?;
     let mut tx = ctx.begin(&st).await?;
     let (rows, _) = list_rows(&mut tx, r, &q, 100_000, 0).await?;
     let defs = if has_custom(r) { custom_defs(&mut tx, r).await? } else { vec![] };
@@ -744,7 +744,7 @@ async fn resolve_ref(tx: &mut Tx, target: &str, text: &str) -> Result<Value> {
 /// All-or-nothing CSV import. A single bad row rejects the whole file and names the row.
 pub async fn import_csv(ctx: Ctx, State(st): State<AppState>, Path(name): Path<String>, body: String) -> Result<Json<Value>> {
     let r = res(&name)?;
-    ctx.need(&r.perm("write"))?;
+    ctx.need_res(r, "write")?;
     if !r.importable {
         return rule(format!("{} cannot be imported.", r.title));
     }
@@ -796,7 +796,7 @@ fn prefix_row(e: AppError, row: usize) -> AppError {
 
 pub async fn history(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Path<(String, Uuid)>) -> Result<Json<Value>> {
     let r = res(&name)?;
-    ctx.need(&r.perm("read"))?;
+    ctx.need_res(r, "read")?;
     let mut tx = ctx.begin(&st).await?;
     let rows: Vec<Value> = sqlx::query_scalar(
         "select jsonb_build_object('at', at, 'who', user_name, 'action', action) from audit_log where entity = $1 and entity_id = $2 order by at desc limit 100",
@@ -818,7 +818,7 @@ pub async fn history(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Pat
 
 pub async fn add_note(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Path<(String, Uuid)>, Json(body): Json<Value>) -> Result<Json<Value>> {
     let r = res(&name)?;
-    ctx.need(&r.perm("write"))?;
+    ctx.need_res(r, "write")?;
     let text = body.get("body").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
     let Some(text) = text else { return rule("Write something first.") };
     let mut tx = ctx.begin(&st).await?;

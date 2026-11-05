@@ -42,7 +42,7 @@ async fn role_of(c: &mut PgConnection, ctx: &Ctx) -> Result<Option<Uuid>> {
 
 pub async fn position(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Path<(String, Uuid)>) -> Result<Json<Value>> {
     let r = crud::res(&name)?;
-    ctx.need(&r.perm("read"))?;
+    ctx.need_res(r, "read")?;
     let mut tx = ctx.begin(&st).await?;
     crud::read_row(&mut tx, r, id).await?;
     let Some((state, stage)) = current(&mut tx, r.name, id).await? else {
@@ -51,7 +51,7 @@ pub async fn position(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Pa
     };
     let role = role_of(&mut tx, &ctx).await?;
     let admin = ctx.perms.iter().any(|p| p == "*");
-    let can_write = ctx.can(&r.perm("write"));
+    let can_write = ctx.can_res(r, "write");
     let moves: Vec<Value> = sqlx::query("select t.id, t.label, s.name as to_name, t.role_id from workflow_transitions t join workflow_states s on s.id = t.to_state where t.from_state = $1 order by s.line_no, t.label")
         .bind(state)
         .fetch_all(&mut *tx)
@@ -74,7 +74,7 @@ pub struct Move {
 
 pub async fn advance(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Path<(String, Uuid)>, Json(b): Json<Move>) -> Result<Json<Value>> {
     let r = crud::res(&name)?;
-    ctx.need(&r.perm("write"))?;
+    ctx.need_res(r, "write")?;
     let mut tx = ctx.begin(&st).await?;
     let row = crud::read_row(&mut tx, r, id).await?;
     // Two people moving one record take turns, and the second sees where the first left it.

@@ -23,9 +23,64 @@ pub struct Ctx {
     pub party_id: Option<Uuid>,
     /// Set when this session came through single sign-on, which is trusted about this company alone.
     pub sso_locked: bool,
+    pub idle_minutes: Option<i32>,
 }
 
 impl Ctx {
+    /// A right set for one screen on the role, if any: `screen:items=none`, `view`, `edit` or `full`.
+    fn screen_right(&self, kind: &str, name: &str) -> Option<&str> {
+        let prefix = format!("{kind}:{name}=");
+        self.perms.iter().find_map(|p| p.strip_prefix(prefix.as_str()))
+    }
+
+    /// Whether this person can use a screen. A right set for that screen beats the module's, except that it can only
+    /// ever narrow an administration screen or a customer's portal access, never widen them.
+    pub fn can_res(&self, r: &crate::meta::Res, op: &str) -> bool {
+        let module = self.can(&r.perm(op));
+        let may_widen = r.module != "admin" && self.party_id.is_none();
+        match self.screen_right("screen", r.name) {
+            Some("none") => false,
+            Some("view") => op == "read" && (module || may_widen),
+            Some("edit") => matches!(op, "read" | "write") && (module || may_widen),
+            Some("full") => module || may_widen,
+            _ => module,
+        }
+    }
+
+    pub fn need_res(&self, r: &crate::meta::Res, op: &str) -> Result<()> {
+        if self.read_only && op != "read" {
+            return Err(AppError::Forbidden("The trial for this company has ended, so it is read-only. Choose a plan to continue.".into()));
+        }
+        if self.can_res(r, op) {
+            Ok(())
+        } else {
+            Err(AppError::Forbidden(format!("Your role does not allow this ({} on {}).", op, r.title)))
+        }
+    }
+
+    /// An action on a screen: needs the action's own right, unless the screen's right says otherwise.
+    pub fn need_action(&self, r: &crate::meta::Res, action_perm: &str) -> Result<()> {
+        let may_widen = r.module != "admin" && self.party_id.is_none();
+        match self.screen_right("screen", r.name) {
+            Some("none" | "view" | "edit") => Err(AppError::Forbidden(format!("Your role does not allow actions on {}.", r.title))),
+            Some("full") if may_widen => {
+                if self.read_only {
+                    return Err(AppError::Forbidden("The trial for this company has ended, so it is read-only. Choose a plan to continue.".into()));
+                }
+                Ok(())
+            }
+            _ => self.need(action_perm),
+        }
+    }
+
+    pub fn can_report(&self, name: &str, module: &str) -> bool {
+        match self.screen_right("report", name) {
+            Some("none") => false,
+            Some(_) if module != "admin" && self.party_id.is_none() => true,
+            _ => self.can(&format!("{module}.read")),
+        }
+    }
+
     pub fn can(&self, perm: &str) -> bool {
         let module = perm.split('.').next().unwrap_or(perm);
         self.perms.iter().any(|p| p == "*" || p == perm || *p == format!("{module}.*"))
@@ -102,6 +157,7 @@ pub async fn system(state: &AppState, tenant_id: Uuid, name: &str) -> Result<Ctx
         read_only: false,
         party_id: None,
         sso_locked: false,
+        idle_minutes: None,
     })
 }
 
@@ -114,6 +170,8 @@ pub struct SessionUser {
     pub token_hash: String,
     /// The one company a single sign-on session is locked to.
     pub sso_tenant: Option<Uuid>,
+    /// How long since this sign-in was last used, before this request.
+    pub idle_seconds: Option<i64>,
 }
 
 impl SessionUser {
@@ -130,14 +188,22 @@ pub async fn session_user(state: &AppState, headers: &HeaderMap) -> Result<Sessi
     let token = session_token(headers).ok_or(AppError::Unauthorized)?;
     let hash = auth::sha256_hex(&token);
     let row = sqlx::query(
-        "select s.user_id, s.active_tenant_id, s.sso_tenant_id, u.name, u.email from sessions s join users u on u.id = s.user_id
+        "select s.user_id, s.active_tenant_id, s.sso_tenant_id, u.name, u.email, extract(epoch from now() - s.last_seen_at)::bigint as idle_seconds from sessions s join users u on u.id = s.user_id
          where s.token_hash = $1 and s.expires_at > now() and not u.disabled",
     )
     .bind(&hash)
     .fetch_optional(&state.pool)
     .await?
     .ok_or(AppError::Unauthorized)?;
+    let idle_seconds: Option<i64> = row.get("idle_seconds");
+    // Written at most once a minute, so ordinary work does not write on every call.
+    if idle_seconds.is_none_or(|i| i >= 60) {
+        let ip = auth::client_ip(state, headers);
+        let browser: String = headers.get(axum::http::header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("").chars().take(200).collect();
+        sqlx::query("update sessions set last_seen_at = now(), ip = $2, user_agent = $3 where token_hash = $1").bind(&hash).bind(ip).bind(browser).execute(&state.pool).await?;
+    }
     Ok(SessionUser {
+        idle_seconds,
         user_id: row.get("user_id"),
         name: row.get("name"),
         email: row.get("email"),
@@ -154,7 +220,7 @@ pub async fn load(state: &AppState, user_id: Uuid, name: String, tenant_id: Uuid
 async fn load_with(state: &AppState, user_id: Uuid, name: String, tenant_id: Uuid, sso: bool) -> Result<Ctx> {
     let mut tx = db::tenant_tx(&state.pool, tenant_id, user_id).await?;
     let row = sqlx::query(
-        "select r.perms, t.base_currency, t.status, t.plan_code, t.trial_ends_at < now() as trial_over, ks_dp(t.base_currency) as dp, t.require_2fa,
+        "select r.perms, t.session_idle_minutes, t.base_currency, t.status, t.plan_code, t.trial_ends_at < now() as trial_over, ks_dp(t.base_currency) as dp, t.require_2fa,
                 (select u.totp_enabled from users u where u.id = m.user_id) as has_2fa, m.party_id, t.subscription_status
          from memberships m join roles r on r.id = m.role_id join tenants t on t.id = m.tenant_id
          where m.user_id = $1 and m.active",
@@ -183,6 +249,7 @@ async fn load_with(state: &AppState, user_id: Uuid, name: String, tenant_id: Uui
             || matches!(row.get::<Option<String>, _>("subscription_status").as_deref(), Some("canceled" | "unpaid")),
         party_id: row.get("party_id"),
         sso_locked: sso,
+        idle_minutes: row.get("session_idle_minutes"),
     })
 }
 
@@ -220,6 +287,16 @@ impl FromRequestParts<AppState> for Ctx {
         check_origin(state, &parts.method, &parts.headers)?;
         let su = session_user(state, &parts.headers).await?;
         let tenant = su.active_tenant.ok_or_else(|| AppError::Forbidden("Choose a company first.".into()))?;
-        load_with(state, su.user_id, su.name, tenant, su.sso_tenant.is_some()).await
+        let idle = su.idle_seconds;
+        let token_hash = su.token_hash.clone();
+        let c = load_with(state, su.user_id, su.name, tenant, su.sso_tenant.is_some()).await?;
+        // Left alone too long, by this company's own limit: this sign-in is over.
+        if let (Some(limit), Some(seconds)) = (c.idle_minutes, idle)
+            && seconds > limit as i64 * 60
+        {
+            sqlx::query("delete from sessions where token_hash = $1").bind(token_hash).execute(&state.pool).await?;
+            return Err(AppError::Unauthorized);
+        }
+        Ok(c)
     }
 }

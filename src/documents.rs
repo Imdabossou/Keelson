@@ -597,7 +597,7 @@ fn pdf_response(name: &str, body: Vec<u8>) -> Response {
 
 pub async fn document(ctx: Ctx, State(st): State<AppState>, Path((res, id)): Path<(String, Uuid)>) -> Result<Response> {
     let r = crud::res(&res)?;
-    ctx.need(&r.perm("read"))?;
+    ctx.need_res(r, "read")?;
     let mut tx = ctx.begin(&st).await?;
     crud::read_row(&mut tx, r, id).await?;
     let (name, body) = match res.as_str() {

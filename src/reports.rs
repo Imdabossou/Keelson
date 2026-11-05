@@ -735,7 +735,9 @@ fn report_meta(name: &str) -> Result<&'static meta::Report> {
 
 pub async fn run(ctx: Ctx, State(st): State<AppState>, Path(name): Path<String>, Query(q): Query<Q>) -> Result<Json<Value>> {
     let m = report_meta(&name)?;
-    ctx.need(&format!("{}.read", m.module))?;
+    if !ctx.can_report(m.name, m.module) {
+        return Err(AppError::Forbidden("Your role does not allow this report.".into()));
+    }
     let mut tx = ctx.begin(&st).await?;
     let out = build(&mut tx, &name, &q).await?;
     tx.commit().await?;
@@ -744,7 +746,9 @@ pub async fn run(ctx: Ctx, State(st): State<AppState>, Path(name): Path<String>,
 
 pub async fn export(ctx: Ctx, State(st): State<AppState>, Path(name): Path<String>, Query(q): Query<Q>) -> Result<Response> {
     let m = report_meta(&name)?;
-    ctx.need(&format!("{}.read", m.module))?;
+    if !ctx.can_report(m.name, m.module) {
+        return Err(AppError::Forbidden("Your role does not allow this report.".into()));
+    }
     let mut tx = ctx.begin(&st).await?;
     let out = build(&mut tx, &name, &q).await?;
     tx.commit().await?;

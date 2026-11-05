@@ -953,6 +953,21 @@ fn all() -> Vec<Res> {
         vec![text("code", "Code").req().ls(), text("name", "Name").req().ls(), boolean("active", "Active").def("true").ls()],
     ));
     v.push(Res {
+        search: vec!["name", "kind"],
+        can_create: false,
+        can_edit: false,
+        can_delete: false,
+        fields: vec![
+            f("started_at", "When", "datetime").ro().ls(),
+            text("kind", "Kind").ro().ls(),
+            text("name", "What").ro().ls(),
+            en("status", "Result", &["ok", "failed"]).ro().ls(),
+            long("message", "Said").ro().ls(),
+        ],
+        hidden: vec!["finished_at"],
+        ..base("job_runs", "Background work", "Background job", "admin", "job_runs", "name", "started_at desc")
+    });
+    v.push(Res {
         search: vec!["name", "resource"],
         fields: vec![
             text("name", "Name").req().ls(),

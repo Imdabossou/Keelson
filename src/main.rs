@@ -72,6 +72,7 @@ async fn main() -> Result<()> {
             if let Some(admin) = &cfg.admin_database_url {
                 db::migrate(admin, &cfg.database_url).await?;
             }
+            keelson::system::mark_started();
             let bind = cfg.bind.clone();
             let admin = cfg.admin_database_url.clone();
             let st = state(cfg).await?;

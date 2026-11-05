@@ -1,0 +1,147 @@
+//! The system monitor and sign-in management, for administrators of one company. Nothing here sees past that company.
+use crate::AppState;
+use crate::ctx::Ctx;
+use crate::error::{AppError, Result, rule};
+use axum::Json;
+use axum::extract::{Path, State};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::{PgConnection, Row};
+use std::sync::OnceLock;
+use std::time::Instant;
+
+static STARTED: OnceLock<Instant> = OnceLock::new();
+
+/// Called when the server starts, so the monitor can say how long it has been up.
+pub fn mark_started() {
+    STARTED.get_or_init(Instant::now);
+}
+
+/// Waiting, failed and last-done counts for one queue of background work.
+async fn queue(c: &mut PgConnection, name: &str, table: &str, column: &str, pending: &str, failed: &str) -> Result<Value> {
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "select count(*) filter (where {column} = '{pending}') as waiting, count(*) filter (where {column} = '{failed}') as failed from {table}"
+    )))
+    .fetch_one(&mut *c)
+    .await?;
+    Ok(json!({"name": name, "waiting": row.get::<i64, _>("waiting"), "failed": row.get::<i64, _>("failed")}))
+}
+
+pub async fn status(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>> {
+    ctx.need("admin.read")?;
+    let began = Instant::now();
+    let mut tx = ctx.begin(&st).await?;
+    sqlx::query("select 1").execute(&mut *tx).await?;
+    let database_ms = began.elapsed().as_millis() as i64;
+    let queues = vec![
+        queue(&mut tx, "Webhooks", "webhook_deliveries", "status", "pending", "failed").await?,
+        queue(&mut tx, "EDI files", "edi_messages", "send_status", "pending", "failed").await?,
+        queue(&mut tx, "Tracking to shops", "shop_fulfilments", "status", "pending", "failed").await?,
+        queue(&mut tx, "HMRC submissions", "rti_submissions", "status", "pending", "rejected").await?,
+    ];
+    let counts = sqlx::query(
+        "select (select count(*) from memberships where active and party_id is null) as staff,
+                (select count(*) from memberships where active and party_id is not null) as portal_users,
+                (select count(*) from journals) as journals,
+                (select count(*) from invoices) as invoices,
+                (select count(*) from sales_orders) as sales_orders,
+                (select count(*) from items) as items,
+                (select count(*) from business_accounts) as accounts,
+                (select count(*) from audit_log) as audit_entries,
+                (select coalesce(sum(size_bytes), 0)::bigint from attachments) as file_bytes,
+                (select count(*) from approval_requests where status = 'pending') as approvals_waiting",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let jobs: Vec<Value> = sqlx::query_scalar("select jsonb_build_object('kind', kind, 'name', name, 'status', status, 'message', message, 'at', started_at) from job_runs order by started_at desc limit 25").fetch_all(&mut *tx).await?;
+    let failed_sign_ins: i64 = sqlx::query_scalar("select count(*) from auth_events e where e.kind like '%fail%' and e.at > now() - interval '1 day' and e.user_id in (select user_id from memberships)").fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "uptime_seconds": STARTED.get().map_or(0, |s| s.elapsed().as_secs()),
+        "database_ms": database_ms,
+        "background_work": st.cfg.admin_database_url.is_some(),
+        "mail": st.mailer.enabled(),
+        "queues": queues,
+        "jobs": jobs,
+        "failed_sign_ins": failed_sign_ins,
+        "counts": {
+            "staff": counts.get::<i64, _>("staff"),
+            "portal_users": counts.get::<i64, _>("portal_users"),
+            "journals": counts.get::<i64, _>("journals"),
+            "invoices": counts.get::<i64, _>("invoices"),
+            "sales_orders": counts.get::<i64, _>("sales_orders"),
+            "items": counts.get::<i64, _>("items"),
+            "accounts": counts.get::<i64, _>("accounts"),
+            "audit_entries": counts.get::<i64, _>("audit_entries"),
+            "file_bytes": counts.get::<i64, _>("file_bytes"),
+            "approvals_waiting": counts.get::<i64, _>("approvals_waiting"),
+        },
+    })))
+}
+
+/// Everyone signed in to this company now. The token itself is never shown, only a short id that cannot be used to sign in.
+pub async fn sessions(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>> {
+    ctx.need("admin.read")?;
+    let mut tx = ctx.begin(&st).await?;
+    let idle: Option<i32> = sqlx::query_scalar("select session_idle_minutes from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
+    let rows: Vec<Value> = sqlx::query_scalar(
+        "select jsonb_build_object('id', left(encode(sha256(s.token_hash::bytea), 'hex'), 24), 'name', u.name, 'email', u.email, 'ip', s.ip, 'browser', s.user_agent, 'signed_in', s.created_at, 'last_seen', s.last_seen_at, 'expires', s.expires_at)
+         from sessions s join users u on u.id = s.user_id join memberships m on m.user_id = s.user_id
+         where s.active_tenant_id = $1 and s.expires_at > now() and m.active order by s.last_seen_at desc nulls last limit 500",
+    )
+    .bind(ctx.tenant_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({"rows": rows, "idle_minutes": idle})))
+}
+
+/// Ends one sign-in. Only one of this company's own.
+pub async fn end_session(ctx: Ctx, State(st): State<AppState>, Path(id): Path<String>) -> Result<Json<Value>> {
+    ctx.need("admin.write")?;
+    if id.len() != 24 || !id.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(AppError::NotFound);
+    }
+    let mut tx = ctx.begin(&st).await?;
+    let done = sqlx::query(
+        "delete from sessions s using memberships m where m.user_id = s.user_id and s.active_tenant_id = $1 and left(encode(sha256(s.token_hash::bytea), 'hex'), 24) = $2",
+    )
+    .bind(ctx.tenant_id)
+    .bind(&id)
+    .execute(&mut *tx)
+    .await?;
+    if done.rows_affected() == 0 {
+        return Err(AppError::NotFound);
+    }
+    crate::gl::audit(&mut tx, &ctx, "sessions", None, "end session", None, None).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+pub struct IdleLimit {
+    pub minutes: Option<i32>,
+}
+
+pub async fn set_idle(ctx: Ctx, State(st): State<AppState>, Json(b): Json<IdleLimit>) -> Result<Json<Value>> {
+    ctx.need("admin.write")?;
+    if b.minutes.is_some_and(|m| !(5..=10080).contains(&m)) {
+        return rule("Choose between 5 minutes and a week, or leave it blank for no limit.");
+    }
+    let mut tx = ctx.begin(&st).await?;
+    sqlx::query("update tenants set session_idle_minutes = $2 where id = $1").bind(ctx.tenant_id).bind(b.minutes).execute(&mut *tx).await?;
+    crate::gl::audit(&mut tx, &ctx, "tenants", Some(ctx.tenant_id), "idle limit", None, None).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"ok": true})))
+}
+
+/// Records one piece of background work, so a person can see it ran or why it did not.
+pub async fn record_job(c: &mut PgConnection, kind: &str, name: &str, outcome: std::result::Result<String, String>) -> Result<()> {
+    let (status, message) = match outcome {
+        Ok(m) => ("ok", m),
+        Err(m) => ("failed", m),
+    };
+    sqlx::query("insert into job_runs (kind, name, status, message) values ($1,$2,$3,$4)").bind(kind).bind(name).bind(status).bind(message).execute(&mut *c).await?;
+    Ok(())
+}

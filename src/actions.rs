@@ -72,7 +72,7 @@ pub async fn duplicate(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid) -> Re
 pub async fn run(ctx: Ctx, State(st): State<AppState>, Path((name, id, action)): Path<(String, Uuid, String)>, headers: axum::http::HeaderMap, body: Option<Json<Value>>) -> Result<Json<Value>> {
     let r = crud::res(&name)?;
     let a = find_action(&r.actions, &action)?;
-    ctx.need(a.perm)?;
+    ctx.need_action(r, a.perm)?;
     let params = body.map(|b| b.0).unwrap_or(Value::Null);
     if action == "email" {
         return email_invoice(&ctx, &st, r, id, &params).await;
@@ -402,7 +402,7 @@ pub async fn dispatch(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action
 pub async fn run_collection(ctx: Ctx, State(st): State<AppState>, Path((name, action)): Path<(String, String)>, body: Option<Json<Value>>) -> Result<Json<Value>> {
     let r = crud::res(&name)?;
     let a = find_action(&r.collection_actions, &action)?;
-    ctx.need(a.perm)?;
+    ctx.need_action(r, a.perm)?;
     let p = body.map(|b| b.0).unwrap_or(Value::Null);
     // This talks to an outside service, so it runs outside a database transaction.
     if r.name == "rti_submissions" && action == "submit_eps" {

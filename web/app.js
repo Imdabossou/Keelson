@@ -71,6 +71,31 @@ function can(perm) {
   return perms.includes('*') || perms.includes(perm) || perms.includes(mod + '.*');
 }
 
+// The same rule as the server: a right set for a screen beats the module's, and can only narrow administration and the portal.
+function screenRight(kind, name) {
+  const prefix = `${kind}:${name}=`;
+  const found = ((state.me && state.me.perms) || []).find((p) => p.startsWith(prefix));
+  return found ? found.slice(prefix.length) : null;
+}
+function canRes(r, op) {
+  if (state.meta && state.meta.read_only && op !== 'read') return false;
+  const module = can(`${r.module}.${op}`);
+  const widen = r.module !== 'admin' && !state.me.portal;
+  const right = screenRight('screen', r.name);
+  if (right === 'none') return false;
+  if (right === 'view') return op === 'read' && (module || widen);
+  if (right === 'edit') return (op === 'read' || op === 'write') && (module || widen);
+  if (right === 'full') return module || widen;
+  return module;
+}
+function canAct(r, a) {
+  if (state.meta && state.meta.read_only) return false;
+  const right = screenRight('screen', r.name);
+  if (right === 'none' || right === 'view' || right === 'edit') return false;
+  if (right === 'full' && r.module !== 'admin' && !state.me.portal) return true;
+  return can(a.perm);
+}
+
 function defaultValue(f) {
   if (f.default === 'today') return today();
   if (f.default === 'year_start') return new Date().getFullYear() + '-01-01';
@@ -351,6 +376,7 @@ function shell(content, { title, tag, actions, back }) {
       det.append(h('summary', { onclick: () => { try { localStorage.setItem(key, det.open ? '0' : '1'); } catch { /* private mode */ } } }, navTitle(mod.key, mod.title)));
       rs.forEach((r) => det.append(h('a', { href: `#/r/${r.name}`, class: cur === `#/r/${r.name}` || cur.startsWith(`#/r/${r.name}/`) ? 'on' : '' }, r.title)));
       if (mod.key === 'inventory' && can('inventory.read')) det.append(navLink('#/scan', 'Scan', cur));
+      if (mod.key === 'admin' && can('admin.read')) det.append(navLink('#/system', 'System monitor', cur));
       if (reps.length) det.append(h('div', { class: 'sub' }, 'Reports'));
       reps.forEach((r) => det.append(navLink(`#/report/${r.name}`, r.title, cur.split('?')[0])));
       nav.append(det);
@@ -416,7 +442,7 @@ function listScreen(r, query) {
     }));
     if (!d.rows.length) {
       tbody.append(h('tr', {}, h('td', { colspan: cols.length }, h('div', { class: 'empty' },
-        params.q ? `Nothing matches "${params.q}".` : (r.can_create && can(r.module + '.write') ? `No ${r.title.toLowerCase()} yet. Choose New to add the first one.` : `No ${r.title.toLowerCase()} yet.`)))));
+        params.q ? `Nothing matches "${params.q}".` : (r.can_create && canRes(r, 'write') ? `No ${r.title.toLowerCase()} yet. Choose New to add the first one.` : `No ${r.title.toLowerCase()} yet.`)))));
     }
     const end = params.offset + d.rows.length;
     info.textContent = d.total ? `${params.offset + 1}-${end} of ${d.total}` : '0';
@@ -431,14 +457,14 @@ function listScreen(r, query) {
     const d = await api('POST', `/r/${r.name}/import`, undefined, text);
     setMsg(`Imported ${d.imported} ${r.title.toLowerCase()}.`, 'ok'); load();
   }) });
-  const collection = r.collection_actions.filter((a) => can(a.perm)).map((a) => h('button', { onclick: guard(async () => {
+  const collection = r.collection_actions.filter((a) => canAct(r, a)).map((a) => h('button', { onclick: guard(async () => {
     const d = await runAction(r, a);
     if (d) { setMsg(d.message || 'Done.', 'ok'); load(); }
   }) }, a.label));
   const toolbar = h('div', { class: 'toolbar' }, search, h('div', { class: 'grow' }), collection,
-    r.importable && can(r.module + '.write') ? [importFile, h('button', { onclick: () => importFile.click(), title: 'Import from a CSV file with a heading row' }, 'Import')] : null,
+    r.importable && canRes(r, 'write') ? [importFile, h('button', { onclick: () => importFile.click(), title: 'Import from a CSV file with a heading row' }, 'Import')] : null,
     h('a', { class: 'btn', href: `/api/r/${r.name}/export.csv` + qs({ q: params.q }) }, 'Export'));
-  const actions = [r.can_create && can(r.module + '.write') ? h('button', { class: 'primary', onclick: () => go(`#/r/${r.name}/new`) }, 'New') : null];
+  const actions = [r.can_create && canRes(r, 'write') ? h('button', { class: 'primary', onclick: () => go(`#/r/${r.name}/new`) }, 'New') : null];
   shell([toolbar, h('div', { class: 'panel' }, h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, head), tbody)), h('div', { class: 'pager' }, info, prev, next))], { title: r.title, actions });
   load();
 }
@@ -592,7 +618,7 @@ async function recordScreen(r, id) {
     r.fields.forEach((f) => { const d = defaultValue(f); if (d !== '' && !f.readonly) rec[f.name] = d; });
     if (r.lines) rec.lines = [];
   }
-  const writable = can(r.module + '.write');
+  const writable = canRes(r, 'write');
   const statusOk = !rec.status || !r.edit_when.length || r.edit_when.includes(rec.status);
   const editable = writable && statusOk && (isNew ? r.can_create : r.can_edit);
   const lockStatus = !!(r.edit_when.length);
@@ -691,7 +717,7 @@ async function recordScreen(r, id) {
   };
 
   // Actions: one primary slot, one save slot, then the rest. Slots hold their place across states.
-  const avail = isNew ? [] : r.actions.filter((a) => (!a.when.length || a.when.includes(rec.status)) && can(a.perm));
+  const avail = isNew ? [] : r.actions.filter((a) => (!a.when.length || a.when.includes(rec.status)) && canAct(r, a));
   const primary = avail.find((a) => a.primary);
   const others = avail.filter((a) => a !== primary);
   const act = (a) => guard(async () => {
@@ -725,6 +751,7 @@ async function recordScreen(r, id) {
     linesPanel, totals,
   ];
   if (!isNew && r.name === 'workflows') parts.push(workflowDiagram(rec));
+  if (!isNew && r.name === 'roles') parts.push(accessPanel(rec));
   if (!isNew) parts.push(activityPanel(r, id), h('div', { class: 'files-gap' }, filesPanel(r, id)));
   if (!isNew && (state.meta.staged || []).includes(r.name)) parts.unshift(stagePanel(r, id));
   shell(parts, { title: headerTitle, tag: statusTag(rec.status || rec.stage), back: `#/r/${r.name}`, actions });
@@ -741,7 +768,7 @@ async function resolveLabel(target, id) {
 
 function filesPanel(r, id) {
   const box = h('div', { class: 'log' });
-  const writable = can(r.module + '.write');
+  const writable = canRes(r, 'write');
   const load = guard(async () => {
     const d = await api('GET', `/r/${r.name}/${id}/attachments`);
     box.replaceChildren(...(d.rows.length ? d.rows.map((f) => h('div', { class: 'file-row' },
@@ -777,7 +804,7 @@ function activityPanel(r, id) {
   load();
   return h('div', { class: 'two' },
     h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Notes')), h('div', { class: 'panel-body' },
-      can(r.module + '.write') ? h('div', { class: 'note-add' }, input, h('button', { onclick: add }, 'Add')) : null, notesBox)),
+      canRes(r, 'write') ? h('div', { class: 'note-add' }, input, h('button', { onclick: add }, 'Add')) : null, notesBox)),
     h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'History')), h('div', { class: 'panel-body' }, histBox)));
 }
 
@@ -1168,6 +1195,59 @@ function scanScreen() {
   showWaiting();
   flush();
   box.focus();
+}
+
+// The system monitor: is everything running, what is waiting, and who is signed in. One company's view only.
+async function systemScreen() {
+  const started = renderToken;
+  const [d, signIns] = await Promise.all([api('GET', '/system/status'), api('GET', '/system/sessions')]);
+  if (started !== renderToken) return;
+  const hours = Math.floor(d.uptime_seconds / 3600);
+  const ok = (good) => (good ? 'Running' : 'Not set up');
+  const tile = (k, v, alert) => h('div', { class: 'tile' + (alert ? ' alert' : '') }, h('div', { class: 'k' }, k), h('div', { class: 'v' }, String(v)));
+  const failing = d.queues.some((q) => q.failed > 0);
+  const tiles = h('div', { class: 'tiles' },
+    tile('Version', d.version), tile('Up for', hours ? `${hours} h` : `${Math.floor(d.uptime_seconds / 60)} min`), tile('Database answers in', `${d.database_ms} ms`),
+    tile('Background work', ok(d.background_work), !d.background_work), tile('Email', ok(d.mail), !d.mail), tile('Failed sign-ins, 24 h', d.failed_sign_ins, d.failed_sign_ins > 10));
+  const table = (title, heads, rows, empty) => h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, title)),
+    rows.length ? h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, heads.map(([t, n]) => h('th', { class: n ? 'n' : '', scope: 'col' }, t)))), h('tbody', {}, rows))) : h('div', { class: 'empty' }, empty));
+  const queues = table('Waiting to go out', [['Queue'], ['Waiting', true], ['Gave up', true]], d.queues.map((q) => h('tr', {}, h('td', {}, q.name), h('td', { class: 'n' }, String(q.waiting)), h('td', { class: 'n' }, String(q.failed)))), 'Nothing is queued.');
+  const c = d.counts;
+  const held = table('What this company holds', [['Records'], ['Count', true]], [['People', c.staff], ['Customers in the portal', c.portal_users], ['Journals', c.journals], ['Invoices and bills', c.invoices], ['Sales orders', c.sales_orders], ['Items', c.items], ['Customers and vendors', c.accounts], ['Audit entries', c.audit_entries], ['Approvals waiting', c.approvals_waiting], ['Files, MB', (c.file_bytes / 1048576).toFixed(1)]].map(([k, v]) => h('tr', {}, h('td', {}, k), h('td', { class: 'n' }, String(v)))), '');
+  const jobs = table('Background work, latest first', [['When'], ['Kind'], ['What'], ['Result'], ['Said']], d.jobs.map((j) => h('tr', {}, h('td', {}, fmtDateTime(j.at)), h('td', {}, nice(j.kind)), h('td', {}, j.name), h('td', {}, statusTag(j.status)), h('td', {}, j.message || ''))), 'Nothing has run yet.');
+  const idle = { minutes: signIns.idle_minutes == null ? '' : String(signIns.idle_minutes) };
+  const sessions = h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, `Signed in now (${signIns.rows.length})`)),
+    h('div', { class: 'panel-body form-grid' }, field({ name: 'minutes', label: 'Sign people out after this many idle minutes, blank for never', kind: 'int' }, idle, !can('admin.write')),
+      can('admin.write') ? h('div', { class: 'field' }, h('label', {}, ' '), h('button', { onclick: guard(async () => { await api('PUT', '/system/idle', { minutes: idle.minutes === '' || idle.minutes == null ? null : Number(idle.minutes) }); setMsg('Saved.', 'ok'); }) }, 'Save limit')) : null),
+    h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, ['Who', 'From', 'Last active', 'Signed in', ''].map((t) => h('th', { scope: 'col' }, t)))),
+      h('tbody', {}, signIns.rows.map((x) => h('tr', {}, h('td', {}, `${x.name} (${x.email})`), h('td', {}, x.ip && x.ip !== 'direct' ? x.ip : ''), h('td', {}, x.last_seen ? fmtDateTime(x.last_seen) : ''), h('td', {}, fmtDateTime(x.signed_in)),
+        h('td', {}, can('admin.write') ? h('button', { class: 'mini', onclick: guard(async () => { await api('DELETE', `/system/sessions/${x.id}`); render(); }) }, 'Sign out') : null)))))));
+  shell([tiles, h('div', { class: 'two' }, queues, held), jobs, sessions], { title: 'System monitor', tag: failing ? statusTag('failed') : null });
+}
+
+// Rights screen by screen. A right set here beats the module's, and an administration screen can only be narrowed.
+function accessPanel(rec) {
+  const body = h('div', {});
+  const LEVELS = [['', 'As the module says'], ['none', 'No access'], ['view', 'View only'], ['edit', 'View and edit'], ['full', 'Everything']];
+  let perms = [...(rec.perms || [])];
+  const levelOf = (kind, name) => { const prefix = `${kind}:${name}=`; const f = perms.find((p) => p.startsWith(prefix)); return f ? f.slice(prefix.length) : ''; };
+  const save = guard(async () => { await api('PUT', `/r/roles/${rec.id}`, { perms }); setMsg('Saved.', 'ok'); });
+  const pick = (kind, name, title, options) => h('tr', {}, h('td', {}, title), h('td', {}, h('select', { 'aria-label': `Rights on ${title}`, onchange: (e) => {
+    const prefix = `${kind}:${name}=`;
+    perms = perms.filter((p) => !p.startsWith(prefix));
+    if (e.target.value) perms.push(prefix + e.target.value);
+    save();
+  } }, options.map(([v, t]) => h('option', { value: v, selected: levelOf(kind, name) === v }, t)))));
+  const groups = state.meta.modules.map((mod) => {
+    const screens = state.meta.resources.filter((x) => x.module === mod.key && x.nav);
+    const reps = state.meta.reports.filter((x) => x.module === mod.key);
+    if (!screens.length && !reps.length) return null;
+    return h('details', { class: 'access-group' }, h('summary', {}, navTitle(mod.key, mod.title)),
+      h('table', { class: 'access' }, h('tbody', {}, screens.map((x) => pick('screen', x.name, x.title, mod.key === 'admin' ? LEVELS.slice(0, 2) : LEVELS)),
+        reps.map((x) => pick('report', x.name, `${x.title} (report)`, [['', 'As the module says'], ['none', 'No access'], ['view', 'Can run']])))));
+  });
+  body.append(...groups.filter(Boolean));
+  return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Access by screen')), h('div', { class: 'panel-body' }, body));
 }
 
 async function groupScreen() {
@@ -1584,6 +1664,7 @@ async function render() {
     if (seg[0] === 'settings') return settingsScreen();
     if (seg[0] === 'group') return await groupScreen();
     if (seg[0] === 'scan') return scanScreen();
+    if (seg[0] === 'system') return await systemScreen();
     if (seg[0] === 'designer') return await designerScreen(seg[1]);
     if (seg[0] === 'report') return reportScreen(seg[1], query);
     if (seg[0] === 'print') return await printView(seg[1], seg[2]);

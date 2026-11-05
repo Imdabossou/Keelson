@@ -25,7 +25,7 @@ pub fn safe_filename(name: &str) -> String {
 
 pub async fn upload(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Path<(String, Uuid)>, Query(q): Query<HashMap<String, String>>, body: Bytes) -> Result<Json<Value>> {
     let r = crud::res(&name)?;
-    ctx.need(&r.perm("write"))?;
+    ctx.need_res(r, "write")?;
     if body.is_empty() {
         return rule("That file is empty.");
     }
@@ -55,7 +55,7 @@ pub async fn upload(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Path
 
 pub async fn list(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Path<(String, Uuid)>) -> Result<Json<Value>> {
     let r = crud::res(&name)?;
-    ctx.need(&r.perm("read"))?;
+    ctx.need_res(r, "read")?;
     let mut tx = ctx.begin(&st).await?;
     let rows: Vec<Value> = sqlx::query_scalar(
         "select jsonb_build_object('id', id, 'filename', filename, 'size', size_bytes, 'by', uploaded_by, 'at', created_at) from attachments where entity = $1 and entity_id = $2 order by created_at",

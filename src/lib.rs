@@ -40,6 +40,7 @@ pub mod seed;
 pub mod shop;
 pub mod sso;
 pub mod stock;
+pub mod system;
 pub mod subledger;
 pub mod totp;
 pub mod web;
@@ -117,6 +118,10 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/branding/logo", axum::routing::put(documents::put_logo))
         .route("/workflow/{res}/{id}", get(workflow::position).post(workflow::advance))
         .route("/workflow-layout/{id}", axum::routing::put(workflow::save_layout))
+        .route("/system/status", get(system::status))
+        .route("/system/sessions", get(system::sessions))
+        .route("/system/sessions/{id}", delete(system::end_session))
+        .route("/system/idle", axum::routing::put(system::set_idle))
         .route("/dashboard/layout", axum::routing::put(reports::save_layout))
         .route("/scan/{code}", get(operations::lookup))
         .route("/stock-counts/{id}/scan", post(operations::scan_count))
