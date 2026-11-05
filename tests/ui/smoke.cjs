@@ -250,6 +250,30 @@ async function act(page, label, { dialog = false } = {}) {
   assert.notEqual(await page.locator('.big-figure').innerText(), priceBefore, 'the price follows the choice');
   console.log('configurator opens');
 
+  // Ticking areas off tidies the menu, but screens still needed stay, and it can all come back.
+  await page.goto(BASE + '/#/settings');
+  await page.waitForSelector('text=Areas in the menu');
+  const navText = async () => page.locator('nav.nav').innerText();
+  assert.match(await navText(), /Payables/);
+  await page.locator('#area-ap').uncheck();
+  await page.waitForFunction(() => !document.querySelector('#area-ap').checked);
+  await page.locator('#area-payroll').uncheck();
+  await page.waitForFunction(() => !/Payroll/.test(document.querySelector('nav.nav').innerText));
+  await page.evaluate(() => [...document.querySelectorAll('nav.nav details')].forEach((d) => { d.open = true; }));
+  const tidy = await page.evaluate(() => [...document.querySelectorAll('nav.nav a')].map((a) => a.textContent));
+  assert.ok(tidy.includes('Vendors'), 'purchasing still needs vendors');
+  assert.ok(!tidy.includes('Vendor payments'), 'but not vendor payments');
+  assert.ok(!tidy.includes('Payslips'), 'nor payroll reports');
+  await page.goto(BASE + '/#/r/vendors');
+  await page.waitForSelector('table tbody tr');
+  await page.goto(BASE + '/#/settings');
+  await page.waitForSelector('#area-ap');
+  await page.locator('#area-ap').check();
+  await page.waitForFunction(() => document.querySelector('#area-ap').checked);
+  await page.locator('#area-payroll').check();
+  await page.waitForFunction(() => /Payroll/.test(document.querySelector('nav.nav').innerText));
+  console.log('areas tidy the menu');
+
   // The home screen: move a panel, add a saved report, and find it the same after a reload.
   await page.goto(BASE + '/#/');
   await page.waitForSelector('.tiles');

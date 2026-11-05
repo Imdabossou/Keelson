@@ -470,6 +470,7 @@ pub async fn totp_disable(State(state): State<AppState>, headers: HeaderMap, Jso
 #[derive(Deserialize)]
 pub struct CompanySettings {
     pub require_2fa: Option<bool>,
+    pub hidden_modules: Option<Vec<String>>,
 }
 
 pub async fn company_settings(ctx: Ctx, State(state): State<AppState>, Json(b): Json<CompanySettings>) -> Result<Json<Value>> {
@@ -482,6 +483,17 @@ pub async fn company_settings(ctx: Ctx, State(state): State<AppState>, Json(b): 
         }
         sqlx::query("update tenants set require_2fa = $2 where id = $1").bind(ctx.tenant_id).bind(v).execute(&mut *tx).await?;
         crate::gl::audit(&mut tx, &ctx, "tenants", Some(ctx.tenant_id), "require_2fa", None, Some(&json!({"require_2fa": v}))).await?;
+    }
+    if let Some(hidden) = &b.hidden_modules {
+        if let Some(bad) = hidden.iter().find(|h| !crate::meta::MODULES.iter().any(|(k, _)| k == h)) {
+            return rule(format!("There is no area called {bad}."));
+        }
+        // Without this one, nobody could get back to turn the others on.
+        if hidden.iter().any(|h| h == "admin") {
+            return rule("Administration always stays in the menu.");
+        }
+        sqlx::query("update tenants set hidden_modules = $2 where id = $1").bind(ctx.tenant_id).bind(hidden).execute(&mut *tx).await?;
+        crate::gl::audit(&mut tx, &ctx, "tenants", Some(ctx.tenant_id), "hidden areas", None, Some(&json!({"hidden_modules": hidden}))).await?;
     }
     tx.commit().await?;
     Ok(Json(json!({"ok": true})))

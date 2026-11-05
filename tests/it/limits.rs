@@ -216,3 +216,35 @@ async fn a_credit_limit_counts_what_other_branches_are_owed() {
     // The limit goes back on straight after: they still can't see the invoice.
     assert_eq!(t.call("GET", &format!("/api/r/ar_invoices/{elsewhere}"), None).await.0, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn hiding_an_area_tidies_the_menu_and_changes_nothing_else() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let mut other = world(&st).await;
+    assert_eq!(w.c.get("/api/meta").await["hidden_modules"], json!([]), "everything shows by default");
+    let inv = w.c.make("ar_invoices", json!({"party_id":w.customer,"lines":[{"description":"X","qty":"1","unit_price":"5"}]})).await;
+    w.c.post("/api/admin/company", json!({"hidden_modules":["ar","payroll"]})).await;
+    let meta = w.c.get("/api/meta").await;
+    assert_eq!(meta["hidden_modules"], json!(["ar","payroll"]));
+    // The screens are still described, as other screens need them, and they still work with their records.
+    assert!(meta["resources"].as_array().unwrap().iter().any(|r| r["name"] == "customers"));
+    assert_eq!(w.c.call("GET", &format!("/api/r/ar_invoices/{inv}"), None).await.0, StatusCode::OK);
+    w.c.act("ar_invoices", &inv, "release", json!({})).await;
+    assert_books_balance(&mut w.c).await;
+    // Only for this company, and only an administrator can do it.
+    assert_eq!(other.c.get("/api/meta").await["hidden_modules"], json!([]));
+    let mut t = with_role(&st, &mut w, "Clerk", vec!["ar.*"]).await;
+    assert_eq!(t.call("POST", "/api/admin/company", Some(json!({"hidden_modules":[]}))).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(t.get("/api/meta").await["hidden_modules"], json!(["ar","payroll"]), "and it applies to everyone there");
+    // Administration can't go, or nobody could undo it, and nonsense is refused.
+    assert_eq!(w.c.call("POST", "/api/admin/company", Some(json!({"hidden_modules":["admin"]}))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(w.c.call("POST", "/api/admin/company", Some(json!({"hidden_modules":["nonsense"]}))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(w.c.get("/api/meta").await["hidden_modules"], json!(["ar","payroll"]));
+    w.c.post("/api/admin/company", json!({"hidden_modules":[]})).await;
+    assert_eq!(w.c.get("/api/meta").await["hidden_modules"], json!([]));
+    // Setting something else leaves it alone.
+    w.c.post("/api/admin/company", json!({"hidden_modules":["crm"]})).await;
+    w.c.post("/api/admin/company", json!({"require_2fa":false})).await;
+    assert_eq!(w.c.get("/api/meta").await["hidden_modules"], json!(["crm"]));
+}

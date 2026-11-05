@@ -350,6 +350,26 @@ const ICONS = {
 const icon = (name) => svg('0 0 24 24', (ICONS[name] || []).map((d) => [d]), { class: 'nav-icon', 'aria-hidden': 'true', 'stroke-width': '1.7', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' });
 const navTitle = (name, title) => h('span', { class: 'nav-title' }, icon(name), h('span', {}, title));
 
+// Hiding an area only tidies the menus. A screen an area still in use can't work without stays put, so someone
+// using just Purchasing keeps Vendors, even with Payables hidden. Each screen it brings along can bring others.
+function shownScreens(meta) {
+  const hidden = new Set(meta.hidden_modules || []);
+  const byName = new Map(meta.resources.map((r) => [r.name, r]));
+  const shown = new Set(meta.resources.filter((r) => !hidden.has(r.module)).map((r) => r.name));
+  const queue = [...shown];
+  while (queue.length) {
+    const r = byName.get(queue.pop());
+    const fields = [...r.fields, ...(r.lines ? r.lines.fields : [])];
+    for (const f of fields) {
+      if (f.required && f.kind === 'ref' && byName.has(f.target) && !shown.has(f.target)) {
+        shown.add(f.target);
+        queue.push(f.target);
+      }
+    }
+  }
+  return shown;
+}
+
 function navLink(href, label, cur) { return h('a', { href, class: cur === href ? 'on' : '' }, label); }
 
 function shell(content, { title, tag, actions, back }) {
@@ -363,10 +383,12 @@ function shell(content, { title, tag, actions, back }) {
     const term = search.value.trim().toLowerCase();
     if (!term) nav.append(h('a', { href: '#/', class: cur === '#/' ? 'on' : '' }, navTitle('home', 'Home')));
     if (!term) nav.lastChild.classList.add('home');
+    const shown = shownScreens(m);
+    const off = new Set(m.hidden_modules || []);
     for (const mod of m.modules) {
       if (mod.key === 'reports') continue;
-      const rs = m.resources.filter((r) => r.module === mod.key && r.nav && (!term || r.title.toLowerCase().includes(term)));
-      const reps = m.reports.filter((r) => r.module === mod.key && (!term || r.title.toLowerCase().includes(term)));
+      const rs = m.resources.filter((r) => shown.has(r.name) && r.module === mod.key && r.nav && (!term || r.title.toLowerCase().includes(term)));
+      const reps = off.has(mod.key) ? [] : m.reports.filter((r) => r.module === mod.key && (!term || r.title.toLowerCase().includes(term)));
       if (!rs.length && !reps.length) continue;
       const isCur = rs.some((r) => cur.startsWith(`#/r/${r.name}`)) || reps.some((r) => cur.startsWith(`#/report/${r.name}`));
       const key = 'ks-nav-' + mod.key;
@@ -375,14 +397,14 @@ function shell(content, { title, tag, actions, back }) {
       // Remembered from clicks only: opening a section because you navigated there should not stick.
       det.append(h('summary', { onclick: () => { try { localStorage.setItem(key, det.open ? '0' : '1'); } catch { /* private mode */ } } }, navTitle(mod.key, mod.title)));
       rs.forEach((r) => det.append(h('a', { href: `#/r/${r.name}`, class: cur === `#/r/${r.name}` || cur.startsWith(`#/r/${r.name}/`) ? 'on' : '' }, r.title)));
-      if (mod.key === 'inventory' && can('inventory.read')) det.append(navLink('#/scan', 'Scan', cur));
-      if (mod.key === 'sales' && can('sales.post')) det.append(navLink('#/pos', 'Till', cur));
+      if (mod.key === 'inventory' && !off.has('inventory') && can('inventory.read')) det.append(navLink('#/scan', 'Scan', cur));
+      if (mod.key === 'sales' && !off.has('sales') && can('sales.post')) det.append(navLink('#/pos', 'Till', cur));
       if (mod.key === 'admin' && can('admin.read')) det.append(navLink('#/system', 'System monitor', cur));
       if (reps.length) det.append(h('div', { class: 'sub' }, 'Reports'));
       reps.forEach((r) => det.append(navLink(`#/report/${r.name}`, r.title, cur.split('?')[0])));
       nav.append(det);
     }
-    if (can('reports.read') && !term) {
+    if (can('reports.read') && !term && !off.has('reports')) {
       const det = h('details', { open: cur.startsWith('#/designer') });
       det.append(h('summary', {}, navTitle('reports', 'Custom reports')));
       (m.custom_reports || []).forEach((x) => det.append(navLink(`#/designer/${x.id}`, x.name, cur)));
@@ -401,7 +423,7 @@ function shell(content, { title, tag, actions, back }) {
     h('div', { class: 'side-search' }, search),
     nav,
     h('div', { class: 'side-foot' }, company,
-      state.me.companies.length > 1 && can('gl.read') ? h('a', { class: 'btn', href: '#/group' }, 'Group reports') : null,
+      state.me.companies.length > 1 && can('gl.read') && !(m.hidden_modules || []).includes('gl') ? h('a', { class: 'btn', href: '#/group' }, 'Group reports') : null,
       h('div', { class: 'who', title: state.me.email }, state.me.name),
       h('div', { class: 'foot-row' }, h('a', { class: 'btn', href: '#/settings' }, 'Settings'),
         h('button', { onclick: guard(async () => { await api('POST', '/auth/logout', {}); state.me = null; go('#/login'); }) }, 'Sign out'))));
@@ -903,9 +925,11 @@ async function dashboard() {
   const d = await api('GET', '/dashboard');
   if (started !== renderToken) return;
   const code = state.me.tenant ? state.me.tenant.base_currency : '';
-  const tiles = h('div', { class: 'tiles' }, d.tiles.map((t) => h('a', { class: 'tile' + (t.alert ? ' alert' : ''), href: `#/r/${t.link}` },
+  const off = new Set(state.meta.hidden_modules || []);
+  const openTiles = d.tiles.filter((t) => !off.has((res(t.link) || {}).module));
+  const tiles = h('div', { class: 'tiles' }, openTiles.map((t) => h('a', { class: 'tile' + (t.alert ? ' alert' : ''), href: `#/r/${t.link}` },
     h('div', { class: 'k' }, t.label), h('div', { class: 'v' }, t.kind === 'count' ? t.value : money(t.value)))));
-  const panels = { tiles: d.tiles.length ? tiles : h('div', { class: 'panel' }, h('div', { class: 'empty' }, 'Use the menu to get to your work.')) };
+  const panels = { tiles: openTiles.length ? tiles : h('div', { class: 'panel' }, h('div', { class: 'empty' }, 'Use the menu to get to your work.')) };
   if (Array.isArray(d.chart)) {
     let showTable = false;
     const body = h('div');
@@ -930,8 +954,9 @@ async function dashboard() {
   const acts = h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Upcoming activities')),
     d.activities.length ? h('div', { class: 'table-wrap' }, h('table', {}, h('tbody', {}, d.activities.map((a) => h('tr', { class: 'link', onclick: () => go(`#/r/activities/${a.id}`) }, h('td', {}, nice(a.type)), h('td', {}, a.subject), h('td', { class: 'n' }, fmtDate(a.due)))))))
       : h('div', { class: 'empty' }, 'Nothing is scheduled.'));
-  panels.overdue = overdue;
-  panels.activities = acts;
+  panels.overdue = off.has('ar') ? null : overdue;
+  panels.activities = off.has('crm') ? null : acts;
+  if (off.has('gl')) panels.chart = null;
   const saved = (state.meta.custom_reports || []);
   const NAMES = { tiles: 'Key figures', chart: 'Revenue and expenses', overdue: 'Overdue invoices', activities: 'Upcoming activities' };
   const nameOf = (k) => { if (!k.startsWith('report:')) return NAMES[k]; const x = saved.find((r) => r.id === k.slice(7)); return x ? x.name : null; };
@@ -1681,6 +1706,20 @@ function settingsScreen() {
       can('admin.write') ? h('div', { class: 'field check' }, h('input', { type: 'checkbox', id: 'req2fa', checked: !!t.require_2fa, onchange: guard(async (e) => {
         try { await api('POST', '/admin/company', { require_2fa: e.target.checked }); await loadSession(); setMsg('Saved.', 'ok'); } catch (err) { e.target.checked = !e.target.checked; throw err; }
       }) }), h('label', { for: 'req2fa' }, 'Require two-factor sign-in for everyone')) : null))));
+  }
+  if (t && can('admin.write')) {
+    const hidden = new Set(state.meta.hidden_modules || []);
+    const box = h('div', { class: 'col-picks' }, state.meta.modules.filter((mod) => mod.key !== 'admin').map((mod) => {
+      const id = `area-${mod.key}`;
+      return h('div', { class: 'col-pick' }, h('span', { class: 'col-name' }, h('input', { type: 'checkbox', id, checked: !hidden.has(mod.key), onchange: guard(async (e) => {
+        if (e.target.checked) hidden.delete(mod.key); else hidden.add(mod.key);
+        await api('POST', '/admin/company', { hidden_modules: [...hidden] });
+        await loadSession();
+        render();
+      }) }), h('label', { for: id }, mod.title)));
+    }));
+    panels.push(h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Areas in the menu')), h('div', { class: 'panel-body' },
+      h('p', { class: 'muted' }, 'Untick what this company does not use. This only tidies the menus for everyone here. Nothing is deleted, rights do not change, and any screen another area needs stays available.'), box)));
   }
   const newCo = { company: '', base_currency: 'GBP' };
   panels.push(h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Add another company')), h('div', { class: 'panel-body' }, h('div', { class: 'form-grid' },
