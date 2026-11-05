@@ -43,9 +43,12 @@ async function api(method, path, body, raw) {
 const go = (hash) => { state.dirty = false; if (location.hash === hash) render(); else location.hash = hash; };
 const qs = (o) => { const p = new URLSearchParams(); for (const [k, v] of Object.entries(o)) if (v !== '' && v != null) p.set(k, v); const s = p.toString(); return s ? '?' + s : ''; };
 const num = (v) => (v == null || v === '' ? null : Number(v));
-const moneyFmt = new Intl.NumberFormat(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const moneyFmts = {};
+const moneyFmt = (dp) => (moneyFmts[dp] ??= new Intl.NumberFormat(undefined, { minimumFractionDigits: dp, maximumFractionDigits: dp }));
+// Decimal places by currency: none for yen, three for dinars.
+const dpOf = (cur) => (state.meta && state.meta.currencies && cur in state.meta.currencies ? state.meta.currencies[cur] : (state.me && state.me.tenant ? state.me.tenant.base_decimals : 2));
 const qtyFmt = new Intl.NumberFormat(undefined, { maximumFractionDigits: 4 });
-const money = (v) => (num(v) == null ? '' : moneyFmt.format(num(v)));
+const money = (v, cur) => (num(v) == null ? '' : moneyFmt(dpOf(cur)).format(num(v)));
 const qty = (v) => (num(v) == null ? '' : qtyFmt.format(num(v)));
 const dateFmt = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
 const fmtDate = (v) => { if (!v) return ''; const d = new Date(String(v).slice(0, 10) + 'T00:00:00Z'); return isNaN(d) ? v : dateFmt.format(d); };
@@ -74,7 +77,7 @@ function defaultValue(f) {
 function displayCell(f, row) {
   const v = row[f.name];
   if (f.kind === 'ref') return row[f.name + '__label'] ?? (v == null ? '' : String(v));
-  if (f.kind === 'money') return money(v);
+  if (f.kind === 'money') return money(v, ['subtotal', 'tax_total', 'total', 'open_balance'].includes(f.name) ? row.currency : undefined);
   if (f.kind === 'qty' || f.kind === 'decimal') return qty(v);
   if (f.kind === 'date') return fmtDate(v);
   if (f.kind === 'datetime') return fmtDateTime(v);
@@ -390,7 +393,7 @@ async function recordScreen(r, id) {
           if (inputs.amount && (f.name === 'qty' || f.name === 'unit_price')) {
             const a = (Number(line.qty) || 0) * (Number(line.unit_price) || 0);
             line.amount = a;
-            inputs.amount.value = money(a);
+            inputs.amount.value = money(a, rec.currency);
           }
         }, { pickerParams: pickerFor(f), onFill: (fld, picked) => {
           for (const [to, from] of fld.fill) {
@@ -400,7 +403,7 @@ async function recordScreen(r, id) {
           else redraw();
           if ('qty' in line && 'unit_price' in line) line.amount = (Number(line.qty) || 0) * (Number(line.unit_price) || 0);
         } });
-        if (f.name === 'amount' || f.name === 'tax_amount') { node.value = money(line[f.name]); }
+        if (f.name === 'amount' || f.name === 'tax_amount') { node.value = money(line[f.name], rec.currency); }
         inputs[f.name] = node;
         tr.append(h('td', { class: f.kind === 'ref' || f.name === 'description' ? 'wide-col' : '' }, node));
       });
@@ -428,8 +431,8 @@ async function recordScreen(r, id) {
   }
 
   const totals = r.fields.some((f) => f.name === 'total') && !isNew
-    ? h('div', { class: 'totals' }, h('div', {}, h('span', {}, 'Subtotal'), h('span', {}, money(rec.subtotal))), h('div', {}, h('span', {}, 'Tax'), h('span', {}, money(rec.tax_total))),
-        h('div', { class: 'grand' }, h('span', {}, 'Total' + (rec.currency ? ' ' + rec.currency : '')), h('span', {}, money(rec.total)))) : null;
+    ? h('div', { class: 'totals' }, h('div', {}, h('span', {}, 'Subtotal'), h('span', {}, money(rec.subtotal, rec.currency))), h('div', {}, h('span', {}, 'Tax'), h('span', {}, money(rec.tax_total, rec.currency))),
+        h('div', { class: 'grand' }, h('span', {}, 'Total' + (rec.currency ? ' ' + rec.currency : '')), h('span', {}, money(rec.total, rec.currency)))) : null;
 
   // Saving
   const payload = () => {
@@ -648,7 +651,7 @@ async function dashboard() {
   }
   const overdue = h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Overdue invoices')),
     d.overdue.length ? h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Invoice'), h('th', {}, 'Customer'), h('th', {}, 'Due'), h('th', { class: 'n' }, 'Open'))),
-      h('tbody', {}, d.overdue.map((o) => h('tr', { class: 'link', onclick: () => go(`#/r/ar_invoices/${o.id}`) }, h('td', {}, o.number), h('td', {}, o.customer), h('td', {}, fmtDate(o.due)), h('td', { class: 'n' }, `${money(o.open)} ${o.currency}`))))))
+      h('tbody', {}, d.overdue.map((o) => h('tr', { class: 'link', onclick: () => go(`#/r/ar_invoices/${o.id}`) }, h('td', {}, o.number), h('td', {}, o.customer), h('td', {}, fmtDate(o.due)), h('td', { class: 'n' }, `${money(o.open, o.currency)} ${o.currency}`))))))
       : h('div', { class: 'empty' }, 'Nothing is overdue.'));
   const acts = h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Upcoming activities')),
     d.activities.length ? h('div', { class: 'table-wrap' }, h('table', {}, h('tbody', {}, d.activities.map((a) => h('tr', { class: 'link', onclick: () => go(`#/r/activities/${a.id}`) }, h('td', {}, nice(a.type)), h('td', {}, a.subject), h('td', { class: 'n' }, fmtDate(a.due)))))))
@@ -672,9 +675,9 @@ async function printView(name, id) {
       h('div', {}, h('div', { class: 'muted' }, partyField ? partyField.label : ''), h('strong', {}, rec.party_id__label || '')),
       h('div', {}, h('div', {}, h('strong', {}, `${rec.doc_type === 'credit' ? 'Credit note' : r.singular} ${rec.number}`)), h('div', {}, `Date: ${fmtDate(rec.date)}`), rec.due_date ? h('div', {}, `Due: ${fmtDate(rec.due_date)}`) : null, rec.reference ? h('div', {}, `Reference: ${rec.reference}`) : null)),
     h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Description'), h('th', { class: 'n' }, 'Quantity'), h('th', { class: 'n' }, 'Unit price'), h('th', { class: 'n' }, 'Tax'), h('th', { class: 'n' }, 'Amount'))),
-      h('tbody', {}, (rec.lines || []).map((l) => h('tr', {}, h('td', {}, l.description || ''), h('td', { class: 'n' }, qty(l.qty)), h('td', { class: 'n' }, money(l.unit_price)), h('td', { class: 'n' }, money(l.tax_amount)), h('td', { class: 'n' }, money(l.amount)))))),
-    h('div', { class: 'totals' }, h('div', {}, h('span', {}, 'Subtotal'), h('span', {}, money(rec.subtotal))), h('div', {}, h('span', {}, 'Tax'), h('span', {}, money(rec.tax_total))),
-      h('div', { class: 'grand' }, h('span', {}, `Total ${cur}`), h('span', {}, money(rec.total)))),
+      h('tbody', {}, (rec.lines || []).map((l) => h('tr', {}, h('td', {}, l.description || ''), h('td', { class: 'n' }, qty(l.qty)), h('td', { class: 'n' }, qty(l.unit_price)), h('td', { class: 'n' }, money(l.tax_amount, cur)), h('td', { class: 'n' }, money(l.amount, cur)))))),
+    h('div', { class: 'totals' }, h('div', {}, h('span', {}, 'Subtotal'), h('span', {}, money(rec.subtotal, cur))), h('div', {}, h('span', {}, 'Tax'), h('span', {}, money(rec.tax_total, cur))),
+      h('div', { class: 'grand' }, h('span', {}, `Total ${cur}`), h('span', {}, money(rec.total, cur)))),
     rec.notes ? h('p', { class: 'muted' }, rec.notes) : null);
   $app.replaceChildren(h('div', { class: 'print-bar' }, h('a', { class: 'btn', href: `#/r/${name}/${id}` }, 'Back'), h('button', { class: 'primary', onclick: () => window.print() }, 'Print')), paper);
 }

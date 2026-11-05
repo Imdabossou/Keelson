@@ -1,6 +1,6 @@
 //! Receivables and payables. The two sides mirror each other, so one implementation serves both.
 //! Invariant: each control account's balance always equals open documents less unapplied payments.
-use crate::calc::{carrying_base, grni_portion, round2};
+use crate::calc::{carrying_base, grni_portion, round_dp};
 use sqlx::AssertSqlSafe;
 use crate::crud;
 use crate::ctx::Ctx;
@@ -73,8 +73,8 @@ pub async fn release_invoice(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resul
         let amount: Decimal = l.get("amount");
         let tax: Decimal = l.get("tax_amount");
         total += amount + tax;
-        let base = round2(amount * rate);
-        let tax_base = round2(tax * rate);
+        let base = round_dp(amount * rate, ctx.base_dp);
+        let tax_base = round_dp(tax * rate, ctx.base_dp);
         total_base += base + tax_base;
         let item: Option<Uuid> = l.get("item_id");
         let item_type: Option<String> = l.get("item_type");
@@ -116,7 +116,7 @@ pub async fn release_invoice(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resul
             if bq + qty > rq {
                 return rule(format!("{desc}: billing {qty} is more than was received and not yet billed."));
             }
-            let grni = grni_portion(rq, rv.unwrap_or_default(), bq, bv, qty);
+            let grni = grni_portion(rq, rv.unwrap_or_default(), bq, bv, qty, ctx.base_dp);
             sqlx::query("update receipt_lines set billed_qty = billed_qty + $2, billed_value = billed_value + $3 where id = $1").bind(rl).bind(qty).bind(grni).execute(&mut *c).await?;
             sqlx::query("update invoice_lines set grni_amount = $2 where id = $1").bind(l.get::<Uuid, _>("id")).bind(grni).execute(&mut *c).await?;
             lines.push(Line::new(gl::default_account(c, "grni").await?, grni).desc(desc.clone()).project(project).branch(h.branch_id));
@@ -137,18 +137,71 @@ pub async fn release_invoice(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resul
             };
             lines.push(Line::new(acct, line_sign * base).desc(desc.clone()).project(project).branch(h.branch_id).txn(&h.currency, line_sign * amount));
         }
-        if !tax_base.is_zero() {
-            let code: Option<Uuid> = l.get("tax_code_id");
-            let col = if ar { "sales_account_id" } else { "purchase_account_id" };
-            let acct: Option<Uuid> = match code {
-                Some(x) => sqlx::query_scalar::<_, Option<Uuid>>(AssertSqlSafe(format!("select {col} from tax_codes where id = $1"))).bind(x).fetch_one(&mut *c).await?,
-                None => None,
-            };
-            let acct = match acct {
-                Some(a) => a,
-                None => gl::default_account(c, if ar { "tax_output" } else { "tax_input" }).await?,
-            };
-            lines.push(Line::new(acct, line_sign * tax_base).desc(format!("Tax: {desc}")).project(project).branch(h.branch_id));
+        let code: Option<Uuid> = l.get("tax_code_id");
+        let doc_sign = if credit { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
+        // A line with no tax still counts as net sales or purchases on the return.
+        let mut net_for_report = doc_sign * base;
+        let doc_dp: i32 = sqlx::query_scalar("select ks_dp($1)").bind(&h.currency).fetch_one(&mut *c).await?;
+        let parts = sqlx::query("select part_name, sales_account, purchase_account, tax, reverse_charge from ks_tax_parts($1, $2, $3)")
+            .bind(code)
+            .bind(amount)
+            .bind(doc_dp)
+            .fetch_all(&mut *c)
+            .await?;
+        // Each part converts on its own, and the last takes what is left, so the parts add up to the tax posted.
+        let mut left = tax_base;
+        let charged: Vec<bool> = parts.iter().map(|p| !p.get::<bool, _>("reverse_charge")).collect();
+        let last_charged = charged.iter().rposition(|x| *x);
+        for (i, part) in parts.iter().enumerate() {
+            let reverse: bool = part.get("reverse_charge");
+            let part_tax: Decimal = part.get("tax");
+            let mut part_base = round_dp(part_tax * rate, ctx.base_dp);
+            if !reverse {
+                if Some(i) == last_charged {
+                    part_base = left;
+                }
+                left -= part_base;
+            }
+            let part_name: String = part.get("part_name");
+            let own: Option<Uuid> = part.get(if ar { "sales_account" } else { "purchase_account" });
+            if reverse {
+                // The buyer accounts for both sides, and it nets to nothing. A seller just does not charge it.
+                if !ar {
+                    let input = match own {
+                        Some(a) => a,
+                        None => gl::default_account(c, "tax_input").await?,
+                    };
+                    let output: Option<Uuid> = part.get("sales_account");
+                    let output = match output {
+                        Some(a) => a,
+                        None => gl::default_account(c, "tax_output").await?,
+                    };
+                    lines.push(Line::new(input, line_sign * part_base).desc(format!("Reverse charge: {desc}")));
+                    lines.push(Line::new(output, -line_sign * part_base).desc(format!("Reverse charge: {desc}")));
+                }
+            } else {
+                let acct = match own {
+                    Some(a) => a,
+                    None => gl::default_account(c, if ar { "tax_output" } else { "tax_input" }).await?,
+                };
+                lines.push(Line::new(acct, line_sign * part_base).desc(format!("{part_name}: {desc}")).project(project).branch(h.branch_id));
+            }
+            let (report_tax, is_rc) = if reverse && ar { (Decimal::ZERO, false) } else { (doc_sign * part_base, reverse) };
+            sqlx::query("insert into invoice_tax_lines (invoice_id, side, date, tax_code_id, component, net_base, tax_base, reverse_charge) values ($1,$2,$3,$4,$5,$6,$7,$8)")
+                .bind(id)
+                .bind(&h.side)
+                .bind(h.date)
+                .bind(code)
+                .bind(&part_name)
+                .bind(net_for_report)
+                .bind(report_tax)
+                .bind(is_rc)
+                .execute(&mut *c)
+                .await?;
+            net_for_report = Decimal::ZERO;
+        }
+        if parts.is_empty() {
+            sqlx::query("insert into invoice_tax_lines (invoice_id, side, date, net_base) values ($1,$2,$3,$4)").bind(id).bind(&h.side).bind(h.date).bind(net_for_report).execute(&mut *c).await?;
         }
     }
     if total <= Decimal::ZERO {
@@ -198,6 +251,15 @@ pub async fn void_invoice(c: &mut PgConnection, ctx: &Ctx, id: Uuid, date: Naive
     if let Some(j) = h.journal_id {
         gl::reverse(c, ctx, j, date).await?;
     }
+    clear_revaluation(c, ctx, &h.side, h.doc_type == "credit", h.party_id, h.open_base, id, true, date).await?;
+    sqlx::query(
+        "insert into invoice_tax_lines (invoice_id, side, date, tax_code_id, component, net_base, tax_base, reverse_charge)
+         select invoice_id, side, $2, tax_code_id, component, -net_base, -tax_base, reverse_charge from invoice_tax_lines where invoice_id = $1",
+    )
+    .bind(id)
+    .bind(date)
+    .execute(&mut *c)
+    .await?;
     // Undo receipt matching with exactly the value this bill cleared.
     sqlx::query(
         "update receipt_lines r set billed_qty = r.billed_qty - l.qty, billed_value = r.billed_value - l.grni_amount
@@ -243,7 +305,7 @@ pub async fn release_payment(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resul
     let currency: String = bank.get("currency");
     let bank_acct: Uuid = bank.get("account_id");
     let rate = gl::resolve_rate(c, ctx, &currency, p.date, p.rate).await?;
-    let base = round2(p.amount * rate);
+    let base = round_dp(p.amount * rate, ctx.base_dp);
     let ar = p.side == "ar";
     let sign = if ar { Decimal::ONE } else { Decimal::NEGATIVE_ONE };
     let control = gl::default_account(c, control_role(&p.side)).await?;
@@ -279,7 +341,29 @@ pub async fn void_payment(c: &mut PgConnection, ctx: &Ctx, id: Uuid, date: Naive
     if let Some(j) = p.journal_id {
         gl::reverse(c, ctx, j, date).await?;
     }
+    clear_revaluation(c, ctx, &p.side, true, p.party_id, p.unapplied_base, id, false, date).await?;
     sqlx::query("update payments set status = 'void', unapplied = 0, unapplied_base = 0, version = version + 1 where id = $1").bind(id).execute(&mut *c).await?;
+    Ok(())
+}
+
+/// In debit terms, how a change in a document's base carrying value moves its control account.
+pub fn control_sign(side: &str, reduces_balance: bool) -> Decimal {
+    if (side == "ar") != reduces_balance { Decimal::ONE } else { Decimal::NEGATIVE_ONE }
+}
+
+/// When a revalued document is voided, reversing its journal only undoes the original value. This clears the rest.
+#[allow(clippy::too_many_arguments)]
+async fn clear_revaluation(c: &mut PgConnection, ctx: &Ctx, side: &str, reduces: bool, party: Uuid, carried: Decimal, id: Uuid, is_invoice: bool, date: NaiveDate) -> Result<()> {
+    let col = if is_invoice { "invoice_id" } else { "payment_id" };
+    let adj: Decimal = sqlx::query_scalar(AssertSqlSafe(format!("select coalesce(sum(adjustment), 0)::numeric from fx_revaluation_lines where {col} = $1"))).bind(id).fetch_one(&mut *c).await?;
+    if adj.is_zero() {
+        return Ok(());
+    }
+    let _ = carried;
+    let control = gl::default_account(c, control_role(side)).await?;
+    let fx = gl::default_account(c, "fx").await?;
+    let amt = -control_sign(side, reduces) * adj;
+    gl::post(c, ctx, Journal { date, description: "Clear revaluation of voided document".into(), source: "fx_revaluations", source_id: Some(id), lines: vec![Line::new(control, amt).party(party), Line::new(fx, -amt)] }).await?;
     Ok(())
 }
 
@@ -331,13 +415,13 @@ pub async fn apply(c: &mut PgConnection, ctx: &Ctx, src: Source, invoice: Uuid, 
         return rule(format!("{} is in {}, but this is in {currency}.", inv.number, inv.currency));
     }
     if amount > inv.open_balance {
-        return rule(format!("{} has only {} left open.", inv.number, inv.open_balance));
+        return rule(format!("{} has only {} left open.", inv.number, inv.open_balance.normalize()));
     }
     if amount > src_open {
-        return rule(format!("{number} has only {src_open} left to apply."));
+        return rule(format!("{number} has only {} left to apply.", src_open.normalize()));
     }
-    let base_source = carrying_base(src_open, src_base, amount);
-    let base_target = carrying_base(inv.open_balance, inv.open_base, amount);
+    let base_source = carrying_base(src_open, src_base, amount, ctx.base_dp);
+    let base_target = carrying_base(inv.open_balance, inv.open_base, amount, ctx.base_dp);
     let fx = base_source - base_target;
     let mut journal = None;
     if !fx.is_zero() {

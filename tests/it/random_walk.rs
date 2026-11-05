@@ -56,7 +56,7 @@ async fn walk(seed: u64, steps: usize, require_coverage: bool) {
     let mut unapplied: Vec<(&str, String)> = vec![];
 
     for i in 0..steps {
-        let op = r.random_range(0..16);
+        let op = r.random_range(0..17);
         let item = items[r.random_range(0..items.len())].clone();
         let (q, p, rate) = (pick(&mut r, QTYS), pick(&mut r, PRICES), pick(&mut r, RATES));
         let foreign = r.random_bool(0.4);
@@ -194,6 +194,11 @@ async fn walk(seed: u64, steps: usize, require_coverage: bool) {
             }
             13 => {
                 // Voids: of invoices, bills and payments, often refused because something is applied.
+                if !unapplied.is_empty() && r.random_bool(0.5) {
+                    let (res, x) = unapplied.swap_remove(r.random_range(0..unapplied.len()));
+                    tally.ok("void payment", &c.act_raw(res, &x, "void", json!({})).await);
+                    continue;
+                }
                 match r.random_range(0..3) {
                     0 => if let Some(x) = pick_id(&mut r, &ar) { tally.ok("void invoice", &c.act_raw("ar_invoices", &x, "void", json!({})).await); },
                     1 => if let Some(x) = pick_id(&mut r, &ap) { tally.ok("void bill", &c.act_raw("ap_bills", &x, "void", json!({})).await); },
@@ -206,6 +211,18 @@ async fn walk(seed: u64, steps: usize, require_coverage: bool) {
                         } else if let Some(x) = pick_id(&mut r, &pays_ap) { tally.ok("void payment", &c.act_raw("ap_payments", &x, "void", json!({})).await); }
                     }
                 }
+            }
+            16 => {
+                let today = chrono::Local::now().date_naive();
+                let (s1, _) = c.call("GET", &format!("/api/r/exchange_rates?filter.currency=EUR&filter.rate_date={today}"), None).await;
+                assert!(s1.is_success());
+                let rows = c.get(&format!("/api/r/exchange_rates?filter.currency=EUR&filter.rate_date={today}")).await;
+                if let Some(id) = rows["rows"][0]["id"].as_str() {
+                    tally.ok("set rate", &c.call("PUT", &format!("/api/r/exchange_rates/{id}"), Some(json!({"rate":rate}))).await);
+                } else {
+                    tally.ok("set rate", &c.call("POST", "/api/r/exchange_rates", Some(json!({"currency":"EUR","rate_date":today,"rate":rate}))).await);
+                }
+                tally.ok("revalue", &c.call("POST", "/api/r/fx_revaluations/actions/run", Some(json!({"date":today}))).await);
             }
             14 => {
                 let d = c.call("POST", "/api/r/production_orders", Some(json!({"bom_id":bom,"qty":q,"warehouse_id":w.wh}))).await;
@@ -236,7 +253,7 @@ async fn walk(seed: u64, steps: usize, require_coverage: bool) {
     if !require_coverage {
         return;
     }
-    for step in ["release receipt", "release bill", "release shipment", "release invoice", "release direct", "release direct bill", "release payment", "complete", "release stock move", "post", "apply payment", "void payment"] {
+    for step in ["release receipt", "release bill", "release shipment", "release invoice", "release direct", "release direct bill", "release payment", "complete", "release stock move", "post", "apply payment", "void payment", "revalue"] {
         assert!(tally.0.get(step).is_some_and(|x| x.0 > 0), "seed {seed}: '{step}' never succeeded, so this walk proves little: {:?}", tally.0);
     }
     assert!(released > steps as i32 / 8, "seed {seed}: too few steps did anything ({released}), so this walk proves little");

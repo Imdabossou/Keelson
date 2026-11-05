@@ -42,13 +42,14 @@ pub async fn receive(c: &mut PgConnection, item: Uuid, wh: Uuid, date: NaiveDate
 }
 
 /// Takes stock out at moving average cost and returns the value removed. Refuses to go negative.
-pub async fn issue(c: &mut PgConnection, item: Uuid, wh: Uuid, date: NaiveDate, qty: Decimal, source: &str, source_id: Option<Uuid>) -> Result<Decimal> {
+#[allow(clippy::too_many_arguments)]
+pub async fn issue(c: &mut PgConnection, item: Uuid, wh: Uuid, date: NaiveDate, qty: Decimal, source: &str, source_id: Option<Uuid>, dp: u32) -> Result<Decimal> {
     let (q, v) = lock_balance(c, item, wh).await?;
     if qty > q {
         let name: String = sqlx::query_scalar("select sku || ' ' || name from items where id = $1").bind(item).fetch_one(&mut *c).await?;
         return rule(format!("Not enough stock of {name}: need {}, have {} at this warehouse.", qty.normalize(), q.normalize()));
     }
-    let value = issue_value(q, v, qty);
+    let value = issue_value(q, v, qty, dp);
     record(c, item, wh, date, -qty, -value, q - qty, v - value, source, source_id).await?;
     Ok(value)
 }

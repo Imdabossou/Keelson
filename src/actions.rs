@@ -172,6 +172,11 @@ pub async fn dispatch(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action
             sqlx::query("update production_orders set status = 'cancelled', version = version + 1 where id = $1 and status = 'draft'").bind(id).execute(&mut *c).await?;
         }
         ("assets", "dispose") => dispose_asset(c, ctx, id, p).await?,
+        ("tax_returns", "calculate") => calculate_return(c, ctx, id).await?,
+        ("tax_returns", "finalise") => {
+            calculate_return(c, ctx, id).await?;
+            sqlx::query("update tax_returns set status = 'final', version = version + 1 where id = $1").bind(id).execute(&mut *c).await?;
+        }
         _ => return Err(AppError::NotFound),
     }
     Ok(None)
@@ -188,6 +193,7 @@ pub async fn run_collection(ctx: Ctx, State(st): State<AppState>, Path((name, ac
         ("bank_statement_lines", "import_statement") => import_statement(&mut tx, &p).await?,
         ("bank_statement_lines", "auto_match") => auto_match(&mut tx, &p).await?,
         ("assets", "depreciate") => depreciate(&mut tx, &ctx, p_date(&p, "through")?).await?,
+        ("fx_revaluations", "run") => revalue(&mut tx, &ctx, p_date(&p, "date")?).await?,
         _ => return Err(AppError::NotFound),
     };
     gl::audit(&mut tx, &ctx, r.name, None, &action, None, Some(&json!({"result": msg}))).await?;
@@ -255,7 +261,7 @@ async fn release_cash(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
     let rate = gl::resolve_rate(c, ctx, &currency, date, t.get("rate")).await?;
     let amount: Decimal = t.get("amount");
     let sign = if t.get::<String, _>("direction") == "in" { Decimal::ONE } else { Decimal::NEGATIVE_ONE };
-    let base = crate::calc::round2(amount * rate);
+    let base = crate::calc::round_dp(amount * rate, ctx.base_dp);
     let number: String = t.get("number");
     let desc = t.get::<Option<String>, _>("description").unwrap_or_else(|| number.clone());
     let lines = vec![
@@ -349,13 +355,13 @@ async fn release_stock_doc(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<
             "receipt" => {
                 let cost: Option<Decimal> = l.get("unit_cost");
                 let Some(cost) = cost else { return rule("Enter a unit cost on every line of a stock receipt.") };
-                let value = crate::calc::round2(qty * cost);
+                let value = crate::calc::round_dp(qty * cost, ctx.base_dp);
                 stock::receive(c, item, wh, date, qty, value, "stock_docs", Some(id)).await?;
                 gl_lines.push(Line::new(inv, value).desc(number.clone()));
                 gl_lines.push(Line::new(offset, -value).desc(number.clone()));
             }
             "issue" => {
-                let value = stock::issue(c, item, wh, date, qty, "stock_docs", Some(id)).await?;
+                let value = stock::issue(c, item, wh, date, qty, "stock_docs", Some(id), ctx.base_dp).await?;
                 gl_lines.push(Line::new(offset, value).desc(number.clone()));
                 gl_lines.push(Line::new(inv, -value).desc(number.clone()));
             }
@@ -364,7 +370,7 @@ async fn release_stock_doc(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<
                 if to == wh {
                     return rule("A transfer needs two different warehouses.");
                 }
-                let value = stock::issue(c, item, wh, date, qty, "stock_docs", Some(id)).await?;
+                let value = stock::issue(c, item, wh, date, qty, "stock_docs", Some(id), ctx.base_dp).await?;
                 stock::receive(c, item, to, date, qty, value, "stock_docs", Some(id)).await?;
             }
         }
@@ -386,8 +392,8 @@ async fn release_time(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
         return rule("Only a draft time entry can be released.");
     }
     let hours: Decimal = t.get("hours");
-    let cost = crate::calc::round2(hours * t.get::<Decimal, _>("cost_rate"));
-    let bill = if t.get::<bool, _>("billable") { crate::calc::round2(hours * t.get::<Decimal, _>("bill_rate")) } else { Decimal::ZERO };
+    let cost = crate::calc::round_dp(hours * t.get::<Decimal, _>("cost_rate"), ctx.base_dp);
+    let bill = if t.get::<bool, _>("billable") { crate::calc::round_dp(hours * t.get::<Decimal, _>("bill_rate"), ctx.base_dp) } else { Decimal::ZERO };
     let name: String = t.get("name");
     let project: Uuid = t.get("project_id");
     let lines = vec![
@@ -523,7 +529,7 @@ async fn complete_production(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resul
     for comp in &comps {
         let item: Uuid = comp.get("item_id");
         let need = comp.get::<Decimal, _>("qty") * qty / out_qty;
-        let value = stock::issue(c, item, wh, date, need, "production_orders", Some(id)).await?;
+        let value = stock::issue(c, item, wh, date, need, "production_orders", Some(id), ctx.base_dp).await?;
         total += value;
         let inv = orders::item_gl(c, item, "inventory_account_id", "inventory").await?;
         lines.push(Line::new(wip, value).desc(number.clone()));
@@ -567,7 +573,7 @@ pub async fn depreciate(c: &mut PgConnection, ctx: &Ctx, through: NaiveDate) -> 
             None => month_end(acquired.year(), acquired.month()),
         };
         while me <= through {
-            let charge = monthly_depreciation(method, cost, salvage, acc, life, rate);
+            let charge = monthly_depreciation(method, cost, salvage, acc, life, rate, ctx.base_dp);
             if charge.is_zero() {
                 break;
             }
@@ -630,5 +636,121 @@ async fn dispose_asset(c: &mut PgConnection, ctx: &Ctx, id: Uuid, p: &Value) -> 
     lines.push(Line::new(gl::default_account(c, "asset_disposal").await?, loss).desc(format!("Disposal {code}")));
     gl::post(c, ctx, Journal { date, description: format!("Disposal {code}"), source: "assets", source_id: Some(id), lines }).await?;
     sqlx::query("update assets set status = 'disposed', disposed_on = $2, version = version + 1 where id = $1").bind(id).bind(date).execute(&mut *c).await?;
+    Ok(())
+}
+
+/// Brings every open foreign currency balance to the rate on a date. The new value becomes the carrying value,
+/// so settling later books only the movement since. Safe to rerun: an unchanged rate adjusts nothing.
+pub async fn revalue(c: &mut PgConnection, ctx: &Ctx, date: NaiveDate) -> Result<String> {
+    let reval: Uuid = sqlx::query_scalar("insert into fx_revaluations (date, posted_by) values ($1,$2) returning id").bind(date).bind(&ctx.user_name).fetch_one(&mut *c).await?;
+    let fx = gl::default_account(c, "fx").await?;
+    let mut lines: Vec<Line> = vec![];
+    let mut count: i32 = 0;
+    let dp = ctx.base_dp;
+    let docs = sqlx::query(
+        "select id, side, doc_type, number, party_id, currency, open_balance, open_base from invoices
+         where status = 'released' and open_balance > 0 and currency <> $1 and date <= $2 order by number for update",
+    )
+    .bind(&ctx.base_currency)
+    .bind(date)
+    .fetch_all(&mut *c)
+    .await?;
+    for d in &docs {
+        let rate = gl::resolve_rate(c, ctx, &d.get::<String, _>("currency"), date, None).await?;
+        let adj = crate::calc::round_dp(d.get::<Decimal, _>("open_balance") * rate, dp) - d.get::<Decimal, _>("open_base");
+        if adj.is_zero() {
+            continue;
+        }
+        let side: String = d.get("side");
+        let id: Uuid = d.get("id");
+        let amt = subledger::control_sign(&side, d.get::<String, _>("doc_type") == "credit") * adj;
+        lines.push(Line::new(gl::default_account(c, &side).await?, amt).party(d.get("party_id")).desc(format!("Revalue {}", d.get::<String, _>("number"))));
+        lines.push(Line::new(fx, -amt).desc(format!("Revalue {}", d.get::<String, _>("number"))));
+        sqlx::query("update invoices set open_base = open_base + $2 where id = $1").bind(id).bind(adj).execute(&mut *c).await?;
+        sqlx::query("insert into fx_revaluation_lines (revaluation_id, date, invoice_id, rate, adjustment) values ($1,$2,$3,$4,$5)").bind(reval).bind(date).bind(id).bind(rate).bind(adj).execute(&mut *c).await?;
+        count += 1;
+    }
+    let pays = sqlx::query(
+        "select id, side, number, party_id, currency, unapplied, unapplied_base from payments
+         where status = 'released' and unapplied > 0 and currency <> $1 and date <= $2 order by number for update",
+    )
+    .bind(&ctx.base_currency)
+    .bind(date)
+    .fetch_all(&mut *c)
+    .await?;
+    for d in &pays {
+        let rate = gl::resolve_rate(c, ctx, &d.get::<String, _>("currency"), date, None).await?;
+        let adj = crate::calc::round_dp(d.get::<Decimal, _>("unapplied") * rate, dp) - d.get::<Decimal, _>("unapplied_base");
+        if adj.is_zero() {
+            continue;
+        }
+        let side: String = d.get("side");
+        let id: Uuid = d.get("id");
+        let amt = subledger::control_sign(&side, true) * adj;
+        lines.push(Line::new(gl::default_account(c, &side).await?, amt).party(d.get("party_id")).desc(format!("Revalue {}", d.get::<String, _>("number"))));
+        lines.push(Line::new(fx, -amt).desc(format!("Revalue {}", d.get::<String, _>("number"))));
+        sqlx::query("update payments set unapplied_base = unapplied_base + $2 where id = $1").bind(id).bind(adj).execute(&mut *c).await?;
+        sqlx::query("insert into fx_revaluation_lines (revaluation_id, date, payment_id, rate, adjustment) values ($1,$2,$3,$4,$5)").bind(reval).bind(date).bind(id).bind(rate).bind(adj).execute(&mut *c).await?;
+        count += 1;
+    }
+    let banks = sqlx::query("select id, code, account_id, currency from bank_accounts where currency <> $1").bind(&ctx.base_currency).fetch_all(&mut *c).await?;
+    for b in &banks {
+        let acct: Uuid = b.get("account_id");
+        let row = sqlx::query("select coalesce(sum(l.txn_amount), 0)::numeric as foreign_bal, coalesce(sum(l.debit - l.credit), 0)::numeric as base_bal from journal_lines l join journals j on j.id = l.journal_id where l.account_id = $1 and j.status <> 'draft' and j.date <= $2")
+            .bind(acct)
+            .bind(date)
+            .fetch_one(&mut *c)
+            .await?;
+        let (foreign_bal, base_bal): (Decimal, Decimal) = (row.get("foreign_bal"), row.get("base_bal"));
+        if foreign_bal.is_zero() && base_bal.is_zero() {
+            continue;
+        }
+        let rate = gl::resolve_rate(c, ctx, &b.get::<String, _>("currency"), date, None).await?;
+        let adj = crate::calc::round_dp(foreign_bal * rate, dp) - base_bal;
+        if adj.is_zero() {
+            continue;
+        }
+        // No foreign amount on this line: the bank's balance in its own currency has not changed.
+        lines.push(Line::new(acct, adj).desc(format!("Revalue bank {}", b.get::<String, _>("code"))));
+        lines.push(Line::new(fx, -adj).desc(format!("Revalue bank {}", b.get::<String, _>("code"))));
+        sqlx::query("insert into fx_revaluation_lines (revaluation_id, date, bank_account_id, rate, adjustment) values ($1,$2,$3,$4,$5)").bind(reval).bind(date).bind(b.get::<Uuid, _>("id")).bind(rate).bind(adj).execute(&mut *c).await?;
+        count += 1;
+    }
+    let total: Decimal = lines.iter().filter(|l| l.account == fx).map(|l| -l.amount).sum();
+    let j = gl::post(c, ctx, Journal { date, description: format!("Exchange revaluation {date}"), source: "fx_revaluations", source_id: Some(reval), lines }).await?;
+    sqlx::query("update fx_revaluations set total_adjustment = $2, documents = $3, journal_id = $4 where id = $1").bind(reval).bind(total).bind(count).bind(j).execute(&mut *c).await?;
+    Ok(format!("Revalued {count} balances, a net change of {} in base currency.", total.normalize()))
+}
+
+/// Works out a VAT-style return. Takes everything up to the period end not on an earlier return, so late entries get caught.
+async fn calculate_return(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
+    let r = sqlx::query("select status, to_date from tax_returns where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
+    if r.get::<String, _>("status") != "draft" {
+        return rule("Only a draft return can be recalculated.");
+    }
+    let to: NaiveDate = r.get("to_date");
+    sqlx::query("update invoice_tax_lines set return_id = null where return_id = $1").bind(id).execute(&mut *c).await?;
+    sqlx::query("update invoice_tax_lines set return_id = $1 where return_id is null and date <= $2").bind(id).bind(to).execute(&mut *c).await?;
+    let t = sqlx::query(
+        "select coalesce(sum(tax_base) filter (where side = 'ar' or reverse_charge), 0)::numeric as output,
+                coalesce(sum(tax_base) filter (where side = 'ap'), 0)::numeric as input,
+                coalesce(sum(net_base) filter (where side = 'ar'), 0)::numeric as sales,
+                coalesce(sum(net_base) filter (where side = 'ap'), 0)::numeric as purchases
+         from invoice_tax_lines where return_id = $1",
+    )
+    .bind(id)
+    .fetch_one(&mut *c)
+    .await?;
+    let (output, input, sales, purchases): (Decimal, Decimal, Decimal, Decimal) = (t.get("output"), t.get("input"), t.get("sales"), t.get("purchases"));
+    let dp = ctx.base_dp;
+    let (b1, b4) = (crate::calc::round_dp(output, dp), crate::calc::round_dp(input, dp));
+    sqlx::query("update tax_returns set box1=$2, box2=0, box3=$2, box4=$3, box5=abs($2-$3), box6=round($4), box7=round($5), box8=0, box9=0, version=version+1 where id=$1")
+        .bind(id)
+        .bind(b1)
+        .bind(b4)
+        .bind(sales)
+        .bind(purchases)
+        .execute(&mut *c)
+        .await?;
     Ok(())
 }

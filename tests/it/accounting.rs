@@ -205,3 +205,165 @@ async fn missing_exchange_rate_is_a_clear_error() {
     w.c.act("ar_invoices", &inv, "release", json!({})).await;
     assert_eq!(num(&w.c.read("ar_invoices", &inv).await["total_base"]), d("9"));
 }
+
+#[tokio::test]
+async fn yen_and_dinar_documents_round_to_their_own_decimals() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let jp = w.c.make("customers", json!({"code":"CJP","name":"Tokyo customer","currency":"JPY"})).await;
+    let inv = w.c.make("ar_invoices", json!({"party_id":jp,"rate":"0.0051","lines":[{"description":"Work","qty":"1.5","unit_price":"333"}]})).await;
+    assert_eq!(num(&w.c.read("ar_invoices", &inv).await["total"]), d("500"), "1.5 x 333 = 499.5 rounds to whole yen");
+    w.c.act("ar_invoices", &inv, "release", json!({})).await;
+    assert_eq!(num(&w.c.read("ar_invoices", &inv).await["total_base"]), d("2.55"));
+    let kw = w.c.make("customers", json!({"code":"CKW","name":"Kuwait customer","currency":"KWD"})).await;
+    let inv = w.c.make("ar_invoices", json!({"party_id":kw,"rate":"2.5","lines":[{"description":"Work","qty":"1","unit_price":"10.1239"}]})).await;
+    assert_eq!(num(&w.c.read("ar_invoices", &inv).await["total"]), d("10.124"), "dinars keep three places");
+    w.c.act("ar_invoices", &inv, "release", json!({})).await;
+    assert_eq!(num(&w.c.read("ar_invoices", &inv).await["total_base"]), d("25.31"));
+    assert_books_balance(&mut w.c).await;
+}
+
+#[tokio::test]
+async fn a_company_can_keep_its_books_in_yen() {
+    let st = state().await;
+    let mut c = company(&st, "JPY").await;
+    let gl = c.lookup_id("accounts", "1000").await;
+    let bank = c.make("bank_accounts", json!({"code":"B","name":"Bank","account_id":gl,"currency":"JPY"})).await;
+    let cust = c.make("customers", json!({"code":"C","name":"Cust"})).await;
+    let tax = c.lookup_id("tax_codes", "STD").await;
+    let inv = c.make("ar_invoices", json!({"party_id":cust,"lines":[{"description":"A","qty":"1","unit_price":"1999","tax_code_id":tax},{"description":"B","qty":"3","unit_price":"33","tax_code_id":tax}]})).await;
+    c.act("ar_invoices", &inv, "release", json!({})).await;
+    let row = c.read("ar_invoices", &inv).await;
+    assert_eq!(num(&row["tax_total"]), d("420"), "400 + 20: tax is whole yen per line");
+    let pay = c.make("ar_payments", json!({"party_id":cust,"bank_account_id":bank,"amount":row["total"],"lines":[{"invoice_id":inv,"amount":row["total"]}]})).await;
+    c.act("ar_payments", &pay, "release", json!({})).await;
+    let me = c.get("/api/me").await;
+    assert_eq!(me["tenant"]["base_decimals"], 0);
+    assert_books_balance(&mut c).await;
+}
+
+#[tokio::test]
+async fn revaluation_moves_open_balances_and_settlement_books_only_the_rest() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let eur_gl = w.c.lookup_id("accounts", "1010").await;
+    let bank = w.c.make("bank_accounts", json!({"code":"BE","name":"Euro bank","account_id":eur_gl,"currency":"EUR"})).await;
+    let cust = w.c.make("customers", json!({"code":"CE","name":"Euro customer","currency":"EUR"})).await;
+    let vend = w.c.make("vendors", json!({"code":"VE","name":"Euro vendor","currency":"EUR"})).await;
+    let fx = |rows: Vec<serde_json::Value>| rows.iter().find(|r| r["code"] == "4910").map(|r| num(&r["amount"])).unwrap_or_default();
+    let today = chrono::Local::now().date_naive();
+    let pnl = "from=2000-01-01&to=2100-01-01";
+
+    // 1000 receivable at 0.80, 500 payable at 0.80, and 200 unapplied cash in at 0.80.
+    let inv = w.c.make("ar_invoices", json!({"party_id":cust,"rate":"0.80","lines":[{"description":"W","qty":"1","unit_price":"1000"}]})).await;
+    w.c.act("ar_invoices", &inv, "release", json!({})).await;
+    let bill = w.c.make("ap_bills", json!({"party_id":vend,"rate":"0.80","lines":[{"description":"W","qty":"1","unit_price":"500"}]})).await;
+    w.c.act("ap_bills", &bill, "release", json!({})).await;
+    let pay = w.c.make("ar_payments", json!({"party_id":cust,"bank_account_id":bank,"rate":"0.80","amount":"200"})).await;
+    w.c.act("ar_payments", &pay, "release", json!({})).await;
+    assert_books_balance(&mut w.c).await;
+
+    // The rate moves to 0.90. Refused without a rate on file, then runs.
+    w.c.make("exchange_rates", json!({"currency":"EUR","rate_date":today,"rate":"0.90"})).await;
+    let m = w.c.post("/api/r/fx_revaluations/actions/run", json!({"date":today})).await;
+    assert!(m["message"].as_str().unwrap().contains("Revalued 4"), "{m}");
+    // Receivable +100, payable -50, unapplied cash -20, bank (200 EUR) +20.
+    assert_eq!(fx(w.c.report("income_statement", pnl).await), d("50"));
+    assert_eq!(num(&w.c.read("ar_invoices", &inv).await["open_base"]), d("900"));
+    assert_books_balance(&mut w.c).await;
+
+    // Running again at the same rate changes nothing.
+    w.c.post("/api/r/fx_revaluations/actions/run", json!({"date":today})).await;
+    assert_eq!(fx(w.c.report("income_statement", pnl).await), d("50"));
+
+    // Settling at 0.95 books only the movement since revaluation: 800 x 0.05 on the rest.
+    let p2 = w.c.make("ar_payments", json!({"party_id":cust,"bank_account_id":bank,"rate":"0.95","amount":"1000","lines":[{"invoice_id":inv,"amount":"1000"}]})).await;
+    w.c.act("ar_payments", &p2, "release", json!({})).await;
+    assert_books_balance(&mut w.c).await;
+    assert_eq!(num(&w.c.read("ar_invoices", &inv).await["open_base"]), d("0"));
+    assert_eq!(fx(w.c.report("income_statement", pnl).await), d("100"), "50 from revaluation + 1000 x 0.05 on settlement");
+
+    // A revalued document can still be voided, with no residue in the ledger.
+    let v = w.c.make("ap_bills", json!({"party_id":vend,"rate":"0.80","lines":[{"description":"X","qty":"1","unit_price":"100"}]})).await;
+    w.c.act("ap_bills", &v, "release", json!({})).await;
+    w.c.post("/api/r/fx_revaluations/actions/run", json!({"date":today})).await;
+    w.c.act("ap_bills", &v, "void", json!({})).await;
+    w.c.act("ar_payments", &pay, "void", json!({})).await;
+    assert_books_balance(&mut w.c).await;
+}
+
+#[tokio::test]
+async fn compound_tax_posts_each_component() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let (gst, qst) = (w.c.lookup_id("accounts", "2100").await, w.c.make("accounts", json!({"code":"2110","name":"QST payable","type":"liability"})).await);
+    // 5% on the net, then 9.975% on the net plus the first tax.
+    let code = w.c.make("tax_codes", json!({"code":"QC","name":"Quebec","rate":"0","lines":[
+        {"name":"GST","rate":"5","sales_account_id":gst},
+        {"name":"QST","rate":"9.975","compound":true,"sales_account_id":qst}]})).await;
+    let inv = w.c.make("ar_invoices", json!({"party_id":w.customer,"lines":[{"description":"W","qty":"1","unit_price":"100","tax_code_id":code}]})).await;
+    let row = w.c.read("ar_invoices", &inv).await;
+    assert_eq!(num(&row["tax_total"]), d("15.47"), "5.00 + 105 x 9.975% = 10.47");
+    w.c.act("ar_invoices", &inv, "release", json!({})).await;
+    let tb = w.c.report("trial_balance", "").await;
+    assert_eq!(num(&tb.iter().find(|r| r["code"] == "2100").unwrap()["credit"]), d("5"));
+    assert_eq!(num(&tb.iter().find(|r| r["code"] == "2110").unwrap()["credit"]), d("10.47"));
+    assert_books_balance(&mut w.c).await;
+}
+
+#[tokio::test]
+async fn tax_zone_chooses_the_code_unless_someone_picks_another() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let zero = w.c.lookup_id("tax_codes", "ZERO").await;
+    let red = w.c.lookup_id("tax_codes", "RED").await;
+    let zone = w.c.make("tax_zones", json!({"code":"EXPORT","name":"Export","lines":[{"tax_code_id":zero}]})).await;
+    let cust = w.c.make("customers", json!({"code":"CX","name":"Overseas","tax_zone_id":zone})).await;
+    let so = w.c.make("sales_orders", json!({"party_id":cust,"lines":[{"item_id":w.widget,"qty":"1"}]})).await;
+    assert_eq!(num(&w.c.read("sales_orders", &so).await["tax_total"]), d("0"), "zone rule beats the item's 20%");
+    let so = w.c.make("sales_orders", json!({"party_id":cust,"lines":[{"item_id":w.widget,"qty":"1","tax_code_id":red}]})).await;
+    assert_eq!(num(&w.c.read("sales_orders", &so).await["tax_total"]), d("5"), "a code chosen on the line stands");
+    // A customer's default tax covers lines with no item.
+    let c2 = w.c.make("customers", json!({"code":"CD","name":"Default","tax_code_id":w.std})).await;
+    let inv = w.c.make("ar_invoices", json!({"party_id":c2,"lines":[{"description":"W","qty":"1","unit_price":"10"}]})).await;
+    assert_eq!(num(&w.c.read("ar_invoices", &inv).await["tax_total"]), d("2"));
+}
+
+#[tokio::test]
+async fn tax_return_boxes_reverse_charge_and_late_entries() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let today = chrono::Local::now().date_naive();
+    let rc = w.c.make("tax_codes", json!({"code":"RC","name":"Reverse charge","rate":"20","reverse_charge":true})).await;
+    let inv = w.c.make("ar_invoices", json!({"party_id":w.customer,"lines":[{"description":"S","qty":"1","unit_price":"1000","tax_code_id":w.std}]})).await;
+    w.c.act("ar_invoices", &inv, "release", json!({})).await;
+    let bill = w.c.make("ap_bills", json!({"party_id":w.vendor,"lines":[{"description":"P","qty":"1","unit_price":"400","tax_code_id":w.std}]})).await;
+    w.c.act("ap_bills", &bill, "release", json!({})).await;
+    let imp = w.c.make("ap_bills", json!({"party_id":w.vendor,"lines":[{"description":"Imported service","qty":"1","unit_price":"100","tax_code_id":rc}]})).await;
+    assert_eq!(num(&w.c.read("ap_bills", &imp).await["total"]), d("100"), "reverse charged tax is not paid to the vendor");
+    w.c.act("ap_bills", &imp, "release", json!({})).await;
+    assert_books_balance(&mut w.c).await;
+
+    let ret = w.c.make("tax_returns", json!({"from_date":today,"to_date":today})).await;
+    w.c.act("tax_returns", &ret, "calculate", json!({})).await;
+    let r = w.c.read("tax_returns", &ret).await;
+    assert_eq!(num(&r["box1"]), d("220"), "200 output + 20 reverse charge");
+    assert_eq!(num(&r["box4"]), d("100"), "80 input + 20 reverse charge");
+    assert_eq!(num(&r["box5"]), d("120"));
+    assert_eq!(num(&r["box6"]), d("1000"));
+    assert_eq!(num(&r["box7"]), d("500"));
+    w.c.act("tax_returns", &ret, "finalise", json!({})).await;
+    let (s, _) = w.c.act_raw("tax_returns", &ret, "calculate", json!({})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "a final return is locked");
+
+    // Voiding after a return was final falls into the next return, and nothing is counted twice.
+    w.c.act("ar_invoices", &inv, "void", json!({})).await;
+    let next = w.c.make("tax_returns", json!({"from_date":today,"to_date":today})).await;
+    w.c.act("tax_returns", &next, "calculate", json!({})).await;
+    let n = w.c.read("tax_returns", &next).await;
+    assert_eq!(num(&n["box1"]), d("-200"));
+    assert_eq!(num(&n["box6"]), d("-1000"));
+    let sum = w.c.report("tax_summary", "from=2000-01-01&to=2100-01-01").await;
+    assert_eq!(num(&sum.iter().find(|r| r["name"] == "Total").unwrap()["output_tax"]), d("20"));
+    w.c.get("/api/reports/tax_detail?from=2000-01-01&to=2100-01-01").await;
+}

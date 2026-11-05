@@ -233,7 +233,7 @@ pub async fn me(State(state): State<AppState>, headers: HeaderMap) -> Result<Jso
     if let Some(t) = su.active_tenant {
         let mut tx = db::tenant_tx(&state.pool, t, su.user_id).await?;
         let row = sqlx::query(
-            "select t.name, t.base_currency, t.plan_code, t.trial_ends_at, r.perms, r.name as role
+            "select t.name, t.base_currency, ks_dp(t.base_currency) as dp, t.plan_code, t.trial_ends_at, r.perms, r.name as role
              from tenants t join memberships m on m.tenant_id = t.id join roles r on r.id = m.role_id
              where t.id = $1 and m.user_id = $2 and m.active",
         )
@@ -244,7 +244,7 @@ pub async fn me(State(state): State<AppState>, headers: HeaderMap) -> Result<Jso
         tx.commit().await?;
         if let Some(r) = row {
             out["tenant"] = json!({
-                "id": t, "name": r.get::<String,_>("name"), "base_currency": r.get::<String,_>("base_currency"),
+                "id": t, "name": r.get::<String,_>("name"), "base_currency": r.get::<String,_>("base_currency"), "base_decimals": r.get::<i32,_>("dp"),
                 "plan": r.get::<String,_>("plan_code"), "role": r.get::<String,_>("role"),
                 "trial_ends_at": r.get::<Option<chrono::DateTime<chrono::Utc>>,_>("trial_ends_at"),
             });

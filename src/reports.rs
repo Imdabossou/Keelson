@@ -267,15 +267,13 @@ async fn tax_summary(c: &mut PgConnection, q: &Q) -> Result<Value> {
     let from = p_date(q, "from", year_start())?;
     let to = p_date(q, "to", today())?;
     let r = sqlx::query(
-        "select t.code, t.name,
-           coalesce(sum(case when i.side='ar' then s * round(l.amount * i.rate, 2) end),0) as sales_net,
-           coalesce(sum(case when i.side='ar' then s * round(l.tax_amount * i.rate, 2) end),0) as output_tax,
-           coalesce(sum(case when i.side='ap' then s * round(l.amount * i.rate, 2) end),0) as purchases_net,
-           coalesce(sum(case when i.side='ap' then s * round(l.tax_amount * i.rate, 2) end),0) as input_tax
-         from invoice_lines l join invoices i on i.id = l.invoice_id
-         join tax_codes t on t.id = l.tax_code_id
-         cross join lateral (select case when i.doc_type = 'credit' then -1 else 1 end as s) x
-         where i.status = 'released' and i.date between $1 and $2 group by t.code, t.name order by t.code",
+        "select coalesce(t.code, '') as code, coalesce(t.name, 'No tax code') as name,
+           coalesce(sum(l.net_base) filter (where l.side = 'ar'), 0)::numeric as sales_net,
+           coalesce(sum(l.tax_base) filter (where l.side = 'ar' or l.reverse_charge), 0)::numeric as output_tax,
+           coalesce(sum(l.net_base) filter (where l.side = 'ap'), 0)::numeric as purchases_net,
+           coalesce(sum(l.tax_base) filter (where l.side = 'ap'), 0)::numeric as input_tax
+         from invoice_tax_lines l left join tax_codes t on t.id = l.tax_code_id
+         where l.date between $1 and $2 group by t.code, t.name order by t.code nulls last",
     )
     .bind(from)
     .bind(to)
@@ -301,12 +299,15 @@ async fn aging(c: &mut PgConnection, q: &Q, side: &str) -> Result<Value> {
            select i.party_id, coalesce(i.due_date, i.date) as due,
              case when i.doc_type = 'credit' then -1 else 1 end *
               (i.total_base
+               + coalesce((select sum(f.adjustment) from fx_revaluation_lines f where f.invoice_id = i.id and f.date <= $2), 0)
                - coalesce((select sum(a.base_target) from applications a where a.invoice_id = i.id and a.date <= $2), 0)
                - coalesce((select sum(a.base_source) from applications a where a.credit_id = i.id and a.date <= $2), 0)) as open
            from invoices i where i.side = $1 and i.status = 'released' and i.date <= $2
            union all
            select p.party_id, p.date,
-             -(round(p.amount * p.rate, 2) - coalesce((select sum(a.base_source) from applications a where a.payment_id = p.id and a.date <= $2), 0))
+             -(round(p.amount * p.rate, app_base_dp())
+               + coalesce((select sum(f.adjustment) from fx_revaluation_lines f where f.payment_id = p.id and f.date <= $2), 0)
+               - coalesce((select sum(a.base_source) from applications a where a.payment_id = p.id and a.date <= $2), 0))
            from payments p where p.side = $1 and p.status = 'released' and p.date <= $2
          )
          select b.code, b.name,
@@ -351,8 +352,10 @@ async fn customer_statement(c: &mut PgConnection, q: &Q) -> Result<Value> {
         "select * from (
            select date, number, case when doc_type='credit' then 'Credit note' else 'Invoice' end as kind, case when doc_type='credit' then -total_base else total_base end as amount
            from invoices where side='ar' and status='released' and party_id=$1
-           union all select date, number, 'Payment', -round(amount*rate,2) from payments where side='ar' and status='released' and party_id=$1
+           union all select date, number, 'Payment', -round(amount*rate, app_base_dp()) from payments where side='ar' and status='released' and party_id=$1
            union all select a.date, i.number, 'Exchange difference', a.fx_diff from applications a join invoices i on i.id = a.invoice_id where a.side='ar' and i.party_id=$1 and a.fx_diff <> 0
+           union all select f.date, i.number, 'Revaluation', case when i.doc_type='credit' then -f.adjustment else f.adjustment end from fx_revaluation_lines f join invoices i on i.id = f.invoice_id where i.side='ar' and i.party_id=$1
+           union all select f.date, p.number, 'Revaluation', -f.adjustment from fx_revaluation_lines f join payments p on p.id = f.payment_id where p.side='ar' and p.party_id=$1
          ) x where date <= $3 order by date, number",
     )
     .bind(party)
@@ -441,13 +444,13 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
         ),
         "sales_by_customer" => (
             vec![col("code","Code","text"), col("name","Customer","text"), col("invoices","Invoices","qty"), col("net","Net sales","money")],
-            format!("select b.code, b.name, count(distinct i.id) as invoices, sum((case when i.doc_type='credit' then -1 else 1 end) * round(l.amount * i.rate, 2)) as net
+            format!("select b.code, b.name, count(distinct i.id) as invoices, sum((case when i.doc_type='credit' then -1 else 1 end) * round(l.amount * i.rate, app_base_dp())) as net
              from invoices i join invoice_lines l on l.invoice_id = i.id join business_accounts b on b.id = i.party_id
              where i.side='ar' and i.status='released' and i.date between '{from}' and '{to}' group by b.code, b.name order by net desc"),
         ),
         "sales_by_item" => (
             vec![col("sku","SKU","text"), col("name","Item","text"), col("qty","Quantity","qty"), col("net","Net sales","money")],
-            format!("select coalesce(t.sku,'') as sku, coalesce(t.name, 'No item') as name, sum((case when i.doc_type='credit' then -1 else 1 end) * l.qty) as qty, sum((case when i.doc_type='credit' then -1 else 1 end) * round(l.amount * i.rate, 2)) as net
+            format!("select coalesce(t.sku,'') as sku, coalesce(t.name, 'No item') as name, sum((case when i.doc_type='credit' then -1 else 1 end) * l.qty) as qty, sum((case when i.doc_type='credit' then -1 else 1 end) * round(l.amount * i.rate, app_base_dp())) as net
              from invoices i join invoice_lines l on l.invoice_id = i.id left join items t on t.id = l.item_id
              where i.side='ar' and i.status='released' and i.date between '{from}' and '{to}' group by t.sku, t.name order by net desc"),
         ),
@@ -471,6 +474,12 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
             vec![col("stage","Stage","text"), col("deals","Deals","qty"), col("value","Value","money"), col("weighted","Weighted value","money")],
             "select stage, count(*) as deals, sum(amount) as value, round(sum(amount * probability / 100.0), 2) as weighted from opportunities
              group by stage order by array_position(array['prospect','qualified','proposal','negotiation','won','lost'], stage)".into(),
+        ),
+        "tax_detail" => (
+            vec![col("date","Date","date"), col("number","Document","text"), col("party","Customer or vendor","text"), col("component","Tax","text"), col("net_base","Net","money"), col("tax_base","Tax","money"), col("return_no","On return","text")],
+            format!("select l.date, i.number, b.name as party, coalesce(l.component, 'No tax') as component, l.net_base, l.tax_base, r.number as return_no
+             from invoice_tax_lines l join invoices i on i.id = l.invoice_id join business_accounts b on b.id = i.party_id left join tax_returns r on r.id = l.return_id
+             where l.date between '{from}' and '{to}' order by l.date, i.number"),
         ),
         "asset_register" => (
             vec![col("code","Code","text"), col("name","Asset","text"), col("class","Class","text"), col("acquired_on","Acquired","date"), col("cost","Cost","money"), col("accumulated","Depreciation","money"), col("book_value","Book value","money"), col("status","Status","text")],

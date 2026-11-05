@@ -1,5 +1,5 @@
 //! The posting engine. Every financial effect in every module goes through `post`.
-use crate::calc::round2;
+use crate::calc::round_dp;
 use crate::ctx::Ctx;
 use crate::error::{Result, rule};
 use chrono::NaiveDate;
@@ -111,7 +111,7 @@ pub async fn post(c: &mut PgConnection, ctx: &Ctx, j: Journal<'_>) -> Result<Opt
         .lines
         .into_iter()
         .map(|mut l| {
-            l.amount = round2(l.amount);
+            l.amount = round_dp(l.amount, ctx.base_dp);
             l
         })
         .filter(|l| !l.amount.is_zero())
@@ -122,7 +122,7 @@ pub async fn post(c: &mut PgConnection, ctx: &Ctx, j: Journal<'_>) -> Result<Opt
     let diff: Decimal = lines.iter().map(|l| l.amount).sum();
     if !diff.is_zero() {
         // Line-by-line currency conversion can leave pennies. Anything larger is a real bug and is refused.
-        if !crate::calc::is_rounding(diff, lines.len()) {
+        if !crate::calc::is_rounding(diff, lines.len(), ctx.base_dp) {
             return rule(format!("Posting is out of balance by {diff}."));
         }
         let acct = default_account(c, "rounding").await?;

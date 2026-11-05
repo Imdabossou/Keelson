@@ -1,5 +1,5 @@
 //! Sales and purchase order flows: order, shipment or receipt, then invoice or bill.
-use crate::calc::round2;
+use crate::calc::round_dp;
 use sqlx::AssertSqlSafe;
 use crate::crud;
 use crate::ctx::Ctx;
@@ -43,7 +43,7 @@ pub async fn confirm_sales(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<
         .bind(party)
         .fetch_one(&mut *c)
         .await?;
-        let exposure = open + round2(total * rate);
+        let exposure = open + round_dp(total * rate, ctx.base_dp);
         if exposure > limit {
             return rule(format!("This order takes the customer to {exposure}, over their credit limit of {limit}."));
         }
@@ -113,7 +113,7 @@ pub async fn release_shipment(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resu
         if upd.rows_affected() == 0 {
             return rule("This shipment is for more than is left open on the order.");
         }
-        let value = stock::issue(c, item, wh, date, qty, "shipment", Some(id)).await?;
+        let value = stock::issue(c, item, wh, date, qty, "shipment", Some(id), ctx.base_dp).await?;
         sqlx::query("update shipment_lines set value = $2 where id = $1").bind(l.get::<Uuid, _>("id")).bind(value).execute(&mut *c).await?;
         let cogs = item_gl(c, item, "cogs_account_id", "cogs").await?;
         let inv = item_gl(c, item, "inventory_account_id", "inventory").await?;
@@ -308,9 +308,9 @@ pub async fn release_receipt(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resul
         if upd.rows_affected() == 0 {
             return rule("This receipt is for more than is left open on the order.");
         }
-        let value = round2(qty * price * rate);
+        let value = round_dp(qty * price * rate, ctx.base_dp);
         sqlx::query("update receipt_lines set value = $2 where id = $1").bind(l.get::<Uuid, _>("id")).bind(value).execute(&mut *c).await?;
-        sqlx::query("update items set last_cost = $2 where id = $1").bind(item).bind(round2(price * rate)).execute(&mut *c).await?;
+        sqlx::query("update items set last_cost = $2 where id = $1").bind(item).bind(round_dp(price * rate, 4)).execute(&mut *c).await?;
         let debit = if l.get::<String, _>("type") == "stock" {
             stock::receive(c, item, wh, date, qty, value, "receipt", Some(id)).await?;
             item_gl(c, item, "inventory_account_id", "inventory").await?

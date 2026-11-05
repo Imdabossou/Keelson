@@ -14,6 +14,8 @@ pub struct Ctx {
     pub user_name: String,
     pub tenant_id: Uuid,
     pub base_currency: String,
+    /// Decimal places of the base currency.
+    pub base_dp: u32,
     pub perms: Vec<String>,
     /// Trial finished: everything stays readable and exportable, but nothing can change.
     pub read_only: bool,
@@ -106,7 +108,7 @@ pub async fn session_user(state: &AppState, headers: &HeaderMap) -> Result<Sessi
 async fn load(state: &AppState, user_id: Uuid, name: String, tenant_id: Uuid) -> Result<Ctx> {
     let mut tx = db::tenant_tx(&state.pool, tenant_id, user_id).await?;
     let row = sqlx::query(
-        "select r.perms, t.base_currency, t.status, t.plan_code, t.trial_ends_at < now() as trial_over
+        "select r.perms, t.base_currency, t.status, t.plan_code, t.trial_ends_at < now() as trial_over, ks_dp(t.base_currency) as dp
          from memberships m join roles r on r.id = m.role_id join tenants t on t.id = m.tenant_id
          where m.user_id = $1 and m.active",
     )
@@ -124,6 +126,7 @@ async fn load(state: &AppState, user_id: Uuid, name: String, tenant_id: Uuid) ->
         user_name: name,
         tenant_id,
         base_currency: row.get("base_currency"),
+        base_dp: row.get::<i32, _>("dp") as u32,
         perms: row.get("perms"),
         read_only: plan == "trial" && row.get::<Option<bool>, _>("trial_over").unwrap_or(false),
     })

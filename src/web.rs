@@ -47,13 +47,15 @@ pub async fn healthz(State(st): State<AppState>) -> Result<Json<Value>> {
 }
 
 /// The screens, actions and reports the caller's role can reach.
-pub async fn meta(ctx: Ctx) -> Json<Value> {
+pub async fn meta(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>> {
     let resources: Vec<&meta::Res> = meta::RESOURCES.iter().filter(|r| ctx.can(&r.perm("read"))).collect();
     let reports: Vec<&meta::Report> = meta::REPORTS.iter().filter(|r| ctx.can(&format!("{}.read", r.module))).collect();
-    Json(json!({
+    let currencies: Value = sqlx::query_scalar("select jsonb_object_agg(code, decimals) from currencies").fetch_one(&st.pool).await?;
+    Ok(Json(json!({
+        "currencies": currencies,
         "modules": meta::MODULES.iter().map(|(k, v)| json!({"key": k, "title": v})).collect::<Vec<_>>(),
         "resources": resources,
         "reports": reports,
         "read_only": ctx.read_only,
-    }))
+    })))
 }

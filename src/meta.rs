@@ -447,7 +447,7 @@ fn all() -> Vec<Res> {
         can_edit: false,
         can_delete: false,
         nav: false,
-        fields: vec![text("code", "Code").ls(), text("name", "Name").ls()],
+        fields: vec![text("code", "Code").ls(), text("name", "Name").ls(), int("decimals", "Decimal places").ls()],
         ..base("currencies", "Currencies", "Currency", "gl", "currencies", "code", "code")
     });
     v.push(master(
@@ -468,14 +468,86 @@ fn all() -> Vec<Res> {
             dec("rate", "Rate %").req().ls(),
             rf("sales_account_id", "Output tax account", "accounts"),
             rf("purchase_account_id", "Input tax account", "accounts"),
+            boolean("reverse_charge", "Reverse charge").ls(),
             boolean("active", "Active").def("true").ls(),
         ],
     ));
+    if let Some(t) = v.last_mut() {
+        t.lines = Some(Lines {
+            table: "tax_components",
+            fk: "tax_code_id",
+            title: "Components, for tax made of several parts",
+            fixed: false,
+            fields: vec![
+                text("name", "Name").req(),
+                dec("rate", "Rate %").req(),
+                boolean("compound", "Charged on tax so far"),
+                rf("sales_account_id", "Output tax account", "accounts"),
+                rf("purchase_account_id", "Input tax account", "accounts"),
+            ],
+        });
+    }
     v.push(master(
         base("payment_terms", "Payment terms", "Payment term", "gl", "payment_terms", "code", "code"),
         &["code", "name"],
         vec![text("code", "Code").req().ls(), text("name", "Name").req().ls(), int("net_days", "Days to pay").req().ls()],
     ));
+    v.push(Res {
+        search: vec![],
+        can_create: false,
+        can_edit: false,
+        can_delete: false,
+        fields: vec![
+            date("date", "Date").ro().ls(),
+            money("total_adjustment", "Net change").ro().ls(),
+            int("documents", "Balances changed").ro().ls(),
+            text("posted_by", "Run by").ro().ls(),
+        ],
+        collection_actions: vec![act("run", "Revalue open balances", &[], "gl.post")
+            .confirm("Bring every open foreign currency balance to the latest rate on this date?")
+            .params(vec![date("date", "Revalue as of").req().def("today")])],
+        ..base("fx_revaluations", "Currency revaluations", "Currency revaluation", "gl", "fx_revaluations", "date::text", "date desc")
+    });
+    v.push(Res {
+        search: vec!["number"],
+        number: Some(("tax_return", "TAX-")),
+        edit_when: vec!["draft"],
+        delete_when: vec!["draft"],
+        fields: vec![
+            text("number", "Number").ro().ls(),
+            date("from_date", "From").req().ls(),
+            date("to_date", "To").req().ls(),
+            text("period_key", "Filing period key"),
+            money("box1", "1. Output tax on sales").ro(),
+            money("box2", "2. Tax on goods from the EU").ro(),
+            money("box3", "3. Total tax due").ro().ls(),
+            money("box4", "4. Input tax reclaimed").ro().ls(),
+            money("box5", "5. Net to pay or reclaim").ro().ls(),
+            money("box6", "6. Net sales").ro(),
+            money("box7", "7. Net purchases").ro(),
+            money("box8", "8. Goods supplied to the EU").ro(),
+            money("box9", "9. Goods acquired from the EU").ro(),
+            text("filing_reference", "Filing reference").ro(),
+            status(&["draft", "final", "filed"]),
+        ],
+        actions: vec![
+            act("calculate", "Calculate", &["draft"], "gl.post").primary(),
+            act("finalise", "Finalise", &["draft"], "gl.post").confirm("Lock this return? Its figures can no longer change."),
+        ],
+        ..base("tax_returns", "Tax returns", "Tax return", "gl", "tax_returns", "number", "to_date desc")
+    });
+    v.push(Res {
+        search: vec!["code", "name"],
+        fields: vec![text("code", "Code").req().ls(), text("name", "Name").req().ls()],
+        lines: Some(Lines {
+            table: "tax_zone_rules",
+            fk: "zone_id",
+            title: "Tax rules",
+            fixed: false,
+            fields: vec![text("category", "Item category, blank for all"), rf("tax_code_id", "Tax code", "tax_codes").req()],
+        }),
+        ..base("tax_zones", "Tax zones", "Tax zone", "gl", "tax_zones", "code || ' ' || name", "code")
+    });
     // ---------- Receivables
     let party_fields = |extra: Vec<Field>| {
         let mut x = vec![
@@ -488,6 +560,7 @@ fn all() -> Vec<Res> {
             rf("currency", "Currency", "currencies"),
             rf("terms_id", "Payment terms", "payment_terms"),
             rf("tax_code_id", "Default tax", "tax_codes"),
+            rf("tax_zone_id", "Tax zone", "tax_zones"),
         ];
         x.extend(extra);
         x.push(boolean("active", "Active").def("true").ls());
@@ -594,6 +667,7 @@ fn all() -> Vec<Res> {
             qty("on_hand", "On hand").ro().ls(),
             qty("reorder_point", "Reorder point"),
             rf("tax_code_id", "Tax", "tax_codes"),
+            text("tax_category", "Tax category"),
             rf("revenue_account_id", "Revenue account", "accounts"),
             rf("expense_account_id", "Expense account", "accounts"),
             rf("cogs_account_id", "Cost of sales account", "accounts"),
@@ -1051,6 +1125,7 @@ pub static REPORTS: LazyLock<Vec<Report>> = LazyLock::new(|| {
         }),
         rep("budget_vs_actual", "Budget against actual", "gl", vec![int("year", "Year").req().def("this_year")]),
         rep("tax_summary", "Tax summary", "gl", range()),
+        rep("tax_detail", "Tax detail", "gl", range()),
         rep("ar_aging", "Receivables aging", "ar", asof()),
         rep("customer_statement", "Customer statement", "ar", {
             let mut p = vec![rf("party_id", "Customer", "customers").req()];

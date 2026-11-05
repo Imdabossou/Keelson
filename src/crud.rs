@@ -313,17 +313,33 @@ pub async fn recalc(c: &mut PgConnection, r: &Res, id: Uuid) -> Result<()> {
         "so" => ("sales_order_lines", "order_id", "sale_price", "sales_orders"),
         _ => ("purchase_order_lines", "order_id", "last_cost", "purchase_orders"),
     };
+    let party = "(select party_id from {hdr} where id = $1)".replace("{hdr}", hdr);
+    // A rule for the party's tax zone beats the item's usual tax, unless someone chose a different code on the line.
     sqlx::query(AssertSqlSafe(format!(
         "update {lines} l set description = coalesce(l.description, i.name), unit_price = coalesce(l.unit_price, i.{price}),
-           tax_code_id = coalesce(l.tax_code_id, i.tax_code_id)
+           tax_code_id = coalesce(
+             case when l.tax_code_id is null or l.tax_code_id = i.tax_code_id then (
+               select r.tax_code_id from business_accounts b join tax_zone_rules r on r.zone_id = b.tax_zone_id
+               where b.id = {party} and (r.category is null or r.category = i.tax_category)
+               order by r.category nulls last limit 1) end,
+             l.tax_code_id, i.tax_code_id)
          from items i where i.id = l.item_id and l.{fk} = $1"
     )))
     .bind(id)
     .execute(&mut *c)
     .await?;
     sqlx::query(AssertSqlSafe(format!(
-        "update {lines} l set amount = round(l.qty * coalesce(l.unit_price, 0), 2),
-           tax_amount = round(round(l.qty * coalesce(l.unit_price, 0), 2) * coalesce((select x.rate from tax_codes x where x.id = l.tax_code_id), 0) / 100, 2)
+        "update {lines} l set tax_code_id = b.tax_code_id from business_accounts b
+         where l.{fk} = $1 and l.tax_code_id is null and b.id = {party}"
+    )))
+    .bind(id)
+    .execute(&mut *c)
+    .await?;
+    // Amounts round to the document's own currency: none for yen, three places for dinars.
+    let dp = format!("(select ks_dp(currency) from {hdr} where id = $1)");
+    sqlx::query(AssertSqlSafe(format!(
+        "update {lines} l set amount = round(l.qty * coalesce(l.unit_price, 0), {dp}),
+           tax_amount = ks_line_tax(l.tax_code_id, round(l.qty * coalesce(l.unit_price, 0), {dp}), {dp})
          where l.{fk} = $1"
     )))
     .bind(id)
@@ -481,8 +497,14 @@ fn csv_cell(row: &Value, fld: &Field) -> String {
     match v {
         None | Some(Value::Null) => String::new(),
         Some(Value::String(s)) => csv_safe(s),
+        Some(Value::Number(n)) => trim_number(&n.to_string()),
         Some(o) => o.to_string(),
     }
+}
+
+/// Stored money has four places; a spreadsheet does not need 100.0000.
+pub fn trim_number(s: &str) -> String {
+    if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s.to_string() }
 }
 
 pub fn csv_response(filename: &str, body: Vec<u8>) -> Response {
@@ -638,7 +660,7 @@ pub async fn export_all(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Val
                 out.insert(l.table.to_string(), Value::Array(rows));
             }
     }
-    for table in ["applications", "depreciation_entries", "stock_balances", "numbering", "notes"] {
+    for table in ["applications", "depreciation_entries", "stock_balances", "numbering", "notes", "fx_revaluation_lines", "invoice_tax_lines"] {
         let rows: Vec<Value> = sqlx::query_scalar(AssertSqlSafe(format!("select to_jsonb(t) from {table} t"))).fetch_all(&mut *tx).await?;
         out.insert(table.to_string(), Value::Array(rows));
     }
