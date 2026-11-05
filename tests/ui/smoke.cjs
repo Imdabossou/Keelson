@@ -218,6 +218,38 @@ async function act(page, label, { dialog = false } = {}) {
   await page.waitForSelector('text=Signed in');
   console.log('report designer works');
 
+  // A till sale, by keyboard, from opening the drawer to counting it.
+  await page.goto(BASE + '/#/pos');
+  await page.waitForSelector('text=Float in the drawer');
+  await page.locator('button', { hasText: 'Open till' }).click();
+  await page.waitForSelector('input[aria-label="Scan or search for an item"]');
+  await page.fill('input[aria-label="Scan or search for an item"]', 'SV-CARE');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('text=Annual care plan');
+  await page.waitForFunction(() => document.querySelector('.till-bar .big-figure').textContent.includes('60') || document.querySelector('.till-bar .big-figure').textContent.includes('72'));
+  const due = await page.locator('.till-bar .big-figure').innerText();
+  await page.fill('input[aria-label="Cash handed over"]', '100');
+  await page.locator('.till-bar button.primary').click();
+  await page.waitForSelector('text=/Change:/');
+  assert.ok(due, 'a total was shown');
+  await page.locator('details.design > summary').click();
+  await page.locator('button', { hasText: 'Count and close' }).scrollIntoViewIfNeeded();
+  console.log('till works');
+
+  // A configured product, added to an order.
+  const cfg = await page.evaluate(async () => {
+    const list = await fetch('/api/r/configurators').then((r) => r.json());
+    const order = await fetch('/api/r/sales_orders', { method: 'POST', headers: { 'content-type': 'application/json', 'x-requested-with': 'keelson' }, body: JSON.stringify({ party_id: (await fetch('/api/r/customers?limit=1').then((r) => r.json())).rows[0].id }) }).then((r) => r.json());
+    const name = await fetch('/api/r/sales_orders/' + order.id).then((r) => r.json());
+    return { id: list.rows[0].id, order: order.id, number: name.number };
+  });
+  await page.goto(BASE + `/#/configure/${cfg.id}`);
+  await page.waitForSelector('select[aria-label="Finish"]');
+  const priceBefore = await page.locator('.big-figure').innerText();
+  await page.selectOption('select[aria-label="Doors"]', { label: await page.locator('select[aria-label="Doors"] option').nth(1).innerText() });
+  assert.notEqual(await page.locator('.big-figure').innerText(), priceBefore, 'the price follows the choice');
+  console.log('configurator opens');
+
   // The home screen: move a panel, add a saved report, and find it the same after a reload.
   await page.goto(BASE + '/#/');
   await page.waitForSelector('.tiles');

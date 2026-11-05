@@ -213,6 +213,12 @@ fn master(r: Res, search: &[&'static str], fields: Vec<Field>) -> Res {
     Res { search: search.to_vec(), fields, importable: true, ..r }
 }
 
+fn doc_lines_open(mut r: Res) -> Res {
+    r.edit_when = vec!["open"];
+    r.delete_when = vec!["open"];
+    r
+}
+
 fn doc_status_rules(mut r: Res) -> Res {
     r.edit_when = vec!["draft"];
     r.delete_when = vec!["draft"];
@@ -242,6 +248,7 @@ fn invoice_lines_meta(ar: bool) -> Lines {
             dec("discount_percent", "Discount %"),
             int("defer_months", "Spread over months"),
             date("defer_start", "Spread from"),
+            rf("promotion_id", "Promotion", "promotions").ro(),
             money("amount", "Amount").ro(),
             money("tax_amount", "Tax amount").ro(),
         ],
@@ -316,7 +323,7 @@ fn invoice(side: &'static str) -> Res {
         fields,
         lines: Some(invoice_lines_meta(ar)),
         links: if ar {
-            vec![Link { label: "PDF", path: "/api/pdf/ar_invoices/{id}", when: vec!["draft", "released", "void"] }, Link { label: "EDI file", path: "/api/edi/outbound/invoice/{id}", when: vec!["released"] }]
+            vec![Link { label: "Pro forma", path: "/api/pdf/pro-forma/{id}", when: vec!["draft"] }, Link { label: "PDF", path: "/api/pdf/ar_invoices/{id}", when: vec!["draft", "released", "void"] }, Link { label: "EDI file", path: "/api/edi/outbound/invoice/{id}", when: vec!["released"] }]
         } else {
             vec![Link { label: "PDF", path: "/api/pdf/ap_bills/{id}", when: vec!["draft", "released", "void"] }]
         },
@@ -401,6 +408,8 @@ fn order_lines(ar: bool) -> Lines {
     ];
     if ar {
         fields.insert(5, dec("discount_percent", "Discount %"));
+        fields.push(rf("promotion_id", "Promotion", "promotions").ro());
+        fields.push(rf("configured_bom_id", "Parts for this one", "boms").ro());
         fields.push(boolean("drop_ship", "Drop ship"));
         fields.push(rf("vendor_id", "Drop ship vendor", "vendors"));
     }
@@ -631,6 +640,223 @@ fn all() -> Vec<Res> {
         collection_actions: vec![act("run_due", "Raise everything due", &[], "gl.post").params(vec![date("through", "Up to").req().def("today")])],
         ..base("recurring_templates", "Recurring documents", "Recurring document", "gl", "recurring_templates", "name", "next_date")
     });
+    v.push(doc_status_rules(Res {
+        search: vec!["number", "notes"],
+        number: Some(("mfg_estimate", "EST-")),
+        fields: vec![
+            text("number", "Number").ro().ls(),
+            rf("item_id", "Makes item", "items").req().ls(),
+            rf("party_id", "Customer", "customers").ls(),
+            qty("qty", "Quantity").req().def("1").ls(),
+            dec("overhead_percent", "Overhead %").def("0"),
+            dec("markup_percent", "Markup %").def("0"),
+            long("notes", "Notes"),
+            money("cost_total", "Cost, whole quantity").ro(),
+            money("overhead_total", "Overhead").ro(),
+            money("price_total", "Price, whole quantity").ro().ls(),
+            dec("price_each", "Price each").ro().ls(),
+            rf("sales_order_id", "Quote", "sales_orders").ro(),
+            rf("bom_id", "Bill of material", "boms").ro(),
+            status(&["draft", "quoted", "lost"]),
+        ],
+        computed: vec![
+            ("cost_total", "(select round(coalesce(sum(l.qty * l.unit_cost), 0) * t.qty, 2) from mfg_estimate_lines l where l.estimate_id = t.id)"),
+            ("overhead_total", "(select round(round(coalesce(sum(l.qty * l.unit_cost), 0) * t.qty, 2) * t.overhead_percent / 100, 2) from mfg_estimate_lines l where l.estimate_id = t.id)"),
+            ("price_total", "(select round((round(coalesce(sum(l.qty * l.unit_cost), 0) * t.qty, 2) + round(round(coalesce(sum(l.qty * l.unit_cost), 0) * t.qty, 2) * t.overhead_percent / 100, 2)) * (1 + t.markup_percent / 100), 2) from mfg_estimate_lines l where l.estimate_id = t.id)"),
+            ("price_each", "(select round(round((round(coalesce(sum(l.qty * l.unit_cost), 0) * t.qty, 2) + round(round(coalesce(sum(l.qty * l.unit_cost), 0) * t.qty, 2) * t.overhead_percent / 100, 2)) * (1 + t.markup_percent / 100), 2) / t.qty, 4) from mfg_estimate_lines l where l.estimate_id = t.id)"),
+        ],
+        lines: Some(Lines {
+            table: "mfg_estimate_lines",
+            fk: "estimate_id",
+            title: "What goes in one",
+            fixed: false,
+            fields: vec![
+                en("kind", "Kind", &["material", "labour", "outside"]).def("material"),
+                rf("item_id", "Material", "items").fill(&[("description", "name"), ("unit_cost", "last_cost")]),
+                rf("work_center_id", "Work centre", "work_centers"),
+                text("description", "Description"),
+                qty("qty", "Quantity or hours").req().def("1"),
+                dec("unit_cost", "Cost each, blank for the usual"),
+            ],
+        }),
+        actions: vec![
+            act("to_quote", "Make a quote", &["draft"], "sales.write").primary().confirm("Put this price on a quote for the customer?"),
+            act("to_bom", "Make a bill of material", &["draft", "quoted"], "manufacturing.write"),
+            act("lost", "Mark as lost", &["draft", "quoted"], "manufacturing.write"),
+        ],
+        ..base("mfg_estimates", "Estimates", "Estimate", "manufacturing", "mfg_estimates", "number", "number desc")
+    }));
+    v.push(Res {
+        search: vec!["code", "name"],
+        fields: vec![
+            text("code", "Code").req().ls(),
+            text("name", "Name").req().ls(),
+            rf("item_id", "Sold as item", "items").req().ls(),
+            dec("base_price", "Base price").def("0").ls(),
+            rf("base_bom_id", "Usual parts", "boms"),
+            boolean("active", "Offered").def("true").ls(),
+        ],
+        lines: Some(Lines {
+            table: "configurator_options",
+            fk: "configurator_id",
+            title: "Choices",
+            fixed: false,
+            fields: vec![
+                text("feature", "Feature").req(),
+                text("choice", "Choice").req(),
+                dec("price_add", "Adds to price").def("0"),
+                rf("component_id", "Brings this part", "items"),
+                qty("component_qty", "How many"),
+            ],
+        }),
+        links: vec![Link { label: "Add to an order", path: "/#/configure/{id}", when: vec![""] }],
+        ..base("configurators", "Configured products", "Configured product", "sales", "configurators", "code || ' ' || name", "code")
+    });
+    v.push(master(
+        base("machines", "Machines", "Machine", "manufacturing", "machines", "code || ' ' || name", "code"),
+        &["code", "name"],
+        vec![text("code", "Code").req().ls(), text("name", "Name").req().ls(), rf("work_center_id", "Work centre", "work_centers").ls(), boolean("active", "Active").def("true").ls()],
+    ));
+    v.push(Res {
+        can_create: false,
+        can_edit: false,
+        can_delete: false,
+        search: vec!["reason"],
+        fields: vec![
+            rf("machine_id", "Machine", "machines").ro().ls(),
+            text("at", "When").ro().ls(),
+            en("state", "State", &["running", "idle", "fault"]).ro().ls(),
+            qty("good_qty", "Good").ro().ls(),
+            qty("scrap_qty", "Scrap").ro().ls(),
+            text("reason", "Reason").ro().ls(),
+        ],
+        ..base("machine_events", "Machine messages", "Machine message", "manufacturing", "machine_events", "at::text", "at desc")
+    });
+    v.push(master(
+        base("pos_registers", "Tills", "Till", "sales", "pos_registers", "code || ' ' || name", "code"),
+        &["code", "name"],
+        vec![
+            text("code", "Code").req().ls(),
+            text("name", "Name").req().ls(),
+            rf("cash_account_id", "Cash goes to", "bank_accounts").req().ls(),
+            rf("card_account_id", "Card takings go to", "bank_accounts").req(),
+            rf("warehouse_id", "Sells from", "warehouses").req().ls(),
+            rf("customer_id", "Customer when none is given", "customers").req(),
+            boolean("active", "Active").def("true").ls(),
+        ],
+    ));
+    v.push(Res {
+        search: vec![],
+        can_edit: false,
+        can_delete: false,
+        fields: vec![
+            rf("register_id", "Till", "pos_registers").req().ls(),
+            text("opened_at", "Opened").ro().ls(),
+            text("closed_at", "Closed").ro().ls(),
+            money("opening_float", "Float in the drawer").def("0").ls(),
+            money("expected_cash", "Should be in the drawer").ro().ls(),
+            money("counted_cash", "Counted").ro().ls(),
+            money("difference", "Over or short").ro().ls(),
+            rf("cash_txn_id", "Cash entry", "cash_txns").ro(),
+            status(&["open", "closed"]),
+        ],
+        actions: vec![act("close", "Count and close", &["open"], "sales.post").primary().params(vec![money("counted", "Cash counted").req()])],
+        ..base("pos_sessions", "Till sessions", "Till session", "sales", "pos_sessions", "opened_at::text", "opened_at desc")
+    });
+    v.push(doc_lines_open(Res {
+        search: vec!["number", "description"],
+        number: Some(("rfq", "RFQ-")),
+        fields: vec![
+            text("number", "Number").ro().ls(),
+            text("description", "Description").ls(),
+            date("needed_by", "Needed by").ls(),
+            status(&["open", "closed", "cancelled"]),
+        ],
+        lines: Some(Lines {
+            table: "rfq_lines",
+            fk: "rfq_id",
+            title: "What is wanted",
+            fixed: false,
+            fields: vec![rf("item_id", "Item", "items").req().fill(&[("description", "name")]), text("description", "Description"), qty("qty", "Quantity").req().def("1")],
+        }),
+        actions: vec![
+            act("invite", "Ask a vendor", &["open"], "purchasing.write").primary().params(vec![rf("vendor_id", "Vendor", "vendors").req()]),
+            act("cancel", "Cancel request", &["open"], "purchasing.write"),
+        ],
+        ..base("rfqs", "Requests for quotation", "Request for quotation", "purchasing", "rfqs", "number", "number desc")
+    }));
+    v.push(Res {
+        search: vec!["number"],
+        number: Some(("vendor_quote", "VQ-")),
+        can_create: false,
+        edit_when: vec!["invited", "received"],
+        delete_when: vec!["invited"],
+        fields: vec![
+            text("number", "Number").ro().ls(),
+            rf("rfq_id", "Request", "rfqs").ro().ls(),
+            rf("party_id", "Vendor", "vendors").ro().ls(),
+            rf("currency", "Currency", "currencies").ls(),
+            date("valid_until", "Valid until").ls(),
+            long("notes", "Notes"),
+            money("total_quoted", "Total").ro().ls(),
+            rf("purchase_order_id", "Purchase order", "purchase_orders").ro(),
+            status(&["invited", "received", "accepted", "declined"]),
+        ],
+        computed: vec![("total_quoted", "(select coalesce(sum(round(l.qty * l.unit_price, 2)), 0) from vendor_quote_lines l where l.quote_id = t.id)")],
+        lines: Some(Lines {
+            table: "vendor_quote_lines",
+            fk: "quote_id",
+            title: "Their prices",
+            fixed: false,
+            fields: vec![rf("item_id", "Item", "items").req(), text("description", "Description"), qty("qty", "Quantity").req(), dec("unit_price", "Unit price"), int("lead_days", "Lead time, days")],
+        }),
+        actions: vec![
+            act("email_quote", "Email the vendor", &["invited"], "purchasing.write"),
+            act("mark_received", "Prices are in", &["invited"], "purchasing.write").primary(),
+            act("accept", "Accept and raise order", &["received"], "purchasing.post").primary().confirm("Raise a purchase order from this quote, and close the request for the others?"),
+        ],
+        ..base("vendor_quotes", "Vendor quotes", "Vendor quote", "purchasing", "vendor_quotes", "number", "number desc")
+    });
+    v.push(master(
+        base("item_substitutes", "Item substitutes", "Item substitute", "inventory", "item_substitutes", "item_id::text", "item_id"),
+        &["notes"],
+        vec![rf("item_id", "Item", "items").req().ls(), rf("substitute_id", "Can be replaced by", "items").req().ls(), text("notes", "Notes").ls()],
+    ));
+    v.push(master(
+        base("promotions", "Promotions", "Promotion", "sales", "promotions", "code || ' ' || name", "start_date desc"),
+        &["code", "name"],
+        vec![
+            text("code", "Code").req().ls(),
+            text("name", "Name").req().ls(),
+            date("start_date", "From").req().ls(),
+            date("end_date", "To").req().ls(),
+            rf("item_id", "Item, blank for all", "items").ls(),
+            rf("party_id", "Customer, blank for all", "customers").ls(),
+            qty("min_qty", "From quantity").def("0"),
+            dec("discount_percent", "Discount %").req().ls(),
+            boolean("active", "Active").def("true").ls(),
+        ],
+    ));
+    v.push(master(
+        Res { importable: false, ..base("email_templates", "Email wording", "Email wording", "admin", "email_templates", "kind", "kind") },
+        &["subject"],
+        vec![
+            en("kind", "Which email", &["invoice", "statement", "vendor_quote"]).req().ls(),
+            text("subject", "Subject").req().ls(),
+            long("body", "Body. Fill in details like {{number}}, {{customer}}, {{company}}, {{total}}, {{currency}}, {{due_date}}").req(),
+        ],
+    ));
+    v.push(master(
+        Res { hidden: vec!["updated_at"], ..base("kb_articles", "Knowledge base", "Article", "crm", "kb_articles", "title", "title") },
+        &["title", "category", "body"],
+        vec![
+            text("title", "Title").req().ls(),
+            text("category", "Category").ls(),
+            long("body", "Text").req(),
+            boolean("published", "Published").ls(),
+            boolean("for_customers", "Customers can read it in the portal").ls(),
+        ],
+    ));
     v.push(Res {
         search: vec!["number", "description"],
         number: Some(("contract", "CON-")),
@@ -831,6 +1057,8 @@ fn all() -> Vec<Res> {
         &["code", "name", "email"],
         party_fields(vec![
             money("credit_limit", "Credit limit"),
+            dec("latitude", "Latitude"),
+            dec("longitude", "Longitude"),
             boolean("on_hold", "On hold").ls(),
             rf("salesperson_id", "Salesperson", "employees"),
             rf("price_list_id", "Price list", "price_lists"),
@@ -873,7 +1101,7 @@ fn all() -> Vec<Res> {
         Res {
             fixed: vec![("is_vendor", "true")],
             lookup_extra: vec!["currency", "terms_id", "tax_code_id"],
-            hidden: vec!["credit_limit", "salesperson_id", "price_list_id", "discount_percent", "bank_changed_by", "bank_confirmed_by"],
+            hidden: vec!["latitude", "longitude", "credit_limit", "salesperson_id", "price_list_id", "discount_percent", "bank_changed_by", "bank_confirmed_by"],
             computed: vec![("bank_check", "(case when t.bank_changed_at is null then 'No details' when t.bank_confirmed_at is null then 'Waiting for a second person' else 'Confirmed' end)"), ("balance", "(select coalesce(sum(case i.doc_type when 'credit' then -i.open_base else i.open_base end),0) from invoices i where i.party_id = t.id and i.side = 'ap' and i.status = 'released') - (select coalesce(sum(p.unapplied_base),0) from payments p where p.party_id = t.id and p.side = 'ap' and p.status = 'released')")],
             ..base("vendors", "Vendors", "Vendor", "ap", "business_accounts", "code || ' ' || name", "code")
         },
@@ -2366,7 +2594,7 @@ fn all() -> Vec<Res> {
         ..base("service_orders", "Service orders", "Service order", "service", "service_orders", "number", "date desc, number desc")
     }));
     v.push(master(
-        Res { edit_when: vec!["scheduled"], delete_when: vec!["scheduled"], importable: false, ..base("service_appointments", "Appointments", "Appointment", "service", "service_appointments", "notes", "starts_at desc") },
+        Res { edit_when: vec!["scheduled"], delete_when: vec!["scheduled"], importable: false, collection_actions: vec![act("plan_routes", "Plan the day's routes", &[], "service.post").params(vec![date("date", "Day").req().def("today")])], ..base("service_appointments", "Appointments", "Appointment", "service", "service_appointments", "notes", "starts_at desc") },
         &["notes"],
         vec![
             rf("order_id", "Service order", "service_orders").req().ls(),
@@ -2374,6 +2602,8 @@ fn all() -> Vec<Res> {
             f("starts_at", "Starts", "datetime_edit").req().ls(),
             f("ends_at", "Ends", "datetime_edit").req().ls(),
             text("notes", "Notes"),
+            int("route_stop", "Stop on the day's route").ro().ls(),
+            dec("route_km", "Kilometres from the stop before").ro(),
             status(&["scheduled", "done", "cancelled"]),
         ],
     ));
@@ -2565,6 +2795,9 @@ pub static REPORTS: LazyLock<Vec<Report>> = LazyLock::new(|| {
         rep("stock_by_location", "Stock by lot and bin", "inventory", vec![]),
         rep("open_cases", "Open cases", "crm", vec![]),
         rep("contract_renewals", "Contracts coming to an end", "ar", vec![]),
+        rep("machine_utilisation", "Machine use", "manufacturing", range()),
+        rep("rfq_comparison", "Vendor quotes side by side", "purchasing", vec![rf("rfq_id", "Request", "rfqs").req()]),
+        rep("short_with_substitutes", "Short items and their substitutes", "inventory", vec![]),
         rep("recurring_revenue", "Recurring revenue", "ar", vec![]),
         rep("campaign_results", "Campaign results", "crm", vec![]),
         rep("lot_trace", "Lot and serial trace", "inventory", vec![text("lot", "Lot or serial").req()]),

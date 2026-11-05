@@ -254,6 +254,24 @@ impl Sheet {
 
 /// An invoice or credit note, for the customer or a vendor's copy.
 pub async fn invoice_pdf(c: &mut PgConnection, tenant: Uuid, id: Uuid) -> Result<(String, Vec<u8>)> {
+    invoice_sheet(c, tenant, id, false).await
+}
+
+/// A draft sent for agreement before it is billed. It carries a clear statement that it is not a tax invoice.
+pub async fn pro_forma(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>) -> Result<Response> {
+    let r = crud::res("ar_invoices")?;
+    ctx.need_res(r, "read")?;
+    let mut tx = ctx.begin(&st).await?;
+    let row = crud::read_row(&mut tx, r, id).await?;
+    if row["status"] != "draft" || row["doc_type"] != "invoice" {
+        return rule("A pro forma is for a draft invoice. Once released, the invoice itself is the document.");
+    }
+    let (name, body) = invoice_sheet(&mut tx, ctx.tenant_id, id, true).await?;
+    tx.commit().await?;
+    Ok(pdf_response(&name.replacen("invoice", "pro-forma", 1), body))
+}
+
+async fn invoice_sheet(c: &mut PgConnection, tenant: Uuid, id: Uuid, pro_forma: bool) -> Result<(String, Vec<u8>)> {
     let h = sqlx::query(
         "select i.side, i.doc_type, i.number, i.date, i.due_date, i.currency, i.reference, i.notes, i.subtotal, i.tax_total, i.total, i.open_balance, i.status,
                 b.name as party, b.address, ks_dp(i.currency) as dp
@@ -269,12 +287,16 @@ pub async fn invoice_pdf(c: &mut PgConnection, tenant: Uuid, id: Uuid) -> Result
     let ar = h.get::<String, _>("side") == "ar";
     let title = match (ar, credit) {
         (true, true) => "Credit note",
+        (true, false) if pro_forma => "Pro forma invoice",
         (true, false) => "Invoice",
         (false, true) => "Vendor credit",
         (false, false) => "Bill",
     };
     let number: String = h.get("number");
     let mut s = Sheet::new(brand, title, &number);
+    if pro_forma {
+        s.paragraph(None, "This is not a tax invoice and is not a demand for payment. The amounts may change until the invoice is issued.");
+    }
     let mut facts = vec![("Date".to_string(), fmt_date(h.get("date")))];
     if let Some(d) = h.get::<Option<NaiveDate>, _>("due_date").filter(|_| !credit) {
         facts.push(("Due".to_string(), fmt_date(d)));
@@ -733,8 +755,9 @@ pub async fn email_statement(ctx: &Ctx, st: &AppState, party: Uuid, p: &Value) -
     let (name, pdf) = statement_pdf(&mut tx, ctx, party, from, today).await?;
     let company: String = sqlx::query_scalar("select name from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
     gl::audit(&mut tx, ctx, "customers", Some(party), "email statement", None, Some(&json!({"to": to}))).await?;
+    let (subject, body) = crate::rfq::email_wording(&mut tx, "statement", format!("Statement from {company}"), format!("Your statement from {company} is attached."), &json!({"company": company})).await?;
     tx.commit().await?;
-    st.mailer.send_with(&to, &format!("Statement from {company}"), format!("Your statement from {company} is attached."), Some((name, pdf))).await.map_err(|e| {
+    st.mailer.send_with(&to, &subject, body, Some((name, pdf))).await.map_err(|e| {
         tracing::error!("statement email failed: {e:#}");
         AppError::Rule("The mail server did not accept this message.".into())
     })?;

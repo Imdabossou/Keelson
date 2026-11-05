@@ -74,6 +74,18 @@ Roles can also carry `field:<screen>.<field>=none|view`. Hidden fields are taken
 
 Reports shared with a role are limited by a row policy in the database (`shared_by_role`), so every route gets the same answer. Those who can write reports see them all, and what any report shows still depends on what its reader may read.
 
+## Branch limits
+
+A row in `branch_access` limits a person to branches. A restrictive row policy on invoices, sales orders, purchase orders and contracts enforces it, and documents with no branch stay visible. The ledger is closed to these people in `ctx.rs`, because it covers the whole company, except an income statement cut to their branch. A question that really is about the whole company, such as a customer's credit limit, sets `app.all_branches` for just that query.
+
+## Service contracts
+
+`contract_bills` is unique per contract and period, so a period can't bill twice. Every charge is an ordinary invoice or credit note. A spread charge cancelled part way credits only unearned months: the deferral's total and months are cut to what was earned, and the credit goes against deferred revenue, not revenue.
+
+## The till
+
+A sale runs the normal documents in one transaction: order, shipment, invoice, payments. A preview does all of that and rolls back, which is how the customer sees a total with the right tax and offers. Closing posts any count difference as a cash entry against `cash_over_short`.
+
 ## Settlements are never edited
 
 `applications` and `invoice_adjustments` only grow. Undoing one adds its opposite with a negative amount and marks the original `reversed`, and reverses any journal. Aging as of a past date sums rows up to that date, so old reports do not move when something is undone later.

@@ -376,6 +376,7 @@ function shell(content, { title, tag, actions, back }) {
       det.append(h('summary', { onclick: () => { try { localStorage.setItem(key, det.open ? '0' : '1'); } catch { /* private mode */ } } }, navTitle(mod.key, mod.title)));
       rs.forEach((r) => det.append(h('a', { href: `#/r/${r.name}`, class: cur === `#/r/${r.name}` || cur.startsWith(`#/r/${r.name}/`) ? 'on' : '' }, r.title)));
       if (mod.key === 'inventory' && can('inventory.read')) det.append(navLink('#/scan', 'Scan', cur));
+      if (mod.key === 'sales' && can('sales.post')) det.append(navLink('#/pos', 'Till', cur));
       if (mod.key === 'admin' && can('admin.read')) det.append(navLink('#/system', 'System monitor', cur));
       if (reps.length) det.append(h('div', { class: 'sub' }, 'Reports'));
       reps.forEach((r) => det.append(navLink(`#/report/${r.name}`, r.title, cur.split('?')[0])));
@@ -1202,6 +1203,105 @@ async function designerScreen(id) {
 }
 
 // ---------- group reports
+// One choice for each feature, with the price worked out as they go. The server checks it all again when it is added.
+async function configureScreen(id) {
+  const started = renderToken;
+  const d = await api('GET', `/configurators/${id}/options`);
+  if (started !== renderToken) return;
+  const features = [...new Set(d.options.map((o) => o.feature))];
+  const picks = Object.fromEntries(features.map((f) => [f, d.options.find((o) => o.feature === f).id]));
+  const v = { order_id: null, qty: '1' };
+  const priceBox = h('div', { class: 'big-figure' });
+  const showPrice = () => { priceBox.textContent = money(Number(d.base_price) + Object.values(picks).reduce((sum, p) => sum + Number(d.options.find((o) => o.id === p).price_add), 0)); };
+  showPrice();
+  const panel = h('div', { class: 'panel' }, h('div', { class: 'panel-body form-grid' },
+    features.map((f) => h('div', { class: 'field' }, h('label', {}, f), h('select', { 'aria-label': f, onchange: (e) => { picks[f] = e.target.value; showPrice(); } },
+      d.options.filter((o) => o.feature === f).map((o) => h('option', { value: o.id }, Number(o.price_add) ? `${o.choice}, adds ${money(o.price_add)}` : o.choice))))),
+    field({ name: 'qty', label: 'Quantity', kind: 'qty' }, v, false),
+    field({ name: 'order_id', label: 'Draft order to add it to', kind: 'ref', target: 'sales_orders', required: true }, v, false)),
+    h('div', { class: 'panel-body' }, h('div', { class: 'muted' }, 'Price each, before any discount or tax'), priceBox));
+  shell([panel], { title: d.name, actions: [h('button', { class: 'primary', onclick: guard(async () => {
+    if (!v.order_id) { setMsg('Choose a draft order first.', 'err'); return; }
+    await api('POST', `/configurators/${id}/build`, { order_id: v.order_id, qty: v.qty, choices: Object.values(picks) });
+    go(`#/r/sales_orders/${v.order_id}`);
+  }) }, 'Add to order')] });
+}
+
+// The till. The things pressed all day sit at the bottom, and stay where they are as the basket grows.
+async function posScreen() {
+  const started = renderToken;
+  const { rows: tills } = await api('GET', '/r/pos_registers?limit=50&filter.active=true');
+  if (started !== renderToken) return;
+  if (!tills.length) { shell([h('div', { class: 'empty' }, h('p', {}, 'No tills are set up yet.'), h('a', { class: 'btn', href: '#/r/pos_registers/new' }, 'Add a till'))], { title: 'Till' }); return; }
+  const remembered = localStorage.getItem('ks-till');
+  let till = tills.find((t) => t.id === remembered) || tills[0];
+  const basket = [];
+  const pay = { cash: '', card: '' };
+  let total = null;
+  const body = h('div', {});
+  const sum = h('div', { class: 'big-figure' }, money(0));
+  const preview = async (session) => {
+    if (!basket.length) { total = 0; sum.textContent = money(0); return; }
+    const r = await api('POST', '/pos/sale', { session_id: session, lines: basket.map((l) => ({ item_id: l.id, qty: String(l.qty) })), preview: true });
+    total = r.total;
+    sum.textContent = money(total);
+  };
+  const draw = async () => {
+    const st = await api('GET', `/pos/registers/${till.id}`);
+    if (!st.session_id) {
+      const open = { opening_float: '0' };
+      body.replaceChildren(h('div', { class: 'panel' }, h('div', { class: 'panel-body form-grid' }, field({ name: 'opening_float', label: 'Float in the drawer', kind: 'money' }, open, false),
+        h('div', { class: 'field' }, h('label', {}, ' '), h('button', { class: 'primary', onclick: guard(async () => { await api('POST', '/r/pos_sessions', { register_id: till.id, opening_float: open.opening_float }); await draw(); }) }, 'Open till')))));
+      return;
+    }
+    const scan = h('input', { type: 'text', 'aria-label': 'Scan or search for an item', placeholder: 'Scan or type a code, then Enter', autocomplete: 'off' });
+    const rows = h('tbody', {});
+    const drawRows = () => {
+      rows.replaceChildren(...(basket.length ? basket.map((l, i) => h('tr', {}, h('td', {}, l.label),
+        h('td', { class: 'n' }, h('input', { type: 'number', min: '0', step: 'any', 'aria-label': `Quantity of ${l.label}`, class: 'qty-input', value: l.qty, onchange: guard(async (e) => { l.qty = Number(e.target.value) || 1; await preview(st.session_id); }) })),
+        h('td', {}, h('button', { class: 'mini', 'aria-label': `Remove ${l.label}`, onclick: guard(async () => { basket.splice(i, 1); drawRows(); await preview(st.session_id); }) }, 'Remove')))) : [h('tr', {}, h('td', { colspan: 3 }, 'Nothing yet.'))]));
+    };
+    drawRows();
+    scan.addEventListener('keydown', guard(async (e) => {
+      if (e.key !== 'Enter' || !scan.value.trim()) return;
+      const { rows: found } = await api('GET', `/r/items/lookup?q=${encodeURIComponent(scan.value.trim())}`);
+      if (!found.length) { setMsg(`Nothing matches ${scan.value.trim()}.`, 'err'); return; }
+      const hit = basket.find((l) => l.id === found[0].id);
+      if (hit) hit.qty += 1; else basket.push({ id: found[0].id, label: found[0].label, qty: 1 });
+      scan.value = '';
+      drawRows();
+      await preview(st.session_id);
+    }));
+    const cash = h('input', { type: 'number', min: '0', step: '0.01', 'aria-label': 'Cash handed over', oninput: (e) => { pay.cash = e.target.value; } });
+    const card = h('input', { type: 'number', min: '0', step: '0.01', 'aria-label': 'Paid by card', oninput: (e) => { pay.card = e.target.value; } });
+    const finish = guard(async () => {
+      if (!basket.length) { setMsg('Add an item first.', 'err'); return; }
+      const r = await api('POST', '/pos/sale', { session_id: st.session_id, lines: basket.map((l) => ({ item_id: l.id, qty: String(l.qty) })), cash: pay.cash || '0', card: pay.card || '0' });
+      basket.length = 0;
+      pay.cash = ''; pay.card = '';
+      sum.textContent = money(0);
+      await draw();
+      setMsg(`${r.number} done. Change: ${money(r.change)}.`, 'ok');
+    });
+    const counted = { counted: '' };
+    body.replaceChildren(
+      h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, h('div', { class: 'field' }, h('label', {}, 'Item'), scan))),
+      h('div', { class: 'panel' }, h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', { scope: 'col' }, 'Item'), h('th', { class: 'n', scope: 'col' }, 'Quantity'), h('th', { scope: 'col' }, ''))), rows))),
+      h('details', { class: 'design' }, h('summary', {}, `Close the till (${money(st.takings)} taken, ${money(st.expected_cash)} should be in the drawer)`),
+        h('div', { class: 'panel' }, h('div', { class: 'panel-body form-grid' }, field({ name: 'counted', label: 'Cash counted', kind: 'money' }, counted, false),
+          h('div', { class: 'field' }, h('label', {}, ' '), h('button', { onclick: guard(async () => { await api('POST', `/r/pos_sessions/${st.session_id}/actions/close`, counted); setMsg('Till closed.', 'ok'); await draw(); }) }, 'Count and close'))))),
+      h('div', { class: 'panel till-bar' }, h('div', { class: 'panel-body form-grid' },
+        h('div', { class: 'field' }, h('label', {}, 'To pay'), sum),
+        h('div', { class: 'field' }, h('label', {}, 'Cash'), cash),
+        h('div', { class: 'field' }, h('label', {}, 'Card'), card),
+        h('div', { class: 'field' }, h('label', {}, ' '), h('button', { class: 'primary', onclick: finish }, 'Complete sale')))));
+    scan.focus();
+  };
+  const chooser = tills.length > 1 ? h('select', { 'aria-label': 'Till', onchange: guard(async (e) => { till = tills.find((t) => t.id === e.target.value); localStorage.setItem('ks-till', till.id); basket.length = 0; await draw(); }) }, tills.map((t) => h('option', { value: t.id, selected: t.id === till.id }, t.name))) : null;
+  shell([body], { title: 'Till', actions: chooser ? [chooser] : [] });
+  await guard(draw)();
+}
+
 // A scanner types the code and presses Enter, so the box keeps focus and the result stays put.
 function scanScreen() {
   const box = h('input', { type: 'text', 'aria-label': 'Barcode or SKU', autocomplete: 'off', placeholder: 'Scan or type a code' });
@@ -1409,12 +1509,15 @@ async function portalScreen() {
     h('div', { class: 'log' }, (d.cases || []).map((c) => h('div', {}, `${c.number}: ${c.subject}`, h('div', { class: 'when' }, `${nice(c.status)}, ${fmtDate(c.date)}`), c.resolution ? h('div', {}, c.resolution) : null)))));
   const sent = h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Deliveries')),
     (d.shipments || []).length ? h('div', { class: 'table-wrap' }, h('table', {}, h('tbody', {}, d.shipments.map((x) => h('tr', {}, h('td', {}, x.number), h('td', {}, fmtDate(x.date)), h('td', {}, x.carrier || ''), h('td', {}, x.tracking_number || '')))))) : h('div', { class: 'empty' }, 'Nothing has shipped yet.'));
+  const { rows: articles } = await api('GET', '/portal/articles');
+  const library = articles.length ? h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Help articles')), h('div', { class: 'panel-body' },
+    articles.map((a) => h('details', { class: 'article' }, h('summary', {}, a.title), h('p', { class: 'article-body' }, a.body))))) : null;
   const req = { description: '' };
   const service = h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Service')), h('div', { class: 'panel-body' },
     field({ name: 'description', label: 'Report a problem', kind: 'longtext' }, req, false),
     h('p', {}, h('button', { onclick: guard(async () => { const r = await api('POST', '/portal/service-requests', req); setMsg(`Request ${r.number} sent.`, 'ok'); }) }, 'Send request')),
     h('div', { class: 'log' }, d.service.map((s) => h('div', {}, `${s.number}: ${s.description || ''}`, h('div', { class: 'when' }, `${nice(s.status)}, ${fmtDate(s.date)}`))))));
-  portalShell([h('div', { class: 'tiles' }, h('div', { class: 'tile' }, h('div', { class: 'k' }, 'Your balance'), h('div', { class: 'v' }, money(d.balance)))), invTable, h('div', { class: 'two' }, orders, service), sent, help], `${d.customer}, with ${d.company}`);
+  portalShell([h('div', { class: 'tiles' }, h('div', { class: 'tile' }, h('div', { class: 'k' }, 'Your balance'), h('div', { class: 'v' }, money(d.balance)))), invTable, h('div', { class: 'two' }, orders, service), sent, help, library], `${d.customer}, with ${d.company}`);
 }
 
 async function portalInvoice(id) {
@@ -1776,6 +1879,8 @@ async function render() {
     if (seg[0] === 'settings') return settingsScreen();
     if (seg[0] === 'group') return await groupScreen();
     if (seg[0] === 'scan') return scanScreen();
+    if (seg[0] === 'pos') return posScreen();
+    if (seg[0] === 'configure' && seg[1]) return configureScreen(seg[1]);
     if (seg[0] === 'system') return await systemScreen();
     if (seg[0] === 'designer') return await designerScreen(seg[1]);
     if (seg[0] === 'report') return reportScreen(seg[1], query);

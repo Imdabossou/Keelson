@@ -77,6 +77,9 @@ pub async fn run(ctx: Ctx, State(st): State<AppState>, Path((name, id, action)):
     if action == "email" {
         return email_invoice(&ctx, &st, r, id, &params).await;
     }
+    if action == "email_quote" {
+        return crate::rfq::email_quote(&ctx, &st, id).await;
+    }
     if action == "email_statement" {
         return crate::documents::email_statement(&ctx, &st, id, &params).await;
     }
@@ -208,10 +211,12 @@ async fn email_invoice(ctx: &Ctx, st: &AppState, r: &Res, id: Uuid, p: &Value) -
     }
     let currency = row["currency"].as_str().unwrap_or("");
     body.push_str(&format!("\nSubtotal: {}\nTax: {}\nTotal: {} {currency}\nStill to pay: {} {currency}\n", row["subtotal"], row["tax_total"], row["total"], row["open_balance"]));
+    let details = json!({"number": number, "customer": name, "company": company, "date": row["date"], "due_date": row["due_date"], "total": row["total"], "open_balance": row["open_balance"], "currency": currency});
+    let (subject, body) = crate::rfq::email_wording(&mut tx, "invoice", format!("Invoice {number} from {company}"), body, &details).await?;
     let (file, pdf) = crate::documents::invoice_pdf(&mut tx, ctx.tenant_id, id).await?;
     gl::audit(&mut tx, ctx, r.name, Some(id), "email", None, Some(&json!({"to": to}))).await?;
     tx.commit().await?;
-    if let Err(e) = st.mailer.send_with(&to, &format!("Invoice {number} from {company}"), body, Some((file, pdf))).await {
+    if let Err(e) = st.mailer.send_with(&to, &subject, body, Some((file, pdf))).await {
         tracing::error!("invoice email failed: {e:#}");
         return rule("The mail server did not accept this message. Check the address and try again.");
     }
@@ -228,6 +233,22 @@ pub async fn dispatch(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action
         (_, "make_recurring") => return Ok(go("recurring_templates", crate::processes::make_recurring(c, ctx, r, id, p).await?)),
         ("approval_requests", "approve") => crate::processes::decide(c, ctx, id, true, p.get("comment").and_then(Value::as_str)).await?,
         ("approval_requests", "reject") => crate::processes::decide(c, ctx, id, false, p.get("comment").and_then(Value::as_str)).await?,
+        ("rfqs", "invite") => return Ok(go("vendor_quotes", crate::rfq::invite(c, ctx, id, p_uuid(p, "vendor_id")?).await?)),
+        ("rfqs", "cancel") => {
+            sqlx::query("update rfqs set status = 'cancelled', version = version + 1 where id = $1 and status = 'open'").bind(id).execute(&mut *c).await?;
+            sqlx::query("update vendor_quotes set status = 'declined', version = version + 1 where rfq_id = $1 and status <> 'accepted'").bind(id).execute(&mut *c).await?;
+        }
+        ("vendor_quotes", "mark_received") => crate::rfq::mark_received(c, id).await?,
+        ("vendor_quotes", "accept") => return Ok(go("purchase_orders", crate::rfq::accept(c, ctx, id).await?)),
+        ("mfg_estimates", "to_quote") => return Ok(go("sales_orders", crate::factory::estimate_to_quote(c, ctx, id).await?)),
+        ("mfg_estimates", "to_bom") => return Ok(go("boms", crate::factory::estimate_to_bom(c, ctx, id).await?)),
+        ("mfg_estimates", "lost") => {
+            sqlx::query("update mfg_estimates set status = 'lost', version = version + 1 where id = $1 and status <> 'lost'").bind(id).execute(&mut *c).await?;
+        }
+        ("pos_sessions", "close") => {
+            let counted = p_dec(p, "counted")?.ok_or_else(|| AppError::Rule("Enter what is in the drawer.".into()))?;
+            Box::pin(crate::pos::close(c, ctx, id, counted)).await?;
+        }
         ("contracts", "activate") => crate::contracts::activate(c, id).await?,
         ("contracts", "renew") => {
             crate::contracts::renew(c, id).await?;
@@ -449,6 +470,7 @@ pub async fn dispatch_collection(c: &mut PgConnection, ctx: &Ctx, res: &str, act
         ("payment_runs", "propose") => crate::payruns::propose(c, p_uuid(p, "bank_account_id")?, p_date(p, "date")?, p_date(p, "through")?).await,
         ("dunning_letters", "run") => crate::documents::dunning_run(c, p_date(p, "date")?).await,
         ("recurring_templates", "run_due") => crate::processes::run_due(c, ctx, p_date(p, "through")?, None).await,
+        ("service_appointments", "plan_routes") => crate::routes::plan(c, p_date(p, "date")?).await,
         ("contracts", "run_due") => Box::pin(crate::contracts::run_due(c, ctx, p_date(p, "through")?, None)).await,
         ("deferrals", "recognize") => crate::processes::recognize(c, ctx, p_date(p, "through")?).await,
         ("commission_entries", "settle") => crate::processes::settle_commissions(c, ctx, p_date(p, "through")?, p_uuid(p, "bank_account_id")?, p_date(p, "date")?).await,

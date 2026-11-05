@@ -151,3 +151,14 @@ pub async fn invite(ctx: Ctx, State(st): State<AppState>, Json(b): Json<PortalIn
     ctx.need("admin.write")?;
     auth::create_portal_invite(&ctx, &st, b.customer_id, &b.email).await.map(Json)
 }
+
+/// Published help for customers. Only what is marked for them, and only for someone signed in to the portal.
+pub async fn articles(ctx: Ctx, State(st): State<AppState>, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> Result<Json<Value>> {
+    party(&ctx)?;
+    let term = q.get("q").map(|s| s.trim()).unwrap_or("");
+    let pattern = format!("%{}%", term.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+    let mut tx = ctx.begin(&st).await?;
+    let rows: Vec<Value> = sqlx::query_scalar("select jsonb_build_object('id', id, 'title', title, 'category', category, 'body', body) from kb_articles where published and for_customers and (title ilike $1 or body ilike $1) order by category nulls last, title limit 100").bind(pattern).fetch_all(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"rows": rows})))
+}

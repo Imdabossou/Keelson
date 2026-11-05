@@ -54,6 +54,10 @@ A company can limit where its staff work from, under System monitor. The custome
 update tenants set allowed_ips = '{}' where id = '<company id>';
 ```
 
+## Machine messages
+
+A machine, or something watching it, posts to `/api/machines/events` with an API token whose user has manufacturing write rights: `{"machine":"SAW1","state":"running"}`, or counts with `good_qty` and `scrap_qty`. An `at` time can be sent if messages arrive late.
+
 ## Scheduled work
 
 Recurring documents raise hourly while the server runs, using the owner connection to list companies. That connection must see every company: a superuser, or a role with `BYPASSRLS`. Whoever created a series must still have ledger posting rights, or it waits.

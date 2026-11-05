@@ -569,6 +569,31 @@ pub async fn recalc(c: &mut PgConnection, r: &Res, id: Uuid) -> Result<()> {
         .bind(id)
         .execute(&mut *c)
         .await?;
+        // A promotion's discount is reworked each time: it comes off if the line stops qualifying. One typed over it stays.
+        sqlx::query(AssertSqlSafe(format!(
+            "update {lines} l set promotion_id = null, discount_percent = case when l.discount_percent = p.discount_percent then null else l.discount_percent end
+             from promotions p where l.{fk} = $1 and p.id = l.promotion_id"
+        )))
+        .bind(id)
+        .execute(&mut *c)
+        .await?;
+        // Credit notes give back what was charged, so no new offer applies to them.
+        let sells = if kind == "ar" { "and h.doc_type = 'invoice'" } else { "" };
+        sqlx::query(AssertSqlSafe(format!(
+            "with best as (
+               select l.id as line, x.id as promotion, x.discount_percent as percent
+               from {lines} l join {hdr} h on h.id = l.{fk} join business_accounts b on b.id = h.party_id
+               cross join lateral (
+                 select p.id, p.discount_percent from promotions p
+                 where p.active and h.date between p.start_date and p.end_date and (p.item_id is null or p.item_id = l.item_id)
+                   and (p.party_id is null or p.party_id = h.party_id) and p.min_qty <= {base_qty}
+                 order by p.discount_percent desc, p.code limit 1) x
+               where l.{fk} = $1 and l.discount_percent is null and x.discount_percent > b.discount_percent {sells} {unlocked})
+             update {lines} l set discount_percent = best.percent, promotion_id = best.promotion from best where l.id = best.line"
+        )))
+        .bind(id)
+        .execute(&mut *c)
+        .await?;
         sqlx::query(AssertSqlSafe(format!(
             "update {lines} l set discount_percent = b.discount_percent from {hdr} h, business_accounts b
              where l.{fk} = $1 and h.id = $1 and b.id = h.party_id and l.discount_percent is null and b.discount_percent > 0"

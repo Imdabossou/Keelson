@@ -45,6 +45,10 @@ pub mod system;
 pub mod subledger;
 pub mod totp;
 pub mod contracts;
+pub mod rfq;
+pub mod factory;
+pub mod pos;
+pub mod routes;
 pub mod web;
 pub mod webhooks;
 pub mod workflow;
@@ -91,7 +95,13 @@ pub fn router(state: AppState) -> Router {
         .route("/billing/checkout", post(billing::checkout))
         .route("/billing/portal", post(billing::portal))
         .route("/billing/webhook", post(billing::webhook))
+        .route("/configurators/{id}/options", get(factory::options))
+        .route("/configurators/{id}/build", post(factory::build))
+        .route("/machines/events", post(factory::machine_event))
+        .route("/pos/sale", post(pos::sale))
+        .route("/pos/registers/{id}", get(pos::register_state))
         .route("/portal/summary", get(portal::summary))
+        .route("/portal/articles", get(portal::articles))
         .route("/portal/invoices/{id}", get(portal::invoice))
         .route("/portal/service-requests", post(portal::service_request))
         .route("/hmrc", get(hmrc::status))
@@ -118,6 +128,7 @@ pub fn router(state: AppState) -> Router {
         .route("/shop/stock", get(shop::stock))
         .route("/shop/{company}/{connection}/orders", post(shop::webhook))
         .route("/pdf/statement/{party}", get(documents::statement))
+        .route("/pdf/pro-forma/{id}", get(documents::pro_forma))
         .route("/pdf/{res}/{id}", get(documents::document))
         .route("/portal/invoices/{id}/pdf", get(documents::portal_invoice))
         .route("/admin/branding", get(documents::get_branding).put(documents::put_branding))

@@ -250,6 +250,36 @@ pub async fn seed(state: &AppState, email: &str, password: &str) -> Result<()> {
     for (ty,subject,days,cu) in [("call","Chase overdue statement",1,0),("meeting","Site visit, hotel lobby",4,1),("task","Send revised drawings",6,4)] {
         mk(c,&ctx,"activities",json!({"type":ty,"subject":subject,"due_date":today + Duration::days(days),"account_id":cust[cu].0})).await?;
     }
+    // A service contract, a quote comparison, an offer and some help for customers.
+    let support = mk(c,&ctx,"items",json!({"sku":"SV-CARE","name":"Annual care plan","type":"service","sale_price":"60"})).await?;
+    let plan = mk(c,&ctx,"contracts",json!({"party_id":cust[2].0,"description":"Furniture care","start_date":month_start(today, 2),"frequency":"monthly","auto_release":true,"lines":[{"item_id":support,"qty":"1","unit_price":"60"}]})).await?;
+    act(c,&ctx,"contracts",plan,"activate",Value::Null).await?;
+    let ask = mk(c,&ctx,"rfqs",json!({"description":"Oak for next quarter","lines":[{"item_id":oak,"qty":"200"}]})).await?;
+    for (v, price) in [(vend[0], "37.50"), (vend[1], "39.25")] {
+        let q = redirect_id(act(c,&ctx,"rfqs",ask,"invite",json!({"vendor_id":v})).await?);
+        sqlx::query("update vendor_quote_lines set unit_price = $2::numeric, lead_days = 10 where quote_id = $1").bind(q).bind(price).execute(&mut *c).await?;
+        act(c,&ctx,"vendor_quotes",q,"mark_received",Value::Null).await?;
+    }
+    mk(c,&ctx,"promotions",json!({"code":"OIL10","name":"Oil offer","start_date":today,"end_date":today + Duration::days(30),"item_id":oil,"min_qty":"3","discount_percent":"10"})).await?;
+    mk(c,&ctx,"kb_articles",json!({"title":"Caring for an oiled finish","category":"Aftercare","body":"Wipe spills straight away. Re-oil once a year with a soft cloth.","published":true,"for_customers":true})).await?;
+    mk(c,&ctx,"item_substitutes",json!({"item_id":hinge,"substitute_id":oil,"notes":"Example only"})).await?;
+    // A till and a configured product.
+    let walk_in = mk(c,&ctx,"customers",json!({"code":"C-WLK","name":"Walk-in customer","currency":"GBP","tax_code_id":std})).await?;
+    let drawer_gl = a("1010");
+    let drawer = mk(c,&ctx,"bank_accounts",json!({"code":"TILL","name":"Shop till","account_id":drawer_gl,"currency":"GBP"})).await?;
+    mk(c,&ctx,"pos_registers",json!({"code":"SHOP","name":"Showroom till","cash_account_id":drawer,"card_account_id":bank,"warehouse_id":main,"customer_id":walk_in})).await?;
+    mk(c,&ctx,"configurators",json!({"code":"CAB-CFG","name":"Made to order cabinet","item_id":cabinet,"base_price":"385","base_bom_id":bom_cab,"lines":[
+        {"feature":"Finish","choice":"Natural oil","price_add":"0"},{"feature":"Finish","choice":"Dark oil","price_add":"25","component_id":oil,"component_qty":"0.5"},
+        {"feature":"Doors","choice":"Single","price_add":"0"},{"feature":"Doors","choice":"Double","price_add":"60","component_id":hinge,"component_qty":"2"}]})).await?;
+    // A machine's morning.
+    let saw = mk(c,&ctx,"machines",json!({"code":"SAW1","name":"Panel saw","work_center_id":bench})).await?;
+    for (hour, state, good) in [(8, "running", 0), (10, "fault", 40), (11, "running", 0), (13, "idle", 55)] {
+        let at = (today - Duration::days(1)).and_hms_opt(hour, 0, 0).expect("valid").and_utc();
+        sqlx::query("insert into machine_events (machine_id, at, state, good_qty) values ($1,$2,$3,$4)").bind(saw).bind(at).bind(state).bind(rust_decimal::Decimal::from(good)).execute(&mut *c).await?;
+    }
+    let shop_job = mk(c,&ctx,"mfg_estimates",json!({"item_id":table,"party_id":cust[1].0,"qty":"4","overhead_percent":"15","markup_percent":"30","notes":"Hotel lobby tables","lines":[
+        {"kind":"material","item_id":oak,"qty":"14"},{"kind":"material","item_id":oil,"qty":"0.5"},{"kind":"labour","work_center_id":bench,"description":"Build","qty":"9"}]})).await?;
+    let _ = shop_job;
     // Budgets for the year.
     for (code,amount) in [("4000","620000"),("5000","260000"),("6000","93600"),("6100","38400")] {
         mk(c,&ctx,"budgets",json!({"account_id":a(code),"year":today.year(),"amount":amount})).await?;

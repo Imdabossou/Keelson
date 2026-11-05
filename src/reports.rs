@@ -136,6 +136,56 @@ fn pnl_rows(bal: &[Balance]) -> (Vec<Value>, Decimal) {
     (out, net)
 }
 
+/// Hours in each state between two dates. A state lasts until the next one, so a machine that went quiet before the
+/// period started is counted from the start. Available time is running and at fault; idle means nobody wanted it.
+async fn machine_utilisation(c: &mut PgConnection, q: &Q) -> Result<Value> {
+    let from = p_date(q, "from", year_start())?;
+    let to = p_date(q, "to", today())?;
+    let rows: Vec<Value> = sqlx::query_scalar(
+        "with bounds as (select ($1::date)::timestamp at time zone 'UTC' as a, ($2::date + 1)::timestamp at time zone 'UTC' as b),
+              spans as (
+                select e.machine_id, e.state, greatest(e.at, (select a from bounds)) as a,
+                       least(coalesce(lead(e.at) over (partition by e.machine_id order by e.at, e.id), now()), (select b from bounds)) as b
+                from machine_events e where e.state is not null and e.at < (select b from bounds)),
+              hours as (
+                select machine_id,
+                  coalesce(sum(extract(epoch from b - a) / 3600) filter (where state = 'running'), 0)::numeric as running,
+                  coalesce(sum(extract(epoch from b - a) / 3600) filter (where state = 'fault'), 0)::numeric as fault,
+                  coalesce(sum(extract(epoch from b - a) / 3600) filter (where state = 'idle'), 0)::numeric as idle
+                from spans where b > a group by machine_id),
+              counts as (
+                select machine_id, sum(good_qty) as good, sum(scrap_qty) as scrap from machine_events
+                where at >= (select a from bounds) and at < (select b from bounds) group by machine_id)
+         select to_jsonb(x) from (
+           select m.code, m.name, round(coalesce(h.running, 0), 2) as running, round(coalesce(h.fault, 0), 2) as fault, round(coalesce(h.idle, 0), 2) as idle,
+                  case when coalesce(h.running, 0) + coalesce(h.fault, 0) > 0 then round(100 * h.running / (h.running + h.fault), 2) end as availability,
+                  coalesce(k.good, 0) as good, coalesce(k.scrap, 0) as scrap,
+                  case when coalesce(k.good, 0) + coalesce(k.scrap, 0) > 0 then round(100 * k.good / (k.good + k.scrap), 2) end as yield
+           from machines m left join hours h on h.machine_id = m.id left join counts k on k.machine_id = m.id
+           order by m.code) x",
+    )
+    .bind(from)
+    .bind(to)
+    .fetch_all(&mut *c)
+    .await?;
+    Ok(json!({"columns": [col("code","Machine","text"), col("name","Name","text"), col("running","Running, hours","qty"), col("fault","At fault, hours","qty"), col("idle","Idle, hours","qty"), col("availability","Available, %","qty"), col("good","Good","qty"), col("scrap","Scrap","qty"), col("yield","Yield, %","qty")], "rows": rows}))
+}
+
+/// Lowest price is only marked among quotes in the same currency: comparing across them would need a rate nobody chose.
+async fn rfq_comparison(c: &mut PgConnection, q: &Q) -> Result<Value> {
+    let rfq = p_uuid(q, "rfq_id")?;
+    let rows: Vec<Value> = sqlx::query_scalar(
+        "select to_jsonb(x) from (select i.sku, coalesce(l.description, i.name) as item, l.qty, b.name as vendor, v.currency, l.unit_price, round(l.qty * l.unit_price, 2) as line_total, l.lead_days,
+                case when l.unit_price = min(l.unit_price) over (partition by l.item_id, v.currency) then 'Lowest' else '' end as note
+         from vendor_quote_lines l join vendor_quotes v on v.id = l.quote_id join items i on i.id = l.item_id join business_accounts b on b.id = v.party_id
+         where v.rfq_id = $1 and v.status in ('received','accepted') order by i.sku, l.unit_price) x",
+    )
+    .bind(rfq)
+    .fetch_all(&mut *c)
+    .await?;
+    Ok(json!({"columns": [col("sku","SKU","text"), col("item","Item","text"), col("qty","Quantity","qty"), col("vendor","Vendor","text"), col("currency","Currency","text"), col("unit_price","Unit price","money"), col("line_total","Line total","money"), col("lead_days","Lead days","qty"), col("note","","text")], "rows": rows}))
+}
+
 async fn income_statement(c: &mut PgConnection, q: &Q) -> Result<Value> {
     let from = p_date(q, "from", year_start())?;
     let to = p_date(q, "to", today())?;
@@ -513,6 +563,15 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
                from items i where i.type = 'stock' and i.active) y) z
              where z.sales_demand + z.production_demand + z.on_order + z.in_production > 0 order by z.shortfall desc, z.sku".into(),
         ),
+        "short_with_substitutes" => (
+            vec![col("sku","Short item","text"), col("name","Name","text"), col("wanted","Wanted","qty"), col("on_hand","On hand","qty"), col("substitute","Substitute","text"), col("substitute_on_hand","Substitute on hand","qty")],
+            "with wanted as (select l.item_id, sum(l.qty - l.shipped_qty) as qty from sales_order_lines l join sales_orders o on o.id = l.order_id where o.status = 'open' group by l.item_id),
+                  held as (select item_id, sum(qty) as qty from stock_balances group by item_id)
+             select i.sku, i.name, w.qty as wanted, coalesce(h.qty, 0) as on_hand, si.sku || ' ' || si.name as substitute, coalesce(sh.qty, 0) as substitute_on_hand
+             from wanted w join items i on i.id = w.item_id left join held h on h.item_id = w.item_id
+             join item_substitutes s on s.item_id = w.item_id join items si on si.id = s.substitute_id left join held sh on sh.item_id = s.substitute_id
+             where w.qty > coalesce(h.qty, 0) order by i.sku, sh.qty desc nulls last".into(),
+        ),
         "contract_renewals" => (
             vec![col("number","Contract","text"), col("customer","Customer","text"), col("end_date","Ends","date"), col("what","Then","text"), col("period_value","Charge per period","money"), col("currency","Currency","text")],
             "select k.number, b.name as customer, k.end_date, case when k.auto_renew then 'Renews' else 'Ends' end as what,
@@ -730,6 +789,8 @@ pub async fn build(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
         "cash_forecast" => cash_forecast(c).await,
         "p32" => p32(c, q).await,
         "lot_trace" => lot_trace(c, q).await,
+        "rfq_comparison" => rfq_comparison(c, q).await,
+        "machine_utilisation" => machine_utilisation(c, q).await,
         "trial_balance" => trial_balance(c, q).await,
         "income_statement" => income_statement(c, q).await,
         "balance_sheet" => balance_sheet(c, q).await,
