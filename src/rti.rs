@@ -135,6 +135,13 @@ fn limit(annual: Decimal, periods: i32) -> Decimal {
 }
 
 /// The IRenvelope for a released pay run, with its IRmark, or the list of what stops it being built.
+/// Tax month 1 runs from 6 April to 5 May.
+pub fn tax_month(date: NaiveDate) -> i32 {
+    use chrono::Datelike;
+    let shifted = date.month() as i32 - if date.day() >= 6 { 0 } else { 1 };
+    (shifted - 4).rem_euclid(12) + 1
+}
+
 async fn build_fps(c: &mut sqlx::PgConnection, tenant: Uuid, id: Uuid) -> Result<(String, String, String, String, String, String)> {
     let t = sqlx::query("select paye_reference, accounts_office_ref from tenants where id = $1").bind(tenant).fetch_one(&mut *c).await?;
     let (office, reference, ao) = employer_refs(&t)?;
@@ -143,6 +150,13 @@ async fn build_fps(c: &mut sqlx::PgConnection, tenant: Uuid, id: Uuid) -> Result
         return rule("Release the pay run first.");
     }
     let (pay_date, period, periods, year): (NaiveDate, i32, i32, NaiveDate) = (r.get("pay_date"), r.get("period_no"), r.get("periods_per_year"), r.get("tax_year_start"));
+    // HMRC goes by the date. Better to say so here than to have the file turned away or the tax put in the wrong month.
+    if periods == 12 {
+        let month_of_date = tax_month(pay_date);
+        if month_of_date != period {
+            return rule(format!("A pay date of {pay_date} falls in tax month {month_of_date}, but this run says month {period}."));
+        }
+    }
     let bands = sqlx::query("select b.from_annual, b.to_annual from payroll_rate_bands b join payroll_rates r on r.id = b.rate_id where r.code = 'NI-EE' order by b.line_no limit 1").fetch_optional(&mut *c).await?;
     let Some(bands) = bands else { return rule("Load the UK rates under Taxes and deductions first.") };
     let (pt_annual, uel_annual): (Decimal, Option<Decimal>) = (bands.get("from_annual"), bands.get("to_annual"));
@@ -688,5 +702,21 @@ mod tests {
     #[test]
     fn xml_is_escaped() {
         assert_eq!(esc("O'Neil & <Co>"), "O&apos;Neil &amp; &lt;Co&gt;");
+    }
+}
+
+#[cfg(test)]
+mod tax_month_tests {
+    use super::*;
+    #[test]
+    fn tax_months_turn_over_on_the_sixth() {
+        let on = |m, d| tax_month(NaiveDate::from_ymd_opt(2026, m, d).unwrap());
+        assert_eq!(on(4, 6), 1);
+        assert_eq!(on(5, 5), 1);
+        assert_eq!(on(5, 6), 2);
+        assert_eq!(on(11, 28), 8);
+        assert_eq!(on(1, 5), 9);
+        assert_eq!(on(1, 6), 10);
+        assert_eq!(on(4, 5), 12);
     }
 }

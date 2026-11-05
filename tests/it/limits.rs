@@ -565,3 +565,47 @@ async fn a_financial_year_splits_the_balance_sheet_and_closes_as_one() {
     let ok = w.c.make("ar_invoices", sell("2026-04-02", "1", &w)).await;
     w.c.act("ar_invoices", &ok, "release", json!({})).await;
 }
+
+#[tokio::test]
+async fn a_uk_companys_first_pay_run_needs_no_rates_set_up() {
+    let st = state().await;
+    let mut c = company(&st, "GBP").await;
+    let gl = c.lookup_id("accounts", "1000").await;
+    let bank = c.make("bank_accounts", json!({"code":"B","name":"Bank","account_id":gl,"currency":"GBP"})).await;
+    let e = c.make("employees", json!({"code":"E1","name":"Sam"})).await;
+    c.call("PUT", &format!("/api/r/payroll_employees/{e}"), Some(json!({"payroll_active":true,"annual_salary":"30000","tax_code":"1257L","ni_number":"QQ123456C","date_of_birth":"1990-05-01","hired_on":"2020-01-01"}))).await;
+    let run = c.make("pay_runs", json!({"tax_year_start":"2026-04-06","period_no":1,"pay_date":"2026-04-28","bank_account_id":bank})).await;
+    c.act("pay_runs", &run, "calculate", json!({})).await;
+    let row = c.get(&format!("/api/r/pay_runs/{run}")).await;
+    assert_eq!(num(&row["lines"][0]["gross"]), d("2500"), "{row}");
+    assert!(num(&row["lines"][0]["deductions"]) > d("0"), "tax and NI came off: {row}");
+    assert!(c.get("/api/r/payroll_rates?limit=1").await["total"].as_i64().unwrap() > 0);
+    assert_books_balance(&mut c).await;
+    // Somewhere else, the rates are not assumed.
+    let mut usd = company(&st, "USD").await;
+    let gl = usd.lookup_id("accounts", "1000").await;
+    let bank = usd.make("bank_accounts", json!({"code":"B","name":"Bank","account_id":gl,"currency":"USD"})).await;
+    let e = usd.make("employees", json!({"code":"E1","name":"Sam"})).await;
+    usd.call("PUT", &format!("/api/r/payroll_employees/{e}"), Some(json!({"payroll_active":true,"annual_salary":"30000"}))).await;
+    let run = usd.make("pay_runs", json!({"tax_year_start":"2026-01-01","period_no":1,"pay_date":"2026-01-28","bank_account_id":bank})).await;
+    assert_eq!(usd.act_raw("pay_runs", &run, "calculate", json!({})).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn time_with_no_bill_rate_says_so_instead_of_billing_nothing() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let e = w.c.make("employees", json!({"code":"E9","name":"No Rate"})).await;
+    let p = w.c.make("projects", json!({"code":"P9","name":"Job","customer_id":w.customer})).await;
+    let t = w.c.make("time_entries", json!({"employee_id":e,"project_id":p,"hours":"2"})).await;
+    w.c.act("time_entries", &t, "release", json!({})).await;
+    let (s, v) = w.c.act_raw("projects", &p, "bill_time", json!({})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(v.to_string().contains("No Rate"), "{v}");
+    assert_eq!(w.c.get("/api/r/ar_invoices").await["total"], json!(0));
+    w.c.call("PUT", &format!("/api/r/employees/{e}"), Some(json!({"bill_rate":"50"}))).await;
+    let t2 = w.c.make("time_entries", json!({"employee_id":e,"project_id":p,"hours":"1"})).await;
+    w.c.act("time_entries", &t2, "release", json!({})).await;
+    let inv = w.c.act("projects", &p, "bill_time", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    assert_eq!(num(&w.c.get(&format!("/api/r/ar_invoices/{inv}")).await["subtotal"]), d("150"), "3 hours at 50, the rate as it is now");
+}

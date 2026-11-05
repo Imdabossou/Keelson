@@ -103,7 +103,12 @@ pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> 
         return rule(format!("Period {period} does not exist in a year of {periods} pay periods."));
     }
     let (from, to) = period_dates(h.get("pay_date"), periods, h.get("period_start"), h.get("period_end"));
-    let rates = load_rates(c).await?;
+    let mut rates = load_rates(c).await?;
+    // A UK company's first pay run needs nothing set up: these are the same rates for everyone.
+    if rates.is_empty() && ctx.base_currency == "GBP" {
+        load_uk_rates(c).await?;
+        rates = load_rates(c).await?;
+    }
     if rates.is_empty() {
         return rule("Add taxes and deductions first, or load the UK rates under Taxes and deductions.");
     }

@@ -248,7 +248,7 @@ function fieldInput(f, rec, disabled, onChange, opts = {}) {
   if (f.kind === 'enum') {
     return h('select', { disabled, id: opts.id, 'aria-label': f.label, onchange: (e) => set(e.target.value || null) },
       (f.required && v) || f.default ? null : h('option', { value: '' }, ''),
-      f.options.map((o) => h('option', { value: o, selected: o === v }, nice(o))));
+      f.options.map((o) => h('option', { value: o, selected: String(o) === String(v) }, f.name === 'periods_per_year' ? ({ 12: 'Monthly', 52: 'Weekly', 26: 'Every two weeks', 13: 'Every four weeks' })[o] : nice(o))));
   }
   if (f.kind === 'longtext') return h('textarea', { disabled, id: opts.id, 'aria-label': f.label, oninput: (e) => set(e.target.value) }, v ?? '');
   if (f.kind === 'tags') return h('input', { type: 'text', disabled, id: opts.id, value: (v || []).join(', '), placeholder: 'For example: gl.read, sales.*', onchange: (e) => set(e.target.value.split(',').map((s) => s.trim()).filter(Boolean)) });
@@ -758,7 +758,17 @@ async function recordScreen(r, id) {
   const dirty = () => { state.dirty = true; if (saveBtn) saveBtn.disabled = false; };
 
   let syncLines = () => {};
-  const onHeaderChange = () => { dirty(); syncLines(); };
+  const onHeaderChange = (f, v) => {
+    dirty();
+    syncLines();
+    // A monthly pay date decides its tax month, so the two can't drift apart while a run is being set up.
+    if (r.name === 'pay_runs' && f && f.name === 'pay_date' && v && String(rec.periods_per_year) === '12') {
+      const d = new Date(v);
+      rec.period_no = ((((d.getDate() >= 6 ? d.getMonth() + 1 : d.getMonth()) - 4) % 12 + 12) % 12) + 1;
+      const box = document.querySelector('input[aria-label="Period number"]');
+      if (box) box.value = rec.period_no;
+    }
+  };
   const grid = h('div', { class: 'form-grid' });
   const pickerFor = (f) => (['ar_invoices', 'ap_bills'].includes(f.target) ? () => ({ open: 1, party: rec.party_id }) : undefined);
   // The fields most people need, with the rest a click away. Anything that has a value stays in sight.
@@ -768,6 +778,7 @@ async function recordScreen(r, id) {
     if (f.name === 'status' && lockStatus) return;
     if (isNew && f.readonly) return;
     if (['subtotal', 'tax_total', 'total'].includes(f.name)) return;
+    if (f.name === 'open_balance' && rec.status === 'draft') return;
     const target = f.more && !(f.name !== 'rate' && isSet(rec[f.name])) ? extraGrid : grid;
     target.append(field(f, rec, !editable || f.readonly, onHeaderChange, { pickerParams: pickerFor(f) }));
   });
@@ -2182,6 +2193,8 @@ async function render() {
 
 let lastHash = location.hash;
 window.addEventListener('hashchange', () => {
+  // A question about the screen being left goes with it.
+  document.querySelectorAll('dialog[open]').forEach((d) => d.close());
   if (state.dirty && !confirm('Leave without saving your changes?')) { history.replaceState(null, '', lastHash); return; }
   state.dirty = false; lastHash = location.hash; render();
 });

@@ -717,6 +717,9 @@ async fn bill_time(c: &mut PgConnection, ctx: &Ctx, project: Uuid) -> Result<Uui
     if rows.is_empty() {
         return rule("There is no released, billable time left to bill on this project.");
     }
+    if let Some(t) = rows.iter().find(|t| t.get::<Decimal, _>("bill_rate").is_zero()) {
+        return rule(format!("{} has no hourly bill rate, so this time would bill at nothing. Set one under Employees, or mark the time as not billable.", t.get::<String, _>("name")));
+    }
     let currency: Option<String> = sqlx::query_scalar("select currency from business_accounts where id = $1").bind(cust).fetch_one(&mut *c).await?;
     let number = gl::next_number(c, "ar_invoice", "INV-").await?;
     let inv: Uuid = sqlx::query_scalar("insert into invoices (side, number, party_id, date, currency, reference) values ('ar',$1,$2,current_date,$3,$4) returning id")
