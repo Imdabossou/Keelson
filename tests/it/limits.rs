@@ -131,3 +131,88 @@ async fn a_company_can_limit_where_its_staff_work_from_and_cannot_lock_itself_ou
     let (s, v) = bare.c.call("PUT", "/api/system/allowed-addresses", Some(json!({"ranges":["203.0.113.0/24"]}))).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
 }
+
+#[tokio::test]
+async fn someone_limited_to_a_branch_sees_only_its_documents_however_they_ask() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let north = w.c.make("branches", json!({"code":"N","name":"North"})).await;
+    let south = w.c.make("branches", json!({"code":"S","name":"South"})).await;
+    let mut t = with_role(&st, &mut w, "Branch clerk", vec!["ar.*", "sales.*", "gl.read", "reports.read"]).await;
+    let member = w.c.get("/api/r/memberships?limit=100").await["rows"].as_array().unwrap().iter().find(|m| m["user_id__label"].as_str().unwrap().contains("@t.example")).unwrap()["id"].as_str().unwrap().to_string();
+
+    let invoice = |branch: Option<&String>, price: &str| json!({"party_id":w.customer,"date":"2026-03-10","branch_id":branch,"lines":[{"description":"X","qty":"1","unit_price":price,"account_id":null}]});
+    let (a, b, c) = (invoice(Some(&north), "100"), invoice(Some(&south), "30"), invoice(None, "7"));
+    let mine = w.c.make("ar_invoices", a).await;
+    let theirs = w.c.make("ar_invoices", b).await;
+    let shared = w.c.make("ar_invoices", c).await;
+    for id in [&mine, &theirs, &shared] {
+        w.c.act("ar_invoices", id, "release", json!({})).await;
+    }
+    // Until limited they see all three.
+    assert_eq!(t.get("/api/r/ar_invoices?limit=100").await["total"], json!(3));
+    assert_eq!(t.call("GET", "/api/reports/trial_balance", None).await.0, StatusCode::OK);
+
+    let picker = w.c.get("/api/r/memberships/lookup").await;
+    assert!(picker.to_string().contains("@t.example"), "users are named in the picker: {picker}");
+    w.c.make("branch_access", json!({"membership_id":member,"branch_id":north})).await;
+
+    // Lists, single records, actions, files and reports.
+    let list = t.get("/api/r/ar_invoices?limit=100").await;
+    assert_eq!(list["total"], json!(2), "their branch and the whole company's: {list}");
+    assert_eq!(t.call("GET", &format!("/api/r/ar_invoices/{theirs}"), None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(t.call("GET", &format!("/api/r/ar_invoices/{mine}"), None).await.0, StatusCode::OK);
+    assert_eq!(t.act_raw("ar_invoices", &theirs, "void", json!({})).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(t.call("PUT", &format!("/api/r/ar_invoices/{theirs}"), Some(json!({"reference":"x"}))).await.0, StatusCode::NOT_FOUND);
+    let sales = t.get("/api/reports/sales_by_customer?from=2026-01-01&to=2026-12-31").await;
+    assert_eq!(num(&sales["rows"][0]["net"]), d("107"), "{sales}");
+    let built = t.post("/api/designer/run", json!({"dataset":"sales_invoices","columns":[{"key":"net_base","agg":"sum"}]})).await;
+    assert_eq!(num(&built["rows"][0]["c0"]), d("107"));
+    let csv = t.get("/api/r/ar_invoices/export.csv").await.to_string();
+    assert_eq!(csv.matches("INV-").count(), 2, "{csv}");
+
+    // New documents: their branch by default, never another or none.
+    let new = t.make("ar_invoices", json!({"party_id":w.customer,"lines":[{"description":"X","qty":"1","unit_price":"1"}]})).await;
+    assert_eq!(w.c.get(&format!("/api/r/ar_invoices/{new}")).await["branch_id"], json!(north));
+    assert_eq!(t.call("POST", "/api/r/ar_invoices", Some(json!({"party_id":w.customer,"branch_id":south,"lines":[{"description":"X","qty":"1","unit_price":"1"}]}))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(t.call("PUT", &format!("/api/r/ar_invoices/{new}"), Some(json!({"branch_id":south}))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(t.call("PUT", &format!("/api/r/ar_invoices/{new}"), Some(json!({"branch_id":null}))).await.0, StatusCode::OK, "blank means their own, not the whole company");
+    assert_eq!(w.c.get(&format!("/api/r/ar_invoices/{new}")).await["branch_id"], json!(north));
+
+    // The ledger is the whole company, so it is shut, but for an income statement cut to their branch.
+    assert_eq!(t.call("GET", "/api/reports/trial_balance", None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(t.call("GET", "/api/reports/balance_sheet", None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(t.call("GET", "/api/r/journals", None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(t.call("POST", "/api/designer/run", Some(json!({"dataset":"ledger","columns":[{"key":"account"}]}))).await.0, StatusCode::FORBIDDEN);
+    let income = t.get("/api/reports/income_statement?from=2026-01-01&to=2026-12-31").await.to_string();
+    assert!(income.contains("100") && !income.contains("130") && !income.contains("137"), "{income}");
+    assert_eq!(t.call("GET", &format!("/api/reports/income_statement?branch_id={south}"), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(t.call("GET", &format!("/api/reports/income_statement/export.csv?branch_id={south}"), None).await.0, StatusCode::FORBIDDEN);
+
+    // With two branches, they have to say which.
+    w.c.make("branch_access", json!({"membership_id":member,"branch_id":south})).await;
+    assert_eq!(t.call("POST", "/api/r/ar_invoices", Some(json!({"party_id":w.customer,"lines":[{"description":"X","qty":"1","unit_price":"1"}]}))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(t.call("GET", "/api/reports/income_statement", None).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(t.get("/api/r/ar_invoices?limit=100").await["total"], json!(4));
+    // The administrator sees everything throughout.
+    assert_eq!(w.c.get("/api/r/ar_invoices?limit=100").await["total"], json!(4));
+}
+
+#[tokio::test]
+async fn a_credit_limit_counts_what_other_branches_are_owed() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let north = w.c.make("branches", json!({"code":"N","name":"North"})).await;
+    let south = w.c.make("branches", json!({"code":"S","name":"South"})).await;
+    let mut t = with_role(&st, &mut w, "Branch sales", vec!["ar.*", "sales.*"]).await;
+    let member = w.c.get("/api/r/memberships?limit=100").await["rows"].as_array().unwrap().iter().find(|m| m["user_id__label"].as_str().unwrap().contains("@t.example")).unwrap()["id"].as_str().unwrap().to_string();
+    w.c.make("branch_access", json!({"membership_id":member,"branch_id":north})).await;
+    let customer = w.c.make("customers", json!({"code":"LIM","name":"Limited","credit_limit":"100"})).await;
+    let elsewhere = w.c.make("ar_invoices", json!({"party_id":customer,"branch_id":south,"lines":[{"description":"X","qty":"1","unit_price":"90"}]})).await;
+    w.c.act("ar_invoices", &elsewhere, "release", json!({})).await;
+    let order = t.make("sales_orders", json!({"party_id":customer,"lines":[{"item_id":w.service,"qty":"1","unit_price":"20"}]})).await;
+    let (s, v) = t.act_raw("sales_orders", &order, "confirm", json!({})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "90 owed in the south and 20 more is over 100: {v}");
+    // The limit goes back on straight after: they still can't see the invoice.
+    assert_eq!(t.call("GET", &format!("/api/r/ar_invoices/{elsewhere}"), None).await.0, StatusCode::NOT_FOUND);
+}

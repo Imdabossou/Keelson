@@ -749,11 +749,28 @@ fn report_meta(name: &str) -> Result<&'static meta::Report> {
     meta::REPORTS.iter().find(|r| r.name == name).ok_or(AppError::NotFound)
 }
 
+/// A report that can be cut by branch is always cut, for someone limited to some.
+fn for_their_branches(ctx: &Ctx, report: &str, mut q: Q) -> Result<Q> {
+    if ctx.branches.is_empty() || report != "income_statement" {
+        return Ok(q);
+    }
+    match q.get("branch_id").and_then(|s| Uuid::parse_str(s).ok()) {
+        Some(b) if ctx.branches.contains(&b) => Ok(q),
+        Some(_) => Err(AppError::Forbidden("That is not one of your branches.".into())),
+        None if ctx.branches.len() == 1 => {
+            q.insert("branch_id".to_string(), ctx.branches[0].to_string());
+            Ok(q)
+        }
+        None => Err(AppError::Rule("Choose which of your branches to report on.".into())),
+    }
+}
+
 pub async fn run(ctx: Ctx, State(st): State<AppState>, Path(name): Path<String>, Query(q): Query<Q>) -> Result<Json<Value>> {
     let m = report_meta(&name)?;
     if !ctx.can_report(m.name, m.module) {
         return Err(AppError::Forbidden("Your role does not allow this report.".into()));
     }
+    let q = for_their_branches(&ctx, m.name, q)?;
     let mut tx = ctx.begin(&st).await?;
     let out = build(&mut tx, &name, &q).await?;
     tx.commit().await?;
@@ -765,6 +782,7 @@ pub async fn export_pdf(ctx: Ctx, State(st): State<AppState>, Path(name): Path<S
     if !ctx.can_report(m.name, m.module) {
         return Err(AppError::Forbidden("Your role does not allow this report.".into()));
     }
+    let q = for_their_branches(&ctx, m.name, q)?;
     let mut tx = ctx.begin(&st).await?;
     let out = build(&mut tx, &name, &q).await?;
     let table = crate::scenarios::Table {
@@ -781,6 +799,7 @@ pub async fn export_xlsx(ctx: Ctx, State(st): State<AppState>, Path(name): Path<
     if !ctx.can_report(m.name, m.module) {
         return Err(AppError::Forbidden("Your role does not allow this report.".into()));
     }
+    let q = for_their_branches(&ctx, m.name, q)?;
     let mut tx = ctx.begin(&st).await?;
     let out = build(&mut tx, &name, &q).await?;
     tx.commit().await?;
@@ -797,6 +816,7 @@ pub async fn export(ctx: Ctx, State(st): State<AppState>, Path(name): Path<Strin
     if !ctx.can_report(m.name, m.module) {
         return Err(AppError::Forbidden("Your role does not allow this report.".into()));
     }
+    let q = for_their_branches(&ctx, m.name, q)?;
     let mut tx = ctx.begin(&st).await?;
     let out = build(&mut tx, &name, &q).await?;
     tx.commit().await?;

@@ -141,9 +141,14 @@ fn ref_labels(fields: &[Field], alias: &str) -> String {
         .join(", ")
 }
 
+const USER_OF_MEMBERSHIP: &str = "(select u.name || ' <' || u.email || '>' from users u where u.id = r.user_id)";
+
 pub fn target_sql(target: &str) -> Option<(String, &'static str, &'static str)> {
     if target == "users_public" {
         return Some(("r.name || ' <' || r.email || '>'".into(), "users", "id"));
+    }
+    if target == "memberships" {
+        return Some((USER_OF_MEMBERSHIP.into(), "memberships", "id"));
     }
     if target == "currencies" {
         return Some(("r.code".into(), "currencies", "code"));
@@ -159,6 +164,26 @@ fn qualify(label: &str) -> String {
         .map(|part| if part.starts_with('\'') { part.to_string() } else { format!("r.{part}") })
         .collect::<Vec<_>>()
         .join(" || ")
+}
+
+/// Someone limited to some branches only files documents under those, and never leaves one for the whole company.
+fn check_branch(ctx: &Ctx, r: &Res, body: &mut Map<String, Value>, creating: bool) -> Result<()> {
+    if ctx.branches.is_empty() || !r.fields.iter().any(|f| f.name == "branch_id") {
+        return Ok(());
+    }
+    if !creating && !body.contains_key("branch_id") {
+        return Ok(());
+    }
+    let chosen = body.get("branch_id").and_then(Value::as_str).filter(|s| !s.is_empty()).and_then(|s| Uuid::parse_str(s).ok());
+    match chosen {
+        Some(b) if ctx.branches.contains(&b) => Ok(()),
+        Some(_) => rule("You can only file documents under your own branches."),
+        None if ctx.branches.len() == 1 => {
+            body.insert("branch_id".into(), json!(ctx.branches[0]));
+            Ok(())
+        }
+        None => rule("Choose which of your branches this is for."),
+    }
 }
 
 /// Takes out what this role may not see of a record's own fields.
@@ -291,7 +316,7 @@ pub async fn lookup(ctx: Ctx, State(st): State<AppState>, Path(name): Path<Strin
         ctx.need_res(r, "read")?;
     }
     let key = if r.table == "currencies" { "code" } else { "id" };
-    let label = qualify(r.label_sql);
+    let label = if r.name == "memberships" { USER_OF_MEMBERSHIP.to_string() } else { qualify(r.label_sql) };
     let extras: String = r.lookup_extra.iter().filter(|c| !ctx.field_hidden(r.name, c)).map(|c| format!(", '{c}', r.{c}")).collect();
     let open_extra = if r.table == "invoices" { ", 'open_balance', r.open_balance, 'total', r.total" } else { "" };
     let mut w = format!("true{}", fixed_where(r, "r"));
@@ -582,6 +607,7 @@ fn body_map(v: Value) -> Result<Map<String, Value>> {
 
 pub async fn create_record(c: &mut PgConnection, ctx: &Ctx, r: &Res, mut body: Map<String, Value>) -> Result<Uuid> {
     drop_closed_fields(ctx, r, &mut body);
+    check_branch(ctx, r, &mut body, true)?;
     let explicit_currency = body.get("currency").is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
     let mut obj = clean(&r.fields, &body, true)?;
     apply_defaults(r, ctx, &mut obj);
@@ -657,6 +683,7 @@ pub async fn update(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Path
     }
     let mut body = body_map(body)?;
     drop_closed_fields(&ctx, r, &mut body);
+    check_branch(&ctx, r, &mut body, false)?;
     let mut tx = ctx.begin(&st).await?;
     guard_admin_write(&ctx, r, &body)?;
     // Lock first: a concurrent release must not slip between the status check and the write.

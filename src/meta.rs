@@ -2454,6 +2454,11 @@ fn all() -> Vec<Res> {
         edit_when: vec![],
         ..base("roles", "Roles", "Role", "admin", "roles", "name", "name")
     });
+    v.push(master(
+        base("branch_access", "Branch limits", "Branch limit", "admin", "branch_access", "membership_id::text", "membership_id"),
+        &[],
+        vec![rf("membership_id", "User", "memberships").req().ls(), rf("branch_id", "Limited to branch", "branches").req().ls()],
+    ));
     v.push(Res {
         can_create: false,
         lookup_extra: vec![],

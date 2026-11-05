@@ -40,6 +40,8 @@ pub async fn confirm_sales(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<
     let limit: Option<Decimal> = sqlx::query_scalar("select credit_limit from business_accounts where id = $1").bind(party).fetch_one(&mut *c).await?;
     if let Some(limit) = limit {
         let rate = gl::resolve_rate(c, ctx, &r.get::<String, _>("currency"), r.get("date"), None).await?;
+        // A customer's credit is for the whole company, whichever branch is asking.
+        sqlx::query("select set_config('app.all_branches', 'on', true)").execute(&mut *c).await?;
         let open: Decimal = sqlx::query_scalar(
             "select (select coalesce(sum(case doc_type when 'credit' then -open_base else open_base end),0) from invoices where side='ar' and party_id=$1 and status='released')
                   - (select coalesce(sum(unapplied_base),0) from payments where side='ar' and party_id=$1 and status='released')",
@@ -47,6 +49,7 @@ pub async fn confirm_sales(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<
         .bind(party)
         .fetch_one(&mut *c)
         .await?;
+        sqlx::query("select set_config('app.all_branches', 'off', true)").execute(&mut *c).await?;
         let exposure = open + round_dp(total * rate, ctx.base_dp);
         if exposure > limit {
             return rule(format!("This order takes the customer to {exposure}, over their credit limit of {limit}."));

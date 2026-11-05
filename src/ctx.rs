@@ -26,9 +26,16 @@ pub struct Ctx {
     pub idle_minutes: Option<i32>,
     /// Address ranges this company's staff may work from. Empty means anywhere.
     pub allowed_ips: Vec<String>,
+    /// Branches this person is limited to. Empty means all of them.
+    pub branches: Vec<Uuid>,
 }
 
 impl Ctx {
+    /// The ledger covers the whole company, so someone limited to some branches does not get it, whatever their role.
+    fn ledger_closed(&self, module: &str) -> bool {
+        module == "gl" && !self.branches.is_empty()
+    }
+
     /// A rule the role sets for one field of a screen: `field:items.cost=none` or `view`.
     pub fn field_right(&self, res: &str, field: &str) -> Option<&str> {
         self.screen_right("field", &format!("{res}.{field}"))
@@ -58,6 +65,9 @@ impl Ctx {
     /// Whether this person can use a screen. A right set for that screen beats the module's, except that it can only
     /// ever narrow an administration screen or a customer's portal access, never widen them.
     pub fn can_res(&self, r: &crate::meta::Res, op: &str) -> bool {
+        if self.ledger_closed(r.module) {
+            return false;
+        }
         let module = self.can(&r.perm(op));
         let may_widen = r.module != "admin" && self.party_id.is_none();
         match self.screen_right("screen", r.name) {
@@ -96,6 +106,13 @@ impl Ctx {
     }
 
     pub fn can_report(&self, name: &str, module: &str) -> bool {
+        // The one ledger report that can be cut by branch stays open to them, and is run for their branch.
+        if name == "income_statement" && !self.branches.is_empty() {
+            return self.perms.iter().any(|p| matches!(p.as_str(), "*" | "gl.read" | "gl.*"));
+        }
+        if self.ledger_closed(module) {
+            return false;
+        }
         match self.screen_right("report", name) {
             Some("none") => false,
             Some(_) if module != "admin" && self.party_id.is_none() => true,
@@ -105,6 +122,9 @@ impl Ctx {
 
     pub fn can(&self, perm: &str) -> bool {
         let module = perm.split('.').next().unwrap_or(perm);
+        if self.ledger_closed(module) {
+            return false;
+        }
         self.perms.iter().any(|p| p == "*" || p == perm || *p == format!("{module}.*"))
     }
 
@@ -181,6 +201,7 @@ pub async fn system(state: &AppState, tenant_id: Uuid, name: &str) -> Result<Ctx
         sso_locked: false,
         idle_minutes: None,
         allowed_ips: vec![],
+        branches: vec![],
     })
 }
 
@@ -243,7 +264,7 @@ pub async fn load(state: &AppState, user_id: Uuid, name: String, tenant_id: Uuid
 async fn load_with(state: &AppState, user_id: Uuid, name: String, tenant_id: Uuid, sso: bool) -> Result<Ctx> {
     let mut tx = db::tenant_tx(&state.pool, tenant_id, user_id).await?;
     let row = sqlx::query(
-        "select r.perms, t.session_idle_minutes, t.allowed_ips, t.base_currency, t.status, t.plan_code, t.trial_ends_at < now() as trial_over, ks_dp(t.base_currency) as dp, t.require_2fa,
+        "select r.perms, t.session_idle_minutes, t.allowed_ips, (select coalesce(array_agg(a.branch_id), '{}') from branch_access a where a.membership_id = m.id) as branches, t.base_currency, t.status, t.plan_code, t.trial_ends_at < now() as trial_over, ks_dp(t.base_currency) as dp, t.require_2fa,
                 (select u.totp_enabled from users u where u.id = m.user_id) as has_2fa, m.party_id, t.subscription_status
          from memberships m join roles r on r.id = m.role_id join tenants t on t.id = m.tenant_id
          where m.user_id = $1 and m.active",
@@ -274,6 +295,7 @@ async fn load_with(state: &AppState, user_id: Uuid, name: String, tenant_id: Uui
         sso_locked: sso,
         idle_minutes: row.get("session_idle_minutes"),
         allowed_ips: row.get("allowed_ips"),
+        branches: row.get("branches"),
     })
 }
 
