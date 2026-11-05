@@ -9,7 +9,16 @@ src/actions.rs     Workflow buttons, dispatched by resource and action name.
 src/gl.rs          The posting engine. Every financial effect goes through gl::post.
 src/subledger.rs   Receivables and payables: one implementation, two sides.
 src/orders.rs      Sales and purchase flows.
-src/stock.rs       Stock ledger at moving average cost.
+src/stock.rs       Stock ledger, costing, lots, serials, bins, backdated recosting.
+src/payroll.rs     Gross to net, posting and payment.
+src/group.rs       Group reports and intercompany postings.
+src/sso.rs         OpenID Connect. Sessions from it stay locked to one company.
+src/billing.rs     Stripe checkout and signed webhooks.
+src/portal.rs      What a customer can see. Every query filters on their customer.
+src/hmrc.rs        VAT filing with Making Tax Digital.
+src/net.rs         Guards requests to addresses customers configure.
+src/secrets.rs     Encryption for secrets that must be read back.
+src/totp.rs        Authenticator codes.
 src/calc.rs        Pure financial calculations, unit tested.
 src/reports.rs     Reports return columns and rows, so the UI and CSV are generic.
 src/ctx.rs         Who is calling, and their permissions.
@@ -35,13 +44,15 @@ A request either commits entirely or leaves no trace.
 
 1. Add an `act(...)` to the resource in `src/meta.rs`, with its permission and any parameters.
 2. Handle it in `actions::dispatch`. Lock the row, check its status, post through `gl::post`.
-3. Add a test that ends with `assert_books_balance`.
+3. Add a test that ends with `assert_books_balance`, and add the operation to `tests/it/random_walk.rs`.
 
 ## Rules worth keeping
 
 - SQL identifiers come only from `meta.rs`, never from a request. Values are always bound. Dynamic SQL is marked
   with `AssertSqlSafe` so it stays easy to audit.
 - Record text reaches the page only through `textContent`, and the content security policy allows no inline scripts.
+- Requests to any address a customer configures go through `net::safe_client`, which refuses private networks.
+- Anything vouched for by one company's identity provider stays inside that company: see `SessionUser::need_full_session` and `need_group`.
 - Lock before checking status, and lock rows in a consistent order.
 - Anything financial must be reversible by a mirror entry, never by editing.
 - Business rule failures return 422 with a sentence telling the user what to do next.

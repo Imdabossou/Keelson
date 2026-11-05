@@ -1,11 +1,11 @@
 # <img src="docs/icon.png" width="36" align="top" alt=""> Keelson
 
-A multi-tenant cloud ERP: general ledger, receivables, payables, cash, inventory, sales, purchasing,
-projects, CRM, manufacturing and fixed assets, in one self-hostable Rust service backed by PostgreSQL.
+A multi-tenant cloud ERP: finance, inventory, sales, purchasing, manufacturing, payroll, projects, field service
+and CRM, in one self-hostable Rust service backed by PostgreSQL.
 
 **Early access.** The accounting core is heavily tested, but this has not run a real business yet.
-Check [what is not built](#not-built-yet) before relying on it, and take your accountant's advice
-before using it for statutory records.
+Check [what has not been tried for real](#checked-against-the-real-thing-and-not) and the [known gaps](#known-gaps)
+before relying on it, and take your accountant's advice before using it for statutory records.
 
 ![Dashboard, dark theme](docs/screenshots/dashboard-dark.png)
 
@@ -18,20 +18,24 @@ before using it for statutory records.
 
 | Area | Included |
 |---|---|
-| General ledger | Chart of accounts, journals with draft, post and reverse, financial periods with close and reopen, budgets, branches as a reporting dimension, exchange rates |
+| General ledger | Chart of accounts, journals with draft, post and reverse, financial periods with close and reopen, budgets, branch reporting, exchange rates, period-end revaluation of foreign currency balances |
+| Group | Reports across companies, translated into one currency with intercompany balances eliminated, and intercompany postings that land in both sets of books at once |
 | Receivables | Customers, invoices, credit notes, payments, part payments, unapplied cash, credit limits, aging, statements, emailed invoices |
 | Payables | Vendors, bills, credit notes, payments, aging, three-way match to receipts with price variance |
 | Cash | Bank accounts, cash transactions, statement import, automatic matching, reconciliation report |
-| Sales | Quotes, orders, partial shipments, invoicing what has shipped |
-| Purchasing | Orders, partial receipts, goods received not invoiced, billing from receipts |
-| Inventory | Stock, non-stock and service items, multiple warehouses, moving average cost, receipts, issues, transfers, stock movements, reorder report |
+| Sales | Quotes, orders, partial shipments, drop shipping, invoicing what has shipped, customer returns |
+| Purchasing | Orders, partial receipts, goods received not invoiced, billing from receipts, landed cost, vendor returns |
+| Inventory | Stock, non-stock and service items, moving average or standard cost, multiple warehouses, bins, lots and serial numbers with expiry and full trace, transfers, automatic recosting of backdated movements |
+| Manufacturing | Multi-level bills of material, routings, work centers, labour and overhead absorbed into stock, forward scheduling against capacity, material requirements planning |
+| Payroll | Gross to net with bands held as data, cumulative tax, payslips, posting and payment. UK income tax and National Insurance for 2026 to 2027 load with one click, including PAYE tax codes |
 | Projects | Projects, tasks, budgets, employees, time entry, billing time, profitability |
-| Customers and leads | Leads, conversion to customer, contacts, opportunities, pipeline, activities, quotes from opportunities |
-| Manufacturing | Bills of material, production orders that consume components and make finished goods at cost |
+| Field service | Service orders, technician appointments with double-booking protection, equipment and warranty, parts from stock, invoicing |
+| Customers and leads | Leads, conversion to customer, contacts, opportunities, pipeline, activities, quotes from opportunities, and a customer portal showing each customer only their own invoices, orders and service jobs |
 | Fixed assets | Classes, straight line and reducing balance depreciation, disposal with gain or loss |
-| Tax | Tax codes per line, input and output accounts, tax summary |
-| Reports | Trial balance, income statement, balance sheet, cash flow, general ledger, budget against actual, tax summary, aging, statements, bank reconciliation, stock valuation, sales analysis, project profitability, pipeline, asset register. All export to CSV and print |
-| Platform | Many companies per user, invitations, built-in and custom roles, API tokens, REST API with an OpenAPI document, audit trail, notes and file attachments on every record, CSV import and export, whole-company data export, optimistic locking, light and dark themes, phone layouts |
+| Tax | Per-line tax, compound and multi-part taxes, reverse charge, zones that choose the code by customer and item category, VAT returns, filing with HMRC Making Tax Digital |
+| Currencies | Each currency's own decimal places: none for yen, three for dinars, as a transaction or base currency |
+| Reports | 28, including trial balance, income statement, balance sheet, cash flow, general ledger, budget against actual, tax detail, aging, statements, bank reconciliation, stock valuation, lot trace, material requirements, work center load, payslips, sales analysis, project profitability, pipeline and asset register. All export to CSV and print |
+| Platform | Many companies per user, invitations, built-in and custom roles, two-factor sign-in, single sign-on with OpenID Connect, email confirmation, password reset, subscription billing through Stripe, API tokens, REST API with an OpenAPI document, audit trail, notes and file attachments on every record, CSV import and export, whole-company data export, optimistic locking, light and dark themes, phone layouts |
 
 ## Why the books stay right
 
@@ -88,13 +92,19 @@ set `SECURE_COOKIES=true`, and set `PUBLIC_ORIGIN` to that address.
 | `SECURE_COOKIES` | Default `true`. Set `false` only for plain HTTP on your own machine |
 | `ALLOW_SIGNUP` | Default `true`. Set `false` to allow joining by invitation only |
 | `TRUST_PROXY` | Default `false`. Turn on only behind a proxy that overwrites client address headers |
-| `SMTP_URL`, `MAIL_FROM` | Optional email for password resets, invitations and invoices |
+| `SMTP_URL`, `MAIL_FROM` | Optional email for confirmation, password resets, invitations and invoices |
+| `ENCRYPTION_KEY` | 64 hex characters. Needed for two-factor sign-in, single sign-on and HMRC. Keep it safe, and do not change it once in use |
+| `STRIPE_*` | Optional subscription billing: secret key, webhook secret, and a price for each plan |
+| `HMRC_*` | Optional VAT filing: client id and secret. Uses HMRC's sandbox unless `HMRC_API_BASE` is set |
+| `ALLOW_PRIVATE_URLS` | Default `false`. Lets single sign-on reach private network addresses. Only for closed deployments |
 
 ## Running it as a service
 
 Sign-in, roles and limits are per company. Plans are in the `plans` table, and adding users is limited by
-plan. A trial lasts 30 days and then the company becomes read-only: it can still see and export its data.
-Operators manage companies from the command line:
+plan. A trial lasts 30 days and then the company becomes read-only: it can still see and export its data, and
+can still choose a plan. With Stripe set up, companies pay and change plan themselves, and a cancelled
+subscription also turns read-only. Point a Stripe webhook at `/api/billing/webhook`. Operators can also manage
+companies from the command line:
 
 ```sh
 keelson tenants                         # every company, plan and user count
@@ -118,20 +128,31 @@ curl -H "Authorization: Bearer ks_..." -X POST https://your-host/api/r/ar_invoic
 `/api/openapi.json` describes every resource, action and report. It is generated from the same definitions as
 the screens. Read [the architecture notes](docs/architecture.md) to add a screen or module.
 
-## Not built yet
+## Checked against the real thing, and not
 
-Be aware of these before relying on it:
+Tests cover all of the below against stand-ins that behave like the outside service, because no real accounts were available.
+**None of these have been exercised against the real service yet:**
 
-- **Payment collection.** Plans and limits are enforced, but nothing takes card payments. Plan changes are an operator command.
-- **Payroll**, field service and a customer portal.
-- **Period-end revaluation** of open foreign currency balances. Realised exchange differences are booked; unrealised ones are not.
-- **Group consolidation** and intercompany postings. Companies are fully separate.
-- **Landed cost, lot and serial tracking, standard costing, bins**, drop shipping and returns authorisation.
-- **Multi-level manufacturing**: no routings, labour or overhead on production, or scheduling.
-- **Tax filing.** Tax is calculated per line with one rate per code, and the summary is a starting point for a return. No e-filing, no Making Tax Digital, no compound or jurisdiction-based tax.
-- **Two-factor sign-in and single sign-on**, and email verification at sign-up.
-- **Backdated stock** uses the average cost at the moment of release, not at the document's date.
-- **Currency decimal places** are always two, so yen and similar are not yet handled properly.
+- **Stripe**: Checkout, the billing portal and signed webhooks. Try with test keys before taking money.
+- **OpenID Connect**: tested with a stand-in provider. Try with yours, such as Microsoft Entra, Google or Okta.
+- **HMRC**: the Making Tax Digital calls default to HMRC's sandbox. Going live needs HMRC to approve the software, and it sends only the fraud prevention headers a server can honestly state. HMRC also expects details from the browser, which is not done yet.
+- **SMTP**: delivery through a real mail server.
+
+UK payroll figures match hand-worked examples using the GOV.UK tables for 2026 to 2027, but **this is not recognised payroll software. Have an accountant check it before paying anyone.**
+
+## Known gaps
+
+What a business moving from a mature ERP would still miss:
+
+- **Payroll filing and statutory detail.** No RTI submissions to HMRC, so the FPS and EPS must be filed some other way. No statutory sick, maternity or similar pay, student loans, or pension auto-enrolment rules. Scottish tax codes are refused rather than taxed wrongly until a Scottish rate set is added. Only National Insurance category A is built in.
+- **Filing outside UK VAT.** Other countries' returns can be worked out from the tax detail, but only UK VAT files directly. Boxes 2, 8 and 9 for Northern Ireland trade stay at zero.
+- **Process tools.** No approval workflows, recurring invoices or journals, deferred revenue, expense claims, sales commissions, or a report designer and custom fields.
+- **Inventory methods.** No FIFO or specific-cost layers, only moving average and standard. No units of measure conversion.
+- **Connections.** No bank feeds, card payment capture on invoices, EDI, or web shop connectors. Bank statements import from CSV.
+- **Manufacturing floor.** No shop floor data collection, finite capacity beyond one work center at a time, subcontracting or by-products.
+- **Group accounting.** Translation uses closing rates for both reports. No minority interests or acquisition accounting.
+
+Backdated stock is corrected to cost of sales, even where the affected issue was a transfer or production. Period-end revaluation stands as the new carrying value rather than reversing the next day.
 
 ## Development
 

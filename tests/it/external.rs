@@ -175,6 +175,8 @@ async fn sso_refuses_addresses_on_private_networks() {
     for issuer in ["http://169.254.169.254/latest", "https://127.0.0.1:5432", "https://10.0.0.5", "http://example.com"] {
         let (s, v) = admin.call("PUT", "/api/admin/sso", Some(json!({"issuer":issuer,"client_id":"a","client_secret":"b"}))).await;
         assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{issuer}: {v}");
+        // Refused for what the address is, before any request goes out, not because nothing answered.
+        assert!(v["error"].as_str().unwrap().contains("cannot be used"), "{issuer}: {v}");
     }
 }
 
