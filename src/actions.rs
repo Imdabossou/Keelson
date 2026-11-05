@@ -99,6 +99,9 @@ pub async fn run(ctx: Ctx, State(st): State<AppState>, Path((name, id, action)):
         let message = crate::bankfiles::sync_feed(&ctx, &st, id).await?;
         return Ok(Json(json!({"message": message})));
     }
+    if action == "new_secret" {
+        return Ok(Json(crate::webhooks::new_secret(&ctx, &st, id, r).await?));
+    }
     if action == "set_secret" {
         let secret = params.get("secret").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(|| AppError::Rule("Enter the secret.".into()))?;
         let enc = st.vault.encrypt(secret)?;
@@ -123,6 +126,7 @@ pub async fn run(ctx: Ctx, State(st): State<AppState>, Path((name, id, action)):
     let redirect = dispatch(&mut tx, &ctx, r, id, &action, &params).await?;
     let after = crud::read_row(&mut tx, r, id).await?;
     gl::audit(&mut tx, &ctx, r.name, Some(id), &action, Some(&before), Some(&after)).await?;
+    crate::webhooks::emit(&mut tx, r.name, &action, id, &after).await?;
     tx.commit().await?;
     Ok(Json(json!({"record": after, "redirect": redirect})))
 }
@@ -192,6 +196,9 @@ pub async fn dispatch(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action
             subledger::adjust(c, ctx, id, "write_off", amount, p_date(p, "date")?, account, None).await?;
         }
         ("payment_runs", "release") => crate::payruns::release(c, ctx, id).await?,
+        ("webhook_endpoints", "ping") => {
+            sqlx::query("insert into webhook_deliveries (endpoint_id, event, payload) values ($1,'ping',$2)").bind(id).bind(json!({"event": "ping", "id": id, "at": chrono::Utc::now().to_rfc3339()})).execute(&mut *c).await?;
+        }
         ("stock_counts", "start") => operations::start_count(c, id, p.get("limit").and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))).await?,
         ("stock_counts", "release") => operations::release_count(c, ctx, id).await?,
         ("requisitions", "approve") => operations::approve_requisition(c, id).await?,

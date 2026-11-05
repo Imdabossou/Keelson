@@ -63,20 +63,21 @@ const NOT_DRAFT: &str = "j.status <> 'draft'";
 type Balance = (String, String, String, String, Decimal);
 
 async fn balances(c: &mut PgConnection, from: Option<NaiveDate>, to: NaiveDate) -> Result<Vec<Balance>> {
-    balances_for(c, from, to, None).await
+    balances_for(c, from, to, None, None).await
 }
 
-async fn balances_for(c: &mut PgConnection, from: Option<NaiveDate>, to: NaiveDate, branch: Option<Uuid>) -> Result<Vec<Balance>> {
+async fn balances_for(c: &mut PgConnection, from: Option<NaiveDate>, to: NaiveDate, branch: Option<Uuid>, cost_center: Option<Uuid>) -> Result<Vec<Balance>> {
     let r = sqlx::query(AssertSqlSafe(format!(
         "select a.code, a.name, a.type, coalesce(a.section, 'Other') as section,
                 coalesce(sum(l.debit - l.credit), 0) as bal
          from accounts a join journal_lines l on l.account_id = a.id join journals j on j.id = l.journal_id
-         where {NOT_DRAFT} and j.date <= $1 and ($2::date is null or j.date >= $2) and ($3::uuid is null or l.branch_id = $3)
+         where {NOT_DRAFT} and j.date <= $1 and ($2::date is null or j.date >= $2) and ($3::uuid is null or l.branch_id = $3) and ($4::uuid is null or l.cost_center_id = $4)
          group by a.code, a.name, a.type, a.section having sum(l.debit - l.credit) <> 0 order by a.code"
     )))
     .bind(to)
     .bind(from)
     .bind(branch)
+    .bind(cost_center)
     .fetch_all(&mut *c)
     .await?;
     Ok(r.iter().map(|x| (x.get("code"), x.get("name"), x.get("type"), x.get("section"), x.get("bal"))).collect())
@@ -139,7 +140,8 @@ async fn income_statement(c: &mut PgConnection, q: &Q) -> Result<Value> {
     let from = p_date(q, "from", year_start())?;
     let to = p_date(q, "to", today())?;
     let branch = q.get("branch_id").and_then(|s| Uuid::parse_str(s).ok());
-    let bal = balances_for(c, Some(from), to, branch).await?;
+    let cost_center = q.get("cost_center_id").and_then(|s| Uuid::parse_str(s).ok());
+    let bal = balances_for(c, Some(from), to, branch, cost_center).await?;
     let (rows, _) = pnl_rows(&bal);
     Ok(json!({"columns": [col("code","Code","text"), col("name","Account","text"), col("amount","Amount","money")], "rows": rows}))
 }
@@ -813,6 +815,24 @@ pub async fn dashboard(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Valu
     if ctx.can("crm.read") {
         activities = sqlx::query_scalar("select jsonb_build_object('id', id, 'subject', subject, 'type', type, 'due', due_date) from activities where not done order by due_date nulls last limit 6").fetch_all(&mut *tx).await?;
     }
+    let layout: Option<Value> = sqlx::query_scalar("select widgets from dashboard_layouts where user_id = $1").bind(ctx.user_id).fetch_optional(&mut *tx).await?;
     tx.commit().await?;
-    Ok(Json(json!({"tiles": tiles, "chart": chart, "overdue": overdue, "activities": activities})))
+    Ok(Json(json!({"tiles": tiles, "chart": chart, "overdue": overdue, "activities": activities, "layout": layout})))
+}
+
+/// Each person arranges their own home screen. Only known panels and saved reports are kept.
+pub async fn save_layout(ctx: Ctx, State(st): State<AppState>, Json(widgets): Json<Vec<String>>) -> Result<Json<Value>> {
+    if widgets.len() > 30 {
+        return crate::error::rule("That is more panels than a home screen can hold.");
+    }
+    for w in &widgets {
+        let known = matches!(w.as_str(), "tiles" | "chart" | "overdue" | "activities") || w.strip_prefix("report:").is_some_and(|id| Uuid::parse_str(id).is_ok());
+        if !known {
+            return crate::error::rule(format!("{w} is not a panel."));
+        }
+    }
+    let mut tx = ctx.begin(&st).await?;
+    sqlx::query("insert into dashboard_layouts (user_id, widgets) values ($1,$2) on conflict (tenant_id, user_id) do update set widgets = $2").bind(ctx.user_id).bind(json!(widgets)).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"layout": widgets})))
 }

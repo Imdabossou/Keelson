@@ -184,6 +184,45 @@ async function act(page, label, { dialog = false } = {}) {
   await page.waitForSelector('.report tbody tr td');
   console.log('report designer works');
 
+  // The home screen: move a panel, add a saved report, and find it the same after a reload.
+  await page.goto(BASE + '/#/');
+  await page.waitForSelector('.tiles');
+  await page.getByRole('button', { name: 'Arrange' }).click();
+  await page.waitForSelector('.arrange-row');
+  await page.getByRole('button', { name: 'Move Revenue and expenses up' }).click();
+  await page.selectOption('select[aria-label="Add a panel"]', { label: 'Sales by month' });
+  await page.getByRole('button', { name: 'Save' }).click();
+  await page.waitForSelector('.tiles');
+  await page.waitForSelector('.content >> text=Sales by month');
+  await page.reload();
+  await page.waitForSelector('.content >> text=Sales by month');
+  const firstPanel = await page.evaluate(() => { const c = document.querySelector('.content'); return c.firstElementChild.classList.contains('tiles'); });
+  assert.strictEqual(firstPanel, false, 'the chart moved above the figures');
+  console.log('home screen arranged');
+
+  // A scanner types and presses Enter; the box is ready for the next one.
+  await page.goto(BASE + '/#/scan');
+  await page.waitForSelector('.scan-row input');
+  await page.fill('.scan-row input', 'RM-OAK');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('text=RM-OAK Oak board');
+  assert.strictEqual(await page.locator('.scan-row input').inputValue(), '');
+  assert.ok(await page.evaluate(() => document.activeElement.matches('.scan-row input')), 'focus stays for the next scan');
+  assert.ok(!(await page.locator('.content').innerText()).includes('null'), 'nothing prints the word null');
+  console.log('scanning works');
+
+  // Installable: the manifest loads, its icons exist, and the worker takes charge without touching company data.
+  const pwa = await page.evaluate(async () => {
+    const m = await fetch('manifest.webmanifest').then((r) => r.json());
+    const icons = await Promise.all(m.icons.map((i) => fetch(i.src).then((r) => r.ok)));
+    const reg = await navigator.serviceWorker.ready;
+    return { name: m.name, icons, active: !!reg.active };
+  });
+  assert.strictEqual(pwa.name, 'Keelson');
+  assert.ok(pwa.icons.every(Boolean), 'all icons load');
+  assert.ok(pwa.active, 'the worker runs');
+  console.log('installable');
+
   // Duplicate is a message-free redirect; a held approval shows its message and leaves the screen in place.
   await page.goto(BASE + '/#/r/expense_claims');
   await page.waitForSelector('tbody tr.link');
@@ -220,6 +259,9 @@ async function act(page, label, { dialog = false } = {}) {
     await portal.goBack();
     await portal.waitForSelector('text=Your balance');
   }
+  await portal.getByLabel('What is this about?').fill('The door hinge is stiff');
+  await portal.getByRole('button', { name: 'Send', exact: true }).click();
+  await portal.waitForSelector('text=The door hinge is stiff');
   await portalCtx.close();
   console.log('portal works');
 

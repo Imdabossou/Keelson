@@ -58,7 +58,7 @@ pub async fn release_invoice(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resul
     let line_sign = if ar != credit { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
 
     let rows = sqlx::query(
-        "select l.id, l.item_id, l.description, l.qty, l.amount, l.tax_amount, l.tax_code_id, l.account_id, l.project_id, l.so_line_id, l.receipt_line_id, l.defer_months, l.defer_start,
+        "select l.id, l.item_id, l.description, l.qty, l.amount, l.tax_amount, l.tax_code_id, l.account_id, l.project_id, l.cost_center_id, l.so_line_id, l.receipt_line_id, l.defer_months, l.defer_start,
                 i.type as item_type, l.unit_price
          from invoice_lines l left join items i on i.id = l.item_id where l.invoice_id = $1 order by l.line_no",
     )
@@ -83,6 +83,7 @@ pub async fn release_invoice(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resul
         let item: Option<Uuid> = l.get("item_id");
         let item_type: Option<String> = l.get("item_type");
         let project: Option<Uuid> = l.get("project_id");
+        let cost_center: Option<Uuid> = l.get("cost_center_id");
         let qty: Decimal = l.get("qty");
         let desc: Option<String> = l.get("description");
         let desc = desc.unwrap_or_else(|| h.number.clone());
@@ -151,7 +152,7 @@ pub async fn release_invoice(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resul
             } else {
                 acct
             };
-            lines.push(Line::new(posted_to, line_sign * base).desc(desc.clone()).project(if defer.is_some() { None } else { project }).branch(h.branch_id).txn(&h.currency, line_sign * amount));
+            lines.push(Line::new(posted_to, line_sign * base).desc(desc.clone()).project(if defer.is_some() { None } else { project }).cost_center(if defer.is_some() { None } else { cost_center }).branch(h.branch_id).txn(&h.currency, line_sign * amount));
         }
         let code: Option<Uuid> = l.get("tax_code_id");
         let doc_sign = if credit { Decimal::NEGATIVE_ONE } else { Decimal::ONE };

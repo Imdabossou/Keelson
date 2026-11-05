@@ -39,6 +39,7 @@ pub mod stock;
 pub mod subledger;
 pub mod totp;
 pub mod web;
+pub mod webhooks;
 
 use axum::Router;
 use axum::routing::{delete, get, post};
@@ -107,6 +108,7 @@ pub fn router(state: AppState) -> Router {
         .route("/portal/invoices/{id}/pdf", get(documents::portal_invoice))
         .route("/admin/branding", get(documents::get_branding).put(documents::put_branding))
         .route("/admin/branding/logo", axum::routing::put(documents::put_logo))
+        .route("/dashboard/layout", axum::routing::put(reports::save_layout))
         .route("/scan/{code}", get(operations::lookup))
         .route("/stock-counts/{id}/scan", post(operations::scan_count))
         .route("/portal/cases", post(portal::raise_case))

@@ -20,7 +20,7 @@ pub async fn assets(uri: Uri) -> Response {
     match Assets::get(path) {
         Some(f) => {
             let mime = mime_guess::from_path(path).first_or_octet_stream();
-            let cache = if path == "index.html" { "no-cache" } else { "public, max-age=300" };
+            let cache = if matches!(path, "index.html" | "sw.js" | "manifest.webmanifest") { "no-cache" } else { "public, max-age=300" };
             ([(header::CONTENT_TYPE, mime.as_ref().to_string()), (header::CACHE_CONTROL, cache.to_string())], f.data).into_response()
         }
         None => (StatusCode::NOT_FOUND, "Not found").into_response(),

@@ -660,7 +660,7 @@ async function dashboard() {
   const code = state.me.tenant ? state.me.tenant.base_currency : '';
   const tiles = h('div', { class: 'tiles' }, d.tiles.map((t) => h('a', { class: 'tile' + (t.alert ? ' alert' : ''), href: `#/r/${t.link}` },
     h('div', { class: 'k' }, t.label), h('div', { class: 'v' }, t.kind === 'count' ? t.value : money(t.value)))));
-  const parts = [d.tiles.length ? tiles : h('div', { class: 'panel' }, h('div', { class: 'empty' }, 'Use the menu to get to your work.'))];
+  const panels = { tiles: d.tiles.length ? tiles : h('div', { class: 'panel' }, h('div', { class: 'empty' }, 'Use the menu to get to your work.')) };
   if (Array.isArray(d.chart)) {
     let showTable = false;
     const body = h('div');
@@ -673,7 +673,7 @@ async function dashboard() {
         : chart(d.chart));
     };
     draw();
-    parts.push(h('div', { class: 'panel' },
+    panels.chart = (h('div', { class: 'panel' },
       h('div', { class: 'panel-head' }, h('h2', {}, `Revenue and expenses, last 12 months (${code})`),
         h('div', { class: 'legend' }, h('span', {}, h('span', { class: 'swatch bar-rev' }), 'Revenue'), h('span', {}, h('span', { class: 'swatch bar-exp' }), 'Expenses'), toggle)),
       body));
@@ -685,8 +685,50 @@ async function dashboard() {
   const acts = h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Upcoming activities')),
     d.activities.length ? h('div', { class: 'table-wrap' }, h('table', {}, h('tbody', {}, d.activities.map((a) => h('tr', { class: 'link', onclick: () => go(`#/r/activities/${a.id}`) }, h('td', {}, nice(a.type)), h('td', {}, a.subject), h('td', { class: 'n' }, fmtDate(a.due)))))))
       : h('div', { class: 'empty' }, 'Nothing is scheduled.'));
-  parts.push(h('div', { class: 'two' }, overdue, acts));
-  shell(parts, { title: state.me.tenant ? state.me.tenant.name : 'Home' });
+  panels.overdue = overdue;
+  panels.activities = acts;
+  const saved = (state.meta.custom_reports || []);
+  const NAMES = { tiles: 'Key figures', chart: 'Revenue and expenses', overdue: 'Overdue invoices', activities: 'Upcoming activities' };
+  const nameOf = (k) => { if (!k.startsWith('report:')) return NAMES[k]; const x = saved.find((r) => r.id === k.slice(7)); return x ? x.name : null; };
+  const layout = (d.layout || ['tiles', 'chart', 'overdue', 'activities']).filter(nameOf).filter((k) => panels[k] || k.startsWith('report:'));
+  const reportPanel = (k) => {
+    const id = k.slice(7);
+    const body = h('div', { class: 'panel-body' }, 'Loading');
+    guard(async () => {
+      const out = await api('GET', `/designer/${id}/run`);
+      const rows = (out.rows || []).slice(0, 10);
+      body.replaceChildren(rows.length ? h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, out.columns.map((c) => h('th', {}, c.label)))), h('tbody', {}, rows.map((r) => h('tr', {}, out.columns.map((c) => h('td', {}, String(r[c.key] ?? '')))))))) : h('div', { class: 'empty' }, 'No rows.'));
+    })();
+    return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, nameOf(k))), body);
+  };
+  // Two short lists side by side when they sit together, as they do by default.
+  const parts = [];
+  for (let i = 0; i < layout.length; i++) {
+    const k = layout[i];
+    const nxt = layout[i + 1];
+    if ((k === 'overdue' && nxt === 'activities') || (k === 'activities' && nxt === 'overdue')) { parts.push(h('div', { class: 'two' }, panels[k], panels[nxt])); i++; continue; }
+    parts.push(k.startsWith('report:') ? reportPanel(k) : panels[k]);
+  }
+  const arrange = () => {
+    let keys = layout.slice();
+    const listBox = h('div', { class: 'arrange' });
+    const adder = h('select', { 'aria-label': 'Add a panel' });
+    const draw = () => {
+      const all = [...Object.keys(NAMES).filter((k) => panels[k]), ...saved.map((r) => `report:${r.id}`)];
+      adder.replaceChildren(h('option', { value: '' }, 'Add a panel'), ...all.filter((k) => !keys.includes(k)).map((k) => h('option', { value: k }, nameOf(k))));
+      listBox.replaceChildren(...keys.map((k, n) => h('div', { class: 'arrange-row' }, h('span', {}, nameOf(k)),
+        h('button', { class: 'mini', disabled: n === 0, 'aria-label': `Move ${nameOf(k)} up`, onclick: () => { [keys[n - 1], keys[n]] = [keys[n], keys[n - 1]]; draw(); } }, 'Up'),
+        h('button', { class: 'mini', disabled: n === keys.length - 1, 'aria-label': `Move ${nameOf(k)} down`, onclick: () => { [keys[n + 1], keys[n]] = [keys[n], keys[n + 1]]; draw(); } }, 'Down'),
+        h('button', { class: 'mini', 'aria-label': `Remove ${nameOf(k)}`, onclick: () => { keys = keys.filter((x) => x !== k); draw(); } }, 'Remove'))));
+    };
+    adder.addEventListener('change', () => { if (adder.value) { keys.push(adder.value); draw(); } });
+    draw();
+    shell(h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, listBox, h('p', {}, adder))), { title: 'Arrange your home screen', actions: [
+      h('button', { onclick: () => render() }, 'Cancel'),
+      h('button', { class: 'primary', onclick: guard(async () => { await api('PUT', '/dashboard/layout', keys); render(); }) }, 'Save'),
+    ] });
+  };
+  shell(parts, { title: state.me.tenant ? state.me.tenant.name : 'Home', actions: [h('button', { onclick: arrange }, 'Arrange')] });
 }
 
 // ---------- print view
@@ -908,12 +950,14 @@ async function portalScreen() {
     field({ name: 'description', label: 'Details', kind: 'longtext' }, kase, false),
     h('p', {}, h('button', { onclick: guard(async () => { const r = await api('POST', '/portal/cases', kase); setMsg(`Case ${r.number} raised.`, 'ok'); go('#/'); }) }, 'Send')),
     h('div', { class: 'log' }, (d.cases || []).map((c) => h('div', {}, `${c.number}: ${c.subject}`, h('div', { class: 'when' }, `${nice(c.status)}, ${fmtDate(c.date)}`), c.resolution ? h('div', {}, c.resolution) : null)))));
+  const sent = h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Deliveries')),
+    (d.shipments || []).length ? h('div', { class: 'table-wrap' }, h('table', {}, h('tbody', {}, d.shipments.map((x) => h('tr', {}, h('td', {}, x.number), h('td', {}, fmtDate(x.date)), h('td', {}, x.carrier || ''), h('td', {}, x.tracking_number || '')))))) : h('div', { class: 'empty' }, 'Nothing has shipped yet.'));
   const req = { description: '' };
   const service = h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Service')), h('div', { class: 'panel-body' },
     field({ name: 'description', label: 'Report a problem', kind: 'longtext' }, req, false),
     h('p', {}, h('button', { onclick: guard(async () => { const r = await api('POST', '/portal/service-requests', req); setMsg(`Request ${r.number} sent.`, 'ok'); }) }, 'Send request')),
     h('div', { class: 'log' }, d.service.map((s) => h('div', {}, `${s.number}: ${s.description || ''}`, h('div', { class: 'when' }, `${nice(s.status)}, ${fmtDate(s.date)}`))))));
-  portalShell([h('div', { class: 'tiles' }, h('div', { class: 'tile' }, h('div', { class: 'k' }, 'Your balance'), h('div', { class: 'v' }, money(d.balance)))), invTable, h('div', { class: 'two' }, orders, service), help], `${d.customer}, with ${d.company}`);
+  portalShell([h('div', { class: 'tiles' }, h('div', { class: 'tile' }, h('div', { class: 'k' }, 'Your balance'), h('div', { class: 'v' }, money(d.balance)))), invTable, h('div', { class: 'two' }, orders, service), sent, help], `${d.customer}, with ${d.company}`);
 }
 
 async function portalInvoice(id) {
@@ -1270,3 +1314,6 @@ window.addEventListener('hashchange', () => {
 });
 window.addEventListener('beforeunload', (e) => { if (state.dirty) e.preventDefault(); });
 render();
+
+// Installable, and the screens still open with no signal. Records are never kept on the device.
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});

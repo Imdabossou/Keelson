@@ -77,7 +77,18 @@ async fn main() -> Result<()> {
             let st = state(cfg).await?;
             // Raises recurring documents when they fall due, for as long as the server runs.
             if let Some(url) = admin {
-                let owner = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&url).await?;
+                let owner = sqlx::postgres::PgPoolOptions::new().max_connections(2).connect(&url).await?;
+                let sender = st.clone();
+                let sender_owner = owner.clone();
+                tokio::spawn(async move {
+                    let mut every = tokio::time::interval(std::time::Duration::from_secs(30));
+                    loop {
+                        every.tick().await;
+                        if let Err(e) = keelson::webhooks::deliver_due(&sender, &sender_owner).await {
+                            tracing::error!("webhook delivery: {e:#}");
+                        }
+                    }
+                });
                 let sched = st.clone();
                 tokio::spawn(async move {
                     let mut every = tokio::time::interval(std::time::Duration::from_secs(3600));

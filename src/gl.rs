@@ -18,6 +18,7 @@ pub struct Line {
     pub party: Option<Uuid>,
     pub txn_currency: Option<String>,
     pub txn_amount: Option<Decimal>,
+    pub cost_center: Option<Uuid>,
 }
 
 impl Line {
@@ -34,6 +35,10 @@ impl Line {
     }
     pub fn project(mut self, p: Option<Uuid>) -> Self {
         self.project = p;
+        self
+    }
+    pub fn cost_center(mut self, x: Option<Uuid>) -> Self {
+        self.cost_center = x;
         self
     }
     pub fn branch(mut self, b: Option<Uuid>) -> Self {
@@ -150,8 +155,8 @@ async fn insert_lines(c: &mut PgConnection, id: Uuid, lines: &[Line]) -> Result<
     for (i, l) in lines.iter().enumerate() {
         let (d, cr) = if l.amount > Decimal::ZERO { (l.amount, Decimal::ZERO) } else { (Decimal::ZERO, -l.amount) };
         sqlx::query(
-            "insert into journal_lines (journal_id, line_no, account_id, description, debit, credit, branch_id, project_id, party_id, txn_currency, txn_amount)
-             values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+            "insert into journal_lines (journal_id, line_no, account_id, description, debit, credit, branch_id, project_id, party_id, txn_currency, txn_amount, cost_center_id)
+             values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
         )
         .bind(id)
         .bind(i as i32 + 1)
@@ -164,6 +169,7 @@ async fn insert_lines(c: &mut PgConnection, id: Uuid, lines: &[Line]) -> Result<
         .bind(l.party)
         .bind(&l.txn_currency)
         .bind(l.txn_amount)
+        .bind(l.cost_center)
         .execute(&mut *c)
         .await?;
     }
@@ -195,8 +201,8 @@ pub async fn reverse(c: &mut PgConnection, ctx: &Ctx, id: Uuid, date: NaiveDate)
     .fetch_one(&mut *c)
     .await?;
     sqlx::query(
-        "insert into journal_lines (journal_id, line_no, account_id, description, debit, credit, branch_id, project_id, party_id, txn_currency, txn_amount)
-         select $1, line_no, account_id, description, credit, debit, branch_id, project_id, party_id, txn_currency, -txn_amount
+        "insert into journal_lines (journal_id, line_no, account_id, description, debit, credit, branch_id, project_id, party_id, txn_currency, txn_amount, cost_center_id)
+         select $1, line_no, account_id, description, credit, debit, branch_id, project_id, party_id, txn_currency, -txn_amount, cost_center_id
          from journal_lines where journal_id = $2",
     )
     .bind(new_id)

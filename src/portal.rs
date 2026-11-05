@@ -48,9 +48,10 @@ pub async fn summary(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>
     .bind(party)
     .fetch_all(&mut *tx)
     .await?;
+    let shipments: Vec<Value> = sqlx::query_scalar("select jsonb_build_object('number',number,'date',date,'carrier',carrier,'tracking_number',tracking_number) from shipments where party_id=$1 and status='released' order by date desc, number desc limit 100").bind(party).fetch_all(&mut *tx).await?;
     let cases: Vec<Value> = sqlx::query_scalar("select jsonb_build_object('number',number,'subject',subject,'status',status,'resolution',resolution,'date',created_at::date) from cases where account_id=$1 order by created_at desc limit 100").bind(party).fetch_all(&mut *tx).await?;
     tx.commit().await?;
-    Ok(Json(json!({"customer": customer, "company": company, "balance": balance, "invoices": invoices, "orders": orders, "service": service, "cases": cases})))
+    Ok(Json(json!({"customer": customer, "company": company, "balance": balance, "invoices": invoices, "orders": orders, "service": service, "cases": cases, "shipments": shipments})))
 }
 
 pub async fn invoice(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>) -> Result<Json<Value>> {

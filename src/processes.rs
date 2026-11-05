@@ -64,40 +64,46 @@ pub async fn gate(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action: &s
         return Ok(None);
     }
     let amount = base_amount(c, ctx, r, id, row).await?;
-    let found = sqlx::query("select role_id, (select name from roles x where x.id = a.role_id) as role_name from approval_rules a where resource = $1 and active and min_amount <= $2 order by min_amount desc limit 1")
+    // The highest band this amount reaches decides who signs, and in what order.
+    let chain = sqlx::query("select step, role_id, (select name from roles x where x.id = a.role_id) as role_name from approval_rules a where resource = $1 and active and min_amount = (select max(min_amount) from approval_rules where resource = $1 and active and min_amount <= $2) order by step")
         .bind(r.name)
         .bind(amount)
-        .fetch_optional(&mut *c)
+        .fetch_all(&mut *c)
         .await?;
-    let Some(found) = found else { return Ok(None) };
     let version = row["version"].as_i64().unwrap_or(0) as i32;
-    let existing = sqlx::query("select status from approval_requests where entity_id = $1 and action = $2 and doc_version = $3 and amount = $4 order by created_at desc limit 1")
-        .bind(id)
-        .bind(action)
-        .bind(version)
-        .bind(amount)
-        .fetch_optional(&mut *c)
-        .await?;
-    let role_name: String = found.get("role_name");
-    match existing.map(|e| e.get::<String, _>("status")).as_deref() {
-        Some("approved") => return Ok(None),
-        Some("pending") => return Ok(Some(format!("Still waiting for approval from {role_name}."))),
-        _ => {}
+    for link in &chain {
+        let step: i32 = link.get("step");
+        let role_name: String = link.get("role_name");
+        let existing: Option<String> = sqlx::query_scalar("select status from approval_requests where entity_id = $1 and action = $2 and doc_version = $3 and amount = $4 and step = $5 order by created_at desc limit 1")
+            .bind(id)
+            .bind(action)
+            .bind(version)
+            .bind(amount)
+            .bind(step)
+            .fetch_optional(&mut *c)
+            .await?;
+        match existing.as_deref() {
+            Some("approved") => continue,
+            Some("pending") => return Ok(Some(format!("Still waiting for approval from {role_name}."))),
+            _ => {}
+        }
+        sqlx::query("update approval_requests set status = 'superseded' where entity_id = $1 and action = $2 and status = 'pending'").bind(id).bind(action).execute(&mut *c).await?;
+        sqlx::query("insert into approval_requests (entity, entity_id, doc_number, action, doc_version, amount, role_id, requested_by, requested_by_name, step) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
+            .bind(r.name)
+            .bind(id)
+            .bind(row["number"].as_str())
+            .bind(action)
+            .bind(version)
+            .bind(amount)
+            .bind(link.get::<Uuid, _>("role_id"))
+            .bind(ctx.user_id)
+            .bind(&ctx.user_name)
+            .bind(step)
+            .execute(&mut *c)
+            .await?;
+        return Ok(Some(format!("Sent for approval to {role_name}. Run this again once it is approved.")));
     }
-    sqlx::query("update approval_requests set status = 'superseded' where entity_id = $1 and action = $2 and status = 'pending'").bind(id).bind(action).execute(&mut *c).await?;
-    sqlx::query("insert into approval_requests (entity, entity_id, doc_number, action, doc_version, amount, role_id, requested_by, requested_by_name) values ($1,$2,$3,$4,$5,$6,$7,$8,$9)")
-        .bind(r.name)
-        .bind(id)
-        .bind(row["number"].as_str())
-        .bind(action)
-        .bind(version)
-        .bind(amount)
-        .bind(found.get::<Uuid, _>("role_id"))
-        .bind(ctx.user_id)
-        .bind(&ctx.user_name)
-        .execute(&mut *c)
-        .await?;
-    Ok(Some(format!("Sent for approval to {role_name}. Run this again once it is approved.")))
+    Ok(None)
 }
 
 /// Decides a request. The person asking can never approve their own, even as an administrator.
@@ -105,7 +111,7 @@ pub async fn decide(c: &mut PgConnection, ctx: &Ctx, id: Uuid, approve: bool, co
     if ctx.read_only {
         return Err(AppError::Forbidden("This company is read-only.".into()));
     }
-    let row = sqlx::query("select status, requested_by, role_id from approval_requests where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
+    let row = sqlx::query("select status, requested_by, role_id, entity, entity_id, doc_number, action, doc_version, amount, step, requested_by_name from approval_requests where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
     if row.get::<String, _>("status") != "pending" {
         return rule("This request has already been decided.");
     }
@@ -116,13 +122,53 @@ pub async fn decide(c: &mut PgConnection, ctx: &Ctx, id: Uuid, approve: bool, co
     if mine != row.get::<Uuid, _>("role_id") && !ctx.perms.iter().any(|p| p == "*") {
         return Err(AppError::Forbidden("Your role cannot decide this request.".into()));
     }
-    sqlx::query("update approval_requests set status = $2, decided_by_name = $3, decided_at = now(), comment = $4, version = version + 1 where id = $1")
+    // Two signatures have to come from two people, or the chain means nothing.
+    let (entity_id, action, doc_version, amount, step): (Uuid, String, i32, Decimal, i32) = (row.get("entity_id"), row.get("action"), row.get("doc_version"), row.get("amount"), row.get("step"));
+    let signed_before: bool = sqlx::query_scalar("select exists(select 1 from approval_requests where entity_id = $1 and action = $2 and doc_version = $3 and amount = $4 and step < $5 and status = 'approved' and decided_by = $6)")
+        .bind(entity_id)
+        .bind(&action)
+        .bind(doc_version)
+        .bind(amount)
+        .bind(step)
+        .bind(ctx.user_id)
+        .fetch_one(&mut *c)
+        .await?;
+    if approve && signed_before {
+        return rule("You have already approved an earlier step of this. Someone else must approve this one.");
+    }
+    sqlx::query("update approval_requests set status = $2, decided_by_name = $3, decided_by = $5, decided_at = now(), comment = $4, version = version + 1 where id = $1")
         .bind(id)
         .bind(if approve { "approved" } else { "rejected" })
         .bind(&ctx.user_name)
         .bind(comment)
+        .bind(ctx.user_id)
         .execute(&mut *c)
         .await?;
+    // The next person's request goes straight into their queue.
+    if approve {
+        let entity: String = row.get("entity");
+        let next: Option<(i32, Uuid)> = sqlx::query_as("select step, role_id from approval_rules where resource = $1 and active and step > $2 and min_amount = (select max(min_amount) from approval_rules where resource = $1 and active and min_amount <= $3) order by step limit 1")
+            .bind(&entity)
+            .bind(step)
+            .bind(amount)
+            .fetch_optional(&mut *c)
+            .await?;
+        if let Some((next_step, role)) = next {
+            sqlx::query("insert into approval_requests (entity, entity_id, doc_number, action, doc_version, amount, role_id, requested_by, requested_by_name, step) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
+                .bind(&entity)
+                .bind(entity_id)
+                .bind(row.get::<Option<String>, _>("doc_number"))
+                .bind(&action)
+                .bind(doc_version)
+                .bind(amount)
+                .bind(role)
+                .bind(row.get::<Uuid, _>("requested_by"))
+                .bind(row.get::<Option<String>, _>("requested_by_name"))
+                .bind(next_step)
+                .execute(&mut *c)
+                .await?;
+        }
+    }
     Ok(())
 }
 

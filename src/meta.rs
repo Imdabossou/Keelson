@@ -238,6 +238,7 @@ fn invoice_lines_meta(ar: bool) -> Lines {
             rf("tax_code_id", "Tax", "tax_codes"),
             rf("account_id", "Account", "accounts"),
             rf("project_id", "Project", "projects"),
+            rf("cost_center_id", "Cost centre", "cost_centers"),
             dec("discount_percent", "Discount %"),
             int("defer_months", "Spread over months"),
             date("defer_start", "Spread from"),
@@ -431,6 +432,7 @@ fn all() -> Vec<Res> {
                 money("credit", "Credit").def("0"),
                 rf("branch_id", "Branch", "branches"),
                 rf("project_id", "Project", "projects"),
+                rf("cost_center_id", "Cost centre", "cost_centers"),
             ],
         }),
         actions: vec![
@@ -644,6 +646,7 @@ fn all() -> Vec<Res> {
         Res { importable: false, ..base("approval_rules", "Approval rules", "Approval rule", "admin", "approval_rules", "resource", "resource, min_amount") },
         &["resource"],
         vec![
+            int("step", "Step, lowest signs first").def("1").ls(),
             en("resource", "Document", &["purchase_orders", "sales_orders", "ap_bills", "ar_invoices", "ap_payments", "journals", "expense_claims", "payment_runs", "requisitions", "project_changes"]).req().ls(),
             money("min_amount", "From amount, base currency").req().ls(),
             rf("role_id", "Approved by role", "roles").req().ls(),
@@ -912,6 +915,41 @@ fn all() -> Vec<Res> {
             act("auto_match", "Match automatically", &[], "cash.post").params(vec![rf("bank_account_id", "Bank account", "bank_accounts").req()]),
         ],
         ..base("bank_statement_lines", "Bank statements", "Statement line", "cash", "bank_statement_lines", "description", "date desc")
+    });
+    v.push(master(
+        base("cost_centers", "Cost centres", "Cost centre", "gl", "cost_centers", "code || ' ' || name", "code"),
+        &["code", "name"],
+        vec![text("code", "Code").req().ls(), text("name", "Name").req().ls(), boolean("active", "Active").def("true").ls()],
+    ));
+    v.push(Res {
+        search: vec!["name", "url"],
+        hidden: vec!["secret_enc"],
+        fields: vec![
+            text("name", "Name").req().ls(),
+            text("url", "Address").req().ls(),
+            text("events", "Events, or * for all").def("*").ls(),
+            boolean("active", "Active").def("true").ls(),
+        ],
+        actions: vec![
+            act("new_secret", "New signing secret", &[], "admin.write").confirm("Make a new signing secret? The old one stops working."),
+            act("ping", "Send a test", &[], "admin.write"),
+        ],
+        ..base("webhook_endpoints", "Webhooks", "Webhook", "admin", "webhook_endpoints", "name", "name")
+    });
+    v.push(Res {
+        search: vec!["event"],
+        can_create: false,
+        can_edit: false,
+        can_delete: false,
+        fields: vec![
+            text("event", "Event").ro().ls(),
+            rf("endpoint_id", "Webhook", "webhook_endpoints").ro().ls(),
+            en("status", "Status", &["pending", "sent", "failed"]).ro().ls(),
+            int("attempts", "Tries").ro().ls(),
+            int("last_status", "Answer").ro().ls(),
+            text("last_error", "Problem").ro().ls(),
+        ],
+        ..base("webhook_deliveries", "Webhook deliveries", "Webhook delivery", "admin", "webhook_deliveries", "event", "created_at desc")
     });
     // ---------- Pricing
     v.push(Res {
@@ -1200,6 +1238,8 @@ fn all() -> Vec<Res> {
             rf("party_id", "Customer", "customers").ro().ls(),
             rf("warehouse_id", "Warehouse", "warehouses").req().ls(),
             date("date", "Date").req().ls(),
+            text("carrier", "Carrier").ls(),
+            text("tracking_number", "Tracking number").ls(),
             status(&["draft", "released"]),
         ],
         lines: Some(Lines {
@@ -2033,6 +2073,7 @@ pub static REPORTS: LazyLock<Vec<Report>> = LazyLock::new(|| {
         rep("income_statement", "Income statement", "gl", {
             let mut p = range();
             p.push(rf("branch_id", "Branch", "branches"));
+            p.push(rf("cost_center_id", "Cost centre", "cost_centers"));
             p
         }),
         rep("balance_sheet", "Balance sheet", "gl", asof()),
