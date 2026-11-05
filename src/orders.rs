@@ -147,6 +147,7 @@ pub async fn release_shipment(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resu
     let j = gl::post(c, ctx, Journal { date, description: format!("Shipment {number}"), source: "shipments", source_id: Some(id), lines: gl_lines }).await?;
     sqlx::query("update shipments set status = 'released', journal_id = $2, version = version + 1 where id = $1").bind(id).bind(j).execute(&mut *c).await?;
     crate::shop::queue_fulfilment(c, order, id).await?;
+    crate::edi::auto_send(c, "shipment", id, party).await?;
     Ok(())
 }
 

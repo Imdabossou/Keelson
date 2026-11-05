@@ -114,6 +114,17 @@ pub async fn run(ctx: Ctx, State(st): State<AppState>, Path((name, id, action)):
         tx.commit().await?;
         return Ok(Json(json!({"message": "Access token saved."})));
     }
+    if r.name == "edi_partners" {
+        match action.as_str() {
+            "set_transport_secret" => return Ok(Json(crate::edi_transport::set_secret(&ctx, &st, id, params.get("secret").and_then(Value::as_str).unwrap_or("")).await?)),
+            "read_host_key" => return Ok(Json(crate::edi_transport::host_key_action(&ctx, &st, id).await?)),
+            "collect_now" => {
+                let n = crate::edi_transport::collect(&st, ctx.tenant_id, id).await.map_err(AppError::Rule)?;
+                return Ok(Json(json!({"message": format!("Collected {n} file{}.", if n == 1 { "" } else { "s" })})));
+            }
+            _ => {}
+        }
+    }
     if action == "submit_fps" {
         return Ok(Json(crate::rti::submit(&ctx, &st, "fps", Some(id), None).await?));
     }
@@ -232,6 +243,9 @@ pub async fn dispatch(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action
             subledger::adjust(c, ctx, id, "write_off", amount, p_date(p, "date")?, account, None).await?;
         }
         ("payment_runs", "release") => crate::payruns::release(c, ctx, id).await?,
+        ("edi_messages", "resend") => {
+            sqlx::query("update edi_messages set send_status = 'pending', next_at = now(), attempts = 0, send_error = null where id = $1 and direction = 'out' and send_status in ('failed','sent')").bind(id).execute(&mut *c).await?;
+        }
         ("ar_invoices" | "ap_bills", "release_retention") => {
             let due = p.get("due_date").and_then(Value::as_str).and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
             subledger::release_retention(c, ctx, id, p_date(p, "date")?, due).await?;

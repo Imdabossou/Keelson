@@ -87,6 +87,12 @@ async fn main() -> Result<()> {
                         if let Err(e) = keelson::webhooks::deliver_due(&sender, &sender_owner).await {
                             tracing::error!("webhook delivery: {e:#}");
                         }
+                        if let Err(e) = keelson::edi_transport::send_due(&sender, &sender_owner).await {
+                            tracing::error!("EDI sending: {e:#}");
+                        }
+                        if let Err(e) = keelson::edi_transport::collect_due(&sender, &sender_owner).await {
+                            tracing::error!("EDI collecting: {e:#}");
+                        }
                         if let Err(e) = keelson::rti::poll_due(&sender, &sender_owner).await {
                             tracing::error!("HMRC polling: {e:#}");
                         }

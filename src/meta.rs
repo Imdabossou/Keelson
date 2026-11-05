@@ -1392,8 +1392,31 @@ fn all() -> Vec<Res> {
             text("partner_code", "Their sender id").req().ls(),
             text("our_code", "Our id").def("KEELSON").ls(),
             rf("warehouse_id", "Ship from", "warehouses"),
+            en("transport", "How files travel", &["manual", "https", "as2", "sftp"]).def("manual").ls(),
+            boolean("auto_send", "Send documents when released").def("true"),
+            text("url", "Address, for HTTPS or AS2"),
+            text("as2_from", "Our AS2 id"),
+            text("as2_to", "Their AS2 id"),
+            text("sftp_host", "SFTP host"),
+            int("sftp_port", "SFTP port").def("22"),
+            text("sftp_user", "SFTP user"),
+            text("sftp_host_key", "SFTP host key, like SHA256:..."),
+            text("out_dir", "Folder to send to"),
+            text("in_dir", "Folder to collect from"),
+            f("polled_at", "Last collected", "datetime").ro(),
+            text("poll_error", "Last problem collecting").ro(),
         ],
     ));
+    if let Some(p) = v.last_mut() {
+        p.hidden = vec!["secret_enc"];
+        p.computed = vec![("inbound_path", "('/api/edi/' || t.tenant_id || '/' || t.id || '/in')")];
+        p.fields.push(text("inbound_path", "They can post signed files to this path").ro());
+        p.actions = vec![
+            act("set_transport_secret", "Set password, key or secret", &[], "sales.write").params(vec![long("secret", "Password, private key, or signing secret").req()]),
+            act("read_host_key", "Read the server's key", &[], "sales.write"),
+            act("collect_now", "Collect files now", &[], "sales.post"),
+        ];
+    }
     v.push(Res {
         search: vec!["reference", "partner_code", "doc_type"],
         can_create: false,
@@ -1407,9 +1430,13 @@ fn all() -> Vec<Res> {
             text("partner_code", "Partner").ro().ls(),
             text("reference", "Reference").ro().ls(),
             status(&["done", "refused"]),
+            en("send_status", "Sending", &["none", "pending", "sent", "failed"]).ro().ls(),
+            text("send_error", "Sending problem").ro(),
             text("error", "Problem").ro(),
             long("content", "Content").ro(),
         ],
+        hidden: vec!["attempts", "next_at"],
+        actions: vec![act("resend", "Send again", &["done"], "sales.post")],
         collection_actions: vec![act("receive", "Receive EDI file", &[], "sales.post").params(vec![long("content", "Paste the X12 or EDIFACT file").req()])],
         ..base("edi_messages", "EDI messages", "EDI message", "sales", "edi_messages", "reference", "created_at desc")
     });

@@ -46,6 +46,10 @@ async fn item_account(c: &mut PgConnection, item: Option<Uuid>, col: &str) -> Re
 
 pub async fn release_invoice(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
     release_invoice_core(c, ctx, id).await?;
+    let doc = sqlx::query("select side, doc_type, party_id from invoices where id = $1").bind(id).fetch_one(&mut *c).await?;
+    if doc.get::<String, _>("side") == "ar" && doc.get::<String, _>("doc_type") == "invoice" {
+        crate::edi::auto_send(c, "invoice", id, doc.get("party_id")).await?;
+    }
     // A share held back until the work is signed off. It leaves the amount due and sits on its own account until released.
     let r = sqlx::query("select retainage_percent, total, currency, doc_type, date from invoices where id = $1").bind(id).fetch_one(&mut *c).await?;
     let percent: Decimal = r.get("retainage_percent");

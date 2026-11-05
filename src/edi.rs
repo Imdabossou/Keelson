@@ -1,5 +1,5 @@
 //! EDI with trading partners: ANSI X12 and UN/EDIFACT. Orders come in and become sales orders; invoices and despatch
-//! advices go out as files. Getting files to and from a partner (AS2, SFTP, a VAN) is outside this module.
+//! advices go out as files. `edi_transport` moves them; a partner set to `manual` gets files by download.
 use crate::AppState;
 use crate::crud;
 use crate::ctx::Ctx;
@@ -332,7 +332,11 @@ pub fn edifact_doc(from: &str, to: &str, ctl: &str, kind: &str, d: &Doc) -> Stri
 
 #[allow(clippy::too_many_arguments)]
 async fn log(c: &mut PgConnection, direction: &str, standard: &str, kind: &str, partner: &str, reference: &str, content: &str, error: Option<&str>, document: Option<Uuid>) -> Result<()> {
-    sqlx::query("insert into edi_messages (direction, standard, doc_type, partner_code, reference, status, error, content, document_id) values ($1,$2,$3,$4,$5,$6,$7,$8,$9)")
+    // Anything going out to a partner with a way to send it joins the queue, acknowledgements included.
+    let send: bool = direction == "out"
+        && error.is_none()
+        && sqlx::query_scalar("select exists(select 1 from edi_partners where standard = $1 and partner_code = $2 and transport <> 'manual' and auto_send)").bind(standard).bind(partner).fetch_one(&mut *c).await?;
+    sqlx::query("insert into edi_messages (direction, standard, doc_type, partner_code, reference, status, error, content, document_id, send_status) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
         .bind(direction)
         .bind(standard)
         .bind(kind)
@@ -342,6 +346,7 @@ async fn log(c: &mut PgConnection, direction: &str, standard: &str, kind: &str, 
         .bind(error)
         .bind(content)
         .bind(document)
+        .bind(if send { "pending" } else { "none" })
         .execute(&mut *c)
         .await?;
     Ok(())
@@ -405,7 +410,22 @@ pub async fn receive(c: &mut PgConnection, ctx: &Ctx, text: &str) -> Result<Stri
 pub async fn outbound(ctx: Ctx, State(st): State<AppState>, Path((kind, id)): Path<(String, Uuid)>) -> Result<Response> {
     ctx.need(if kind == "invoice" { "ar.read" } else { "inventory.read" })?;
     let mut tx = ctx.begin(&st).await?;
-    let (party, doc) = match kind.as_str() {
+    let (name, number, content) = make_outbound(&mut tx, &kind, id).await?;
+    tx.commit().await?;
+    Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8".to_string()), (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}-{number}.edi\""))], content).into_response())
+}
+
+/// When a document is released and its customer's partner has a way to receive it, it goes without anyone pressing anything.
+pub async fn auto_send(c: &mut PgConnection, kind: &str, id: Uuid, party: Uuid) -> Result<()> {
+    let wanted: bool = sqlx::query_scalar("select exists(select 1 from edi_partners where customer_id = $1 and transport <> 'manual' and auto_send)").bind(party).fetch_one(&mut *c).await?;
+    if wanted {
+        make_outbound(c, kind, id).await?;
+    }
+    Ok(())
+}
+
+async fn make_outbound(tx: &mut PgConnection, kind: &str, id: Uuid) -> Result<(&'static str, String, String)> {
+    let (party, doc) = match kind {
         "invoice" => {
             let h = sqlx::query("select party_id, number, coalesce((select o.reference from sales_orders o where o.id = invoices.source_order_id), reference) as reference, date, currency, subtotal, tax_total, total, status from invoices where id = $1 and side = 'ar'").bind(id).fetch_one(&mut *tx).await?;
             if h.get::<String, _>("status") != "released" {
@@ -444,17 +464,16 @@ pub async fn outbound(ctx: Ctx, State(st): State<AppState>, Path((kind, id)): Pa
     };
     let p = sqlx::query("select standard, partner_code, our_code from edi_partners where customer_id = $1 limit 1").bind(party).fetch_optional(&mut *tx).await?.ok_or_else(|| AppError::Rule("This customer is not set up as a trading partner.".into()))?;
     let (standard, to, from): (String, String, String) = (p.get("standard"), p.get("partner_code"), p.get("our_code"));
-    let ctl = gl::next_number(&mut tx, "edi_control", "").await?;
+    let ctl = gl::next_number(&mut *tx, "edi_control", "").await?;
     let ctl = ctl.trim_start_matches('0').to_string();
-    let (name, content) = match (standard.as_str(), kind.as_str()) {
+    let (name, content) = match (standard.as_str(), kind) {
         ("x12", "invoice") => ("810", x12_810(&from, &to, &ctl, &doc)),
         ("x12", _) => ("856", x12_856(&from, &to, &ctl, &doc)),
         (_, "invoice") => ("INVOIC", edifact_doc(&from, &to, &ctl, "INVOIC", &doc)),
         _ => ("DESADV", edifact_doc(&from, &to, &ctl, "DESADV", &doc)),
     };
-    log(&mut tx, "out", &standard, name, &to, &doc.number, &content, None, Some(id)).await?;
-    tx.commit().await?;
-    Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8".to_string()), (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}-{}.edi\"", doc.number))], content).into_response())
+    log(&mut *tx, "out", &standard, name, &to, &doc.number, &content, None, Some(id)).await?;
+    Ok((name, doc.number.clone(), content))
 }
 
 #[cfg(test)]

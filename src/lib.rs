@@ -14,6 +14,7 @@ pub mod depth;
 pub mod designer;
 pub mod documents;
 pub mod edi;
+pub mod edi_transport;
 pub mod error;
 pub mod files;
 pub mod group;
@@ -69,6 +70,7 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/password", post(auth::change_password))
         .route("/auth/accept-invite", post(auth::accept_invite))
         .route("/auth/verify-email", post(auth::verify_email))
+        .route("/edi/{tenant}/{partner}/in", post(edi_transport::inbound))
         .route("/unsubscribe", post(depth::unsubscribe))
         .route("/auth/resend-verification", post(auth::resend_verification))
         .route("/auth/2fa/setup", post(auth::totp_setup))
