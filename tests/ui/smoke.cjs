@@ -36,6 +36,10 @@ async function act(page, label, { dialog = false } = {}) {
   await page.click('button[type=submit]');
   await page.waitForSelector('.tiles');
   console.log('signed in, dashboard drawn');
+  // Every section of the menu has a drawn icon, and the logo is there whatever fonts are installed.
+  const undrawn = await page.evaluate(() => [...document.querySelectorAll('.nav summary')].filter((s) => !s.querySelector('svg.nav-icon path')).map((s) => s.textContent));
+  assert.deepStrictEqual(undrawn, [], 'menu sections with no icon');
+  assert.ok(await page.locator('.side-head svg.logo path').count() >= 3, 'the logo is drawn');
 
   // Sales order: pick customer and item, price and tax fill in by themselves.
   await page.goto(BASE + '/#/r/sales_orders/new');

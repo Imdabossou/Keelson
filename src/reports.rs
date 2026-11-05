@@ -766,7 +766,7 @@ pub async fn dashboard(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Valu
         let ar = scalar("select coalesce(sum(case doc_type when 'credit' then -open_base else open_base end),0) from invoices where side='ar' and status='released'").fetch_one(&mut *tx).await?;
         let over = scalar("select coalesce(sum(open_base),0) from invoices where side='ar' and status='released' and doc_type='invoice' and due_date < current_date").fetch_one(&mut *tx).await?;
         tiles.push(json!({"label": "Owed by customers", "value": n(ar), "kind": "money", "link": "ar_invoices"}));
-        tiles.push(json!({"label": "Overdue from customers", "value": n(over), "kind": "money", "link": "ar_invoices", "alert": over > Decimal::ZERO}));
+        tiles.push(json!({"label": "Overdue", "value": n(over), "kind": "money", "link": "ar_invoices", "alert": over > Decimal::ZERO}));
     }
     if ctx.can("ap.read") {
         let ap = scalar("select coalesce(sum(case doc_type when 'credit' then -open_base else open_base end),0) from invoices where side='ap' and status='released'").fetch_one(&mut *tx).await?;

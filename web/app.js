@@ -253,6 +253,55 @@ function runAction(r, a, id, rec) {
 }
 
 // ---------- shell
+// ---------- drawn marks
+const SVG_NS = 'http://www.w3.org/2000/svg';
+function svg(viewBox, parts, attrs) {
+  const el = document.createElementNS(SVG_NS, 'svg');
+  el.setAttribute('viewBox', viewBox);
+  el.setAttribute('fill', 'none');
+  el.setAttribute('stroke', 'currentColor');
+  for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, v);
+  for (const [d, a] of parts) {
+    const p = document.createElementNS(SVG_NS, 'path');
+    p.setAttribute('d', d);
+    for (const [k, v] of Object.entries(a || {})) p.setAttribute(k, v);
+    el.append(p);
+  }
+  return el;
+}
+
+// The word sits in a hull: the keel, with the keelson laid along it, rising into the bow. Drawn, so it looks the same whatever fonts a device has.
+function logo() {
+  return svg('-3 -26 123.5 40', [
+    ['M1.55 -24V0 M12.15 -15L1.55 -5.6 M5.75 -8.9L12.950000000000001 0 M18.55 -7.5H30.75C30.75 -11.4 28.150000000000002 -15 24.55 -15C21.05 -15 18.35 -11.4 18.35 -7.5C18.35 -3.6 21.05 0 24.55 0C27.150000000000002 0 29.15 -1.1 30.05 -3.3 M36.35000000000001 -7.5H48.550000000000004C48.550000000000004 -11.4 45.95000000000001 -15 42.35000000000001 -15C38.85000000000001 -15 36.150000000000006 -11.4 36.150000000000006 -7.5C36.150000000000006 -3.6 38.85000000000001 0 42.35000000000001 0C44.95000000000001 0 46.95 -1.1 47.85 -3.3 M53.95 -24V0 M69.25 -11.7C68.25 -14 66.45 -15 64.55 -15C61.65 -15 59.85 -13 59.85 -10.9C59.85 -9.2 62.15 -8.2 64.65 -7.5C67.35 -6.8 69.75 -5.9 69.75 -3.9C69.75 -1.6 67.35 0 64.55 0C62.15 0 60.15 -1 59.35 -3.3 M81.85000000000001 -15C85.85000000000001 -15 88.55000000000001 -11.4 88.55000000000001 -7.5C88.55000000000001 -3.6 85.85000000000001 0 81.85000000000001 0C77.85000000000001 0 75.15 -3.6 75.15 -7.5C75.15 -11.4 77.85000000000001 -15 81.85000000000001 -15Z M93.95 -15V0 M93.95 -9.4C94.65 -13.2 96.95 -15 99.75 -15C102.95 -15 104.95 -13 104.95 -9.6V0', { 'stroke-width': '2.7', 'stroke-linejoin': 'round' }],
+    ['M-1.5 0.9C-.8 4.0 1 5.4 4 5.4H103.5C112.5 5.4 115.5 -1.6 117.5 -15', { 'stroke-width': '2.3', 'stroke-linecap': 'round' }],
+    ['M6 9.6H103.0C111.1 9.6 115.0 5.1 116.7 0.1', { 'stroke-width': '1.5', 'stroke-linecap': 'round' }],
+  ], { role: 'img', 'aria-label': 'Keelson', class: 'logo' });
+}
+
+const ICONS = {
+  home: ['M4 11l8-7 8 7', 'M6 9.5V20h12V9.5', 'M10 20v-6h4v6'],
+  gl: ['M5 4.5h12a2 2 0 0 1 2 2V20H7a2 2 0 0 1-2-2z', 'M5 18a2 2 0 0 1 2-2h12', 'M9 8h6', 'M9 11.5h6'],
+  ar: ['M12 3.5v10', 'M8 10l4 4 4-4', 'M4 14v4.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V14'],
+  ap: ['M12 14V3.5', 'M8 7.5l4-4 4 4', 'M4 14v4.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V14'],
+  cash: ['M3 7h18v10H3z', 'M12 9.5a2.5 2.5 0 1 1 0 5 2.5 2.5 0 0 1 0-5', 'M6.5 12h.01', 'M17.5 12h.01'],
+  sales: ['M4 4h8l8 8-8 8-8-8z', 'M8.5 8.5h.01'],
+  purchasing: ['M3 4h2.5l2.3 11h10l1.9-8H6.4', 'M10 19.5a1 1 0 1 1-2 0 1 1 0 0 1 2 0', 'M18 19.5a1 1 0 1 1-2 0 1 1 0 0 1 2 0'],
+  inventory: ['M12 3l8 4.5v9L12 21l-8-4.5v-9z', 'M4 7.5l8 4.5 8-4.5', 'M12 12v9'],
+  projects: ['M8 5H6a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1h-2', 'M9 3.5h6v3H9z', 'M9 14l2 2 4-4.5'],
+  crm: ['M9 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7', 'M3 20c0-3.5 2.5-6 6-6s6 2.5 6 6', 'M16 4.5a3.5 3.5 0 0 1 0 6.5', 'M17.5 14.4c2.2.7 3.5 2.8 3.5 5.6'],
+  manufacturing: ['M3 20V10l6 4v-4l6 4V4h6v16z', 'M7 17h2', 'M12 17h2', 'M17 17h1'],
+  payroll: ['M4 7.5h15a1 1 0 0 1 1 1V19a1 1 0 0 1-1 1H5.5A1.5 1.5 0 0 1 4 18.5V6a2 2 0 0 1 2-2h11v3.5', 'M20 12h-4a2 2 0 0 0 0 4h4'],
+  service: ['M20 7.5a5 5 0 0 1-6.6 5.4L7 19.3a2 2 0 0 1-2.8-2.8l6.4-6.4A5 5 0 0 1 16.5 3.5l-3 3 .7 3 3 .7z'],
+  assets: ['M5 21V4h10v17', 'M15 10h4v11', 'M3 21h18', 'M8.5 8h3', 'M8.5 12h3', 'M8.5 16h3'],
+  reports: ['M4 20h16', 'M7 20v-6', 'M12 20V5', 'M17 20v-9'],
+  approvals: ['M12 3l7 3v5.5c0 4.5-3 7.5-7 9.5-4-2-7-5-7-9.5V6z', 'M8.8 12l2.3 2.3 4.2-4.6'],
+  expenses: ['M6 3v18l2-1.3 2 1.3 2-1.3 2 1.3 2-1.3 2 1.3V3l-2 1.3L14 3l-2 1.3L10 3 8 4.3z', 'M9.5 9h5', 'M9.5 13h5'],
+  admin: ['M4 7h9', 'M17 7h3', 'M15 5a2 2 0 1 1 0 4 2 2 0 0 1 0-4', 'M4 17h3', 'M11 17h9', 'M9 15a2 2 0 1 1 0 4 2 2 0 0 1 0-4'],
+};
+const icon = (name) => svg('0 0 24 24', (ICONS[name] || []).map((d) => [d]), { class: 'nav-icon', 'aria-hidden': 'true', 'stroke-width': '1.7', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' });
+const navTitle = (name, title) => h('span', { class: 'nav-title' }, icon(name), h('span', {}, title));
+
 function navLink(href, label, cur) { return h('a', { href, class: cur === href ? 'on' : '' }, label); }
 
 function shell(content, { title, tag, actions, back }) {
@@ -264,7 +313,7 @@ function shell(content, { title, tag, actions, back }) {
   const drawNav = () => {
     nav.replaceChildren();
     const term = search.value.trim().toLowerCase();
-    if (!term) nav.append(navLink('#/', 'Home', cur === '#/' ? '#/' : ''));
+    if (!term) nav.append(h('a', { href: '#/', class: cur === '#/' ? 'on' : '' }, navTitle('home', 'Home')));
     if (!term) nav.lastChild.classList.add('home');
     for (const mod of m.modules) {
       if (mod.key === 'reports') continue;
@@ -276,7 +325,7 @@ function shell(content, { title, tag, actions, back }) {
       let saved = null; try { saved = localStorage.getItem(key); } catch { /* private mode */ }
       const det = h('details', { open: !!term || isCur || saved === '1' });
       // Remembered from clicks only: opening a section because you navigated there should not stick.
-      det.append(h('summary', { onclick: () => { try { localStorage.setItem(key, det.open ? '0' : '1'); } catch { /* private mode */ } } }, mod.title));
+      det.append(h('summary', { onclick: () => { try { localStorage.setItem(key, det.open ? '0' : '1'); } catch { /* private mode */ } } }, navTitle(mod.key, mod.title)));
       rs.forEach((r) => det.append(h('a', { href: `#/r/${r.name}`, class: cur === `#/r/${r.name}` || cur.startsWith(`#/r/${r.name}/`) ? 'on' : '' }, r.title)));
       if (mod.key === 'inventory' && can('inventory.read')) det.append(navLink('#/scan', 'Scan', cur));
       if (reps.length) det.append(h('div', { class: 'sub' }, 'Reports'));
@@ -285,7 +334,7 @@ function shell(content, { title, tag, actions, back }) {
     }
     if (can('reports.read') && !term) {
       const det = h('details', { open: cur.startsWith('#/designer') });
-      det.append(h('summary', {}, 'Custom reports'));
+      det.append(h('summary', {}, navTitle('reports', 'Custom reports')));
       (m.custom_reports || []).forEach((x) => det.append(navLink(`#/designer/${x.id}`, x.name, cur)));
       det.append(navLink('#/designer/new', 'New report', cur));
       nav.append(det);
@@ -298,7 +347,7 @@ function shell(content, { title, tag, actions, back }) {
         state.me.companies.map((c) => h('option', { value: c.id, selected: state.me.tenant && c.id === state.me.tenant.id }, c.name)))
     : h('div', { class: 'who' }, state.me.tenant ? state.me.tenant.name : '');
   side.append(
-    h('div', { class: 'side-head' }, h('a', { class: 'wordmark', href: '#/' }, 'Keelson')),
+    h('div', { class: 'side-head' }, h('a', { class: 'wordmark', href: '#/', 'aria-label': 'Keelson, home' }, logo())),
     h('div', { class: 'side-search' }, search),
     nav,
     h('div', { class: 'side-foot' }, company,
@@ -971,7 +1020,7 @@ async function portalInvoice(id) {
 }
 
 function portalShell(content, title, back) {
-  $app.replaceChildren(h('main', { class: 'main' }, h('div', { class: 'bar' }, h('div', { class: 'bar-row' }, back ? h('a', { class: 'btn', href: back }, 'Back') : h('span', { class: 'wordmark' }, 'Keelson'),
+  $app.replaceChildren(h('main', { class: 'main' }, h('div', { class: 'bar' }, h('div', { class: 'bar-row' }, back ? h('a', { class: 'btn', href: back }, 'Back') : h('span', { class: 'wordmark' }, logo()),
     h('div', { class: 'bar-title' }, h('h1', {}, title)), h('div', { class: 'bar-actions' }, h('button', { onclick: guard(async () => { await api('POST', '/auth/logout', {}); state.me = null; go('#/login'); }) }, 'Sign out'))),
     h('div', { id: 'msg', class: 'msg', role: 'status' })), h('div', { class: 'content' }, content)));
 }
@@ -1160,7 +1209,7 @@ function authBox(title, fields, submit, onSubmit, alt) {
     msg.textContent = ''; msg.className = 'msg';
     try { await onSubmit(); } catch (err) { msg.textContent = err.message; msg.className = 'msg error'; }
   } }, h('div', { class: 'panel-body' }, h('h1', {}, title), fields, msg, h('button', { class: 'primary', type: 'submit' }, submit)));
-  $app.replaceChildren(h('div', { class: 'auth' }, h('div', { class: 'auth-box' }, h('div', {}, h('span', { class: 'wordmark' }, 'Keelson')), form, alt ? h('div', { class: 'auth-alt' }, alt) : null)));
+  $app.replaceChildren(h('div', { class: 'auth' }, h('div', { class: 'auth-box' }, h('div', {}, h('span', { class: 'wordmark' }, logo())), form, alt ? h('div', { class: 'auth-alt' }, alt) : null)));
 }
 
 function authField(label, type, vals, key, extra = {}) {

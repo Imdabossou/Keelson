@@ -1,11 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Keelson">
   <rect width="64" height="64" rx="14" fill="#141414"/>
-  <rect x="1.5" y="1.5" width="61" height="61" rx="12.5" fill="none" stroke="#3a3a3a" stroke-width="3"/>
-  <g stroke="#f2f2f2" stroke-linecap="round">
-    <path d="M17 18h30" stroke-width="3.5" stroke-opacity=".55"/>
-    <path d="M17 27h30" stroke-width="3.5" stroke-opacity=".55"/>
-    <path d="M17 36h30" stroke-width="3.5" stroke-opacity=".55"/>
-    <path d="M17 45h30" stroke-width="3.5"/>
-    <path d="M17 51h30" stroke-width="3.5"/>
+  <path d="M21 11V36M36 19L21 30M27 25.5L37 36" fill="none" stroke="#f2f2f2" stroke-width="4.6" stroke-linejoin="round"/>
+  <g fill="none" stroke="#f2f2f2" stroke-linecap="round">
+    <path d="M9 38C10 42 12 44 16 44H43C50 44 53 37 55 27" stroke-width="3.6"/>
+    <path d="M18 51H43C48 51 52 47 54 41" stroke-width="2.4"/>
   </g>
 </svg>
