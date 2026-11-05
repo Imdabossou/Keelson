@@ -178,6 +178,37 @@ async fn machine_utilisation(c: &mut PgConnection, q: &Q) -> Result<Value> {
     Ok(json!({"columns": [col("code","Machine","text"), col("name","Name","text"), col("running","Running, hours","qty"), col("fault","At fault, hours","qty"), col("idle","Idle, hours","qty"), col("availability","Available, %","qty"), col("good","Good","qty"), col("scrap","Scrap","qty"), col("yield","Yield, %","qty")], "rows": rows}))
 }
 
+/// What HMRC's monthly return asks about each subcontractor, by the dates money moved: gross paid without VAT, the
+/// materials in it, and what was held back. Everyone paid is listed, including those paid gross. Filing it is by hand.
+pub async fn cis_rows(c: &mut PgConnection, from: NaiveDate, to: NaiveDate, only: Option<Uuid>) -> Result<Vec<Value>> {
+    Ok(sqlx::query_scalar(
+        "with moved as (
+           select a.invoice_id, a.amount from applications a where a.side = 'ap' and a.payment_id is not null and a.date between $1 and $2
+           union all select x.invoice_id, x.amount from invoice_adjustments x where x.kind = 'cis' and x.date between $1 and $2
+         ), by_bill as (
+           select m.invoice_id, sum(m.amount) as settled from moved m group by m.invoice_id
+         )
+         select to_jsonb(y) from (
+           select b.code, b.name, b.cis_utr, b.cis_verification, b.cis_status,
+                  round(sum(s.settled * i.subtotal / nullif(i.total, 0)), 2) as gross,
+                  round(sum(s.settled * coalesce((select sum(l.amount) from invoice_lines l where l.invoice_id = i.id and l.is_materials), 0) / nullif(i.total, 0)), 2) as materials,
+                  coalesce((select sum(x.amount) from invoice_adjustments x join invoices z on z.id = x.invoice_id where z.party_id = b.id and x.kind = 'cis' and x.date between $1 and $2), 0) as deducted
+           from by_bill s join invoices i on i.id = s.invoice_id join business_accounts b on b.id = i.party_id
+           where b.cis_status is not null and ($3::uuid is null or b.id = $3)
+           group by b.id, b.code, b.name, b.cis_utr, b.cis_verification, b.cis_status order by b.code) y",
+    )
+    .bind(from)
+    .bind(to)
+    .bind(only)
+    .fetch_all(&mut *c)
+    .await?)
+}
+
+async fn cis_return(c: &mut PgConnection, q: &Q) -> Result<Value> {
+    let rows = cis_rows(c, p_date(q, "from", year_start())?, p_date(q, "to", today())?, None).await?;
+    Ok(json!({"columns": [col("code","Code","text"), col("name","Subcontractor","text"), col("cis_utr","Tax reference","text"), col("cis_verification","Verification number","text"), col("cis_status","Status","text"), col("gross","Paid, without VAT","money"), col("materials","Materials","money"), col("deducted","Deducted","money")], "rows": rows}))
+}
+
 /// Lowest price is only marked among quotes in the same currency: comparing across them would need a rate nobody chose.
 async fn rfq_comparison(c: &mut PgConnection, q: &Q) -> Result<Value> {
     let rfq = p_uuid(q, "rfq_id")?;
@@ -821,6 +852,7 @@ pub async fn build(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
         "p32" => p32(c, q).await,
         "lot_trace" => lot_trace(c, q).await,
         "rfq_comparison" => rfq_comparison(c, q).await,
+        "cis_return" => cis_return(c, q).await,
         "machine_utilisation" => machine_utilisation(c, q).await,
         "trial_balance" => trial_balance(c, q).await,
         "income_statement" => income_statement(c, q).await,

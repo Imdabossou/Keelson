@@ -770,3 +770,125 @@ async fn changing_scheme_leaves_what_was_already_released_alone() {
     assert_eq!(gl(&mut w.c, "2105").await, d("-20"));
     assert_books_balance(&mut w.c).await;
 }
+
+async fn subcontractor(w: &mut World, status: &str) -> (String, String) {
+    let std = w.c.get("/api/r/tax_codes?filter.code=STD").await["rows"][0]["id"].clone();
+    let v = w.c.make("vendors", json!({"code":format!("S{status}"),"name":"Bricks and Co","cis_status":status,"cis_utr":"1234567890","cis_verification":"V1234567890AB"})).await;
+    // 1,000 of labour and 200 of materials, with VAT at 20% on both: 1,440 in all.
+    let bill = w.c.make("ap_bills", json!({"party_id":v,"date":"2026-05-10","lines":[{"description":"Labour","qty":"1","unit_price":"1000","tax_code_id":std},{"description":"Bricks","qty":"1","unit_price":"200","tax_code_id":std,"is_materials":true}]})).await;
+    w.c.act("ap_bills", &bill, "release", json!({})).await;
+    (v, bill)
+}
+
+#[tokio::test]
+async fn cis_holds_back_the_right_share_of_labour_for_hmrc() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let (v, bill) = subcontractor(&mut w, "standard").await;
+    assert_eq!(w.c.get(&format!("/api/r/vendors/{v}")).await["cis_status"], "standard", "the record shows it, so the screen can");
+    let pay = |amount: &str, w: &World| json!({"party_id":v,"bank_account_id":w.bank,"date":"2026-05-20","amount":amount,"lines":[{"invoice_id":bill,"amount":amount,"discount":0}]});
+    // Money can't go ahead of the deduction.
+    let early = w.c.make("ap_payments", pay("1440", &w)).await;
+    let (s, m) = w.c.act_raw("ap_payments", &early, "release", json!({})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(m.to_string().contains("CIS deduction"), "{m}");
+    w.c.call("DELETE", &format!("/api/r/ap_payments/{early}"), None).await;
+    // Paying 620 now is half: 720 settled, 100 held back. 20% of half the labour. VAT and materials are not touched.
+    w.c.act("ap_bills", &bill, "deduct_cis", json!({"paying":"620","date":"2026-05-20"})).await;
+    assert_eq!(gl(&mut w.c, "2260").await, d("-100"));
+    let first = w.c.make("ap_payments", pay("620", &w)).await;
+    w.c.act("ap_payments", &first, "release", json!({})).await;
+    let row = w.c.get(&format!("/api/r/ap_bills/{bill}")).await;
+    assert_eq!(num(&row["open_balance"]), d("720"));
+    assert_books_balance(&mut w.c).await;
+    // The rest: 100 more held, 620 paid, nothing left.
+    w.c.act("ap_bills", &bill, "deduct_cis", json!({"date":"2026-05-21"})).await;
+    assert_eq!(gl(&mut w.c, "2260").await, d("-200"));
+    let second = w.c.make("ap_payments", pay("620", &w)).await;
+    w.c.act("ap_payments", &second, "release", json!({})).await;
+    assert_eq!(num(&w.c.get(&format!("/api/r/ap_bills/{bill}")).await["open_balance"]), d("0"));
+    assert_eq!(w.c.act_raw("ap_bills", &bill, "deduct_cis", json!({"date":"2026-05-21"})).await.0, StatusCode::UNPROCESSABLE_ENTITY, "all made");
+    assert_books_balance(&mut w.c).await;
+    // The month's return: 1,200 paid without VAT, 200 of it materials, 200 held back.
+    let ret = w.c.get("/api/reports/cis_return?from=2026-05-06&to=2026-06-05").await;
+    let r = ret["rows"][0].clone();
+    assert_eq!(num(&r["gross"]), d("1200"), "{ret}");
+    assert_eq!(num(&r["materials"]), d("200"));
+    assert_eq!(num(&r["deducted"]), d("200"));
+    assert_eq!(r["cis_utr"], "1234567890");
+    // A month with no movement shows nothing.
+    assert!(w.c.get("/api/reports/cis_return?from=2026-06-06&to=2026-07-05").await["rows"].as_array().unwrap().is_empty());
+    let (s, _, pdf) = crate::external::get_bytes(&w.c, &format!("/api/pdf/cis/{v}?from=2026-05-06&to=2026-06-05")).await;
+    assert_eq!(s, StatusCode::OK);
+    let path = std::env::temp_dir().join(format!("{}.pdf", uuid::Uuid::new_v4()));
+    std::fs::write(&path, &pdf).unwrap();
+    if let Ok(o) = std::process::Command::new("pdftotext").args([path.to_str().unwrap(), "-"]).output() {
+        let text = String::from_utf8_lossy(&o.stdout);
+        assert!(text.contains("1234567890") && text.contains("1,200.00") && text.contains("200.00"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn cis_rates_follow_status_and_gross_payment_holds_nothing_back() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let (_, higher) = subcontractor(&mut w, "higher").await;
+    w.c.act("ap_bills", &higher, "deduct_cis", json!({"date":"2026-05-20"})).await;
+    assert_eq!(gl(&mut w.c, "2260").await, d("-300"), "30% of 1,000 of labour");
+    // A mistake can be undone like any settlement, and the deduction goes back.
+    w.c.act("ap_bills", &higher, "undo", json!({"date":"2026-05-21"})).await;
+    assert_eq!(gl(&mut w.c, "2260").await, d("0"));
+    assert_books_balance(&mut w.c).await;
+    // Paid gross: nothing to hold, yet still on the return.
+    let (g, gross) = subcontractor(&mut w, "gross").await;
+    assert_eq!(w.c.act_raw("ap_bills", &gross, "deduct_cis", json!({"date":"2026-05-20"})).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    let p = w.c.make("ap_payments", json!({"party_id":g,"bank_account_id":w.bank,"date":"2026-05-20","amount":"1440","lines":[{"invoice_id":gross,"amount":"1440","discount":0}]})).await;
+    w.c.act("ap_payments", &p, "release", json!({})).await;
+    let ret = w.c.get("/api/reports/cis_return?from=2026-05-06&to=2026-06-05").await;
+    let row = ret["rows"].as_array().unwrap().iter().find(|r| r["cis_status"] == "gross").expect("listed").clone();
+    assert_eq!(num(&row["gross"]), d("1200"));
+    assert_eq!(num(&row["deducted"]), d("0"));
+    // An ordinary vendor is none of this.
+    let plain = w.c.make("ap_bills", json!({"party_id":w.vendor,"lines":[{"description":"X","qty":"1","unit_price":"10"}]})).await;
+    w.c.act("ap_bills", &plain, "release", json!({})).await;
+    assert_eq!(w.c.act_raw("ap_bills", &plain, "deduct_cis", json!({"date":"2026-05-20"})).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(w.c.call("GET", &format!("/api/pdf/cis/{}", w.vendor), None).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_books_balance(&mut w.c).await;
+}
+
+#[tokio::test]
+async fn a_payment_run_pays_a_subcontractor_net_and_cash_accounting_counts_the_deduction_as_paid() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let (_, bill) = subcontractor(&mut w, "standard").await;
+    let today = chrono::Local::now().date_naive();
+    let bank = w.bank.clone();
+    let run = w.c.post("/api/r/payment_runs/actions/propose", json!({"bank_account_id":bank,"date":today,"through":today})).await;
+    assert!(run.to_string().contains("RUN-"), "{run}");
+    let id = w.c.get("/api/r/payment_runs?limit=1").await["rows"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(num(&w.c.get(&format!("/api/r/payment_runs/{id}")).await["lines"][0]["amount"]), d("1240"), "1,440 less the 200 held back");
+    w.c.act("payment_runs", &id, "release", json!({})).await;
+    assert_eq!(num(&w.c.get(&format!("/api/r/ap_bills/{bill}")).await["open_balance"]), d("0"));
+    assert_eq!(gl(&mut w.c, "2260").await, d("-200"));
+    assert_books_balance(&mut w.c).await;
+    // On cash accounting, the part held back has still been paid, so all the VAT is reclaimable.
+    let st2 = state().await;
+    let (mut c, _) = cash_world(&st2).await;
+    let (_, b) = subcontractor(&mut c, "standard").await;
+    c.c.act("ap_bills", &b, "deduct_cis", json!({"date":"2026-05-20"})).await;
+    let v2 = c.c.get(&format!("/api/r/ap_bills/{b}")).await["party_id"].clone();
+    let p = c.c.make("ap_payments", json!({"party_id":v2,"bank_account_id":c.bank,"date":"2026-05-20","amount":"1240","lines":[{"invoice_id":b,"amount":"1240","discount":0}]})).await;
+    c.c.act("ap_payments", &p, "release", json!({})).await;
+    assert_eq!(gl(&mut c.c, "1305").await, d("0"));
+    assert_eq!(gl(&mut c.c, "1300").await, d("240"));
+    assert_books_balance(&mut c.c).await;
+    // A reverse charge is on the return straight away, even on cash accounting.
+    let rc = c.c.make("tax_codes", json!({"code":"DRC","name":"Reverse charge","rate":"20","reverse_charge":true})).await;
+    let bill2 = c.c.make("ap_bills", json!({"party_id":c.vendor,"date":"2026-06-01","lines":[{"description":"Build","qty":"1","unit_price":"100","tax_code_id":rc}]})).await;
+    c.c.act("ap_bills", &bill2, "release", json!({})).await;
+    let ret = vat_return(&mut c, "2026-06-01", "2026-06-30").await;
+    assert_eq!(num(&ret["box1"]), d("20"), "{ret}");
+    // Box 4 also takes May's 240, as a return collects everything not yet on an earlier one.
+    assert_eq!(num(&ret["box4"]), d("260"));
+    assert_books_balance(&mut c.c).await;
+}

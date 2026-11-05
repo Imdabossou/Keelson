@@ -94,6 +94,7 @@ function actionFits(a, rec) {
   const n = (k) => Number(rec[k] || 0);
   switch (a.name) {
     case 'apply_credit': case 'refund': return rec.doc_type === 'credit';
+    case 'deduct_cis': return rec.doc_type === 'invoice' && n('open_balance') > 0;
     case 'release_retention': return n('retained') > 0;
     case 'write_off': return n('open_balance') > 0;
     case 'undo': return 'unapplied' in rec ? n('unapplied') !== n('amount') : n('open_balance') !== n('total');
@@ -905,7 +906,7 @@ async function recordScreen(r, id) {
   var saveBtn = editable ? h('button', { disabled: !isNew, onclick: guard(async () => { await save(); if (!isNew) { await render(); setMsg('Saved.', 'ok'); } }) }, isNew ? 'Create' : 'Save') : null;
   const actions = [
     others.map((a) => h('button', { onclick: act(a) }, a.label)),
-        !isNew ? (r.links || []).filter((l) => l.when.includes(rec.status || '') && (l.label !== 'Pro forma' || rec.doc_type === 'invoice') && (l.label !== 'EDI file' || (state.meta.features || {}).edi)).map((l) => h('a', { class: 'btn', href: l.path.replace('{id}', id), target: '_blank', rel: 'noopener' }, l.label)) : null,
+        !isNew ? (r.links || []).filter((l) => l.when.includes(rec.status || '') && (l.label !== 'Pro forma' || rec.doc_type === 'invoice') && (l.label !== 'EDI file' || (state.meta.features || {}).edi) && (l.label !== 'CIS statement' || rec.cis_status)).map((l) => h('a', { class: 'btn', href: l.path.replace('{id}', id), target: '_blank', rel: 'noopener' }, l.label)) : null,
     !isNew && r.can_delete && writable && (!r.delete_when.length || r.delete_when.includes(rec.status)) ? h('button', { class: 'danger', onclick: guard(async () => {
       const ok = await dialog(`Delete this ${r.singular.toLowerCase()}?`, () => h('div', {}, 'This cannot be undone.'), 'Delete', () => api('DELETE', `/r/${r.name}/${id}`));
       if (ok) go(`#/r/${r.name}`);

@@ -178,6 +178,8 @@ What a business moving from a mature ERP would still miss:
 
 - **Real use.** No company has run on this. Features exist and tests pass, but nothing has met a year of someone's real, messy trading.
 - **Other languages and countries.** English and the UK only, by choice for now. Other countries' returns can be worked out from the tax detail, but only UK VAT files directly, and payroll rates are UK only.
+- **Construction Industry Scheme.** Deductions, return figures and statements are built. The return is not filed electronically: it has to be keyed into HMRC's service. Rates are 20% and 30% in the code, and deductions round to the penny because HMRC's guide states no other rule. An accountant should check this, and tax received as a subcontractor is not handled.
+- **VAT cash accounting.** VAT follows payments, and retentions wait until the retained money is paid. HMRC's other scheme rules, such as the turnover limits, are not checked.
 - **Live connections.** HMRC, banks, shops, card payments and trading partners need accounts and approvals nobody has yet. See above for how far each has been tried.
 - **Native apps.** It installs as an app, scans by camera and keeps counting and packing with no signal. A native Android app is planned once everything else is level. Only scans work offline.
 - **Manufacturing.** Planning is greedy: most urgent first, not an optimal solution, and it does not move hours between orders to rescue a late one.

@@ -257,6 +257,7 @@ fn invoice_lines_meta(ar: bool) -> Lines {
             rf("project_id", "Project", "projects"),
             rf("cost_center_id", "Cost centre", "cost_centers"),
             dec("discount_percent", "Discount %"),
+            boolean("is_materials", "Materials, no CIS"),
             int("defer_months", "Spread over months"),
             date("defer_start", "Spread from"),
             rf("promotion_id", "Promotion", "promotions").ro(),
@@ -346,7 +347,7 @@ fn invoice(side: &'static str) -> Res {
         actions: if ar {
             vec![release, act("email", "Email", &["released"], "ar.post").params(vec![text("to", "Send to")]), act("pay_link", "Card payment link", &["released"], "ar.post"), apply, refund, write_off, undo, release_held, void, duplicate, repeat]
         } else {
-            vec![release, apply, refund, write_off, undo, release_held, void, duplicate, repeat]
+            vec![release, act("deduct_cis", "Make CIS deduction", &["released"], "ap.post").params(vec![money("paying", "Paying this much now, blank for the whole bill"), date("date", "Date of payment").req().def("today")]), apply, refund, write_off, undo, release_held, void, duplicate, repeat]
         },
         printable: true,
         collection_actions: if ar {
@@ -1164,7 +1165,7 @@ fn all() -> Vec<Res> {
     v.push(master(
         Res {
             fixed: vec![("is_customer", "true")],
-            hidden: vec!["vendor_class_id", "bank_name", "sort_code", "account_number", "iban", "bic", "bank_changed_by", "bank_changed_at", "bank_confirmed_by", "bank_confirmed_at"],
+            hidden: vec!["cis_status", "cis_utr", "cis_verification", "vendor_class_id", "bank_name", "sort_code", "account_number", "iban", "bic", "bank_changed_by", "bank_changed_at", "bank_confirmed_by", "bank_confirmed_at"],
             lookup_extra: vec!["currency", "terms_id", "tax_code_id"],
             computed: vec![("balance", "(select coalesce(sum(case i.doc_type when 'credit' then -i.open_base else i.open_base end),0) from invoices i where i.party_id = t.id and i.side = 'ar' and i.status = 'released') - (select coalesce(sum(p.unapplied_base),0) from payments p where p.party_id = t.id and p.side = 'ar' and p.status = 'released')")],
             ..base("customers", "Customers", "Customer", "ar", "business_accounts", "code || ' ' || name", "code")
@@ -1221,11 +1222,15 @@ fn all() -> Vec<Res> {
             lookup_extra: vec!["currency", "terms_id", "tax_code_id"],
             hidden: vec!["charge_interest", "customer_class_id", "latitude", "longitude", "credit_limit", "salesperson_id", "price_list_id", "discount_percent", "bank_changed_by", "bank_confirmed_by"],
             computed: vec![("bank_check", "(case when t.bank_changed_at is null then 'No details' when t.bank_confirmed_at is null then 'Waiting for a second person' else 'Confirmed' end)"), ("balance", "(select coalesce(sum(case i.doc_type when 'credit' then -i.open_base else i.open_base end),0) from invoices i where i.party_id = t.id and i.side = 'ap' and i.status = 'released') - (select coalesce(sum(p.unapplied_base),0) from payments p where p.party_id = t.id and p.side = 'ap' and p.status = 'released')")],
+            links: vec![Link { label: "CIS statement", path: "/api/pdf/cis/{id}", when: vec![""] }],
             ..base("vendors", "Vendors", "Vendor", "ap", "business_accounts", "code || ' ' || name", "code")
         },
         &["code", "name", "email"],
         party_fields(vec![
             rf("vendor_class_id", "Class", "vendor_classes").ls(),
+            en("cis_status", "CIS status", &["gross", "standard", "higher"]),
+            text("cis_utr", "CIS tax reference"),
+            text("cis_verification", "CIS verification number"),
             boolean("on_hold", "On hold, leave out of payment runs").ls(),
             text("bank_name", "Bank name"),
             text("sort_code", "Sort code"),
@@ -2941,7 +2946,7 @@ const MORE_DETAILS: &[(&str, &[&str])] = &[
     ("purchase_orders", &["rate", "branch_id", "project_id"]),
     ("items", &["variant_of", "attributes", "std_cost", "tax_category", "revenue_account_id", "expense_account_id", "cogs_account_id", "inventory_account_id", "last_counted_on"]),
     ("customers", &["tax_zone_id", "salesperson_id", "price_list_id", "discount_percent", "latitude", "longitude"]),
-    ("vendors", &["tax_zone_id"]),
+    ("vendors", &["tax_zone_id", "cis_status", "cis_utr", "cis_verification"]),
 ];
 
 fn all_with_details() -> Vec<Res> {
@@ -3028,6 +3033,7 @@ pub static REPORTS: LazyLock<Vec<Report>> = LazyLock::new(|| {
         rep("stock_by_location", "Stock by lot and bin", "inventory", vec![]),
         rep("open_cases", "Open cases", "crm", vec![]),
         rep("contract_renewals", "Contracts coming to an end", "ar", vec![]),
+        rep("cis_return", "CIS monthly return figures", "ap", range()),
         rep("machine_utilisation", "Machine use", "manufacturing", range()),
         rep("rfq_comparison", "Vendor quotes side by side", "purchasing", vec![rf("rfq_id", "Request", "rfqs").req()]),
         rep("short_with_substitutes", "Short items and their substitutes", "inventory", vec![]),

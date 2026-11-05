@@ -679,6 +679,42 @@ fn range(q: &HashMap<String, String>) -> (NaiveDate, NaiveDate) {
     (read("from").unwrap_or(today - chrono::Duration::days(90)), read("to").unwrap_or(today))
 }
 
+/// The statement a subcontractor is owed for a tax month: blank dates mean the last month to have ended.
+pub async fn cis_statement(ctx: Ctx, State(st): State<AppState>, Path(party): Path<Uuid>, Query(q): Query<HashMap<String, String>>) -> Result<Response> {
+    use chrono::Datelike;
+    ctx.need("ap.read")?;
+    let today = chrono::Local::now().date_naive();
+    let on_sixth = |d: NaiveDate| NaiveDate::from_ymd_opt(d.year(), d.month(), 6).expect("valid");
+    let this_start = if today.day() >= 6 { on_sixth(today) } else { on_sixth(today - chrono::Months::new(1)) };
+    let read = |k: &str| q.get(k).and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
+    let from = read("from").unwrap_or(this_start - chrono::Months::new(1));
+    let to = read("to").unwrap_or(this_start - chrono::Duration::days(1));
+    let mut tx = ctx.begin(&st).await?;
+    let p = sqlx::query("select name, address, cis_utr, cis_verification, cis_status from business_accounts where id = $1 and is_vendor").bind(party).fetch_optional(&mut *tx).await?.ok_or(AppError::NotFound)?;
+    if p.get::<Option<String>, _>("cis_status").is_none() {
+        return rule("This vendor is not a CIS subcontractor.");
+    }
+    let rows = crate::reports::cis_rows(&mut tx, from, to, Some(party)).await?;
+    let row = rows.first().cloned().unwrap_or(serde_json::Value::Null);
+    let brand = branding(&mut tx, ctx.tenant_id).await?;
+    let reference: Option<String> = sqlx::query_scalar("select paye_reference from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    let name = p.get::<String, _>("name");
+    let mut s = Sheet::new(brand, "CIS payment and deduction statement", &format!("Month to {}", fmt_date(to)));
+    let mut facts = vec![("Tax month ended".to_string(), fmt_date(to))];
+    if let Some(r) = reference {
+        facts.push(("Employer tax reference".to_string(), r));
+    }
+    facts.push(("Your tax reference".to_string(), p.get::<Option<String>, _>("cis_utr").unwrap_or_default()));
+    if let Some(v) = p.get::<Option<String>, _>("cis_verification").filter(|_| p.get::<Option<String>, _>("cis_status").as_deref() == Some("higher")) {
+        facts.push(("Verification number".to_string(), v));
+    }
+    s.parties("Subcontractor", &name, p.get::<Option<String>, _>("address").as_deref(), &facts);
+    let money = |k: &str| row[k].to_string().trim_matches('"').parse::<Decimal>().map(|d| fmt_money(d, 2)).unwrap_or_else(|_| "0.00".to_string());
+    s.totals(&[("Gross amount paid, without VAT".to_string(), money("gross")), ("Less cost of materials".to_string(), money("materials"))], ("Amount deducted".to_string(), money("deducted")));
+    Ok(pdf_response(&format!("cis-{}.pdf", to), s.done()))
+}
+
 pub async fn statement(ctx: Ctx, State(st): State<AppState>, Path(party): Path<Uuid>, Query(q): Query<HashMap<String, String>>) -> Result<Response> {
     ctx.need("ar.read")?;
     let (from, to) = range(&q);

@@ -135,6 +135,7 @@ pub fn router(state: AppState) -> Router {
         .route("/shop/{company}/{connection}/orders", post(shop::webhook))
         .route("/pdf/statement/{party}", get(documents::statement))
         .route("/pdf/pro-forma/{id}", get(documents::pro_forma))
+        .route("/pdf/cis/{id}", get(documents::cis_statement))
         .route("/pdf/{res}/{id}", get(documents::document))
         .route("/portal/invoices/{id}/pdf", get(documents::portal_invoice))
         .route("/admin/branding", get(documents::get_branding).put(documents::put_branding))

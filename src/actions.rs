@@ -356,6 +356,9 @@ pub async fn dispatch(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action
         }
         ("ar_invoices" | "ap_bills", "void") => subledger::void_invoice(c, ctx, id, p_date(p, "date")?).await?,
         ("ar_invoices" | "ap_bills", "refund") => subledger::refund_credit(c, ctx, id, p_uuid(p, "bank_account_id")?, p_dec(p, "amount")?, p_date(p, "date")?).await?,
+        ("ap_bills", "deduct_cis") => {
+            crate::subledger::deduct_cis(c, ctx, id, p_dec(p, "paying")?, p_date(p, "date")?).await?;
+        }
         ("ar_invoices" | "ap_bills", "apply_credit") => {
             let amount = p_dec(p, "amount")?.ok_or_else(|| AppError::Rule("Enter an amount.".into()))?;
             subledger::apply(c, ctx, Source::Credit(id), p_uuid(p, "invoice_id")?, amount, p_date(p, "date")?).await?;
@@ -512,7 +515,7 @@ pub async fn dispatch_collection(c: &mut PgConnection, ctx: &Ctx, res: &str, act
         ("pension_letters", "enrol_due") => crate::payroll::enrol_due(c, p_date(p, "date")?).await,
         ("production_orders", "schedule_plant") => schedule_plant(c, p_date(p, "start")?).await,
         ("requisitions", "replenish") => crate::depth::replenish(c, ctx).await,
-        ("payment_runs", "propose") => crate::payruns::propose(c, p_uuid(p, "bank_account_id")?, p_date(p, "date")?, p_date(p, "through")?).await,
+        ("payment_runs", "propose") => crate::payruns::propose(c, ctx, p_uuid(p, "bank_account_id")?, p_date(p, "date")?, p_date(p, "through")?).await,
         ("dunning_letters", "run") => crate::documents::dunning_run(c, p_date(p, "date")?).await,
         ("recurring_templates", "run_due") => crate::processes::run_due(c, ctx, p_date(p, "through")?, None).await,
         ("service_appointments", "plan_routes") => crate::routes::plan(c, p_date(p, "date")?).await,

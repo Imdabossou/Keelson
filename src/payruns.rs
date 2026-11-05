@@ -18,7 +18,7 @@ use std::fmt::Write as _;
 use uuid::Uuid;
 
 /// Fills a new draft with everything due by a date, paid from a bank in the same currency. Vendors on hold are left out.
-pub async fn propose(c: &mut PgConnection, bank: Uuid, date: NaiveDate, through: NaiveDate) -> Result<String> {
+pub async fn propose(c: &mut PgConnection, ctx: &crate::ctx::Ctx, bank: Uuid, date: NaiveDate, through: NaiveDate) -> Result<String> {
     let currency: String = sqlx::query_scalar("select currency from bank_accounts where id = $1").bind(bank).fetch_one(&mut *c).await?;
     let bills = sqlx::query(
         "select i.id, i.party_id, i.open_balance, i.discount_amount, i.discount_date from invoices i join business_accounts b on b.id = i.party_id
@@ -42,7 +42,8 @@ pub async fn propose(c: &mut PgConnection, bank: Uuid, date: NaiveDate, through:
         let open: Decimal = b.get("open_balance");
         let in_time = b.get::<Option<NaiveDate>, _>("discount_date").is_some_and(|d| date <= d);
         let discount = if in_time { b.get::<Decimal, _>("discount_amount").min(open) } else { Decimal::ZERO };
-        let amount = open - discount;
+        // A subcontractor is paid what is left after the deduction, which is made when the run is released.
+        let amount = open - discount - crate::subledger::cis_left(c, ctx, b.get("id")).await?;
         if amount <= Decimal::ZERO {
             continue;
         }
@@ -76,6 +77,12 @@ pub async fn release(c: &mut PgConnection, ctx: &Ctx, run: Uuid) -> Result<()> {
     }
     let res = crud::res("ap_payments")?;
     let number: String = r.get("number");
+    for l in &lines {
+        let bill: Uuid = l.get("invoice_id");
+        if crate::subledger::cis_left(c, ctx, bill).await? > Decimal::ZERO {
+            crate::subledger::deduct_cis(c, ctx, bill, Some(l.get("amount")), r.get("date")).await?;
+        }
+    }
     for (vendor, group) in by_vendor {
         let total: Decimal = group.iter().map(|l| l.get::<Decimal, _>("amount")).sum();
         let pay_lines: Vec<Value> = group.iter().map(|l| json!({"invoice_id": l.get::<Uuid, _>("invoice_id"), "amount": l.get::<Decimal, _>("amount").to_string(), "discount": l.get::<Decimal, _>("discount").to_string()})).collect();
