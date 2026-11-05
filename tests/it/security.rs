@@ -159,3 +159,66 @@ async fn the_api_is_rate_limited_per_credential() {
     let mut other = company(&base, "GBP").await;
     other.get("/api/r/branches").await;
 }
+
+/// Every screen returns whole rows, so a new sensitive column would leak by default. Each column a screen does not
+/// declare must be named here, on purpose.
+#[tokio::test]
+async fn screens_only_return_columns_someone_decided_they_should() {
+    const ALWAYS: &[&str] = &["tenant_id", "id", "version", "created_at"];
+    // (table, columns fine to return though the screen does not show them)
+    const ALLOWED: &[(&str, &[&str])] = &[
+        ("invoices", &["side", "source_order_id", "journal_id", "total_base", "open_base"]),
+        ("payments", &["side", "journal_id", "currency", "unapplied_base"]),
+        ("journals", &["source_id", "reversal_of", "posted_at"]),
+        ("business_accounts", &["is_customer", "is_vendor"]),
+        ("cash_txns", &["journal_id"]),
+        ("stock_docs", &["journal_id"]),
+        ("shipments", &["journal_id"]),
+        ("receipts", &["journal_id"]),
+        ("sales_orders", &["opportunity_id"]),
+        ("purchase_orders", &[]),
+        ("bank_statement_lines", &["matched_line_id", "external_id"]),
+        ("bank_accounts", &["feed_requisition_id", "feed_account_id", "feed_synced_at"]),
+        ("time_entries", &["journal_id", "invoice_id"]),
+        ("leads", &["converted_account_id"]),
+        ("opportunities", &["lead_id"]),
+        ("production_orders", &["journal_id"]),
+        ("stock_moves", &["source_id", "adjusts_move_id"]),
+        ("audit_log", &["user_id", "entity_id", "before", "after"]),
+        ("approval_requests", &["entity_id", "action", "doc_version", "requested_by", "decided_at"]),
+        ("recurring_templates", &["source_id", "anchor_day", "created_by"]),
+        ("deferrals", &["invoice_id", "project_id", "branch_id", "months_done"]),
+        ("expense_claims", &["journal_id", "payment_journal_id"]),
+        ("commission_entries", &["payment_journal_id"]),
+        ("pay_runs", &["journal_id", "payment_journal_id"]),
+        ("service_orders", &["journal_id", "invoice_id"]),
+        ("customer_returns", &["journal_id", "credit_id"]),
+        ("vendor_returns", &["journal_id", "credit_id"]),
+        ("landed_costs", &["journal_id"]),
+        ("assets", &[]),
+        ("edi_messages", &["document_id"]),
+        ("shop_orders", &["connection_id", "external_id"]),
+        ("invites", &["accepted_at", "party_id"]),
+        ("api_tokens", &["user_id", "token_hash"]),
+        ("memberships", &["party_id"]),
+        ("roles", &["builtin"]),
+        ("employees", &["active", "cost_rate", "bill_rate", "commission_rate"]),
+        ("activities", &["lead_id"]),
+        ("fx_revaluations", &["journal_id"]),
+        ("tax_returns", &["filed_at"]),
+    ];
+    let st = state().await;
+    let mut bad = vec![];
+    for r in keelson::meta::RESOURCES.iter().filter(|r| r.table != "currencies") {
+        let cols: Vec<String> = sqlx::query_scalar("select column_name::text from information_schema.columns where table_schema = 'public' and table_name = $1").bind(r.table).fetch_all(&st.pool).await.unwrap();
+        let allowed = ALLOWED.iter().find(|a| a.0 == r.table).map(|a| a.1).unwrap_or(&[]);
+        for c in &cols {
+            let declared = r.fields.iter().any(|f| f.name == c);
+            let hidden = r.hidden.iter().any(|h| h == c);
+            if !declared && !hidden && !ALWAYS.contains(&c.as_str()) && !allowed.contains(&c.as_str()) {
+                bad.push(format!("{}.{c}", r.name));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "undeclared columns are returned by these screens: {bad:?}");
+}

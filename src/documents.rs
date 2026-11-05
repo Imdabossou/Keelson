@@ -1,0 +1,734 @@
+//! The papers a business sends: invoices, statements, orders, delivery notes, payslips and overdue letters, with its own branding.
+use crate::AppState;
+use crate::crud;
+use crate::ctx::Ctx;
+use crate::error::{AppError, Result, rule};
+use crate::gl;
+use crate::pdf::{PAGE_H, PAGE_W, Pdf, read_jpeg, wrap};
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::header;
+use axum::response::{IntoResponse, Response};
+use chrono::NaiveDate;
+use rust_decimal::Decimal;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::{PgConnection, Row};
+use std::collections::HashMap;
+use uuid::Uuid;
+
+const LEFT: f32 = 40.0;
+const RIGHT: f32 = PAGE_W - 40.0;
+const BOTTOM: f32 = PAGE_H - 60.0;
+
+/// 1234.5 as 1,234.50, in as many places as the currency uses.
+pub fn fmt_money(d: Decimal, dp: u32) -> String {
+    let s = crate::calc::round_dp(d, dp).abs();
+    let text = format!("{s:.prec$}", prec = dp as usize);
+    let (whole, frac) = text.split_once('.').map_or((text.as_str(), ""), |(a, b)| (a, b));
+    let mut grouped = String::new();
+    for (i, c) in whole.chars().enumerate() {
+        if i > 0 && (whole.len() - i).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(c);
+    }
+    let sign = if d < Decimal::ZERO { "-" } else { "" };
+    if frac.is_empty() { format!("{sign}{grouped}") } else { format!("{sign}{grouped}.{frac}") }
+}
+
+fn fmt_qty(d: Decimal) -> String {
+    d.normalize().to_string()
+}
+
+fn fmt_date(d: NaiveDate) -> String {
+    d.format("%-d %b %Y").to_string()
+}
+
+pub struct Branding {
+    pub name: String,
+    pub address: Option<String>,
+    pub phone: Option<String>,
+    pub email: Option<String>,
+    pub tax_number: Option<String>,
+    pub bank_details: Option<String>,
+    pub footer: Option<String>,
+    pub logo: Option<Vec<u8>>,
+}
+
+pub async fn branding(c: &mut PgConnection, tenant: Uuid) -> Result<Branding> {
+    let r = sqlx::query("select name, doc_address, doc_phone, doc_email, doc_tax_number, doc_bank_details, doc_footer, logo_jpeg from tenants where id = $1").bind(tenant).fetch_one(&mut *c).await?;
+    Ok(Branding {
+        name: r.get("name"),
+        address: r.get("doc_address"),
+        phone: r.get("doc_phone"),
+        email: r.get("doc_email"),
+        tax_number: r.get("doc_tax_number"),
+        bank_details: r.get("doc_bank_details"),
+        footer: r.get("doc_footer"),
+        logo: r.get("logo_jpeg"),
+    })
+}
+
+struct Sheet {
+    pdf: Pdf,
+    y: f32,
+    brand: Branding,
+    title: String,
+    number: String,
+}
+
+struct Col {
+    label: &'static str,
+    x: f32,
+    width: f32,
+    right: bool,
+}
+
+impl Sheet {
+    fn new(brand: Branding, title: &str, number: &str) -> Self {
+        let mut pdf = Pdf::new(&format!("{title} {number}"));
+        if let Some(j) = brand.logo.as_deref().and_then(read_jpeg) {
+            pdf.set_logo(j);
+        }
+        let mut s = Sheet { pdf, y: 0.0, brand, title: title.to_string(), number: number.to_string() };
+        s.head();
+        s
+    }
+
+    /// Company on the left, document on the right, with the double rule that closes every total.
+    fn head(&mut self) {
+        let mut y = 40.0;
+        if self.pdf.has_logo() {
+            y += self.pdf.logo(LEFT, 40.0, 150.0, 50.0) + 14.0;
+        } else {
+            let name = self.brand.name.clone();
+            self.pdf.text(LEFT, y + 12.0, &name, 15.0, true);
+            y += 28.0;
+        }
+        let title = self.title.clone();
+        self.pdf.text_right(RIGHT, 54.0, &title, 20.0, true);
+        let number = self.number.clone();
+        self.pdf.text_right(RIGHT, 70.0, &number, 10.0, false);
+        let mut small = vec![];
+        if self.pdf.has_logo() {
+            small.push(self.brand.name.clone());
+        }
+        if let Some(a) = &self.brand.address {
+            small.extend(a.lines().map(str::to_string));
+        }
+        if let Some(p) = &self.brand.phone {
+            small.push(p.clone());
+        }
+        if let Some(e) = &self.brand.email {
+            small.push(e.clone());
+        }
+        if let Some(t) = &self.brand.tax_number {
+            small.push(format!("Tax number: {t}"));
+        }
+        for line in small {
+            self.pdf.text(LEFT, y, &line, 8.5, false);
+            y += 11.0;
+        }
+        self.y = y.max(88.0) + 10.0;
+        self.pdf.line(LEFT, self.y, RIGHT, self.y, 0.75);
+        self.pdf.line(LEFT, self.y + 2.5, RIGHT, self.y + 2.5, 0.75);
+        self.y += 20.0;
+    }
+
+    fn page_break(&mut self) {
+        self.foot();
+        self.pdf.new_page();
+        self.head();
+    }
+
+    fn foot(&mut self) {
+        if let Some(f) = self.brand.footer.clone() {
+            let mut y = PAGE_H - 38.0;
+            for line in wrap(&f, RIGHT - LEFT - 80.0, 8.0, false).into_iter().take(2) {
+                self.pdf.text(LEFT, y, &line, 8.0, false);
+                y += 10.0;
+            }
+        }
+    }
+
+    fn need(&mut self, height: f32) {
+        if self.y + height > BOTTOM {
+            self.page_break();
+        }
+    }
+
+    /// Two columns of details: who it is for, and the dates and references.
+    fn parties(&mut self, heading: &str, name: &str, address: Option<&str>, facts: &[(String, String)]) {
+        let top = self.y;
+        self.pdf.text(LEFT, top, heading, 8.5, false);
+        self.pdf.text(LEFT, top + 13.0, name, 11.0, true);
+        let mut left = top + 26.0;
+        for line in address.unwrap_or("").lines() {
+            self.pdf.text(LEFT, left, line, 9.5, false);
+            left += 12.0;
+        }
+        let mut right = top;
+        for (k, v) in facts {
+            self.pdf.text(340.0, right, k, 9.5, false);
+            self.pdf.text_right(RIGHT, right, v, 9.5, true);
+            right += 14.0;
+        }
+        self.y = left.max(right) + 14.0;
+    }
+
+    fn table_head(&mut self, cols: &[Col]) {
+        for c in cols {
+            if c.right {
+                self.pdf.text_right(c.x + c.width, self.y, c.label, 8.5, true);
+            } else {
+                self.pdf.text(c.x, self.y, c.label, 8.5, true);
+            }
+        }
+        self.y += 5.0;
+        self.pdf.line(LEFT, self.y, RIGHT, self.y, 0.75);
+        self.y += 13.0;
+    }
+
+    /// One row, wrapping any long text, and starting a new page with the headings again when it runs out of room.
+    fn row(&mut self, cols: &[Col], cells: &[String], bold: bool) {
+        let wrapped: Vec<Vec<String>> = cols.iter().zip(cells).map(|(c, s)| if c.right { vec![s.clone()] } else { wrap(s, c.width, 9.5, bold) }).collect();
+        let lines = wrapped.iter().map(Vec::len).max().unwrap_or(1).max(1);
+        let height = lines as f32 * 12.0 + 4.0;
+        if self.y + height > BOTTOM {
+            self.page_break();
+            self.table_head(cols);
+        }
+        for (c, ls) in cols.iter().zip(&wrapped) {
+            for (i, l) in ls.iter().enumerate() {
+                let y = self.y + i as f32 * 12.0;
+                if c.right {
+                    self.pdf.text_right(c.x + c.width, y, l, 9.5, bold);
+                } else {
+                    self.pdf.text(c.x, y, l, 9.5, bold);
+                }
+            }
+        }
+        self.y += height;
+    }
+
+    fn totals(&mut self, rows: &[(String, String)], grand: (String, String)) {
+        self.need(rows.len() as f32 * 14.0 + 40.0);
+        self.y += 8.0;
+        for (k, v) in rows {
+            self.pdf.text(340.0, self.y, k, 9.5, false);
+            self.pdf.text_right(RIGHT, self.y, v, 9.5, false);
+            self.y += 14.0;
+        }
+        self.pdf.line(340.0, self.y - 9.0, RIGHT, self.y - 9.0, 0.75);
+        self.y += 4.0;
+        self.pdf.text(340.0, self.y, &grand.0, 11.0, true);
+        self.pdf.text_right(RIGHT, self.y, &grand.1, 11.0, true);
+        self.y += 5.0;
+        self.pdf.line(340.0, self.y, RIGHT, self.y, 0.75);
+        self.pdf.line(340.0, self.y + 2.5, RIGHT, self.y + 2.5, 0.75);
+        self.y += 18.0;
+    }
+
+    fn paragraph(&mut self, heading: Option<&str>, text: &str) {
+        let lines = wrap(text, RIGHT - LEFT, 9.5, false);
+        self.need(lines.len() as f32 * 12.0 + 20.0);
+        if let Some(h) = heading {
+            self.pdf.text(LEFT, self.y, h, 9.5, true);
+            self.y += 13.0;
+        }
+        for l in lines {
+            self.need(12.0);
+            self.pdf.text(LEFT, self.y, &l, 9.5, false);
+            self.y += 12.0;
+        }
+        self.y += 8.0;
+    }
+
+    fn done(mut self) -> Vec<u8> {
+        self.foot();
+        self.pdf.finish()
+    }
+}
+
+/// An invoice or credit note, for the customer or a vendor's copy.
+pub async fn invoice_pdf(c: &mut PgConnection, tenant: Uuid, id: Uuid) -> Result<(String, Vec<u8>)> {
+    let h = sqlx::query(
+        "select i.side, i.doc_type, i.number, i.date, i.due_date, i.currency, i.reference, i.notes, i.subtotal, i.tax_total, i.total, i.open_balance, i.status,
+                b.name as party, b.address, ks_dp(i.currency) as dp
+         from invoices i join business_accounts b on b.id = i.party_id where i.id = $1",
+    )
+    .bind(id)
+    .fetch_one(&mut *c)
+    .await?;
+    let dp = h.get::<i32, _>("dp") as u32;
+    let brand = branding(c, tenant).await?;
+    let bank = brand.bank_details.clone();
+    let credit = h.get::<String, _>("doc_type") == "credit";
+    let ar = h.get::<String, _>("side") == "ar";
+    let title = match (ar, credit) {
+        (true, true) => "Credit note",
+        (true, false) => "Invoice",
+        (false, true) => "Vendor credit",
+        (false, false) => "Bill",
+    };
+    let number: String = h.get("number");
+    let mut s = Sheet::new(brand, title, &number);
+    let mut facts = vec![("Date".to_string(), fmt_date(h.get("date")))];
+    if let Some(d) = h.get::<Option<NaiveDate>, _>("due_date").filter(|_| !credit) {
+        facts.push(("Due".to_string(), fmt_date(d)));
+    }
+    if let Some(r) = h.get::<Option<String>, _>("reference").filter(|r| !r.is_empty()) {
+        facts.push(("Your reference".to_string(), r));
+    }
+    facts.push(("Currency".to_string(), h.get("currency")));
+    s.parties(if ar { "Bill to" } else { "From" }, &h.get::<String, _>("party"), h.get::<Option<String>, _>("address").as_deref(), &facts);
+    if h.get::<String, _>("status") == "draft" {
+        s.paragraph(None, "DRAFT: this document has not been issued.");
+    }
+    let cols = [
+        Col { label: "Description", x: LEFT, width: 255.0, right: false },
+        Col { label: "Quantity", x: 300.0, width: 45.0, right: true },
+        Col { label: "Unit price", x: 350.0, width: 55.0, right: true },
+        Col { label: "Tax", x: 410.0, width: 50.0, right: true },
+        Col { label: "Amount", x: 465.0, width: 90.0, right: true },
+    ];
+    s.table_head(&cols);
+    let lines = sqlx::query("select coalesce(l.description, i.name, '') as description, l.qty, l.uom, coalesce(l.unit_price, 0) as price, l.tax_amount, l.amount from invoice_lines l left join items i on i.id = l.item_id where l.invoice_id = $1 order by l.line_no").bind(id).fetch_all(&mut *c).await?;
+    for l in &lines {
+        let qty = fmt_qty(l.get("qty"));
+        let qty = match l.get::<Option<String>, _>("uom").filter(|u| u != "each") {
+            Some(u) => format!("{qty} {u}"),
+            None => qty,
+        };
+        s.row(&cols, &[l.get("description"), qty, l.get::<Decimal, _>("price").normalize().to_string(), fmt_money(l.get("tax_amount"), dp), fmt_money(l.get("amount"), dp)], false);
+    }
+    let currency: String = h.get("currency");
+    let total: Decimal = h.get("total");
+    let open: Decimal = h.get("open_balance");
+    s.totals(&[("Subtotal".to_string(), fmt_money(h.get("subtotal"), dp)), ("Tax".to_string(), fmt_money(h.get("tax_total"), dp))], (format!("Total {currency}"), fmt_money(total, dp)));
+    if ar && !credit && h.get::<String, _>("status") == "released" && open != total {
+        s.paragraph(None, &format!("Still to pay: {} {currency}", fmt_money(open, dp)));
+    }
+    if let Some(n) = h.get::<Option<String>, _>("notes").filter(|n| !n.is_empty()) {
+        s.paragraph(Some("Notes"), &n);
+    }
+    if ar && !credit && let Some(b) = bank {
+        s.paragraph(Some("How to pay"), &b);
+    }
+    Ok((format!("{number}.pdf"), s.done()))
+}
+
+async fn order_pdf(c: &mut PgConnection, tenant: Uuid, id: Uuid, sales: bool) -> Result<(String, Vec<u8>)> {
+    let (hdr, lines_table) = if sales { ("sales_orders", "sales_order_lines") } else { ("purchase_orders", "purchase_order_lines") };
+    let kind = if sales { "o.order_type" } else { "'order'" };
+    let h = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "select o.number, o.date, o.currency, o.reference, o.notes, o.subtotal, o.tax_total, o.total, {kind} as kind, b.name as party, b.address, ks_dp(o.currency) as dp
+         from {hdr} o join business_accounts b on b.id = o.party_id where o.id = $1"
+    )))
+    .bind(id)
+    .fetch_one(&mut *c)
+    .await?;
+    let dp = h.get::<i32, _>("dp") as u32;
+    let brand = branding(c, tenant).await?;
+    let title = if !sales { "Purchase order" } else if h.get::<String, _>("kind") == "quote" { "Quotation" } else { "Order confirmation" };
+    let number: String = h.get("number");
+    let mut s = Sheet::new(brand, title, &number);
+    let mut facts = vec![("Date".to_string(), fmt_date(h.get("date"))), ("Currency".to_string(), h.get::<String, _>("currency"))];
+    if let Some(r) = h.get::<Option<String>, _>("reference").filter(|r| !r.is_empty()) {
+        facts.push(("Reference".to_string(), r));
+    }
+    s.parties(if sales { "For" } else { "To" }, &h.get::<String, _>("party"), h.get::<Option<String>, _>("address").as_deref(), &facts);
+    let cols = [
+        Col { label: "Description", x: LEFT, width: 255.0, right: false },
+        Col { label: "Quantity", x: 300.0, width: 45.0, right: true },
+        Col { label: "Unit price", x: 350.0, width: 55.0, right: true },
+        Col { label: "Tax", x: 410.0, width: 50.0, right: true },
+        Col { label: "Amount", x: 465.0, width: 90.0, right: true },
+    ];
+    s.table_head(&cols);
+    let lines = sqlx::query(sqlx::AssertSqlSafe(format!("select coalesce(l.description, i.name, '') as description, l.qty, l.uom, coalesce(l.unit_price, 0) as price, l.tax_amount, l.amount from {lines_table} l join items i on i.id = l.item_id where l.order_id = $1 order by l.line_no"))).bind(id).fetch_all(&mut *c).await?;
+    for l in &lines {
+        let qty = fmt_qty(l.get("qty"));
+        let qty = match l.get::<Option<String>, _>("uom").filter(|u| u != "each") {
+            Some(u) => format!("{qty} {u}"),
+            None => qty,
+        };
+        s.row(&cols, &[l.get("description"), qty, l.get::<Decimal, _>("price").normalize().to_string(), fmt_money(l.get("tax_amount"), dp), fmt_money(l.get("amount"), dp)], false);
+    }
+    let currency: String = h.get("currency");
+    s.totals(&[("Subtotal".to_string(), fmt_money(h.get("subtotal"), dp)), ("Tax".to_string(), fmt_money(h.get("tax_total"), dp))], (format!("Total {currency}"), fmt_money(h.get("total"), dp)));
+    if let Some(n) = h.get::<Option<String>, _>("notes").filter(|n| !n.is_empty()) {
+        s.paragraph(Some("Notes"), &n);
+    }
+    Ok((format!("{number}.pdf"), s.done()))
+}
+
+/// A delivery note doubling as a pick list: where to find each thing, and space to tick it.
+async fn shipment_pdf(c: &mut PgConnection, tenant: Uuid, id: Uuid) -> Result<(String, Vec<u8>)> {
+    let h = sqlx::query("select s.number, s.date, s.warehouse_id, s.status, o.reference, b.name as party, b.address, w.name as warehouse from shipments s join sales_orders o on o.id = s.order_id join business_accounts b on b.id = s.party_id join warehouses w on w.id = s.warehouse_id where s.id = $1").bind(id).fetch_one(&mut *c).await?;
+    let brand = branding(c, tenant).await?;
+    let number: String = h.get("number");
+    let picking = h.get::<String, _>("status") == "draft";
+    let mut s = Sheet::new(brand, if picking { "Pick list" } else { "Delivery note" }, &number);
+    let mut facts = vec![("Date".to_string(), fmt_date(h.get("date"))), ("From".to_string(), h.get::<String, _>("warehouse"))];
+    if let Some(r) = h.get::<Option<String>, _>("reference").filter(|r| !r.is_empty()) {
+        facts.push(("Your order".to_string(), r));
+    }
+    s.parties("Deliver to", &h.get::<String, _>("party"), h.get::<Option<String>, _>("address").as_deref(), &facts);
+    let cols = [
+        Col { label: "SKU", x: LEFT, width: 80.0, right: false },
+        Col { label: "Item", x: 125.0, width: 190.0, right: false },
+        Col { label: "Where", x: 320.0, width: 150.0, right: false },
+        Col { label: "Quantity", x: 475.0, width: 80.0, right: true },
+    ];
+    s.table_head(&cols);
+    let wh: Uuid = h.get("warehouse_id");
+    let lines = sqlx::query("select i.sku, i.name, i.id as item, l.qty * o.uom_factor as qty, l.lots, l.bin from shipment_lines l join items i on i.id = l.item_id join sales_order_lines o on o.id = l.order_line_id where l.shipment_id = $1 order by l.line_no").bind(id).fetch_all(&mut *c).await?;
+    for l in &lines {
+        // A pick list shows the stock to take, soonest expiry first, unless one has been named.
+        let mut place = vec![];
+        if let Some(b) = l.get::<Option<String>, _>("bin").filter(|b| !b.is_empty()) {
+            place.push(format!("Bin {b}"));
+        }
+        if let Some(lot) = l.get::<Option<String>, _>("lots").filter(|b| !b.is_empty()) {
+            place.push(lot);
+        }
+        if place.is_empty() && picking {
+            let found = sqlx::query("select bin, lot, qty from stock_locations where item_id = $1 and warehouse_id = $2 and qty > 0 order by expires_on nulls last, lot, bin limit 4").bind(l.get::<Uuid, _>("item")).bind(wh).fetch_all(&mut *c).await?;
+            for r in &found {
+                let (bin, lot): (String, String) = (r.get("bin"), r.get("lot"));
+                let mut parts = vec![];
+                if !bin.is_empty() {
+                    parts.push(format!("Bin {bin}"));
+                }
+                if !lot.is_empty() {
+                    parts.push(format!("Lot {lot}"));
+                }
+                parts.push(format!("({})", fmt_qty(r.get("qty"))));
+                place.push(parts.join(" "));
+            }
+        }
+        s.row(&cols, &[l.get("sku"), l.get("name"), place.join(", "), fmt_qty(l.get("qty"))], false);
+    }
+    s.y += 24.0;
+    s.need(40.0);
+    s.pdf.text(LEFT, s.y, "Received by: ______________________________", 9.5, false);
+    s.pdf.text(340.0, s.y, "Date: ______________", 9.5, false);
+    Ok((format!("{number}.pdf"), s.done()))
+}
+
+/// Everything on a customer's account over a period, with what is owed by age.
+pub async fn statement_pdf(c: &mut PgConnection, ctx: &Ctx, party: Uuid, from: NaiveDate, to: NaiveDate) -> Result<(String, Vec<u8>)> {
+    let p = sqlx::query("select code, name, address from business_accounts where id = $1 and is_customer").bind(party).fetch_one(&mut *c).await?;
+    let mut q = HashMap::new();
+    q.insert("party_id".to_string(), party.to_string());
+    q.insert("from".to_string(), from.to_string());
+    q.insert("to".to_string(), to.to_string());
+    let data = crate::reports::customer_statement(c, &q).await?;
+    let dp = ctx.base_dp;
+    let brand = branding(c, ctx.tenant_id).await?;
+    let bank = brand.bank_details.clone();
+    let code: String = p.get("code");
+    let mut s = Sheet::new(brand, "Statement", &code);
+    s.parties("Account", &p.get::<String, _>("name"), p.get::<Option<String>, _>("address").as_deref(), &[("From".to_string(), fmt_date(from)), ("To".to_string(), fmt_date(to)), ("Currency".to_string(), ctx.base_currency.clone())]);
+    let cols = [
+        Col { label: "Date", x: LEFT, width: 70.0, right: false },
+        Col { label: "Number", x: 115.0, width: 100.0, right: false },
+        Col { label: "Type", x: 220.0, width: 130.0, right: false },
+        Col { label: "Amount", x: 355.0, width: 90.0, right: true },
+        Col { label: "Balance", x: 450.0, width: 105.0, right: true },
+    ];
+    s.table_head(&cols);
+    let money = |v: &Value| crate::reports::decimal(v).map(|d| fmt_money(d, dp)).unwrap_or_default();
+    let mut closing = Decimal::ZERO;
+    for r in data["rows"].as_array().into_iter().flatten() {
+        let date = r["date"].as_str().and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()).map(fmt_date).unwrap_or_default();
+        let bold = r["_style"] == "total";
+        if let Some(b) = crate::reports::decimal(&r["balance"]) {
+            closing = b;
+        }
+        s.row(&cols, &[date, r["number"].as_str().unwrap_or("").to_string(), r["kind"].as_str().unwrap_or("").to_string(), money(&r["amount"]), money(&r["balance"])], bold);
+    }
+    s.totals(&[], (format!("Balance due {}", ctx.base_currency), fmt_money(closing, dp)));
+    if let Some(b) = bank {
+        s.paragraph(Some("How to pay"), &b);
+    }
+    Ok((format!("statement-{code}.pdf"), s.done()))
+}
+
+/// A letter about overdue invoices, using the words set for its level.
+pub async fn dunning_pdf(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<(String, String, String, Vec<u8>)> {
+    let l = sqlx::query(
+        "select d.number, d.level, d.date, d.party_id, b.name, b.address, b.email, v.subject, v.body from dunning_letters d join business_accounts b on b.id = d.party_id
+         left join dunning_levels v on v.level = d.level where d.id = $1",
+    )
+    .bind(id)
+    .fetch_one(&mut *c)
+    .await?;
+    let date: NaiveDate = l.get("date");
+    let party: Uuid = l.get("party_id");
+    let brand = branding(c, ctx.tenant_id).await?;
+    let bank = brand.bank_details.clone();
+    let number: String = l.get("number");
+    let subject = l.get::<Option<String>, _>("subject").unwrap_or_else(|| "Overdue account".into());
+    let body = l.get::<Option<String>, _>("body").unwrap_or_else(|| "These invoices are overdue. Please pay them now.".into());
+    let name: String = l.get("name");
+    let mut s = Sheet::new(brand, "Reminder", &number);
+    s.parties("To", &name, l.get::<Option<String>, _>("address").as_deref(), &[("Date".to_string(), fmt_date(date))]);
+    s.paragraph(Some(&subject), &body);
+    let cols = [
+        Col { label: "Invoice", x: LEFT, width: 120.0, right: false },
+        Col { label: "Date", x: 165.0, width: 80.0, right: false },
+        Col { label: "Was due", x: 250.0, width: 80.0, right: false },
+        Col { label: "Days late", x: 335.0, width: 60.0, right: true },
+        Col { label: "Owed", x: 400.0, width: 155.0, right: true },
+    ];
+    s.table_head(&cols);
+    let rows = sqlx::query("select number, date, due_date, currency, open_balance, ks_dp(currency) as dp from invoices where side = 'ar' and party_id = $1 and status = 'released' and doc_type = 'invoice' and open_balance > 0 and due_date < $2 order by due_date").bind(party).bind(date).fetch_all(&mut *c).await?;
+    for r in &rows {
+        let due: NaiveDate = r.get("due_date");
+        let dp = r.get::<i32, _>("dp") as u32;
+        s.row(&cols, &[r.get("number"), fmt_date(r.get("date")), fmt_date(due), (date - due).num_days().to_string(), format!("{} {}", fmt_money(r.get("open_balance"), dp), r.get::<String, _>("currency"))], false);
+    }
+    s.y += 10.0;
+    if let Some(b) = bank {
+        s.paragraph(Some("How to pay"), &b);
+    }
+    Ok((format!("{number}.pdf"), subject, body, s.done()))
+}
+
+/// One page for each person paid in a run.
+async fn payslips_pdf(c: &mut PgConnection, ctx: &Ctx, run: Uuid) -> Result<(String, Vec<u8>)> {
+    let r = sqlx::query("select number, pay_date, period_no, status from pay_runs where id = $1").bind(run).fetch_one(&mut *c).await?;
+    if r.get::<String, _>("status") == "draft" {
+        return rule("Release the pay run first.");
+    }
+    let brand = branding(c, ctx.tenant_id).await?;
+    let number: String = r.get("number");
+    let dp = ctx.base_dp;
+    let lines = sqlx::query("select l.id, l.gross, l.net, e.code, e.name, e.tax_code, e.tax_reference, e.address from pay_run_lines l join employees e on e.id = l.employee_id where l.run_id = $1 order by e.code").bind(run).fetch_all(&mut *c).await?;
+    let mut s = Sheet::new(brand, "Payslip", &number);
+    for (i, l) in lines.iter().enumerate() {
+        if i > 0 {
+            s.page_break();
+        }
+        let mut facts = vec![("Pay date".to_string(), fmt_date(r.get("pay_date"))), ("Period".to_string(), r.get::<i32, _>("period_no").to_string())];
+        if let Some(t) = l.get::<Option<String>, _>("tax_code") {
+            facts.push(("Tax code".to_string(), t));
+        }
+        if let Some(t) = l.get::<Option<String>, _>("tax_reference") {
+            facts.push(("NI number".to_string(), t));
+        }
+        s.parties("Employee", &l.get::<String, _>("name"), l.get::<Option<String>, _>("address").as_deref(), &facts);
+        let cols = [Col { label: "Item", x: LEFT, width: 380.0, right: false }, Col { label: "Amount", x: 430.0, width: 125.0, right: true }];
+        s.table_head(&cols);
+        s.row(&cols, &["Gross pay".to_string(), fmt_money(l.get("gross"), dp)], false);
+        let parts = sqlx::query("select p.name, p.paid_by, a.amount from pay_run_amounts a join payroll_rates p on p.id = a.rate_id where a.line_id = $1 order by p.paid_by desc, p.code").bind(l.get::<Uuid, _>("id")).fetch_all(&mut *c).await?;
+        for p in parts.iter().filter(|p| p.get::<String, _>("paid_by") == "employee") {
+            s.row(&cols, &[p.get("name"), fmt_money(-p.get::<Decimal, _>("amount"), dp)], false);
+        }
+        s.totals(&[], ("Net pay".to_string(), fmt_money(l.get("net"), dp)));
+        for p in parts.iter().filter(|p| p.get::<String, _>("paid_by") == "employer") {
+            s.row(&cols, &[format!("Paid by employer: {}", p.get::<String, _>("name")), fmt_money(p.get("amount"), dp)], false);
+        }
+    }
+    Ok((format!("payslips-{number}.pdf"), s.done()))
+}
+
+fn pdf_response(name: &str, body: Vec<u8>) -> Response {
+    let safe: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).collect();
+    ([(header::CONTENT_TYPE, "application/pdf".to_string()), (header::CONTENT_DISPOSITION, format!("inline; filename=\"{safe}\""))], body).into_response()
+}
+
+pub async fn document(ctx: Ctx, State(st): State<AppState>, Path((res, id)): Path<(String, Uuid)>) -> Result<Response> {
+    let r = crud::res(&res)?;
+    ctx.need(&r.perm("read"))?;
+    let mut tx = ctx.begin(&st).await?;
+    crud::read_row(&mut tx, r, id).await?;
+    let (name, body) = match res.as_str() {
+        "ar_invoices" | "ap_bills" => invoice_pdf(&mut tx, ctx.tenant_id, id).await?,
+        "sales_orders" => order_pdf(&mut tx, ctx.tenant_id, id, true).await?,
+        "purchase_orders" => order_pdf(&mut tx, ctx.tenant_id, id, false).await?,
+        "shipments" => shipment_pdf(&mut tx, ctx.tenant_id, id).await?,
+        "pay_runs" => payslips_pdf(&mut tx, &ctx, id).await?,
+        "dunning_letters" => {
+            let (n, _, _, b) = dunning_pdf(&mut tx, &ctx, id).await?;
+            (n, b)
+        }
+        _ => return Err(AppError::NotFound),
+    };
+    tx.commit().await?;
+    Ok(pdf_response(&name, body))
+}
+
+fn range(q: &HashMap<String, String>) -> (NaiveDate, NaiveDate) {
+    let today = chrono::Local::now().date_naive();
+    let read = |k: &str| q.get(k).and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
+    (read("from").unwrap_or(today - chrono::Duration::days(90)), read("to").unwrap_or(today))
+}
+
+pub async fn statement(ctx: Ctx, State(st): State<AppState>, Path(party): Path<Uuid>, Query(q): Query<HashMap<String, String>>) -> Result<Response> {
+    ctx.need("ar.read")?;
+    let (from, to) = range(&q);
+    let mut tx = ctx.begin(&st).await?;
+    let (name, body) = statement_pdf(&mut tx, &ctx, party, from, to).await?;
+    tx.commit().await?;
+    Ok(pdf_response(&name, body))
+}
+
+/// A customer's own copy of their own invoice.
+pub async fn portal_invoice(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>) -> Result<Response> {
+    let party = ctx.party_id.filter(|_| ctx.can("portal.read")).ok_or_else(|| AppError::Forbidden("This sign-in is not linked to a customer.".into()))?;
+    let mut tx = ctx.begin(&st).await?;
+    let mine: bool = sqlx::query_scalar("select exists(select 1 from invoices where id = $1 and party_id = $2 and side = 'ar' and status = 'released')").bind(id).bind(party).fetch_one(&mut *tx).await?;
+    if !mine {
+        return Err(AppError::NotFound);
+    }
+    let (name, body) = invoice_pdf(&mut tx, ctx.tenant_id, id).await?;
+    tx.commit().await?;
+    Ok(pdf_response(&name, body))
+}
+
+#[derive(Deserialize)]
+pub struct BrandingBody {
+    pub address: Option<String>,
+    pub phone: Option<String>,
+    pub email: Option<String>,
+    pub tax_number: Option<String>,
+    pub bank_details: Option<String>,
+    pub footer: Option<String>,
+}
+
+pub async fn get_branding(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>> {
+    ctx.need("admin.read")?;
+    let mut tx = ctx.begin(&st).await?;
+    let b = branding(&mut tx, ctx.tenant_id).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"address": b.address, "phone": b.phone, "email": b.email, "tax_number": b.tax_number, "bank_details": b.bank_details, "footer": b.footer, "has_logo": b.logo.is_some()})))
+}
+
+pub async fn put_branding(ctx: Ctx, State(st): State<AppState>, Json(b): Json<BrandingBody>) -> Result<Json<Value>> {
+    ctx.need("admin.write")?;
+    let mut tx = ctx.begin(&st).await?;
+    sqlx::query("update tenants set doc_address = $2, doc_phone = $3, doc_email = $4, doc_tax_number = $5, doc_bank_details = $6, doc_footer = $7 where id = $1")
+        .bind(ctx.tenant_id)
+        .bind(b.address)
+        .bind(b.phone)
+        .bind(b.email)
+        .bind(b.tax_number)
+        .bind(b.bank_details)
+        .bind(b.footer)
+        .execute(&mut *tx)
+        .await?;
+    gl::audit(&mut tx, &ctx, "tenants", Some(ctx.tenant_id), "branding", None, None).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"ok": true})))
+}
+
+/// A JPEG logo up to a megabyte. An empty upload removes it.
+pub async fn put_logo(ctx: Ctx, State(st): State<AppState>, body: Bytes) -> Result<Json<Value>> {
+    ctx.need("admin.write")?;
+    if body.len() > 1024 * 1024 {
+        return rule("A logo can be up to 1 MB.");
+    }
+    if !body.is_empty() && read_jpeg(&body).is_none() {
+        return rule("A logo must be a JPEG file.");
+    }
+    let mut tx = ctx.begin(&st).await?;
+    let v: Option<&[u8]> = if body.is_empty() { None } else { Some(body.as_ref()) };
+    sqlx::query("update tenants set logo_jpeg = $2 where id = $1").bind(ctx.tenant_id).bind(v).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"ok": true})))
+}
+
+/// Sends a customer their statement, with the PDF attached.
+pub async fn email_statement(ctx: &Ctx, st: &AppState, party: Uuid, p: &Value) -> Result<Json<Value>> {
+    if !st.mailer.enabled() {
+        return rule("Email is not set up on this server.");
+    }
+    let mut tx = ctx.begin(st).await?;
+    let to = p.get("to").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let email: Option<String> = sqlx::query_scalar("select email from business_accounts where id = $1").bind(party).fetch_one(&mut *tx).await?;
+    let Some(to) = to.or(email) else { return rule("This customer has no email address. Enter one to send to.") };
+    let today = chrono::Local::now().date_naive();
+    let from = p.get("from").and_then(Value::as_str).and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()).unwrap_or(today - chrono::Duration::days(90));
+    let (name, pdf) = statement_pdf(&mut tx, ctx, party, from, today).await?;
+    let company: String = sqlx::query_scalar("select name from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
+    gl::audit(&mut tx, ctx, "customers", Some(party), "email statement", None, Some(&json!({"to": to}))).await?;
+    tx.commit().await?;
+    st.mailer.send_with(&to, &format!("Statement from {company}"), format!("Your statement from {company} is attached."), Some((name, pdf))).await.map_err(|e| {
+        tracing::error!("statement email failed: {e:#}");
+        AppError::Rule("The mail server did not accept this message.".into())
+    })?;
+    Ok(Json(json!({"message": format!("Statement sent to {to}.")})))
+}
+
+/// Writes a letter for each customer with overdue invoices, at the level the oldest has reached.
+/// Skips anyone already sent this level or higher in the last week.
+pub async fn dunning_run(c: &mut PgConnection, date: NaiveDate) -> Result<String> {
+    let levels = sqlx::query("select level, days_overdue from dunning_levels order by days_overdue desc").fetch_all(&mut *c).await?;
+    if levels.is_empty() {
+        return rule("Set up reminder levels first.");
+    }
+    let overdue = sqlx::query(
+        "select party_id, min(due_date) as oldest, sum(open_base) as total from invoices
+         where side = 'ar' and status = 'released' and doc_type = 'invoice' and open_balance > 0 and due_date < $1 group by party_id",
+    )
+    .bind(date)
+    .fetch_all(&mut *c)
+    .await?;
+    let mut made = 0;
+    for o in &overdue {
+        let days = (date - o.get::<NaiveDate, _>("oldest")).num_days() as i32;
+        let Some(level) = levels.iter().find(|l| l.get::<i32, _>("days_overdue") <= days).map(|l| l.get::<i32, _>("level")) else { continue };
+        let party: Uuid = o.get("party_id");
+        let recent: bool = sqlx::query_scalar("select exists(select 1 from dunning_letters where party_id = $1 and level >= $2 and date > $3 - 7)").bind(party).bind(level).bind(date).fetch_one(&mut *c).await?;
+        if recent {
+            continue;
+        }
+        let number = gl::next_number(c, "dunning", "REM-").await?;
+        sqlx::query("insert into dunning_letters (number, party_id, level, date, total_overdue) values ($1,$2,$3,$4,$5)").bind(number).bind(party).bind(level).bind(date).bind(o.get::<Decimal, _>("total")).execute(&mut *c).await?;
+        made += 1;
+    }
+    Ok(format!("Wrote {made} reminder letters."))
+}
+
+/// Emails a letter with its PDF, using the words set for its level.
+pub async fn email_letter(ctx: &Ctx, st: &AppState, id: Uuid) -> Result<Json<Value>> {
+    if !st.mailer.enabled() {
+        return rule("Email is not set up on this server.");
+    }
+    let mut tx = ctx.begin(st).await?;
+    let email: Option<String> = sqlx::query_scalar("select b.email from dunning_letters d join business_accounts b on b.id = d.party_id where d.id = $1").bind(id).fetch_one(&mut *tx).await?;
+    let Some(to) = email else { return rule("This customer has no email address.") };
+    let (name, subject, body, pdf) = dunning_pdf(&mut tx, ctx, id).await?;
+    tx.commit().await?;
+    st.mailer.send_with(&to, &subject, body, Some((name, pdf))).await.map_err(|e| {
+        tracing::error!("reminder email failed: {e:#}");
+        AppError::Rule("The mail server did not accept this message.".into())
+    })?;
+    let mut tx = ctx.begin(st).await?;
+    sqlx::query("update dunning_letters set emailed_to = $2, emailed_at = now(), version = version + 1 where id = $1").bind(id).bind(&to).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"message": format!("Sent to {to}.")})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    #[test]
+    fn money_prints_by_currency() {
+        let d = |s| Decimal::from_str(s).unwrap();
+        assert_eq!(fmt_money(d("1234567.5"), 2), "1,234,567.50");
+        assert_eq!(fmt_money(d("-1000"), 2), "-1,000.00");
+        assert_eq!(fmt_money(d("999"), 0), "999");
+        assert_eq!(fmt_money(d("1000"), 0), "1,000");
+        assert_eq!(fmt_money(d("1.2345"), 3), "1.235");
+        assert_eq!(fmt_money(d("0"), 2), "0.00");
+    }
+
+}

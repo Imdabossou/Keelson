@@ -495,8 +495,7 @@ async function recordScreen(r, id) {
   var saveBtn = editable ? h('button', { disabled: !isNew, onclick: guard(async () => { await save(); if (!isNew) { await render(); setMsg('Saved.', 'ok'); } }) }, isNew ? 'Create' : 'Save') : null;
   const actions = [
     others.map((a) => h('button', { onclick: act(a) }, a.label)),
-    !isNew && r.printable ? h('a', { class: 'btn', href: `#/print/${r.name}/${id}` }, 'Print') : null,
-    !isNew ? (r.links || []).filter((l) => l.when.includes(rec.status)).map((l) => h('a', { class: 'btn', href: l.path.replace('{id}', id) }, l.label)) : null,
+        !isNew ? (r.links || []).filter((l) => l.when.includes(rec.status || '')).map((l) => h('a', { class: 'btn', href: l.path.replace('{id}', id), target: '_blank', rel: 'noopener' }, l.label)) : null,
     !isNew && r.can_delete && writable && (!r.delete_when.length || r.delete_when.includes(rec.status)) ? h('button', { class: 'danger', onclick: guard(async () => {
       const ok = await dialog(`Delete this ${r.singular.toLowerCase()}?`, () => h('div', {}, 'This cannot be undone.'), 'Delete', () => api('DELETE', `/r/${r.name}/${id}`));
       if (ok) go(`#/r/${r.name}`);
@@ -961,6 +960,28 @@ function payrollPanel() {
   return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Payroll')), body);
 }
 
+function brandingPanel() {
+  const body = h('div', { class: 'panel-body' }, 'Loading');
+  guard(async () => {
+    const v = await api('GET', '/admin/branding');
+    const logo = h('input', { type: 'file', accept: 'image/jpeg', hidden: true, onchange: guard(async (e) => {
+      const f = e.target.files[0]; if (!f) return;
+      const r = await fetch('/api/admin/branding/logo', { method: 'PUT', body: f, credentials: 'same-origin' });
+      if (!r.ok) { const j = await r.json().catch(() => ({})); throw new ApiError(j.error || 'That logo could not be saved.', r.status); }
+      setMsg('Logo saved.', 'ok');
+    }) });
+    body.replaceChildren(h('div', { class: 'form-grid' },
+      field({ name: 'address', label: 'Address', kind: 'longtext' }, v, false),
+      field({ name: 'phone', label: 'Phone', kind: 'text' }, v, false),
+      field({ name: 'email', label: 'Email', kind: 'text' }, v, false),
+      field({ name: 'tax_number', label: 'VAT or tax number', kind: 'text' }, v, false),
+      field({ name: 'bank_details', label: 'How customers pay you', kind: 'longtext' }, v, false),
+      field({ name: 'footer', label: 'Footer, such as company registration', kind: 'text' }, v, false),
+      h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('div', { class: 'foot-row' }, logo, h('button', { onclick: () => logo.click() }, 'Upload JPEG logo'), h('button', { onclick: guard(async () => { await api('PUT', '/admin/branding', v); setMsg('Document details saved.', 'ok'); }) }, 'Save')))));
+  })();
+  return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Your documents')), body);
+}
+
 function onlinePaymentsPanel() {
   const body = h('div', { class: 'panel-body' }, 'Loading');
   guard(async () => {
@@ -1023,7 +1044,7 @@ function settingsScreen() {
   if (can('admin.read') && t) panels.push(billingPanel());
   if (can('gl.read') && t) panels.push(hmrcPanel());
   if (can('payroll.read') && t) panels.push(payrollPanel());
-  if (can('admin.write')) panels.push(onlinePaymentsPanel(), ssoPanel(), portalInvitePanel());
+  if (can('admin.write')) panels.push(brandingPanel(), onlinePaymentsPanel(), ssoPanel(), portalInvitePanel());
   if (can('admin.write')) {
     const inv = { email: '', role_id: null };
     const linkBox = h('div', { class: 'secret', hidden: true });

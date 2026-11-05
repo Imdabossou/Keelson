@@ -1,6 +1,6 @@
 //! Outgoing email. Optional: without SMTP settings, people join by invitation link and operators reset passwords.
 use anyhow::{Context, Result};
-use lettre::message::{Mailbox, header::ContentType};
+use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart, header::ContentType};
 use lettre::transport::smtp::AsyncSmtpTransport;
 use lettre::{AsyncTransport, Message, Tokio1Executor};
 use std::sync::{Arc, Mutex};
@@ -10,6 +10,7 @@ pub struct Sent {
     pub to: String,
     pub subject: String,
     pub body: String,
+    pub attachment: Option<(String, Vec<u8>)>,
 }
 
 #[derive(Clone)]
@@ -32,14 +33,25 @@ impl Mailer {
     }
 
     pub async fn send(&self, to: &str, subject: &str, body: String) -> Result<()> {
+        self.send_with(to, subject, body, None).await
+    }
+
+    pub async fn send_with(&self, to: &str, subject: &str, body: String, attachment: Option<(String, Vec<u8>)>) -> Result<()> {
         match self {
             Mailer::None => anyhow::bail!("email is not configured"),
             Mailer::Capture(v) => {
-                v.lock().unwrap_or_else(|e| e.into_inner()).push(Sent { to: to.into(), subject: subject.into(), body });
+                v.lock().unwrap_or_else(|e| e.into_inner()).push(Sent { to: to.into(), subject: subject.into(), body, attachment });
                 Ok(())
             }
             Mailer::Smtp { transport, from } => {
-                let msg = Message::builder().from(from.clone()).to(to.parse().context("recipient address")?).subject(subject).header(ContentType::TEXT_PLAIN).body(body)?;
+                let builder = Message::builder().from(from.clone()).to(to.parse().context("recipient address")?).subject(subject);
+                let msg = match attachment {
+                    Some((name, bytes)) => {
+                        let kind = ContentType::parse("application/pdf").context("content type")?;
+                        builder.multipart(MultiPart::mixed().singlepart(SinglePart::plain(body)).singlepart(Attachment::new(name).body(bytes, kind)))?
+                    }
+                    None => builder.header(ContentType::TEXT_PLAIN).body(body)?,
+                };
                 transport.send(msg).await.context("send email")?;
                 Ok(())
             }

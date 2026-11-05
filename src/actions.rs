@@ -76,6 +76,12 @@ pub async fn run(ctx: Ctx, State(st): State<AppState>, Path((name, id, action)):
     if action == "email" {
         return email_invoice(&ctx, &st, r, id, &params).await;
     }
+    if action == "email_statement" {
+        return crate::documents::email_statement(&ctx, &st, id, &params).await;
+    }
+    if action == "email_letter" {
+        return crate::documents::email_letter(&ctx, &st, id).await;
+    }
     if action == "file" {
         return crate::hmrc::file_return(&ctx, &st, id).await;
     }
@@ -139,9 +145,10 @@ async fn email_invoice(ctx: &Ctx, st: &AppState, r: &Res, id: Uuid, p: &Value) -
     }
     let currency = row["currency"].as_str().unwrap_or("");
     body.push_str(&format!("\nSubtotal: {}\nTax: {}\nTotal: {} {currency}\nStill to pay: {} {currency}\n", row["subtotal"], row["tax_total"], row["total"], row["open_balance"]));
+    let (file, pdf) = crate::documents::invoice_pdf(&mut tx, ctx.tenant_id, id).await?;
     gl::audit(&mut tx, ctx, r.name, Some(id), "email", None, Some(&json!({"to": to}))).await?;
     tx.commit().await?;
-    if let Err(e) = st.mailer.send(&to, &format!("Invoice {number} from {company}"), body).await {
+    if let Err(e) = st.mailer.send_with(&to, &format!("Invoice {number} from {company}"), body, Some((file, pdf))).await {
         tracing::error!("invoice email failed: {e:#}");
         return rule("The mail server did not accept this message. Check the address and try again.");
     }
@@ -278,6 +285,7 @@ pub async fn dispatch_collection(c: &mut PgConnection, ctx: &Ctx, res: &str, act
         ("assets", "depreciate") => depreciate(c, ctx, p_date(p, "through")?).await,
         ("fx_revaluations", "run") => revalue(c, ctx, p_date(p, "date")?).await,
         ("payroll_rates", "load_uk") => crate::payroll::load_uk_rates(c).await,
+        ("dunning_letters", "run") => crate::documents::dunning_run(c, p_date(p, "date")?).await,
         ("recurring_templates", "run_due") => crate::processes::run_due(c, ctx, p_date(p, "through")?, None).await,
         ("deferrals", "recognize") => crate::processes::recognize(c, ctx, p_date(p, "through")?).await,
         ("commission_entries", "settle") => crate::processes::settle_commissions(c, ctx, p_date(p, "through")?, p_uuid(p, "bank_account_id")?, p_date(p, "date")?).await,

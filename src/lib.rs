@@ -10,6 +10,7 @@ pub mod ctx;
 pub mod db;
 pub mod demo;
 pub mod designer;
+pub mod documents;
 pub mod edi;
 pub mod error;
 pub mod files;
@@ -22,6 +23,7 @@ pub mod net;
 pub mod openapi;
 pub mod orders;
 pub mod payroll;
+pub mod pdf;
 pub mod pay;
 pub mod portal;
 pub mod processes;
@@ -98,6 +100,11 @@ pub fn router(state: AppState) -> Router {
         .route("/portal/invoices/{id}/pay", post(portal::pay))
         .route("/shop/stock", get(shop::stock))
         .route("/shop/{company}/{connection}/orders", post(shop::webhook))
+        .route("/pdf/statement/{party}", get(documents::statement))
+        .route("/pdf/{res}/{id}", get(documents::document))
+        .route("/portal/invoices/{id}/pdf", get(documents::portal_invoice))
+        .route("/admin/branding", get(documents::get_branding).put(documents::put_branding))
+        .route("/admin/branding/logo", axum::routing::put(documents::put_logo))
         .route("/group/accounts", get(group::accounts))
         .route("/group/companies", get(group::companies))
         .route("/group/report", get(group::report))

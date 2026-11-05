@@ -713,3 +713,121 @@ async fn shop_orders_arrive_signed_once_with_customers_and_tax_right() {
     assert_eq!(shop_post(&st, &wp, "x-wc-webhook-signature", "woo", &late).await, StatusCode::FORBIDDEN);
     assert_eq!(w.c.get("/api/r/sales_orders").await["total"], 4);
 }
+
+// ---------- documents
+
+async fn get_bytes(c: &Client, path: &str) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let req = Request::builder().uri(path).header(header::COOKIE, c.cookie.clone().unwrap()).header(header::HOST, "erp.test").body(axum::body::Body::empty()).unwrap();
+    let res = c.app.clone().oneshot(req).await.unwrap();
+    let (s, h) = (res.status(), res.headers().clone());
+    let body = http_body_util::BodyExt::collect(res.into_body()).await.unwrap().to_bytes().to_vec();
+    (s, h, body)
+}
+
+fn assert_valid_pdf(b: &[u8]) {
+    assert!(b.starts_with(b"%PDF-1.4"), "starts like a PDF");
+    assert!(b.ends_with(b"%%EOF\n"));
+}
+
+#[tokio::test]
+async fn documents_come_out_as_pdfs_for_those_allowed_to_see_them() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    w.c.call("PUT", "/api/admin/branding", Some(json!({"address":"1 High St\nTown","bank_details":"Sort 00-00-00","footer":"Registered in England"}))).await;
+    assert_eq!(w.c.get("/api/admin/branding").await["bank_details"], "Sort 00-00-00");
+    let inv = w.c.make("ar_invoices", json!({"party_id":w.customer,"reference":"PO-1","lines":[{"description":"A very long description that keeps on going and going so that it has to wrap onto another line of the page","qty":"2","unit_price":"100","tax_code_id":w.std}]})).await;
+    let (s, h, b) = get_bytes(&w.c, &format!("/api/pdf/ar_invoices/{inv}")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(h["content-type"], "application/pdf");
+    assert_valid_pdf(&b);
+    w.c.act("ar_invoices", &inv, "release", json!({})).await;
+    let so = w.c.make("sales_orders", json!({"party_id":w.customer,"order_type":"quote","warehouse_id":w.wh,"lines":[{"item_id":w.widget,"qty":"1"}]})).await;
+    let po = w.c.make("purchase_orders", json!({"party_id":w.vendor,"warehouse_id":w.wh,"lines":[{"item_id":w.widget,"qty":"1","unit_price":"1"}]})).await;
+    for path in [format!("/api/pdf/sales_orders/{so}"), format!("/api/pdf/purchase_orders/{po}"), format!("/api/pdf/statement/{}", w.customer)] {
+        let (s, _, b) = get_bytes(&w.c, &path).await;
+        assert_eq!(s, StatusCode::OK, "{path}");
+        assert_valid_pdf(&b);
+    }
+    // A long invoice runs to more pages rather than off the bottom.
+    let many: Vec<serde_json::Value> = (0..80).map(|i| json!({"description":format!("Line {i}"),"qty":"1","unit_price":"1"})).collect();
+    let long = w.c.make("ar_invoices", json!({"party_id":w.customer,"lines":many})).await;
+    let (_, _, b) = get_bytes(&w.c, &format!("/api/pdf/ar_invoices/{long}")).await;
+    assert!(!String::from_utf8_lossy(&b).contains("/Count 1"), "more than one page");
+
+    // Another company gets nothing, a role without the module gets refused, and an unknown kind does not exist.
+    let b2 = world(&st).await;
+    assert_eq!(get_bytes(&b2.c, &format!("/api/pdf/ar_invoices/{inv}")).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(get_bytes(&b2.c, &format!("/api/pdf/statement/{}", w.customer)).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(get_bytes(&w.c, &format!("/api/pdf/customers/{}", w.customer)).await.0, StatusCode::NOT_FOUND);
+    // Portal people get their own, and not the bill behind it.
+    let i = w.c.post("/api/admin/portal-invite", json!({"customer_id":w.customer,"email":format!("{}@c.example", uuid::Uuid::new_v4())})).await;
+    let mut p = anon(&st);
+    p.post("/api/auth/accept-invite", json!({"token":i["token"],"name":"Buyer","password":"correct-horse-battery"})).await;
+    assert_eq!(get_bytes(&p, &format!("/api/portal/invoices/{inv}/pdf")).await.0, StatusCode::OK);
+    assert_eq!(get_bytes(&p, &format!("/api/portal/invoices/{long}/pdf")).await.0, StatusCode::NOT_FOUND, "still a draft");
+    assert_eq!(get_bytes(&p, &format!("/api/pdf/ar_invoices/{inv}")).await.0, StatusCode::FORBIDDEN);
+
+    // Logos must be JPEGs.
+    let up = |body: Vec<u8>| { let c = w.c.clone(); async move {
+        let req = Request::builder().method("PUT").uri("/api/admin/branding/logo").header(header::COOKIE, c.cookie.clone().unwrap()).header(header::HOST, "erp.test").body(axum::body::Body::from(body)).unwrap();
+        c.app.clone().oneshot(req).await.unwrap().status()
+    }};
+    assert_eq!(up(b"<svg onload=alert(1)>".to_vec()).await, StatusCode::UNPROCESSABLE_ENTITY);
+    let jpeg = vec![0xff, 0xd8, 0xff, 0xc0, 0, 11, 8, 0, 20, 0, 40, 3, 0, 0, 0, 0xff, 0xd9];
+    assert_eq!(up(jpeg).await, StatusCode::OK);
+    assert_eq!(w.c.get("/api/admin/branding").await["has_logo"], true);
+    let (s, _, b) = get_bytes(&w.c, &format!("/api/pdf/ar_invoices/{inv}")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&b).contains("/DCTDecode"));
+}
+
+#[tokio::test]
+async fn overdue_customers_get_letters_at_the_right_level_and_not_too_often() {
+    let mut st = state().await;
+    let outbox = Arc::new(Mutex::new(vec![]));
+    st.mailer = keelson::mail::Mailer::Capture(outbox.clone());
+    let mut cfg = (*st.cfg).clone();
+    cfg.public_origin = Some("https://erp.test".into());
+    st.cfg = Arc::new(cfg);
+    let mut c = anon(&st);
+    let email = format!("{}@test.example", uuid::Uuid::new_v4());
+    c.post("/api/auth/signup", json!({"name":"N","email":email,"password":"correct-horse-battery","company":"Co"})).await;
+    let body = outbox.lock().unwrap().last().unwrap().body.clone();
+    let token = body.split("/#/verify/").nth(1).unwrap().split_whitespace().next().unwrap().to_string();
+    c.post("/api/auth/verify-email", json!({"token":token})).await;
+    c.post("/api/auth/login", json!({"email":email,"password":"correct-horse-battery"})).await;
+
+    let today = chrono::Local::now().date_naive();
+    let cust = c.make("customers", json!({"code":"C","name":"Late Payer","email":"late@c.example"})).await;
+    let fine = c.make("customers", json!({"code":"F","name":"Fine"})).await;
+    let due = today - chrono::Duration::days(40);
+    let inv = c.make("ar_invoices", json!({"party_id":cust,"date":due,"due_date":due,"lines":[{"description":"W","qty":"1","unit_price":"100"}]})).await;
+    c.act("ar_invoices", &inv, "release", json!({})).await;
+    let ok = c.make("ar_invoices", json!({"party_id":fine,"due_date":today + chrono::Duration::days(10),"lines":[{"description":"W","qty":"1","unit_price":"100"}]})).await;
+    c.act("ar_invoices", &ok, "release", json!({})).await;
+
+    let m = c.post("/api/r/dunning_letters/actions/run", json!({"date":today})).await;
+    assert_eq!(m["message"], "Wrote 1 reminder letters.");
+    let list = c.get("/api/r/dunning_letters").await;
+    assert_eq!(list["rows"][0]["level"], 2, "40 days late reaches level two, not the final one");
+    assert_eq!(num(&list["rows"][0]["total_overdue"]), d("100"));
+    let id = list["rows"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(c.post("/api/r/dunning_letters/actions/run", json!({"date":today})).await["message"], "Wrote 0 reminder letters.", "not again this week");
+    let (s, _, b) = get_bytes(&c, &format!("/api/pdf/dunning_letters/{id}")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_valid_pdf(&b);
+    c.act("dunning_letters", &id, "email_letter", json!({})).await;
+    let sent = outbox.lock().unwrap().last().unwrap().clone();
+    assert_eq!(sent.to, "late@c.example");
+    assert_eq!(sent.subject, "Your account is overdue");
+    assert!(sent.attachment.unwrap().1.starts_with(b"%PDF"));
+    assert_eq!(c.read("dunning_letters", &id).await["emailed_to"], "late@c.example");
+
+    // Invoices and statements go out with their PDFs too.
+    c.act("ar_invoices", &inv, "email", json!({})).await;
+    assert!(outbox.lock().unwrap().last().unwrap().attachment.as_ref().unwrap().0.ends_with(".pdf"));
+    c.act("customers", &cust, "email_statement", json!({"from":"2000-01-01"})).await;
+    let st_mail = outbox.lock().unwrap().last().unwrap().clone();
+    assert!(st_mail.subject.starts_with("Statement"));
+    assert!(st_mail.attachment.is_some());
+}

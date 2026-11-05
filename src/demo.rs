@@ -227,6 +227,7 @@ pub async fn seed(state: &AppState, email: &str, password: &str) -> Result<()> {
     let start = chrono::Utc::now() + Duration::days(2);
     mk(c, &ctx, "service_appointments", json!({"order_id":job,"employee_id":ben,"starts_at":start,"ends_at":start + Duration::hours(3),"notes":"Bring brackets"})).await?;
 
+    sqlx::query("update tenants set doc_address = 'Unit 4, Quayside Works\nHarbour Road\nFalmouth TR11 2AB', doc_phone = '01326 555 014', doc_email = 'accounts@harbourvale.example', doc_tax_number = 'GB 123 4567 89', doc_bank_details = 'Bank transfer to Harbour & Vale Joinery Ltd, sort code 00-00-00, account 12345678. Please quote the invoice number.', doc_footer = 'Harbour & Vale Joinery Ltd. Registered in England and Wales, company number 01234567.' where id = $1").bind(tenant).execute(&mut *c).await?;
     // Everyday finance: a commission rate, an expense claim, a recurring bill and a report someone built.
     sqlx::query("update employees set commission_rate = 5 where code = 'E-01'").execute(&mut *c).await?;
     let claim = mk(c, &ctx, "expense_claims", json!({"employee_id":ann,"date":today,"notes":"Site visit","lines":[

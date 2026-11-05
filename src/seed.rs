@@ -138,6 +138,13 @@ pub async fn create_tenant(c: &mut PgConnection, user: Uuid, name: &str, currenc
         sqlx::query("insert into payment_terms (code, name, net_days) values ($1,$2,$3)").bind(code).bind(nm).bind(days).execute(&mut *c).await?;
     }
     sqlx::query("update accounts set intercompany = true where code = '1400'").execute(&mut *c).await?;
+    for (level, days, subject, body) in [
+        (1, 7, "A reminder about your account", "Our records show the invoices below are past their due date. If you have already paid, thank you, and please ignore this letter. If not, please pay them as soon as you can."),
+        (2, 30, "Your account is overdue", "The invoices below are now well past their due date, and we have not heard from you. Please pay them within seven days, or contact us if there is a problem."),
+        (3, 60, "Final reminder before further action", "Despite earlier reminders, the invoices below remain unpaid. Please pay them within seven days. If we do not hear from you, we may take further steps to recover this debt."),
+    ] {
+        sqlx::query("insert into dunning_levels (level, days_overdue, subject, body) values ($1,$2,$3,$4)").bind(level).bind(days).bind(subject).bind(body).execute(&mut *c).await?;
+    }
     sqlx::query("insert into warehouses (code, name) values ('MAIN','Main warehouse')").execute(&mut *c).await?;
     let year = chrono::Local::now().year();
     for y in [year - 1, year, year + 1] {

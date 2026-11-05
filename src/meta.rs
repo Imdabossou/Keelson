@@ -300,7 +300,11 @@ fn invoice(side: &'static str) -> Res {
         recalc: Some(if ar { "ar" } else { "ap" }),
         fields,
         lines: Some(invoice_lines_meta(ar)),
-        links: if ar { vec![Link { label: "EDI file", path: "/api/edi/outbound/invoice/{id}", when: vec!["released"] }] } else { vec![] },
+        links: if ar {
+            vec![Link { label: "PDF", path: "/api/pdf/ar_invoices/{id}", when: vec!["draft", "released", "void"] }, Link { label: "EDI file", path: "/api/edi/outbound/invoice/{id}", when: vec!["released"] }]
+        } else {
+            vec![Link { label: "PDF", path: "/api/pdf/ap_bills/{id}", when: vec!["draft", "released", "void"] }]
+        },
         actions: if ar {
             vec![release, act("email", "Email", &["released"], "ar.post").params(vec![text("to", "Send to")]), act("pay_link", "Card payment link", &["released"], "ar.post"), apply, void, duplicate, repeat]
         } else {
@@ -730,13 +734,42 @@ fn all() -> Vec<Res> {
         &["code", "name", "email"],
         party_fields(vec![money("credit_limit", "Credit limit"), rf("salesperson_id", "Salesperson", "employees"), money("balance", "Balance").ro().ls()]),
     ));
+    if let Some(c) = v.last_mut() {
+        c.links = vec![Link { label: "Statement", path: "/api/pdf/statement/{id}", when: vec![""] }];
+        c.actions = vec![act("email_statement", "Email statement", &[], "ar.post").params(vec![date("from", "Since").req(), text("to", "Send to, blank for their email")])];
+    }
     v.push(invoice("ar"));
     v.push(payment("ar"));
+    v.push(master(
+        Res { importable: false, ..base("dunning_levels", "Reminder levels", "Reminder level", "ar", "dunning_levels", "subject", "level") },
+        &["subject"],
+        vec![int("level", "Level").req().ls(), int("days_overdue", "Days overdue").req().ls(), text("subject", "Subject").req().ls(), long("body", "Wording").req()],
+    ));
+    v.push(Res {
+        search: vec!["number"],
+        can_create: false,
+        can_edit: false,
+        number: Some(("dunning", "REM-")),
+        links: vec![Link { label: "PDF", path: "/api/pdf/dunning_letters/{id}", when: vec![""] }],
+        fields: vec![
+            text("number", "Number").ro().ls(),
+            rf("party_id", "Customer", "customers").ro().ls(),
+            int("level", "Level").ro().ls(),
+            date("date", "Date").ro().ls(),
+            money("total_overdue", "Overdue").ro().ls(),
+            text("emailed_to", "Emailed to").ro().ls(),
+            f("emailed_at", "Emailed at", "datetime").ro(),
+        ],
+        actions: vec![act("email_letter", "Email letter", &[], "ar.post").primary()],
+        collection_actions: vec![act("run", "Write reminder letters", &[], "ar.post").params(vec![date("date", "As of").req().def("today")])],
+        ..base("dunning_letters", "Reminder letters", "Reminder letter", "ar", "dunning_letters", "number", "date desc, number desc")
+    });
     // ---------- Payables
     v.push(master(
         Res {
             fixed: vec![("is_vendor", "true")],
             lookup_extra: vec!["currency", "terms_id", "tax_code_id"],
+            hidden: vec!["credit_limit", "salesperson_id"],
             computed: vec![("balance", "(select coalesce(sum(case i.doc_type when 'credit' then -i.open_base else i.open_base end),0) from invoices i where i.party_id = t.id and i.side = 'ap' and i.status = 'released') - (select coalesce(sum(p.unapplied_base),0) from payments p where p.party_id = t.id and p.side = 'ap' and p.status = 'released')")],
             ..base("vendors", "Vendors", "Vendor", "ap", "business_accounts", "code || ' ' || name", "code")
         },
@@ -1014,6 +1047,7 @@ fn all() -> Vec<Res> {
             status(&["draft", "open", "closed", "cancelled"]),
         ],
         lines: Some(order_lines(true)),
+        links: vec![Link { label: "PDF", path: "/api/pdf/sales_orders/{id}", when: vec!["draft", "open", "closed"] }],
         actions: vec![
             act("confirm", "Confirm order", &["draft"], "sales.post").primary(),
             act("create_shipment", "Create shipment", &["open"], "sales.post").primary(),
@@ -1046,7 +1080,7 @@ fn all() -> Vec<Res> {
             fixed: true,
             fields: vec![rf("item_id", "Item", "items").ro(), qty("qty", "Quantity").req(), text("lots", "Lots or serials"), text("bin", "Bin"), money("value", "Cost").ro()],
         }),
-        links: vec![Link { label: "EDI file", path: "/api/edi/outbound/shipment/{id}", when: vec!["released"] }],
+        links: vec![Link { label: "Pick list", path: "/api/pdf/shipments/{id}", when: vec!["draft"] }, Link { label: "Delivery note", path: "/api/pdf/shipments/{id}", when: vec!["released"] }, Link { label: "EDI file", path: "/api/edi/outbound/shipment/{id}", when: vec!["released"] }],
         actions: vec![act("release", "Release", &["draft"], "inventory.post").primary()],
         // Sales raises the shipment; the warehouse confirms what actually left.
         ..base("shipments", "Shipments", "Shipment", "inventory", "shipments", "number", "date desc, number desc")
@@ -1135,6 +1169,7 @@ fn all() -> Vec<Res> {
             status(&["draft", "open", "closed", "cancelled"]),
         ],
         lines: Some(order_lines(false)),
+        links: vec![Link { label: "PDF", path: "/api/pdf/purchase_orders/{id}", when: vec!["draft", "open", "closed"] }],
         actions: vec![
             act("approve", "Approve order", &["draft"], "purchasing.post").primary(),
             act("create_receipt", "Create receipt", &["open"], "purchasing.post").primary(),
@@ -1203,7 +1238,7 @@ fn all() -> Vec<Res> {
     v.push(master(
         // Everyone with a project can see who people are. Pay and personal details are for payroll only.
         Res {
-            hidden: vec!["annual_salary", "hourly_wage", "tax_code", "tax_reference", "date_of_birth", "gender", "address", "postcode", "student_loan_plan", "postgraduate_loan", "pension_member", "pay_basis", "start_date", "leave_date"],
+            hidden: vec!["payroll_active", "annual_salary", "hourly_wage", "tax_code", "tax_reference", "date_of_birth", "gender", "address", "postcode", "student_loan_plan", "postgraduate_loan", "pension_member", "pay_basis", "start_date", "leave_date"],
             ..base("employees", "Employees", "Employee", "projects", "employees", "code || ' ' || name", "code")
         },
         &["code", "name", "email"],
@@ -1423,7 +1458,7 @@ fn all() -> Vec<Res> {
             act("release", "Release", &["draft"], "payroll.post").confirm("Post this pay run to the ledger? Its figures can no longer change."),
             act("pay", "Record payment", &["released"], "payroll.post").primary().confirm("Record the net pay as paid from the bank?"),
         ],
-        links: vec![Link { label: "FPS file", path: "/api/payroll/runs/{id}/fps.xml", when: vec!["released", "paid"] }],
+        links: vec![Link { label: "Payslips", path: "/api/pdf/pay_runs/{id}", when: vec!["released", "paid"] }, Link { label: "FPS file", path: "/api/payroll/runs/{id}/fps.xml", when: vec!["released", "paid"] }],
         ..base("pay_runs", "Pay runs", "Pay run", "payroll", "pay_runs", "number", "pay_date desc, number desc")
     });
     v.push(master(

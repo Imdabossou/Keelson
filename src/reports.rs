@@ -49,6 +49,14 @@ async fn rows(c: &mut PgConnection, sql: &str) -> Result<Vec<Value>> {
     Ok(sqlx::query_scalar(AssertSqlSafe(format!("select to_jsonb(x) from ({sql}) x"))).fetch_all(&mut *c).await?)
 }
 
+/// Reads a figure back out of a report row.
+pub fn decimal(v: &Value) -> Option<Decimal> {
+    match v {
+        Value::Number(x) => Decimal::from_str(&x.to_string()).ok(),
+        _ => None,
+    }
+}
+
 const NOT_DRAFT: &str = "j.status <> 'draft'";
 
 /// Code, name, type, report section and balance of an account.
@@ -344,7 +352,7 @@ async fn aging(c: &mut PgConnection, q: &Q, side: &str) -> Result<Value> {
     Ok(json!({"columns": [col("code","Code","text"), col("name","Name","text"), col("current","Not yet due","money"), col("d30","1-30 days","money"), col("d60","31-60 days","money"), col("d90","61-90 days","money"), col("over90","Over 90 days","money"), col("total","Total","money")], "rows": out}))
 }
 
-async fn customer_statement(c: &mut PgConnection, q: &Q) -> Result<Value> {
+pub async fn customer_statement(c: &mut PgConnection, q: &Q) -> Result<Value> {
     let party = p_uuid(q, "party_id")?;
     let from = p_date(q, "from", year_start())?;
     let to = p_date(q, "to", today())?;
