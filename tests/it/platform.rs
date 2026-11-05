@@ -274,8 +274,13 @@ async fn concurrent_shipments_cannot_oversell_stock() {
     for _ in 0..6 {
         let so = w.c.make("sales_orders", json!({"party_id":w.customer,"warehouse_id":w.wh,"lines":[{"item_id":w.widget,"qty":"2"}]})).await;
         w.c.act("sales_orders", &so, "confirm", json!({})).await;
-        shipments.push(w.c.act("sales_orders", &so, "create_shipment", json!({})).await["redirect"]["id"].as_str().unwrap().to_string());
+        // Five units are enough for the first two orders and half the third. After that, there is nothing to send.
+        let made = w.c.act_raw("sales_orders", &so, "create_shipment", json!({})).await;
+        if made.0 == StatusCode::OK {
+            shipments.push(made.1["redirect"]["id"].as_str().unwrap().to_string());
+        }
     }
+    assert_eq!(shipments.len(), 3);
     let tasks: Vec<_> = shipments
         .iter()
         .map(|id| {
@@ -290,9 +295,10 @@ async fn concurrent_shipments_cannot_oversell_stock() {
             ok += 1;
         }
     }
-    assert_eq!(ok, 2, "5 units cover exactly two shipments of 2");
+    assert_eq!(ok, 3, "2, 2 and the 1 left");
     let v = w.c.report("stock_valuation", "").await;
-    assert_eq!(num(&v[0]["qty"]), d("1"));
+    assert!(v.iter().all(|r| num(&r["qty"]) >= d("0")), "{v:?}");
+    assert!(v.is_empty() || num(&v[0]["qty"]) == d("0"), "{v:?}");
     assert_books_balance(&mut w.c).await;
 }
 

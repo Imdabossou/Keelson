@@ -31,7 +31,7 @@ fn label_of(r: &Res) -> String {
 
 /// Only records that are events in a business's life: pointing at a tax code does not make an invoice related to it.
 fn is_document(r: &Res) -> bool {
-    r.number.is_some() || r.fields.iter().any(|f| f.name == "status") || matches!(r.name, "contacts" | "activities" | "cases" | "opportunities")
+    r.number.is_some() || r.fields.iter().any(|f| f.name == "status") || matches!(r.name, "contacts" | "activities" | "cases" | "opportunities" | "customer_sites")
 }
 
 async fn group(c: &mut PgConnection, r: &Res, condition: &str, id: Uuid) -> Result<Option<Value>> {

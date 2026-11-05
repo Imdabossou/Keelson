@@ -270,3 +270,146 @@ async fn group_reports_show_what_belongs_to_outside_shareholders() {
     assert_eq!(num(&row("Of the profit, for outside shareholders")["total"]), d("20"));
     assert_eq!(num(&row("Of the profit, for the group's owners")["total"]), d("60"));
 }
+
+async fn stock_up(w: &mut World, sku: &str, qty: &str) -> String {
+    let item = match w.c.get(&format!("/api/r/items?filter.sku={sku}")).await["rows"][0]["id"].as_str() {
+        Some(id) => id.to_string(),
+        None => w.c.make("items", json!({"sku":sku,"name":sku,"type":"stock","sale_price":"10"})).await,
+    };
+    let adj = w.c.lookup_id("accounts", "5200").await;
+    let d = w.c.make("stock_docs", json!({"type":"receipt","warehouse_id":w.wh,"offset_account_id":adj,"lines":[{"item_id":item,"qty":qty,"unit_cost":"4"}]})).await;
+    w.c.act("stock_docs", &d, "release", json!({})).await;
+    item
+}
+
+async fn open_order(w: &mut World, item: &str, qty: &str, date: &str, priority: i32) -> String {
+    let so = w.c.make("sales_orders", json!({"party_id":w.customer,"warehouse_id":w.wh,"date":date,"priority":priority,"lines":[{"item_id":item,"qty":qty}]})).await;
+    w.c.act("sales_orders", &so, "confirm", json!({})).await;
+    so
+}
+
+#[tokio::test]
+async fn the_oldest_order_gets_the_stock_first_and_the_rest_waits_on_back_order() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let item = stock_up(&mut w, "RES", "10").await;
+    // 6 for the first and 6 for the second, with 10 on the shelf: 6 and 4, and 2 short.
+    let first = open_order(&mut w, &item, "6", "2026-03-01", 5).await;
+    let second = open_order(&mut w, &item, "6", "2026-03-02", 5).await;
+    let row = |v: &Value| v["rows"][0].clone();
+    let a = w.c.get(&format!("/api/r/sales_orders/{first}/stock")).await;
+    assert_eq!(num(&row(&a)["reserved"]), d("6"), "{a}");
+    assert_eq!(num(&row(&a)["short"]), d("0"));
+    let b = w.c.get(&format!("/api/r/sales_orders/{second}/stock")).await;
+    assert_eq!(num(&row(&b)["reserved"]), d("4"));
+    assert_eq!(num(&row(&b)["short"]), d("2"));
+    let it = w.c.get(&format!("/api/r/items/{item}")).await;
+    assert_eq!(num(&it["on_hand"]), d("10"));
+    assert_eq!(num(&it["promised"]), d("12"));
+    assert_eq!(num(&it["available"]), d("-2"));
+    let back = w.c.get("/api/reports/back_orders").await;
+    assert_eq!(back["rows"].as_array().unwrap().len(), 1, "{back}");
+    assert_eq!(num(&back["rows"][0]["short"]), d("2"));
+    let avail = w.c.get("/api/reports/stock_availability").await;
+    let line = avail["rows"].as_array().unwrap().iter().find(|r| r["sku"] == "RES").unwrap().clone();
+    assert_eq!(num(&line["free"]), d("0"));
+
+    // The later order ships only what is its turn, and the rest stays open.
+    let sh2 = w.c.act("sales_orders", &second, "create_shipment", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    assert_eq!(num(&w.c.get(&format!("/api/r/shipments/{sh2}")).await["lines"][0]["qty"]), d("4"));
+    // Trying to take more than its turn by editing the shipment is refused.
+    let mut lines = w.c.get(&format!("/api/r/shipments/{sh2}")).await["lines"].clone();
+    lines[0]["qty"] = json!("5");
+    w.c.call("PUT", &format!("/api/r/shipments/{sh2}"), Some(json!({"lines":lines}))).await;
+    assert_eq!(w.c.act_raw("shipments", &sh2, "release", json!({})).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    lines[0]["qty"] = json!("4");
+    w.c.call("PUT", &format!("/api/r/shipments/{sh2}"), Some(json!({"lines":lines}))).await;
+    w.c.act("shipments", &sh2, "release", json!({})).await;
+    // That left 6 on the shelf, all still the first order's.
+    assert_eq!(num(&row(&w.c.get(&format!("/api/r/sales_orders/{first}/stock")).await)["reserved"]), d("6"));
+    assert_eq!(w.c.act_raw("sales_orders", &second, "create_shipment", json!({})).await.0, StatusCode::UNPROCESSABLE_ENTITY, "nothing is its turn now");
+    // New stock goes to whoever is waiting, with no one having to do anything.
+    stock_up(&mut w, "RES", "2").await;
+    assert_eq!(num(&row(&w.c.get(&format!("/api/r/sales_orders/{second}/stock")).await)["reserved"]), d("2"));
+    assert_eq!(num(&row(&w.c.get(&format!("/api/r/sales_orders/{second}/stock")).await)["short"]), d("0"));
+    assert!(w.c.get("/api/reports/back_orders").await["rows"].as_array().unwrap().is_empty());
+    assert_books_balance(&mut w.c).await;
+}
+
+#[tokio::test]
+async fn a_rush_order_can_jump_the_queue_and_a_cancelled_one_lets_go() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let item = stock_up(&mut w, "RUSH", "5").await;
+    let old = open_order(&mut w, &item, "5", "2026-03-01", 5).await;
+    let rush = open_order(&mut w, &item, "5", "2026-03-05", 1).await;
+    let got = |v: &Value| num(&v["rows"][0]["reserved"]);
+    assert_eq!(got(&w.c.get(&format!("/api/r/sales_orders/{rush}/stock")).await), d("5"), "priority 1 goes first, though it is newer");
+    assert_eq!(got(&w.c.get(&format!("/api/r/sales_orders/{old}/stock")).await), d("0"));
+    w.c.act("sales_orders", &rush, "cancel", json!({})).await;
+    assert_eq!(got(&w.c.get(&format!("/api/r/sales_orders/{old}/stock")).await), d("5"), "the older order gets it back");
+    // Units of measure count in stock units: 2 boxes of 3 want 6.
+    let boxed = stock_up(&mut w, "BOXED", "7").await;
+    w.c.make("item_uoms", json!({"item_id":boxed,"uom":"box","factor":"3"})).await;
+    let so = w.c.make("sales_orders", json!({"party_id":w.customer,"warehouse_id":w.wh,"lines":[{"item_id":boxed,"qty":"3","uom":"box"}]})).await;
+    w.c.act("sales_orders", &so, "confirm", json!({})).await;
+    let s = w.c.get(&format!("/api/r/sales_orders/{so}/stock")).await;
+    assert_eq!(num(&s["rows"][0]["open"]), d("9"), "{s}");
+    assert_eq!(num(&s["rows"][0]["reserved"]), d("7"));
+    let sh = w.c.act("sales_orders", &so, "create_shipment", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    let q = num(&w.c.get(&format!("/api/r/shipments/{sh}")).await["lines"][0]["qty"]);
+    assert!(q * d("3") <= d("7"), "{q} boxes");
+}
+
+#[tokio::test]
+async fn orders_deliver_to_a_customers_site_and_the_note_keeps_what_it_said() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let other = w.c.make("customers", json!({"code":"OT","name":"Other"})).await;
+    let site = w.c.make("customer_sites", json!({"party_id":w.customer,"code":"LEEDS","name":"Leeds depot","address":"1 Mill Lane, Leeds","is_default":true})).await;
+    let second = w.c.make("customer_sites", json!({"party_id":w.customer,"code":"YORK","name":"York shop","address":"2 High St, York"})).await;
+    let theirs = w.c.make("customer_sites", json!({"party_id":other,"code":"X","name":"Elsewhere"})).await;
+    assert_ne!(w.c.call("POST", "/api/r/customer_sites", Some(json!({"party_id":w.customer,"code":"TWO","name":"Second usual","is_default":true}))).await.0, StatusCode::OK, "one usual site");
+    let item = stock_up(&mut w, "SITE", "5").await;
+    // The usual site unless told otherwise, and never someone else's.
+    let so = w.c.make("sales_orders", json!({"party_id":w.customer,"warehouse_id":w.wh,"lines":[{"item_id":item,"qty":"1"}]})).await;
+    assert_eq!(w.c.get(&format!("/api/r/sales_orders/{so}")).await["ship_to_id"], json!(site));
+    assert_eq!(w.c.call("POST", "/api/r/sales_orders", Some(json!({"party_id":w.customer,"ship_to_id":theirs,"lines":[{"item_id":item,"qty":"1"}]}))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    let chosen = w.c.make("sales_orders", json!({"party_id":w.customer,"warehouse_id":w.wh,"ship_to_id":second,"lines":[{"item_id":item,"qty":"1"}]})).await;
+    w.c.act("sales_orders", &chosen, "confirm", json!({})).await;
+    let sh = w.c.act("sales_orders", &chosen, "create_shipment", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    w.c.act("shipments", &sh, "release", json!({})).await;
+    // The site moves later. The note says where it really went.
+    w.c.call("PUT", &format!("/api/r/customer_sites/{second}"), Some(json!({"address":"9 New Road, York"}))).await;
+    let row = w.c.get(&format!("/api/r/shipments/{sh}")).await;
+    assert_eq!(row["ship_name"], "York shop");
+    assert_eq!(row["ship_address"], "2 High St, York");
+    let (s, _, pdf) = crate::external::get_bytes(&w.c, &format!("/api/pdf/shipments/{sh}")).await;
+    assert_eq!(s, StatusCode::OK);
+    let path = std::env::temp_dir().join(format!("{}.pdf", uuid::Uuid::new_v4()));
+    std::fs::write(&path, &pdf).unwrap();
+    if let Ok(o) = std::process::Command::new("pdftotext").args([path.to_str().unwrap(), "-"]).output() {
+        let text = String::from_utf8_lossy(&o.stdout);
+        assert!(text.contains("York shop") && text.contains("2 High St"), "{text}");
+    }
+    // A picker offers only this customer's sites.
+    let picks = w.c.get(&format!("/api/r/customer_sites/lookup?party={other}")).await;
+    assert_eq!(picks["rows"].as_array().unwrap().len(), 1, "{picks}");
+    // The customer's page lists them.
+    let r = w.c.get(&format!("/api/r/customers/{}/related", w.customer)).await;
+    assert!(r.to_string().contains("Leeds depot"), "{r}");
+}
+
+#[tokio::test]
+async fn a_till_sale_goes_ahead_of_waiting_orders_but_never_past_what_is_there() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let t = open_till(&mut w).await;
+    // All ten on the shelf are promised to an order. The customer at the till takes one anyway.
+    let so = open_order(&mut w, &t.item, "10", "2026-01-01", 1).await;
+    let sold = w.c.post("/api/pos/sale", json!({"session_id":t.session,"lines":[{"item_id":t.item,"qty":"1"}],"cash":"50"})).await;
+    assert_eq!(num(&sold["total"]), d("10"));
+    assert_eq!(num(&w.c.get(&format!("/api/r/sales_orders/{so}/stock")).await["rows"][0]["short"]), d("1"), "the order waits for one");
+    assert_eq!(w.c.call("POST", "/api/pos/sale", Some(json!({"session_id":t.session,"lines":[{"item_id":t.item,"qty":"10"}],"cash":"500"}))).await.0, StatusCode::UNPROCESSABLE_ENTITY, "nine left");
+    assert_books_balance(&mut w.c).await;
+}

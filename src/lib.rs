@@ -180,6 +180,7 @@ pub fn router(state: AppState) -> Router {
         .route("/opening/{kind}", post(opening::load))
         .route("/getting-started", get(opening::getting_started))
         .route("/getting-started/dismiss", post(opening::dismiss_setup))
+        .route("/r/sales_orders/{id}/stock", get(orders::order_stock))
         .route("/search", get(explore::search))
         .route("/r/{res}/{id}/related", get(explore::related))
         .route("/r/{res}/{id}/history", get(crud::history))

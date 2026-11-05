@@ -771,7 +771,11 @@ async function recordScreen(r, id) {
     }
   };
   const grid = h('div', { class: 'form-grid' });
-  const pickerFor = (f) => (['ar_invoices', 'ap_bills'].includes(f.target) ? () => ({ open: 1, party: rec.party_id }) : undefined);
+  const pickerFor = (f) => {
+    if (['ar_invoices', 'ap_bills'].includes(f.target)) return () => ({ open: 1, party: rec.party_id });
+    if (f.target === 'customer_sites') return () => ({ party: rec.party_id });
+    return undefined;
+  };
   // The fields most people need, with the rest a click away. Anything that has a value stays in sight.
   const extraGrid = h('div', { class: 'form-grid' });
   const isSet = (v) => v != null && v !== '' && v !== false && Number(v) !== 0;
@@ -918,6 +922,7 @@ async function recordScreen(r, id) {
   ];
   if (!isNew && r.name === 'workflows') parts.push(workflowDiagram(rec));
   if (!isNew && r.name === 'roles') parts.push(accessPanel(rec));
+  if (!isNew && r.name === 'sales_orders') parts.push(orderStockPanel(id));
   if (!isNew) parts.push(relatedPanel(r, id), activityPanel(r, id), h('div', { class: 'files-gap' }, filesPanel(r, id)));
   if (!isNew && (state.meta.staged || []).includes(r.name)) parts.unshift(stagePanel(r, id));
   shell(parts, { title: headerTitle, tag: statusTag(rec.status || rec.stage), back: `#/r/${r.name}`, actions });
@@ -930,6 +935,20 @@ async function resolveLabel(target, id) {
   const d = await api('GET', `/r/${target}/lookup`);
   d.rows.forEach((x) => { labelCache[target + ':' + x.id] = x.label; });
   return labelCache[key] || '';
+}
+
+// Where an open order's lines stand in the queue for stock.
+function orderStockPanel(id) {
+  const body = h('div', { class: 'table-wrap' });
+  const panel = h('div', { class: 'panel', hidden: true }, h('div', { class: 'panel-head' }, h('h2', {}, 'Stock for this order')), body);
+  guard(async () => {
+    const { rows } = await api('GET', `/r/sales_orders/${id}/stock`);
+    if (!rows.length) return;
+    body.replaceChildren(h('table', {}, h('thead', {}, h('tr', {}, ['Item', 'Still to ship', 'Reserved', 'On back order'].map((t, i) => h('th', { class: i ? 'n' : '', scope: 'col' }, t)))),
+      h('tbody', {}, rows.map((x) => h('tr', {}, h('td', {}, x.item), h('td', { class: 'n' }, qty(x.open)), h('td', { class: 'n' }, qty(x.reserved)), h('td', { class: 'n' }, qty(x.short)))))));
+    panel.hidden = false;
+  })();
+  return panel;
 }
 
 // What else is connected to this record, one click away.

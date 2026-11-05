@@ -75,9 +75,14 @@ async fn cannot_ship_stock_that_is_not_there_and_failure_leaves_no_trace() {
     let so = w.c.make("sales_orders", json!({"party_id":w.customer,"warehouse_id":w.wh,"lines":[{"item_id":w.widget,"qty":"5"}]})).await;
     w.c.act("sales_orders", &so, "confirm", json!({})).await;
     let sh = w.c.act("sales_orders", &so, "create_shipment", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    // It offers the one there is. Asking for all five anyway is refused, and leaves everything as it was.
+    let mut lines = w.c.read("shipments", &sh).await["lines"].clone();
+    assert_eq!(num(&lines[0]["qty"]), d("1"));
+    lines[0]["qty"] = json!("5");
+    w.c.call("PUT", &format!("/api/r/shipments/{sh}"), Some(json!({"lines":lines}))).await;
     let (s, v) = w.c.act_raw("shipments", &sh, "release", json!({})).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(v["error"].as_str().unwrap().contains("Not enough stock"), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("turn to ship"), "{v}");
     assert_eq!(w.c.read("shipments", &sh).await["status"], "draft");
     assert_eq!(num(&w.c.read("sales_orders", &so).await["lines"][0]["shipped_qty"]), d("0"));
     assert_books_balance(&mut w.c).await;

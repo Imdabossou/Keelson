@@ -84,6 +84,12 @@ pub async fn sale(ctx: Ctx, State(st): State<AppState>, Json(b): Json<Sale>) -> 
     body.insert("lines".into(), Value::Array(b.lines.iter().map(|l| json!({"item_id": l.item_id, "qty": l.qty})).collect()));
     let order = crud::create_record(&mut tx, &ctx, orders, body).await?;
     Box::pin(actions::dispatch(&mut tx, &ctx, orders, order, "confirm", &Value::Null)).await?;
+    // It is in the customer's hands, so it goes first. Short even then, it can't be sold.
+    sqlx::query("update sales_orders set priority = 0 where id = $1").bind(order).execute(&mut *tx).await?;
+    let short: Option<String> = sqlx::query_scalar("select i.sku from stock_reservations r join items i on i.id = r.item_id where r.order_id = $1 and r.short > 0 limit 1").bind(order).fetch_optional(&mut *tx).await?;
+    if let Some(sku) = short {
+        return rule(format!("Not enough {sku} in stock at this till's warehouse."));
+    }
     let stock: bool = sqlx::query_scalar("select exists(select 1 from sales_order_lines l join items i on i.id = l.item_id where l.order_id = $1 and i.type in ('stock','kit'))").bind(order).fetch_one(&mut *tx).await?;
     if stock {
         let shipment = id_of(Box::pin(actions::dispatch(&mut tx, &ctx, orders, order, "create_shipment", &Value::Null)).await?)?;

@@ -352,7 +352,7 @@ pub async fn lookup(ctx: Ctx, State(st): State<AppState>, Path(name): Path<Strin
     if r.table == "invoices" && q.get("open").is_some_and(|v| v == "1") {
         w.push_str(" and r.status = 'released' and r.doc_type = 'invoice' and r.open_balance > 0");
     }
-    if r.table == "invoices" {
+    if matches!(r.table, "invoices" | "customer_sites") {
         // Parsed as a uuid first, so only a well-formed id can reach the SQL text.
         if let Some(p) = q.get("party").and_then(|s| Uuid::parse_str(s).ok()) {
             w.push_str(&format!(" and r.party_id = '{p}'"));
@@ -667,6 +667,16 @@ fn body_map(v: Value) -> Result<Map<String, Value>> {
 pub async fn create_record(c: &mut PgConnection, ctx: &Ctx, r: &Res, mut body: Map<String, Value>) -> Result<Uuid> {
     drop_closed_fields(ctx, r, &mut body);
     check_branch(ctx, r, &mut body, true)?;
+    // A customer's usual delivery site, unless someone chose another.
+    if r.table == "sales_orders" && body.get("ship_to_id").is_none_or(|v| v.is_null() || v == "") {
+        let party = body.get("party_id").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok());
+        if let Some(party) = party {
+            let usual: Option<Uuid> = sqlx::query_scalar("select id from customer_sites where party_id = $1 and is_default and active").bind(party).fetch_optional(&mut *c).await?;
+            if let Some(site) = usual {
+                body.insert("ship_to_id".into(), json!(site));
+            }
+        }
+    }
     // With just the one warehouse there is nothing to ask. Otherwise it stays blank until someone chooses.
     if r.fields.iter().any(|f| f.name == "warehouse_id" && !f.readonly) && body.get("warehouse_id").is_none_or(|v| v.is_null() || v == "") {
         let only: Vec<Uuid> = sqlx::query_scalar("select id from warehouses limit 2").fetch_all(&mut *c).await?;

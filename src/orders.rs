@@ -96,21 +96,48 @@ pub async fn create_shipment(c: &mut PgConnection, id: Uuid) -> Result<Uuid> {
     if lines.is_empty() {
         return rule("Nothing is left to ship on this order.");
     }
+    // Only what is this order's turn to have. The rest stays on back order until stock comes in.
+    let mut to_ship: Vec<(Uuid, Uuid, Decimal)> = vec![];
+    for l in &lines {
+        let (line, open): (Uuid, Decimal) = (l.get("id"), l.get("open"));
+        let cap: Option<Decimal> = sqlx::query_scalar(
+            "select r.reserved / l.uom_factor - coalesce((select sum(x.qty) from shipment_lines x join shipments s on s.id = x.shipment_id where x.order_line_id = l.id and s.status = 'draft'), 0)
+             from stock_reservations r join sales_order_lines l on l.id = r.order_line_id where r.order_line_id = $1",
+        )
+        .bind(line)
+        .fetch_optional(&mut *c)
+        .await?;
+        // Kits are not queued here: their parts are checked as they ship.
+        let qty = match cap {
+            Some(cap) => open.min(cap.max(Decimal::ZERO)),
+            None => open,
+        };
+        if qty > Decimal::ZERO {
+            to_ship.push((line, l.get("item_id"), qty));
+        }
+    }
+    if to_ship.is_empty() {
+        return rule("Everything left on this order is on back order: the stock there is not enough, or is promised to earlier orders.");
+    }
+    let site = sqlx::query("select s.id, s.name, s.address from sales_orders o join customer_sites s on s.id = o.ship_to_id where o.id = $1").bind(id).fetch_optional(&mut *c).await?;
     let number = gl::next_number(c, "shipment", "SHP-").await?;
-    let sid: Uuid = sqlx::query_scalar("insert into shipments (number, order_id, party_id, warehouse_id, date) values ($1,$2,$3,$4,current_date) returning id")
+    let sid: Uuid = sqlx::query_scalar("insert into shipments (number, order_id, party_id, warehouse_id, date, ship_to_id, ship_name, ship_address) values ($1,$2,$3,$4,current_date,$5,$6,$7) returning id")
         .bind(number)
         .bind(id)
         .bind(o.get::<Uuid, _>("party_id"))
         .bind(wh)
+        .bind(site.as_ref().map(|r| r.get::<Uuid, _>("id")))
+        .bind(site.as_ref().map(|r| r.get::<String, _>("name")))
+        .bind(site.as_ref().and_then(|r| r.get::<Option<String>, _>("address")))
         .fetch_one(&mut *c)
         .await?;
-    for (i, l) in lines.iter().enumerate() {
+    for (i, (line, item, qty)) in to_ship.iter().enumerate() {
         sqlx::query("insert into shipment_lines (shipment_id, line_no, order_line_id, item_id, qty) values ($1,$2,$3,$4,$5)")
             .bind(sid)
             .bind(i as i32 + 1)
-            .bind(l.get::<Uuid, _>("id"))
-            .bind(l.get::<Uuid, _>("item_id"))
-            .bind(l.get::<Decimal, _>("open"))
+            .bind(line)
+            .bind(item)
+            .bind(qty)
             .execute(&mut *c)
             .await?;
     }
@@ -143,6 +170,13 @@ pub async fn release_shipment(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resu
     let mut gl_lines = vec![];
     for l in &lines {
         let (item, qty, ol): (Uuid, Decimal, Uuid) = (l.get("item_id"), l.get("qty"), l.get("order_line_id"));
+        // Stock promised to an earlier order is theirs, even if it is on the shelf.
+        let reserved: Option<Decimal> = sqlx::query_scalar("select reserved from stock_reservations where order_line_id = $1").bind(ol).fetch_optional(&mut *c).await?;
+        if let Some(reserved) = reserved
+            && qty * l.get::<Decimal, _>("uom_factor") > reserved
+        {
+            return rule(format!("Only {} of this line is this order's turn to ship. The rest is promised to earlier orders, or not in stock. Give the order a higher priority if it should go first.", reserved.normalize()));
+        }
         let upd = sqlx::query("update sales_order_lines set shipped_qty = shipped_qty + $2 where id = $1 and shipped_qty + $2 <= qty").bind(ol).bind(qty).execute(&mut *c).await?;
         if upd.rows_affected() == 0 {
             return rule("This shipment is for more than is left open on the order.");
@@ -514,4 +548,19 @@ pub async fn refresh_purchase_status(c: &mut PgConnection, bill: Uuid) -> Result
     .execute(&mut *c)
     .await?;
     Ok(())
+}
+
+/// How far each line of an order has got in the queue for stock.
+pub async fn order_stock(ctx: crate::ctx::Ctx, axum::extract::State(st): axum::extract::State<crate::AppState>, axum::extract::Path(id): axum::extract::Path<Uuid>) -> Result<axum::Json<serde_json::Value>> {
+    ctx.need_res(meta::find("sales_orders").expect("defined"), "read")?;
+    let mut tx = ctx.begin(&st).await?;
+    let rows: Vec<serde_json::Value> = sqlx::query_scalar(
+        "select jsonb_build_object('item', i.sku || ' ' || i.name, 'open', r.open_qty, 'reserved', r.reserved, 'short', r.short)
+         from stock_reservations r join items i on i.id = r.item_id join sales_order_lines l on l.id = r.order_line_id where r.order_id = $1 order by l.line_no",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(axum::Json(serde_json::json!({"rows": rows})))
 }

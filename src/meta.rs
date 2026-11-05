@@ -1469,11 +1469,30 @@ fn all() -> Vec<Res> {
         }),
         ..base("price_lists", "Price lists", "Price list", "sales", "price_lists", "code || ' ' || name", "code")
     });
+    v.push(master(
+        base("customer_sites", "Delivery sites", "Delivery site", "ar", "customer_sites", "code || ' ' || name", "code"),
+        &["code", "name", "address"],
+        vec![
+            rf("party_id", "Customer", "customers").req().ls(),
+            text("code", "Code").req().ls(),
+            text("name", "Name").req().ls(),
+            long("address", "Address"),
+            text("contact", "Contact").ls(),
+            text("phone", "Phone"),
+            text("email", "Email"),
+            boolean("is_default", "Usual site").ls(),
+            boolean("active", "Active").def("true").ls(),
+        ],
+    ));
     // ---------- Inventory
     v.push(master(
         Res {
             lookup_extra: vec!["name", "sale_price", "last_cost", "tax_code_id"],
-            computed: vec![("on_hand", "(select coalesce(sum(b.qty),0) from stock_balances b where b.item_id = t.id)")],
+            computed: vec![
+                ("on_hand", "(select coalesce(sum(b.qty),0) from stock_balances b where b.item_id = t.id)"),
+                ("promised", "(select coalesce(sum(r.open_qty),0) from stock_reservations r where r.item_id = t.id)"),
+                ("available", "((select coalesce(sum(b.qty),0) from stock_balances b where b.item_id = t.id) - (select coalesce(sum(r.open_qty),0) from stock_reservations r where r.item_id = t.id))"),
+            ],
             ..base("items", "Items", "Item", "inventory", "items", "sku || ' ' || name", "sku")
         },
         &["sku", "name"],
@@ -1491,6 +1510,8 @@ fn all() -> Vec<Res> {
             money("sale_price", "Sale price").ls(),
             money("last_cost", "Last cost").ls(),
             qty("on_hand", "On hand").ro().ls(),
+            qty("promised", "Promised to orders").ro(),
+            qty("available", "Available").ro().ls(),
             qty("reorder_point", "Reorder point"),
             rf("tax_code_id", "Tax", "tax_codes"),
             text("tax_category", "Tax category"),
@@ -1811,7 +1832,9 @@ fn all() -> Vec<Res> {
             rf("party_id", "Customer", "customers").req().ls(),
             date("date", "Date").req().def("today").ls(),
             rf("currency", "Currency", "currencies"),
+            rf("ship_to_id", "Deliver to site", "customer_sites"),
             rf("warehouse_id", "Ship from", "warehouses"),
+            int("priority", "Stock priority, 1 first").def("5"),
             rf("branch_id", "Branch", "branches"),
             rf("project_id", "Project", "projects"),
             rf("salesperson_id", "Salesperson", "employees"),
@@ -1845,6 +1868,8 @@ fn all() -> Vec<Res> {
             text("number", "Number").ro().ls(),
             rf("order_id", "Order", "sales_orders").ro().ls(),
             rf("party_id", "Customer", "customers").ro().ls(),
+            text("ship_name", "Deliver to").ro().ls(),
+            long("ship_address", "Delivery address").ro(),
             rf("warehouse_id", "Warehouse", "warehouses").req().ls(),
             date("date", "Date").req().ls(),
             text("carrier", "Carrier").ls(),
@@ -2811,7 +2836,7 @@ fn all() -> Vec<Res> {
 const MORE_DETAILS: &[(&str, &[&str])] = &[
     ("ar_invoices", &["rate", "branch_id", "salesperson_id", "retainage_percent", "retained", "discount_date", "discount_amount"]),
     ("ap_bills", &["rate", "branch_id", "retainage_percent", "retained", "discount_date", "discount_amount"]),
-    ("sales_orders", &["rate", "branch_id", "project_id", "salesperson_id"]),
+    ("sales_orders", &["rate", "branch_id", "project_id", "salesperson_id", "priority"]),
     ("purchase_orders", &["rate", "branch_id", "project_id"]),
     ("items", &["variant_of", "attributes", "std_cost", "tax_category", "revenue_account_id", "expense_account_id", "cogs_account_id", "inventory_account_id", "last_counted_on"]),
     ("customers", &["tax_zone_id", "salesperson_id", "price_list_id", "discount_percent", "latitude", "longitude"]),
@@ -2830,6 +2855,9 @@ fn all_with_details() -> Vec<Res> {
         if r.name == "ap_bills" {
             r.fields.retain(|f| f.name != "salesperson_id");
             r.hidden.push("salesperson_id");
+        }
+        if r.name == "shipments" {
+            r.hidden.push("ship_to_id");
         }
         if matches!(r.name, "ar_invoices" | "ap_bills") {
             r.hidden.push("opening");
@@ -2894,6 +2922,8 @@ pub static REPORTS: LazyLock<Vec<Report>> = LazyLock::new(|| {
         rep("bank_reconciliation", "Bank reconciliation", "cash", vec![rf("bank_account_id", "Bank account", "bank_accounts").req(), date("as_of", "As of").req().def("today")]),
         rep("stock_valuation", "Stock valuation", "inventory", vec![]),
         rep("reorder", "Items to reorder", "inventory", vec![]),
+        rep("stock_availability", "Stock availability", "inventory", vec![]),
+        rep("back_orders", "Back orders", "sales", vec![]),
         rep("stock_by_location", "Stock by lot and bin", "inventory", vec![]),
         rep("open_cases", "Open cases", "crm", vec![]),
         rep("contract_renewals", "Contracts coming to an end", "ar", vec![]),

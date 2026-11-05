@@ -510,6 +510,24 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
             "select i.sku, i.name, w.code as warehouse, b.qty, case when b.qty > 0 then round(b.value / b.qty, 4) else 0 end as avg_cost, b.value
              from stock_balances b join items i on i.id = b.item_id join warehouses w on w.id = b.warehouse_id where b.qty <> 0 or b.value <> 0 order by i.sku, w.code".into(),
         ),
+        "stock_availability" => (
+            vec![col("sku","SKU","text"), col("name","Item","text"), col("warehouse","Warehouse","text"), col("on_hand","On hand","qty"), col("promised","Promised to orders","qty"), col("free","Free","qty"), col("on_order","On order","qty")],
+            "select i.sku, i.name, w.code as warehouse, coalesce(b.qty, 0) as on_hand,
+                    coalesce((select sum(r.open_qty) from stock_reservations r where r.item_id = i.id and r.warehouse_id = w.id), 0) as promised,
+                    coalesce(b.qty, 0) - coalesce((select sum(r.reserved) from stock_reservations r where r.item_id = i.id and r.warehouse_id = w.id), 0) as free,
+                    coalesce((select sum((l.qty - l.received_qty) * l.uom_factor) from purchase_order_lines l join purchase_orders o on o.id = l.order_id where l.item_id = i.id and o.warehouse_id = w.id and o.status = 'open'), 0) as on_order
+             from items i cross join warehouses w left join stock_balances b on b.item_id = i.id and b.warehouse_id = w.id
+             where i.type = 'stock' and (coalesce(b.qty, 0) <> 0
+               or exists (select 1 from stock_reservations r where r.item_id = i.id and r.warehouse_id = w.id)
+               or exists (select 1 from purchase_order_lines l join purchase_orders o on o.id = l.order_id where l.item_id = i.id and o.warehouse_id = w.id and o.status = 'open' and l.qty > l.received_qty))
+             order by i.sku, w.code".into(),
+        ),
+        "back_orders" => (
+            vec![col("number","Order","text"), col("customer","Customer","text"), col("date","Ordered","date"), col("sku","SKU","text"), col("name","Item","text"), col("open_qty","Still to ship","qty"), col("reserved","Reserved","qty"), col("short","Short","qty")],
+            "select o.number, b.name as customer, o.date, i.sku, i.name, r.open_qty, r.reserved, r.short
+             from stock_reservations r join sales_orders o on o.id = r.order_id join business_accounts b on b.id = o.party_id join items i on i.id = r.item_id
+             where r.short > 0 order by o.priority, o.date, o.number".into(),
+        ),
         "reorder" => (
             vec![col("sku","SKU","text"), col("name","Item","text"), col("on_hand","On hand","qty"), col("on_order","On order","qty"), col("reorder_point","Reorder point","qty"), col("shortfall","Shortfall","qty")],
             "select * from (select i.sku, i.name, coalesce((select sum(qty) from stock_balances b where b.item_id = i.id),0) as on_hand,

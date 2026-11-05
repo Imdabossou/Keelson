@@ -466,7 +466,7 @@ async fn wave_pdf(c: &mut PgConnection, tenant: Uuid, id: Uuid) -> Result<(Strin
 }
 
 async fn shipment_pdf(c: &mut PgConnection, tenant: Uuid, id: Uuid) -> Result<(String, Vec<u8>)> {
-    let h = sqlx::query("select s.number, s.date, s.warehouse_id, s.status, o.reference, b.name as party, b.address, w.name as warehouse from shipments s join sales_orders o on o.id = s.order_id join business_accounts b on b.id = s.party_id join warehouses w on w.id = s.warehouse_id where s.id = $1").bind(id).fetch_one(&mut *c).await?;
+    let h = sqlx::query("select s.number, s.date, s.warehouse_id, s.status, s.ship_name, s.ship_address, o.reference, b.name as party, b.address, w.name as warehouse from shipments s join sales_orders o on o.id = s.order_id join business_accounts b on b.id = s.party_id join warehouses w on w.id = s.warehouse_id where s.id = $1").bind(id).fetch_one(&mut *c).await?;
     let brand = branding(c, tenant).await?;
     let number: String = h.get("number");
     let picking = h.get::<String, _>("status") == "draft";
@@ -475,7 +475,14 @@ async fn shipment_pdf(c: &mut PgConnection, tenant: Uuid, id: Uuid) -> Result<(S
     if let Some(r) = h.get::<Option<String>, _>("reference").filter(|r| !r.is_empty()) {
         facts.push(("Your order".to_string(), r));
     }
-    s.parties("Deliver to", &h.get::<String, _>("party"), h.get::<Option<String>, _>("address").as_deref(), &facts);
+    // The site it went to, as it was then, or the customer's main address.
+    let party = h.get::<String, _>("party");
+    let shown = match h.get::<Option<String>, _>("ship_name") {
+        Some(site) => format!("{party}, {site}"),
+        None => party,
+    };
+    let address = h.get::<Option<String>, _>("ship_address").or(h.get("address"));
+    s.parties("Deliver to", &shown, address.as_deref(), &facts);
     let cols = [
         Col { label: "SKU", x: LEFT, width: 80.0, right: false },
         Col { label: "Item", x: 125.0, width: 190.0, right: false },
