@@ -486,6 +486,7 @@ async function recordScreen(r, id) {
     if (out === false) return;
     if (out && out.redirect) { go(`#/r/${out.redirect.res}/${out.redirect.id}`); return; }
     if (a.name === 'email') { setMsg('Email sent.', 'ok'); return; }
+    if (out && out.go && out.url) { location.href = out.url; return; }
     if (out && out.message) { state.dirty = false; await render(); setMsg(out.message, 'ok'); return; }
     state.dirty = false;
     await render();
@@ -949,6 +950,23 @@ function payrollPanel() {
   return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Payroll')), body);
 }
 
+function onlinePaymentsPanel() {
+  const body = h('div', { class: 'panel-body' }, 'Loading');
+  guard(async () => {
+    const d = await api('GET', '/admin/online-payments');
+    const c = d.config || {};
+    const v = { stripe_secret_key: '', webhook_secret: '', bank_account_id: c.bank_account_id || null, enabled: c.enabled !== false };
+    body.replaceChildren(h('p', {}, 'Let customers pay invoices by card with your own Stripe account. Add this webhook in Stripe for checkout.session.completed:'), h('div', { class: 'secret' }, d.webhook_url), h('p', {}),
+      h('div', { class: 'form-grid' },
+        field({ name: 'stripe_secret_key', label: d.config ? 'Stripe secret key, blank to keep' : 'Stripe secret key', kind: 'text' }, v, false),
+        field({ name: 'webhook_secret', label: d.config ? 'Webhook secret, blank to keep' : 'Webhook secret', kind: 'text' }, v, false),
+        field({ name: 'bank_account_id', label: 'Payments go to', kind: 'ref', target: 'bank_accounts' }, v, false),
+        field({ name: 'enabled', label: 'On', kind: 'bool' }, v, false),
+        h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('button', { onclick: guard(async () => { await api('PUT', '/admin/online-payments', v); setMsg('Card payments saved.', 'ok'); }) }, 'Save card payments'))));
+  })();
+  return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Card payments on invoices')), body);
+}
+
 function portalInvitePanel() {
   const v = { customer_id: null, email: '' };
   const link = h('div', { class: 'secret', hidden: true });
@@ -994,7 +1012,7 @@ function settingsScreen() {
   if (can('admin.read') && t) panels.push(billingPanel());
   if (can('gl.read') && t) panels.push(hmrcPanel());
   if (can('payroll.read') && t) panels.push(payrollPanel());
-  if (can('admin.write')) panels.push(ssoPanel(), portalInvitePanel());
+  if (can('admin.write')) panels.push(onlinePaymentsPanel(), ssoPanel(), portalInvitePanel());
   if (can('admin.write')) {
     const inv = { email: '', role_id: null };
     const linkBox = h('div', { class: 'secret', hidden: true });

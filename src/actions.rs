@@ -79,6 +79,31 @@ pub async fn run(ctx: Ctx, State(st): State<AppState>, Path((name, id, action)):
     if action == "file" {
         return crate::hmrc::file_return(&ctx, &st, id).await;
     }
+    // These talk to an outside service, so they run outside a database transaction.
+    if action == "pay_link" {
+        let url = crate::pay::create_link(&ctx, &st, id).await?;
+        return Ok(Json(json!({"url": url, "message": format!("Send this link to the customer: {url}")})));
+    }
+    if action == "connect_feed" {
+        let url = crate::bankfiles::connect_feed(&ctx, &st, id, params.get("institution_id").and_then(Value::as_str).unwrap_or("")).await?;
+        return Ok(Json(json!({"url": url, "go": true})));
+    }
+    if action == "sync_feed" {
+        let message = crate::bankfiles::sync_feed(&ctx, &st, id).await?;
+        return Ok(Json(json!({"message": message})));
+    }
+    if action == "set_secret" {
+        let secret = params.get("secret").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(|| AppError::Rule("Enter the secret.".into()))?;
+        let enc = st.vault.encrypt(secret)?;
+        let mut tx = ctx.begin(&st).await?;
+        let done = sqlx::query("update shop_connections set secret_enc = $2, version = version + 1 where id = $1").bind(id).bind(enc).execute(&mut *tx).await?;
+        if done.rows_affected() == 0 {
+            return Err(AppError::NotFound);
+        }
+        gl::audit(&mut tx, &ctx, r.name, Some(id), "set secret", None, None).await?;
+        tx.commit().await?;
+        return Ok(Json(json!({"message": "Secret saved."})));
+    }
     let mut tx = ctx.begin(&st).await?;
     let before = crud::read_row(&mut tx, r, id).await?;
     // A rule may need someone else's approval first. The request is kept, and the action does not run.
@@ -248,7 +273,8 @@ pub async fn dispatch_collection(c: &mut PgConnection, ctx: &Ctx, res: &str, act
     match (res, action) {
         ("fiscal_periods", "generate_year") => generate_year(c, p).await,
         ("bank_statement_lines", "import_statement") => import_statement(c, p).await,
-        ("bank_statement_lines", "auto_match") => auto_match(c, p).await,
+        ("bank_statement_lines", "auto_match") => auto_match(c, ctx, p).await,
+        ("edi_messages", "receive") => crate::edi::receive(c, ctx, p.get("content").and_then(Value::as_str).unwrap_or("")).await,
         ("assets", "depreciate") => depreciate(c, ctx, p_date(p, "through")?).await,
         ("fx_revaluations", "run") => revalue(c, ctx, p_date(p, "date")?).await,
         ("payroll_rates", "load_uk") => crate::payroll::load_uk_rates(c).await,
@@ -298,7 +324,7 @@ async fn close_period(c: &mut PgConnection, id: Uuid) -> Result<()> {
     Ok(())
 }
 
-async fn release_cash(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
+pub async fn release_cash(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
     let t = sqlx::query(
         "select t.number, t.status, t.date, t.direction, t.amount, t.rate, t.account_id, t.description, b.account_id as bank_gl, b.currency
          from cash_txns t join bank_accounts b on b.id = t.bank_account_id where t.id = $1 for update of t",
@@ -333,30 +359,11 @@ async fn release_cash(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
 
 pub async fn import_statement(c: &mut PgConnection, p: &Value) -> Result<String> {
     let bank = p_uuid(p, "bank_account_id")?;
-    let text = p.get("csv").and_then(Value::as_str).unwrap_or("");
-    let mut rd = csv::ReaderBuilder::new().has_headers(false).flexible(true).trim(csv::Trim::All).from_reader(text.as_bytes());
-    let mut n = 0;
-    for (i, rec) in rd.records().enumerate() {
-        let rec = rec.map_err(|e| AppError::BadRequest(format!("Row {}: {e}", i + 1)))?;
-        if rec.len() < 3 {
-            return rule(format!("Row {}: expected date, description, amount.", i + 1));
-        }
-        // Tolerate a heading row.
-        let Ok(date) = NaiveDate::parse_from_str(&rec[0], "%Y-%m-%d") else {
-            if i == 0 {
-                continue;
-            }
-            return rule(format!("Row {}: the date must be YYYY-MM-DD.", i + 1));
-        };
-        let amount = Decimal::from_str(&rec[2].replace(',', "")).map_err(|_| AppError::Rule(format!("Row {}: the amount is not a number.", i + 1)))?;
-        sqlx::query("insert into bank_statement_lines (bank_account_id, date, description, amount) values ($1,$2,$3,$4)").bind(bank).bind(date).bind(&rec[1]).bind(amount).execute(&mut *c).await?;
-        n += 1;
-    }
-    Ok(format!("Imported {n} statement lines."))
+    crate::bankfiles::import(c, bank, p.get("csv").and_then(Value::as_str).unwrap_or("")).await
 }
 
 /// Pairs each unmatched statement line with an unmatched ledger line of the same amount, closest date first.
-pub async fn auto_match(c: &mut PgConnection, p: &Value) -> Result<String> {
+pub async fn auto_match(c: &mut PgConnection, ctx: &Ctx, p: &Value) -> Result<String> {
     let bank = p_uuid(p, "bank_account_id")?;
     let b = sqlx::query("select account_id, currency from bank_accounts where id = $1").bind(bank).fetch_one(&mut *c).await?;
     let gl_acct: Uuid = b.get("account_id");
@@ -381,6 +388,10 @@ pub async fn auto_match(c: &mut PgConnection, p: &Value) -> Result<String> {
             sqlx::query("update bank_statement_lines set status = 'matched', matched_line_id = $2, version = version + 1 where id = $1").bind(id).bind(m).execute(&mut *c).await?;
             matched += 1;
         }
+    }
+    let booked = crate::bankfiles::apply_rules(c, ctx, bank).await?;
+    if booked > 0 {
+        return Ok(format!("Matched {matched} of {} statement lines, and booked {booked} more by rule.", lines.len()));
     }
     Ok(format!("Matched {matched} of {} statement lines.", lines.len()))
 }

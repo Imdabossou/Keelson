@@ -70,6 +70,21 @@ pub async fn invoice(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>)
     Ok(Json(out))
 }
 
+/// A customer pays one of their own invoices by card.
+pub async fn pay(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>) -> Result<Json<Value>> {
+    let party = party(&ctx)?;
+    if ctx.read_only {
+        return Err(AppError::Forbidden("Online payment is not available at the moment.".into()));
+    }
+    let mut tx = ctx.begin(&st).await?;
+    let mine: bool = sqlx::query_scalar("select exists(select 1 from invoices where id = $1 and party_id = $2 and side = 'ar' and status = 'released')").bind(id).bind(party).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    if !mine {
+        return Err(AppError::NotFound);
+    }
+    Ok(Json(json!({"url": crate::pay::create_link(&ctx, &st, id).await?})))
+}
+
 #[derive(Deserialize)]
 pub struct ServiceRequest {
     pub description: String,

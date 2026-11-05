@@ -40,7 +40,15 @@ Back up, then `docker compose up -d --build`. Migrations run at start-up and are
 
 - **Stripe:** create a product with a monthly price per plan, set the `STRIPE_*` settings, and add a webhook for `checkout.session.completed` and `customer.subscription.*` pointing at `/api/billing/webhook`.
 - **Single sign-on:** set up per company under Settings. `PUBLIC_ORIGIN` must be set, as it is the redirect address.
+- **Card payments on invoices:** each company enters its own Stripe keys under Settings, and adds the webhook shown there.
+- **Bank feeds:** set `GOCARDLESS_SECRET_ID` and `GOCARDLESS_SECRET_KEY`. Anything else can push transactions to `/api/bank-feed/<bank account id>` with an API token.
+- **Web shops:** add a connection, set its secret, and point the shop's order webhook at the path shown.
+- **EDI:** add a partner, then paste or post files to Receive EDI file. Moving files to and from partners is not included.
 - **HMRC:** register a developer application, set `HMRC_CLIENT_ID` and `HMRC_CLIENT_SECRET`, and add `/api/hmrc/callback` as its redirect. It uses the sandbox until `HMRC_API_BASE` is set to production, which HMRC only grants after approving the software.
+
+## Scheduled work
+
+Recurring documents raise hourly while the server runs, using the owner connection to list companies. That connection must see every company: a superuser, or a role with `BYPASSRLS`. Whoever created a series must still have ledger posting rights, or it waits.
 
 ## Payroll rates
 

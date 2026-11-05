@@ -227,6 +227,18 @@ pub async fn seed(state: &AppState, email: &str, password: &str) -> Result<()> {
     let start = chrono::Utc::now() + Duration::days(2);
     mk(c, &ctx, "service_appointments", json!({"order_id":job,"employee_id":ben,"starts_at":start,"ends_at":start + Duration::hours(3),"notes":"Bring brackets"})).await?;
 
+    // Everyday finance: a commission rate, an expense claim, a recurring bill and a report someone built.
+    sqlx::query("update employees set commission_rate = 5 where code = 'E-01'").execute(&mut *c).await?;
+    let claim = mk(c, &ctx, "expense_claims", json!({"employee_id":ann,"date":today,"notes":"Site visit","lines":[
+        {"account_id":a("6400"),"description":"Train to Chapel library","amount":"64.50","tax_code_id":std,"project_id":proj},
+        {"account_id":a("6400"),"description":"Parking","amount":"12"}]})).await?;
+    act(c, &ctx, "expense_claims", claim, "release", Value::Null).await?;
+    let sub = mk(c, &ctx, "ap_bills", json!({"party_id":vend[2],"date":today,"reference":"Workshop software","lines":[{"description":"Workshop software","qty":"1","unit_price":"79","account_id":a("6300"),"tax_code_id":std}]})).await?;
+    act(c, &ctx, "ap_bills", sub, "make_recurring", json!({"name":"Workshop software","frequency":"monthly","next_date":month_start(today, 0) + Duration::days(31),"auto_release":false})).await?;
+    mk(c, &ctx, "bank_rules", json!({"match_text":"bank charge","account_id":a("6900"),"description":"Bank charges"})).await?;
+    mk(c, &ctx, "custom_fields", json!({"resource":"customers","name":"sector","label":"Sector","kind":"enum","options":"Hospitality, Education, Residential, Commercial","show_in_list":true})).await?;
+    mk(c, &ctx, "custom_reports", json!({"name":"Sales by month","dataset":"sales_invoices","definition":{"dataset":"sales_invoices","columns":[{"key":"month"},{"key":"net_base","agg":"sum"},{"key":"number","agg":"count"}],"filters":[]}})).await?;
+
     // Pipeline.
     for (name,company,email,status,source) in [("Priya Raman","Lantern Row Cafés","priya@lanternrow.example","new","Website"),("Tom Haig","Haig & Sons Builders","tom@haigbuild.example","contacted","Trade show"),("Marta Nowak","Nowak Dental","marta@nowakdental.example","qualified","Referral")] {
         mk(c,&ctx,"leads",json!({"name":name,"company":company,"email":email,"status":status,"source":source})).await?;

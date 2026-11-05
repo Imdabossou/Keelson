@@ -24,6 +24,9 @@ pub struct Config {
     pub hmrc_client_id: Option<String>,
     pub hmrc_client_secret: Option<String>,
     pub hmrc_api_base: Option<String>,
+    pub gocardless_secret_id: Option<String>,
+    pub gocardless_secret_key: Option<String>,
+    pub gocardless_api_base: Option<String>,
 }
 
 fn opt(name: &str) -> Option<String> {
@@ -57,6 +60,9 @@ impl Config {
             hmrc_client_id: opt("HMRC_CLIENT_ID"),
             hmrc_client_secret: opt("HMRC_CLIENT_SECRET"),
             hmrc_api_base: opt("HMRC_API_BASE"),
+            gocardless_secret_id: opt("GOCARDLESS_SECRET_ID"),
+            gocardless_secret_key: opt("GOCARDLESS_SECRET_KEY"),
+            gocardless_api_base: opt("GOCARDLESS_API_BASE"),
         })
     }
 }

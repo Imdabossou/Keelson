@@ -80,6 +80,31 @@ pub fn check_origin(state: &AppState, method: &Method, headers: &HeaderMap) -> R
     }
 }
 
+/// Acting for an outside system that has proved itself by signature, such as a card payment or a web shop.
+/// Only ever used after that check. Refuses if the company is suspended or read-only.
+pub async fn system(state: &AppState, tenant_id: Uuid, name: &str) -> Result<Ctx> {
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("select set_config('app.tenant_id', $1, true)").bind(tenant_id.to_string()).execute(&mut *tx).await?;
+    let row = sqlx::query("select base_currency, ks_dp(base_currency) as dp, status, plan_code, trial_ends_at < now() as trial_over, subscription_status from tenants where id = $1").bind(tenant_id).fetch_optional(&mut *tx).await?.ok_or(AppError::NotFound)?;
+    tx.commit().await?;
+    let lapsed = (row.get::<String, _>("plan_code") == "trial" && row.get::<Option<bool>, _>("trial_over").unwrap_or(false) && row.get::<Option<String>, _>("subscription_status").is_none())
+        || matches!(row.get::<Option<String>, _>("subscription_status").as_deref(), Some("canceled" | "unpaid"));
+    if row.get::<String, _>("status") != "active" || lapsed {
+        return Err(AppError::Forbidden("This company is not accepting this at the moment.".into()));
+    }
+    Ok(Ctx {
+        user_id: Uuid::nil(),
+        user_name: name.to_string(),
+        tenant_id,
+        base_currency: row.get("base_currency"),
+        base_dp: row.get::<i32, _>("dp") as u32,
+        perms: vec!["*".into()],
+        read_only: false,
+        party_id: None,
+        sso_locked: false,
+    })
+}
+
 /// User from the session alone, with no company needed yet.
 pub struct SessionUser {
     pub user_id: Uuid,

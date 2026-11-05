@@ -300,8 +300,9 @@ fn invoice(side: &'static str) -> Res {
         recalc: Some(if ar { "ar" } else { "ap" }),
         fields,
         lines: Some(invoice_lines_meta(ar)),
+        links: if ar { vec![Link { label: "EDI file", path: "/api/edi/outbound/invoice/{id}", when: vec!["released"] }] } else { vec![] },
         actions: if ar {
-            vec![release, act("email", "Email", &["released"], "ar.post").params(vec![text("to", "Send to")]), apply, void, duplicate, repeat]
+            vec![release, act("email", "Email", &["released"], "ar.post").params(vec![text("to", "Send to")]), act("pay_link", "Card payment link", &["released"], "ar.post"), apply, void, duplicate, repeat]
         } else {
             vec![release, apply, void, duplicate, repeat]
         },
@@ -762,6 +763,17 @@ fn all() -> Vec<Res> {
             boolean("active", "Active").def("true").ls(),
         ],
     ));
+    if let Some(b) = v.last_mut() {
+        b.actions = vec![
+            act("connect_feed", "Connect bank feed", &[], "cash.post").params(vec![text("institution_id", "Bank's institution id").req()]),
+            act("sync_feed", "Fetch from bank", &[], "cash.post"),
+        ];
+    }
+    v.push(master(
+        base("bank_rules", "Bank rules", "Bank rule", "cash", "bank_rules", "match_text", "match_text"),
+        &["match_text"],
+        vec![text("match_text", "When the description contains").req().ls(), rf("account_id", "Book to account", "accounts").req().ls(), text("description", "Description").ls(), boolean("active", "Active").def("true").ls()],
+    ));
     v.push(doc_status_rules(Res {
         search: vec!["number", "description"],
         number: Some(("cash_txn", "CASH-")),
@@ -796,7 +808,7 @@ fn all() -> Vec<Res> {
         collection_actions: vec![
             act("import_statement", "Import statement", &[], "cash.post").params(vec![
                 rf("bank_account_id", "Bank account", "bank_accounts").req(),
-                long("csv", "CSV: date, description, amount").req(),
+                long("csv", "Paste the statement: OFX, camt.053, MT940, or CSV of date, description, amount").req(),
             ]),
             act("auto_match", "Match automatically", &[], "cash.post").params(vec![rf("bank_account_id", "Bank account", "bank_accounts").req()]),
         ],
@@ -1034,9 +1046,72 @@ fn all() -> Vec<Res> {
             fixed: true,
             fields: vec![rf("item_id", "Item", "items").ro(), qty("qty", "Quantity").req(), text("lots", "Lots or serials"), text("bin", "Bin"), money("value", "Cost").ro()],
         }),
+        links: vec![Link { label: "EDI file", path: "/api/edi/outbound/shipment/{id}", when: vec!["released"] }],
         actions: vec![act("release", "Release", &["draft"], "inventory.post").primary()],
         // Sales raises the shipment; the warehouse confirms what actually left.
         ..base("shipments", "Shipments", "Shipment", "inventory", "shipments", "number", "date desc, number desc")
+    });
+    v.push(master(
+        Res { importable: false, ..base("edi_partners", "EDI partners", "EDI partner", "sales", "edi_partners", "partner_code", "partner_code") },
+        &["partner_code"],
+        vec![
+            rf("customer_id", "Customer", "customers").req().ls(),
+            en("standard", "Standard", &["x12", "edifact"]).def("x12").ls(),
+            text("partner_code", "Their sender id").req().ls(),
+            text("our_code", "Our id").def("KEELSON").ls(),
+            rf("warehouse_id", "Ship from", "warehouses"),
+        ],
+    ));
+    v.push(Res {
+        search: vec!["reference", "partner_code", "doc_type"],
+        can_create: false,
+        can_edit: false,
+        can_delete: false,
+        fields: vec![
+            f("created_at", "When", "datetime").ro().ls(),
+            en("direction", "Direction", &["in", "out"]).ro().ls(),
+            text("standard", "Standard").ro().ls(),
+            text("doc_type", "Type").ro().ls(),
+            text("partner_code", "Partner").ro().ls(),
+            text("reference", "Reference").ro().ls(),
+            status(&["done", "refused"]),
+            text("error", "Problem").ro(),
+            long("content", "Content").ro(),
+        ],
+        collection_actions: vec![act("receive", "Receive EDI file", &[], "sales.post").params(vec![long("content", "Paste the X12 or EDIFACT file").req()])],
+        ..base("edi_messages", "EDI messages", "EDI message", "sales", "edi_messages", "reference", "created_at desc")
+    });
+    v.push(Res {
+        search: vec!["name"],
+        hidden: vec!["secret_enc"],
+        computed: vec![("webhook_path", "('/api/shop/' || t.tenant_id || '/' || t.id || '/orders')")],
+        fields: vec![
+            text("name", "Name").req().ls(),
+            en("platform", "Platform", &["shopify", "woocommerce"]).def("shopify").ls(),
+            text("webhook_path", "Send order webhooks to this path").ro().ls(),
+            rf("warehouse_id", "Ship from", "warehouses"),
+            rf("shipping_item_id", "Item for shipping charges", "items"),
+            boolean("prices_include_tax", "Shop prices include tax"),
+            boolean("auto_confirm", "Confirm orders automatically").def("true"),
+            boolean("active", "Active").def("true").ls(),
+        ],
+        actions: vec![act("set_secret", "Set webhook secret", &[], "sales.write").params(vec![text("secret", "Webhook signing secret").req()])],
+        ..base("shop_connections", "Web shops", "Web shop", "sales", "shop_connections", "name", "name")
+    });
+    v.push(Res {
+        search: vec!["external_number"],
+        can_create: false,
+        can_edit: false,
+        can_delete: false,
+        fields: vec![
+            f("created_at", "When", "datetime").ro().ls(),
+            rf("connection_id", "Shop", "shop_connections").ro().ls(),
+            text("external_number", "Shop order").ro().ls(),
+            rf("sales_order_id", "Sales order", "sales_orders").ro().ls(),
+            status(&["imported", "refused"]),
+            text("error", "Problem").ro().ls(),
+        ],
+        ..base("shop_orders", "Web shop orders", "Web shop order", "sales", "shop_orders", "external_number", "created_at desc")
     });
     // ---------- Purchasing
     v.push(doc_status_rules(Res {

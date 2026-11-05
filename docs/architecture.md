@@ -11,6 +11,13 @@ src/subledger.rs   Receivables and payables: one implementation, two sides.
 src/orders.rs      Sales and purchase flows.
 src/stock.rs       Stock ledger, costing, lots, serials, bins, backdated recosting.
 src/payroll.rs     Gross to net, posting and payment.
+src/rti.rs         RTI files and the UK tax calendar.
+src/processes.rs   Approvals, recurring documents, deferrals, expense claims, commissions.
+src/designer.rs    Report designer. Whitelisted datasets only, never SQL from a request.
+src/bankfiles.rs   Statement formats, feeds and bank rules.
+src/pay.rs         Card payments on invoices, through a company's own Stripe account.
+src/edi.rs         X12 and EDIFACT.
+src/shop.rs        Shopify and WooCommerce orders.
 src/group.rs       Group reports and intercompany postings.
 src/sso.rs         OpenID Connect. Sessions from it stay locked to one company.
 src/billing.rs     Stripe checkout and signed webhooks.
@@ -51,6 +58,7 @@ A request either commits entirely or leaves no trace.
 - SQL identifiers come only from `meta.rs`, never from a request. Values are always bound. Dynamic SQL is marked
   with `AssertSqlSafe` so it stays easy to audit.
 - Record text reaches the page only through `textContent`, and the content security policy allows no inline scripts.
+- Public webhooks act only after their signature checks out, and only through `ctx::system`, which refuses suspended or lapsed companies.
 - Requests to any address a customer configures go through `net::safe_client`, which refuses private networks.
 - Anything vouched for by one company's identity provider stays inside that company: see `SessionUser::need_full_session` and `need_group`.
 - Lock before checking status, and lock rows in a consistent order.

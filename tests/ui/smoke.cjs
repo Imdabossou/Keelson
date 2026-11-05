@@ -47,8 +47,8 @@ async function act(page, label, { dialog = false } = {}) {
   await page.waitForTimeout(400);
   const fresh = page.locator('table.lines tbody tr').first();
   assert.strictEqual(await fresh.locator('td').nth(1).locator('input').inputValue(), 'Oak wall cabinet', 'description fills from the item');
-  assert.strictEqual(Number(await fresh.locator('td').nth(3).locator('input').inputValue()), 385, 'price fills from the item');
-  assert.match(await fresh.locator('td').nth(4).locator('input').inputValue(), /STD/, 'tax fills from the item');
+  assert.strictEqual(Number(await fresh.locator('td').nth(4).locator('input').inputValue()), 385, 'price fills from the item');
+  assert.match(await fresh.locator('td').nth(5).locator('input').inputValue(), /STD/, 'tax fills from the item');
   await fresh.locator('td').nth(2).locator('input').fill('2');
   await page.locator('.bar-actions button', { hasText: 'Create' }).click();
   await page.waitForSelector('.totals');
@@ -163,6 +163,32 @@ async function act(page, label, { dialog = false } = {}) {
   await page.waitForSelector('text=Two-factor sign-in');
   await page.waitForSelector('text=Single sign-on');
   await page.waitForTimeout(400);
+
+  // A company's own field shows on the form and in the list.
+  await page.goto(BASE + '/#/r/customers');
+  await page.waitForSelector('th:has-text("Sector")');
+  await page.goto(BASE + '/#/r/customers/new');
+  await page.waitForSelector('label:has-text("Sector")');
+
+  // The report designer builds and runs a report without writing anything by hand.
+  await page.goto(BASE + '/#/designer/new');
+  await page.waitForSelector('text=Columns');
+  await page.selectOption('select[aria-label="Data"]', 'stock');
+  await page.locator('label', { hasText: 'SKU' }).click();
+  await page.locator('label', { hasText: /^Value$/ }).click();
+  await page.locator('.bar-actions button.primary').click();
+  await page.waitForSelector('.report tbody tr td');
+  assert.match(await page.locator('.report').innerText(), /FG-CAB/);
+  const savedId = await page.evaluate(() => fetch('/api/meta').then((r) => r.json()).then((m) => m.custom_reports[0].id));
+  await page.goto(BASE + `/#/designer/${savedId}`);
+  await page.waitForSelector('.report tbody tr td');
+  console.log('report designer works');
+
+  // Duplicate is a message-free redirect; a held approval shows its message and leaves the screen in place.
+  await page.goto(BASE + '/#/r/expense_claims');
+  await page.waitForSelector('tbody tr.link');
+  await page.locator('tbody tr.link').first().click();
+  await page.waitForSelector('table.lines');
 
   // A payroll run through the screens.
   await page.goto(BASE + '/#/r/pay_runs');

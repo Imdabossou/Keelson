@@ -1,6 +1,7 @@
 //! Keelson: a multi-tenant cloud ERP.
 pub mod actions;
 pub mod auth;
+pub mod bankfiles;
 pub mod billing;
 pub mod calc;
 pub mod config;
@@ -9,6 +10,7 @@ pub mod ctx;
 pub mod db;
 pub mod demo;
 pub mod designer;
+pub mod edi;
 pub mod error;
 pub mod files;
 pub mod group;
@@ -20,12 +22,14 @@ pub mod net;
 pub mod openapi;
 pub mod orders;
 pub mod payroll;
+pub mod pay;
 pub mod portal;
 pub mod processes;
 pub mod reports;
 pub mod rti;
 pub mod secrets;
 pub mod seed;
+pub mod shop;
 pub mod sso;
 pub mod stock;
 pub mod subledger;
@@ -85,6 +89,13 @@ pub fn router(state: AppState) -> Router {
         .route("/designer/run", post(designer::run_adhoc))
         .route("/designer/{id}/run", get(designer::run_saved))
         .route("/designer/{id}/export.csv", get(designer::export_saved))
+        .route("/bank-feed/{bank}", post(bankfiles::push_feed))
+        .route("/edi/outbound/{kind}/{id}", get(edi::outbound))
+        .route("/admin/online-payments", get(pay::get_settings).put(pay::put_settings))
+        .route("/pay/webhook/{company}", post(pay::webhook))
+        .route("/portal/invoices/{id}/pay", post(portal::pay))
+        .route("/shop/stock", get(shop::stock))
+        .route("/shop/{company}/{connection}/orders", post(shop::webhook))
         .route("/group/accounts", get(group::accounts))
         .route("/group/companies", get(group::companies))
         .route("/group/report", get(group::report))

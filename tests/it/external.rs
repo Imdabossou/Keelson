@@ -419,3 +419,297 @@ async fn vat_return_is_filed_with_hmrc_once() {
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "filed once");
     assert_eq!(filed.lock().unwrap().len(), 1);
 }
+
+// ---------- bank files, feeds and rules
+
+#[tokio::test]
+async fn bank_files_import_once_and_rules_book_the_rest() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let today = chrono::Local::now().date_naive();
+    let ymd = today.format("%Y%m%d").to_string();
+    let fees = w.c.lookup_id("accounts", "6900").await;
+    let rent = w.c.lookup_id("accounts", "6100").await;
+    let t = w.c.make("cash_txns", json!({"bank_account_id":w.bank,"direction":"out","amount":"123.45","account_id":rent})).await;
+    w.c.act("cash_txns", &t, "release", json!({})).await;
+    let ofx = format!("OFXHEADER:100\n\n<OFX><BANKTRANLIST>\n<STMTTRN>\n<DTPOSTED>{ymd}\n<TRNAMT>-123.45\n<FITID>F1\n<NAME>Landlord\n<STMTTRN>\n<DTPOSTED>{ymd}\n<TRNAMT>-9.99\n<FITID>F2\n<NAME>MONTHLY FEE\n<STMTTRN>\n<DTPOSTED>{ymd}\n<TRNAMT>25.00\n<FITID>F3\n<NAME>Unknown credit\n</BANKTRANLIST></OFX>");
+    let m = w.c.post("/api/r/bank_statement_lines/actions/import_statement", json!({"bank_account_id":w.bank,"csv":ofx})).await;
+    assert_eq!(m["message"], "Imported 3 statement lines.");
+    let m = w.c.post("/api/r/bank_statement_lines/actions/import_statement", json!({"bank_account_id":w.bank,"csv":ofx})).await;
+    assert_eq!(m["message"], "Imported 0 statement lines. 3 were already here.");
+    w.c.make("bank_rules", json!({"match_text":"monthly fee","account_id":fees})).await;
+    let m = w.c.post("/api/r/bank_statement_lines/actions/auto_match", json!({"bank_account_id":w.bank})).await;
+    assert_eq!(m["message"], "Matched 1 of 3 statement lines, and booked 1 more by rule.");
+    assert_eq!(w.c.get("/api/r/bank_statement_lines?filter.status=matched").await["total"], 2);
+    let tb = w.c.report("trial_balance", "").await;
+    assert_eq!(num(&tb.iter().find(|r| r["code"] == "6900").unwrap()["debit"]), d("9.99"));
+    assert_books_balance(&mut w.c).await;
+
+    // A file this cannot read is refused with a reason and adds nothing.
+    let (s, v) = w.c.call("POST", "/api/r/bank_statement_lines/actions/import_statement", Some(json!({"bank_account_id":w.bank,"csv":"<OFX><STMTTRN><TRNAMT>1"}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+
+    // Any provider can push in with a token. Ids are remembered, and another company's account is out of reach.
+    let t = w.c.post("/api/admin/tokens", json!({"name":"feed"})).await["token"].as_str().unwrap().to_string();
+    let mut api = anon(&st);
+    api.bearer = Some(t);
+    let feed = json!({"transactions":[{"id":"T9","date":today,"amount":"-5","description":"Pushed"}]});
+    assert_eq!(api.post(&format!("/api/bank-feed/{}", w.bank), feed.clone()).await["imported"], 1);
+    assert_eq!(api.post(&format!("/api/bank-feed/{}", w.bank), feed.clone()).await["skipped"], 1);
+    let mut other = world(&st).await;
+    let (s, _) = other.c.call("POST", &format!("/api/bank-feed/{}", w.bank), Some(feed)).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn bank_feed_links_and_fetches_through_the_provider() {
+    let today = chrono::Local::now().date_naive().to_string();
+    let t2 = today.clone();
+    let gc = serve(Router::new()
+        .route("/token/new/", post(|axum::Json(b): axum::Json<Value>| async move { assert_eq!(b["secret_id"], "gid"); axum::Json(json!({"access":"tok"})) }))
+        .route("/requisitions/", post(|axum::Json(b): axum::Json<Value>| async move { assert_eq!(b["institution_id"], "BANK_X"); axum::Json(json!({"id":"req1","link":"https://bank.example/consent"})) }))
+        .route("/requisitions/req1/", get(|| async { axum::Json(json!({"accounts":["acc1"]})) }))
+        .route("/accounts/acc1/transactions/", get(move || { let t = t2.clone(); async move { axum::Json(json!({"transactions":{"booked":[
+            {"transactionId":"G1","bookingDate":t,"transactionAmount":{"amount":"-12.50","currency":"GBP"},"remittanceInformationUnstructured":"Stationery"},
+            {"transactionId":"G2","bookingDate":t,"transactionAmount":{"amount":"80.00","currency":"GBP"},"debtorName":"A client"}],"pending":[{"transactionId":"G3"}]}})) } }))).await;
+    let st = with_cfg(&state().await, |c| {
+        c.gocardless_secret_id = Some("gid".into());
+        c.gocardless_secret_key = Some("gkey".into());
+        c.gocardless_api_base = Some(gc.clone());
+    });
+    let mut w = world(&st).await;
+    let (s, v) = w.c.act_raw("bank_accounts", &w.bank.clone(), "sync_feed", json!({})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "not linked yet: {v}");
+    let r = w.c.act("bank_accounts", &w.bank.clone(), "connect_feed", json!({"institution_id":"BANK_X"})).await;
+    assert_eq!(r["url"], "https://bank.example/consent");
+    let r = w.c.act("bank_accounts", &w.bank.clone(), "sync_feed", json!({})).await;
+    assert_eq!(r["message"], "Fetched 2 new transactions. 0 were already here.", "booked only, never pending");
+    let r = w.c.act("bank_accounts", &w.bank.clone(), "sync_feed", json!({})).await;
+    assert_eq!(r["message"], "Fetched 0 new transactions. 2 were already here.");
+    let unconfigured = state().await;
+    let mut u = world(&unconfigured).await;
+    let (s, v) = u.c.act_raw("bank_accounts", &u.bank.clone(), "connect_feed", json!({"institution_id":"X"})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+}
+
+// ---------- card payments on invoices
+
+#[tokio::test]
+async fn card_payment_settles_an_invoice_once_and_only_when_signed() {
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let s2 = seen.clone();
+    let stripe = serve(Router::new().route("/v1/checkout/sessions", post(move |headers: axum::http::HeaderMap, body: String| { let s = s2.clone(); async move {
+        let expected = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("sk_company:"));
+        assert_eq!(headers["authorization"].to_str().unwrap(), expected, "the company's own key, read back from encrypted storage");
+        s.lock().unwrap().push(body);
+        axum::Json(json!({"url":"https://pay.example/checkout"}))
+    }}))).await;
+    let st = with_cfg(&state().await, |c| c.stripe_api_base = Some(stripe.clone()));
+    let mut w = world(&st).await;
+    let tenant = w.c.get("/api/me").await["tenant"]["id"].as_str().unwrap().to_string();
+    let inv = w.c.make("ar_invoices", json!({"party_id":w.customer,"lines":[{"description":"Work","qty":"1","unit_price":"120.50"}]})).await;
+    let (s, _) = w.c.act_raw("ar_invoices", &inv, "pay_link", json!({})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "not set up yet");
+    w.c.call("PUT", "/api/admin/online-payments", Some(json!({"stripe_secret_key":"sk_company","webhook_secret":"whsec_c","bank_account_id":w.bank}))).await;
+    let got = w.c.get("/api/admin/online-payments").await;
+    assert!(got["webhook_url"].as_str().unwrap().contains(&tenant));
+    assert!(!got.to_string().contains("sk_company"), "secrets are never returned");
+    let (s, _) = w.c.act_raw("ar_invoices", &inv, "pay_link", json!({})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "not released");
+    w.c.act("ar_invoices", &inv, "release", json!({})).await;
+    let r = w.c.act("ar_invoices", &inv, "pay_link", json!({})).await;
+    assert_eq!(r["url"], "https://pay.example/checkout");
+    let form = seen.lock().unwrap()[0].clone();
+    assert!(form.contains("12050"), "120.50 in pennies: {form}");
+    assert!(form.contains(&inv));
+
+    // A customer in the portal can pay their own invoice, and nobody else's.
+    let other_c = w.c.make("customers", json!({"code":"C2","name":"Other"})).await;
+    let theirs = w.c.make("ar_invoices", json!({"party_id":other_c,"lines":[{"description":"X","qty":"1","unit_price":"5"}]})).await;
+    w.c.act("ar_invoices", &theirs, "release", json!({})).await;
+    let i = w.c.post("/api/admin/portal-invite", json!({"customer_id":w.customer,"email":format!("{}@c.example", uuid::Uuid::new_v4())})).await;
+    let mut p = anon(&st);
+    p.post("/api/auth/accept-invite", json!({"token":i["token"],"name":"Buyer","password":"correct-horse-battery"})).await;
+    assert_eq!(p.post(&format!("/api/portal/invoices/{inv}/pay"), json!({})).await["url"], "https://pay.example/checkout");
+    let (s, _) = p.call("POST", &format!("/api/portal/invoices/{theirs}/pay"), Some(json!({}))).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    let hook = |secret: &'static str, body: Value| {
+        let st = st.clone();
+        let tenant = tenant.clone();
+        async move {
+            let text = body.to_string();
+            let req = Request::builder().method("POST").uri(format!("/api/pay/webhook/{tenant}")).header("stripe-signature", signed(secret, &text)).header(header::HOST, "erp.test").body(axum::body::Body::from(text)).unwrap();
+            keelson::router(st).oneshot(req).await.unwrap().status()
+        }
+    };
+    let session = format!("cs_{}", uuid::Uuid::new_v4());
+    let evt = json!({"id":"evt","type":"checkout.session.completed","data":{"object":{"id":session,"payment_status":"paid","amount_total":12050,"currency":"gbp","metadata":{"invoice_id":inv}}}});
+    assert_eq!(hook("wrong", evt.clone()).await, StatusCode::BAD_REQUEST, "forged");
+    assert_eq!(num(&w.c.read("ar_invoices", &inv).await["open_balance"]), d("120.50"));
+    assert_eq!(hook("whsec_c", evt.clone()).await, StatusCode::OK);
+    assert_eq!(num(&w.c.read("ar_invoices", &inv).await["open_balance"]), d("0"));
+    assert_books_balance(&mut w.c).await;
+    let tb = w.c.report("trial_balance", "").await;
+    assert_eq!(num(&tb.iter().find(|r| r["code"] == "1000").unwrap()["debit"]), d("120.50"));
+    // Stripe retries: nothing is recorded twice.
+    assert_eq!(hook("whsec_c", evt).await, StatusCode::OK);
+    assert_eq!(w.c.get("/api/r/ar_payments").await["total"], 1);
+    // Paid twice over: the extra stays as credit on the customer, not lost.
+    let again = json!({"id":"evt2","type":"checkout.session.completed","data":{"object":{"id":format!("cs_{}", uuid::Uuid::new_v4()),"payment_status":"paid","amount_total":12050,"currency":"gbp","metadata":{"invoice_id":inv}}}});
+    assert_eq!(hook("whsec_c", again).await, StatusCode::OK);
+    assert_eq!(num(&w.c.read("customers", &w.customer.clone()).await["balance"]), d("-120.50"));
+    assert_books_balance(&mut w.c).await;
+    // Unpaid sessions and other events do nothing.
+    let unpaid = json!({"id":"evt3","type":"checkout.session.completed","data":{"object":{"id":"cs_u","payment_status":"unpaid","amount_total":100,"currency":"gbp","metadata":{"invoice_id":inv}}}});
+    assert_eq!(hook("whsec_c", unpaid).await, StatusCode::OK);
+    assert_eq!(w.c.get("/api/r/ar_payments").await["total"], 2);
+}
+
+// ---------- EDI
+
+const X850: &str = "ISA*00*          *00*          *ZZ*BUYERCO        *ZZ*KEELSON        *261104*1200*U*00401*000000123*0*P*>~\nGS*PO*BUYERCO*KEELSON*20261104*1200*123*X*004010~\nST*850*0001~\nBEG*00*SA*PO-7788**20261104~\nPO1*1*3*EA*12.50**VP*W1~\nPO1*2*2*EA***VP*S1~\nCTT*2~\nSE*6*0001~\nGE*1*123~\nIEA*1*000000123~\n";
+
+#[tokio::test]
+async fn edi_orders_become_sales_orders_and_documents_go_back() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let code = format!("B{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+    let file = X850.replace("BUYERCO        ", &format!("{code:<15}"));
+    let recv = |c: &mut Client, f: String| { let mut c2 = c.clone(); async move { c2.post("/api/r/edi_messages/actions/receive", json!({"content":f})).await["message"].as_str().unwrap().to_string() } };
+    let m = recv(&mut w.c, file.clone()).await;
+    assert!(m.contains("not set up as a trading partner"), "a stranger's order is refused: {m}");
+    assert_eq!(w.c.get("/api/r/sales_orders").await["total"], 0);
+    assert_eq!(w.c.get("/api/r/edi_messages?filter.status=refused").await["total"], 1, "and kept, with why");
+
+    w.c.make("edi_partners", json!({"customer_id":w.customer,"standard":"x12","partner_code":code,"warehouse_id":w.wh})).await;
+    let m = recv(&mut w.c, file.clone()).await;
+    assert_eq!(m, "Created 1 sales orders.");
+    let so = w.c.get("/api/r/sales_orders").await["rows"][0].clone();
+    assert_eq!(so["reference"], "PO-7788");
+    assert_eq!(so["status"], "draft");
+    let so_id = so["id"].as_str().unwrap().to_string();
+    let row = w.c.read("sales_orders", &so_id).await;
+    assert_eq!(num(&row["lines"][0]["unit_price"]), d("12.50"), "their price");
+    assert_eq!(num(&row["lines"][1]["unit_price"]), d("500"), "no price sent: ours");
+    assert!(w.c.get("/api/r/edi_messages?filter.doc_type=997").await["total"].as_i64().unwrap() >= 1, "acknowledged");
+    let m = recv(&mut w.c, file.clone()).await;
+    assert!(m.contains("already here"), "sent twice, made once: {m}");
+    assert_eq!(w.c.get("/api/r/sales_orders").await["total"], 1);
+    let bad = file.replace("VP*W1", "VP*NOPE");
+    let bad = bad.replace("PO-7788", "PO-1");
+    let m = recv(&mut w.c, bad).await;
+    assert!(m.contains("NOPE"), "names what it could not find: {m}");
+    assert_eq!(w.c.get("/api/r/sales_orders").await["total"], 1, "a refused order leaves nothing");
+    let (s, _) = w.c.call("POST", "/api/r/edi_messages/actions/receive", Some(json!({"content":"garbage"}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "not EDI at all");
+
+    // Through to shipping and invoicing, with the files that go back.
+    let widget = w.widget.clone();
+    w.stock_in(&widget, "5", "4").await;
+    w.c.act("sales_orders", &so_id, "confirm", json!({})).await;
+    let sh = w.c.act("sales_orders", &so_id, "create_shipment", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    let (s, _) = w.c.call("GET", &format!("/api/edi/outbound/shipment/{sh}"), None).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "not released");
+    w.c.act("shipments", &sh, "release", json!({})).await;
+    let asn = w.c.get(&format!("/api/edi/outbound/shipment/{sh}")).await;
+    assert!(asn.as_str().unwrap().contains("ST*856*"), "{asn}");
+    let inv = w.c.act("sales_orders", &so_id, "create_invoice", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    w.c.act("ar_invoices", &inv, "release", json!({})).await;
+    let e = w.c.get(&format!("/api/edi/outbound/invoice/{inv}")).await;
+    let text = e.as_str().unwrap();
+    assert!(text.contains("ST*810*") && text.contains("PO-7788") && text.contains("VP*W1"), "{text}");
+    assert_books_balance(&mut w.c).await;
+
+    // A customer with no partner setup gets a clear refusal; other companies get nothing.
+    let plain_c = w.c.make("customers", json!({"code":"PL","name":"Plain"})).await;
+    let plain = w.c.make("ar_invoices", json!({"party_id":plain_c,"lines":[{"description":"X","qty":"1","unit_price":"1"}]})).await;
+    w.c.act("ar_invoices", &plain, "release", json!({})).await;
+    let (s, _) = w.c.call("GET", &format!("/api/edi/outbound/invoice/{plain}"), None).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    let mut b = world(&st).await;
+    let (s, _) = b.c.call("GET", &format!("/api/edi/outbound/invoice/{inv}"), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+// ---------- web shops
+
+fn shop_sig(secret: &str, body: &str) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(body.as_bytes());
+    base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes())
+}
+
+async fn shop_post(st: &keelson::AppState, path: &str, header_name: &str, secret: &str, body: &str) -> StatusCode {
+    let req = Request::builder().method("POST").uri(path).header(header_name, shop_sig(secret, body)).header(header::HOST, "erp.test").body(axum::body::Body::from(body.to_string())).unwrap();
+    keelson::router(st.clone()).oneshot(req).await.unwrap().status()
+}
+
+#[tokio::test]
+async fn shop_orders_arrive_signed_once_with_customers_and_tax_right() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let widget = w.widget.clone();
+    w.stock_in(&widget, "10", "4").await;
+    let ship = w.c.make("items", json!({"sku":"SHIP","name":"Delivery","type":"service"})).await;
+    let conn = w.c.make("shop_connections", json!({"name":"Web","platform":"shopify","warehouse_id":w.wh,"shipping_item_id":ship,"prices_include_tax":true})).await;
+    let row = w.c.read("shop_connections", &conn).await;
+    assert!(row.get("secret_enc").is_none(), "the secret is never returned");
+    let path = row["webhook_path"].as_str().unwrap().to_string();
+    let order = json!({"id":555,"name":"#1001","email":"Ann@Shop.example","currency":"GBP","customer":{"first_name":"Ann","last_name":"Lee"},"line_items":[{"sku":"W1","quantity":2,"price":"120.00"}],"shipping_lines":[{"price":"5.00"}]}).to_string();
+    assert_eq!(shop_post(&st, &path, "x-shopify-hmac-sha256", "shh", &order).await, StatusCode::NOT_FOUND, "no secret set: closed");
+    w.c.act("shop_connections", &conn, "set_secret", json!({"secret":"shh"})).await;
+    assert_eq!(shop_post(&st, &path, "x-shopify-hmac-sha256", "wrong", &order).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(w.c.get("/api/r/sales_orders").await["total"], 0);
+    assert_eq!(shop_post(&st, &path, "x-shopify-hmac-sha256", "shh", &order).await, StatusCode::OK);
+    let list = w.c.get("/api/r/sales_orders").await;
+    assert_eq!(list["total"], 1);
+    let so_id = list["rows"][0]["id"].as_str().unwrap().to_string();
+    let so = w.c.read("sales_orders", &so_id).await;
+    assert_eq!(so["status"], "open", "confirmed automatically");
+    assert_eq!(so["reference"], "#1001");
+    assert_eq!(num(&so["lines"][0]["unit_price"]), d("100"), "120 including 20% tax is 100 net");
+    assert_eq!(num(&so["total"]), d("245"), "two at 120 plus delivery of 5");
+    let cust = so["party_id"].as_str().unwrap().to_string();
+    assert_eq!(w.c.read("customers", &cust).await["name"], "Ann Lee");
+
+    // A retry changes nothing. A second order from the same email joins the same customer.
+    assert_eq!(shop_post(&st, &path, "x-shopify-hmac-sha256", "shh", &order).await, StatusCode::OK);
+    assert_eq!(w.c.get("/api/r/sales_orders").await["total"], 1);
+    let second = json!({"id":556,"name":"#1002","email":"ann@shop.example","currency":"GBP","customer":{"first_name":"Ann","last_name":"Lee"},"line_items":[{"sku":"S1","quantity":1,"price":"600"}]}).to_string();
+    shop_post(&st, &path, "x-shopify-hmac-sha256", "shh", &second).await;
+    assert_eq!(w.c.get(&format!("/api/r/sales_orders?filter.party_id={cust}")).await["total"], 2);
+
+    // An unknown SKU is recorded, not bounced forever, and leaves no half order. Once fixed, the shop's retry lands.
+    let odd = json!({"id":557,"name":"#1003","email":"x@y.example","line_items":[{"sku":"LATER","quantity":1,"price":"1"}]}).to_string();
+    assert_eq!(shop_post(&st, &path, "x-shopify-hmac-sha256", "shh", &odd).await, StatusCode::OK);
+    let refused = w.c.get("/api/r/shop_orders?filter.status=refused").await;
+    assert_eq!(refused["total"], 1);
+    assert!(refused["rows"][0]["error"].as_str().unwrap().contains("LATER"));
+    assert_eq!(w.c.get("/api/r/sales_orders").await["total"], 2);
+    w.c.make("items", json!({"sku":"LATER","name":"Later","type":"service"})).await;
+    shop_post(&st, &path, "x-shopify-hmac-sha256", "shh", &odd).await;
+    assert_eq!(w.c.get("/api/r/sales_orders").await["total"], 3);
+    assert_eq!(w.c.get("/api/r/shop_orders?filter.status=refused").await["total"], 0);
+    let stock = w.c.get("/api/shop/stock").await;
+    let w1 = stock["rows"].as_array().unwrap().iter().find(|r| r["sku"] == "W1").unwrap().clone();
+    assert_eq!(num(&w1["on_hand"]), d("10"));
+    assert_eq!(num(&w1["available"]), d("8"), "two are spoken for");
+    assert_books_balance(&mut w.c).await;
+
+    // WooCommerce signs with its own header. A company that lapsed stops taking orders, without damage.
+    let woo = w.c.make("shop_connections", json!({"name":"Woo","platform":"woocommerce","warehouse_id":w.wh})).await;
+    w.c.act("shop_connections", &woo, "set_secret", json!({"secret":"woo"})).await;
+    let wp = w.c.read("shop_connections", &woo).await["webhook_path"].as_str().unwrap().to_string();
+    let wb = json!({"id":9,"number":"9","currency":"GBP","billing":{"first_name":"Bo","last_name":"Ng","email":"bo@x.example"},"line_items":[{"sku":"W1","quantity":1,"price":"50"}]}).to_string();
+    assert_eq!(shop_post(&st, &wp, "x-shopify-hmac-sha256", "woo", &wb).await, StatusCode::UNAUTHORIZED, "the other platform's header is not accepted");
+    assert_eq!(shop_post(&st, &wp, "x-wc-webhook-signature", "woo", &wb).await, StatusCode::OK);
+    assert_eq!(w.c.get("/api/r/sales_orders").await["total"], 4);
+    assert_eq!(shop_post(&st, &wp, "x-wc-webhook-signature", "woo", "webhook_id=1").await, StatusCode::OK, "the setup ping");
+    let me = w.c.get("/api/me").await;
+    let admin = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&admin_url()).await.unwrap();
+    sqlx::query("update tenants set trial_ends_at = now() - interval '1 day' where id = $1::uuid").bind(me["tenant"]["id"].as_str()).execute(&admin).await.unwrap();
+    let late = json!({"id":10,"number":"10","currency":"GBP","billing":{"email":"bo@x.example"},"line_items":[{"sku":"W1","quantity":1,"price":"50"}]}).to_string();
+    assert_eq!(shop_post(&st, &wp, "x-wc-webhook-signature", "woo", &late).await, StatusCode::FORBIDDEN);
+    assert_eq!(w.c.get("/api/r/sales_orders").await["total"], 4);
+}
