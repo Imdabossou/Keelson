@@ -233,3 +233,14 @@ dialog::backdrop { background: rgba(0,0,0,.45); }
 .tiles { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
 .panel-head { flex-wrap: wrap; row-gap: 8px; }
 .legend > span { display: inline-flex; align-items: center; gap: 6px; }
+.stage-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; min-height: 34px; }
+.stages { display: flex; flex-wrap: wrap; gap: 4px; list-style: none; margin: 0; padding: 0; }
+.stages li { padding: 4px 10px; border: 1px solid var(--line); border-radius: 5px; color: var(--muted); font-size: 13px; }
+.stages li.on { background: var(--ink); border-color: var(--ink); color: var(--surface); font-weight: 600; }
+.stage-moves { display: flex; gap: 6px; flex-wrap: wrap; }
+.flow { display: block; min-width: 100%; height: auto; max-height: 280px; color: var(--muted); }
+.flow-box { fill: var(--surface); stroke: var(--ink); stroke-width: 1.4; }
+.flow-name { fill: var(--ink); font-size: 13px; font-weight: 600; }
+.flow-label { fill: var(--muted); font-size: 11px; }
+.scan-video { display: block; width: 100%; max-width: 420px; margin-top: 10px; border-radius: 6px; }
+.scan-waiting { min-height: 1.4em; margin: 8px 0 0; }

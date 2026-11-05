@@ -159,7 +159,8 @@ pub async fn run(ctx: Ctx, State(st): State<AppState>, Path((name, id, action)):
         tx.commit().await?;
         return Ok(Json(json!({"record": before, "redirect": null, "message": message})));
     }
-    if let Some(why) = crate::automation::check(&mut tx, r.name, &action, &before).await? {
+    let staged = crate::workflow::with_stage(&mut tx, r.name, id, &before).await?;
+    if let Some(why) = crate::automation::check(&mut tx, r.name, &action, &staged).await? {
         return rule(why);
     }
     // The row read above honours the resource's fixed filter, so a bill's id can't act through the invoice screen.
@@ -243,6 +244,10 @@ pub async fn dispatch(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action
             subledger::adjust(c, ctx, id, "write_off", amount, p_date(p, "date")?, account, None).await?;
         }
         ("payment_runs", "release") => crate::payruns::release(c, ctx, id).await?,
+        ("engineering_changes", "approve") => operations::approve_engineering_change(c, id).await?,
+        ("engineering_changes", "reject") => {
+            sqlx::query("update engineering_changes set status = 'rejected', version = version + 1 where id = $1 and status = 'draft'").bind(id).execute(&mut *c).await?;
+        }
         ("statutory_absences", "check") => {
             crate::payroll::check_absence(c, ctx, id).await?;
         }

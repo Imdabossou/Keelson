@@ -654,7 +654,7 @@ fn all() -> Vec<Res> {
         &["resource"],
         vec![
             int("step", "Step, lowest signs first").def("1").ls(),
-            en("resource", "Document", &["purchase_orders", "sales_orders", "ap_bills", "ar_invoices", "ap_payments", "journals", "expense_claims", "payment_runs", "requisitions", "project_changes"]).req().ls(),
+            en("resource", "Document", &["purchase_orders", "sales_orders", "ap_bills", "ar_invoices", "ap_payments", "journals", "expense_claims", "payment_runs", "requisitions", "project_changes", "engineering_changes"]).req().ls(),
             money("min_amount", "From amount, base currency").req().ls(),
             rf("role_id", "Approved by role", "roles").req().ls(),
             boolean("active", "Active").def("true").ls(),
@@ -956,6 +956,41 @@ fn all() -> Vec<Res> {
         search: vec!["name", "resource"],
         fields: vec![
             text("name", "Name").req().ls(),
+            en("resource", "Screen", &["sales_orders", "purchase_orders", "ar_invoices", "ap_bills", "customers", "vendors", "leads", "opportunities", "cases", "projects", "service_orders", "production_orders", "requisitions", "expense_claims", "items"]).req().ls(),
+            boolean("active", "Active").def("true").ls(),
+        ],
+        lines: Some(Lines {
+            table: "workflow_states",
+            fk: "workflow_id",
+            title: "Stages, first one first",
+            fixed: false,
+            fields: vec![text("name", "Stage").req()],
+        }),
+        ..base("workflows", "Workflows", "Workflow", "admin", "workflows", "name", "name")
+    });
+    v.push(Res {
+        nav: false,
+        can_create: false,
+        can_edit: false,
+        can_delete: false,
+        fields: vec![rf("workflow_id", "Workflow", "workflows").ro().ls(), text("name", "Stage").ro().ls()],
+        ..base("workflow_states", "Stages", "Stage", "admin", "workflow_states", "name", "line_no")
+    });
+    v.push(Res {
+        search: vec!["label"],
+        fields: vec![
+            rf("workflow_id", "Workflow", "workflows").req().ls(),
+            rf("from_state", "From", "workflow_states").req().ls(),
+            rf("to_state", "To", "workflow_states").req().ls(),
+            text("label", "Button says").req().ls(),
+            rf("role_id", "Only this role", "roles").ls(),
+        ],
+        ..base("workflow_transitions", "Workflow moves", "Workflow move", "admin", "workflow_transitions", "label", "label")
+    });
+    v.push(Res {
+        search: vec!["name", "resource"],
+        fields: vec![
+            text("name", "Name").req().ls(),
             text("resource", "Screen, like ar_invoices").req().ls(),
             text("action", "When this happens, like release").req().ls(),
             text("field", "Only if this field").ls(),
@@ -1154,6 +1189,30 @@ fn all() -> Vec<Res> {
         ],
         ..base("transfer_orders", "Transfers in transit", "Transfer", "inventory", "transfer_orders", "number", "date desc, number desc")
     });
+    v.push(doc_status_rules(Res {
+        search: vec!["number", "reason"],
+        number: Some(("engineering_change", "ECO-")),
+        fields: vec![
+            text("number", "Number").ro().ls(),
+            rf("bom_id", "Bill of material", "boms").req().ls(),
+            date("date", "Date").req().def("today").ls(),
+            text("reason", "Why").req().ls(),
+            int("revision", "Became revision").ro().ls(),
+            status(&["draft", "approved", "rejected"]),
+        ],
+        lines: Some(Lines {
+            table: "engineering_change_lines",
+            fk: "change_id",
+            title: "The new list of components",
+            fixed: false,
+            fields: vec![rf("item_id", "Component", "items").req(), qty("qty", "Quantity").req(), text("uom", "Unit")],
+        }),
+        actions: vec![
+            act("approve", "Approve", &["draft"], "manufacturing.post").primary().confirm("Replace the bill of material with this list? Orders not yet completed will use it."),
+            act("reject", "Reject", &["draft"], "manufacturing.post").confirm("Reject this change?"),
+        ],
+        ..base("engineering_changes", "Engineering changes", "Engineering change", "manufacturing", "engineering_changes", "number", "date desc, number desc")
+    }));
     v.push(Res {
         search: vec!["notes"],
         edit_when: vec!["open"],
@@ -1839,6 +1898,7 @@ fn all() -> Vec<Res> {
         search: vec!["code", "notes"],
         fields: vec![
             text("code", "Code").req().ls(),
+            int("revision", "Revision").ro().ls(),
             rf("item_id", "Makes item", "items").req().ls(),
             qty("output_qty", "Output quantity").def("1").ls(),
             long("notes", "Notes"),

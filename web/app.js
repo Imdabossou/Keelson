@@ -444,6 +444,67 @@ function listScreen(r, query) {
 }
 
 // ---------- record screen
+// Where a record is in the company's own workflow, and where it can go next. Takes the same space while it loads, so nothing below jumps.
+function stagePanel(r, id) {
+  const row = h('div', { class: 'stage-row' }, h('span', { class: 'muted' }, 'Stage'));
+  const load = guard(async () => {
+    const d = await api('GET', `/workflow/${r.name}/${id}`);
+    if (!d.stage) { row.replaceChildren(); return; }
+    row.replaceChildren(
+      h('ol', { class: 'stages' }, d.stages.map((s) => h('li', { class: s === d.stage ? 'on' : '', 'aria-current': s === d.stage ? 'step' : null }, s))),
+      h('span', { class: 'stage-moves' }, d.moves.map((m) => h('button', { onclick: guard(async () => { await api('POST', `/workflow/${r.name}/${id}`, { transition_id: m.id }); setMsg(`Moved to ${m.to}.`, 'ok'); load(); }) }, m.label))));
+  });
+  load();
+  return h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, row));
+}
+
+// Draws the stages left to right with their moves as arrows: forward moves above the boxes, moves back below.
+function workflowDiagram(rec) {
+  const box = h('div', { class: 'panel-body' }, 'Loading');
+  const NS = 'http://www.w3.org/2000/svg';
+  const el = (tag, attrs, text) => { const e = document.createElementNS(NS, tag); Object.entries(attrs).forEach(([k, v]) => e.setAttribute(k, v)); if (text != null) e.textContent = text; return e; };
+  guard(async () => {
+    const stages = rec.lines || [];
+    const moves = (await api('GET', `/r/workflow_transitions?filter.workflow_id=${rec.id}&limit=200`)).rows;
+    if (!stages.length) { box.replaceChildren('Add stages above, and the drawing appears here.'); return; }
+    const W = 150, GAP = 60, H = 44, TOP = 90;
+    const width = stages.length * (W + GAP) - GAP + 20;
+    const svg = el('svg', { viewBox: `0 0 ${width} 240`, class: 'flow', role: 'img', 'aria-label': `${rec.name} workflow` });
+    const defs = el('defs', {});
+    const marker = el('marker', { id: 'flow-head', viewBox: '0 0 8 8', refX: '7', refY: '4', markerWidth: '7', markerHeight: '7', orient: 'auto' });
+    marker.append(el('path', { d: 'M0 0L8 4L0 8Z', fill: 'currentColor' }));
+    defs.append(marker);
+    svg.append(defs);
+    const x = new Map(stages.map((s, i) => [s.id, 10 + i * (W + GAP)]));
+    const used = new Map();
+    let top = TOP - 6, bottom = TOP + H + 6;
+    moves.forEach((m) => {
+      const a = x.get(m.from_state), b = x.get(m.to_state);
+      if (a == null || b == null) return;
+      const forward = b > a;
+      const near = Math.abs(b - a) === W + GAP;
+      const key = `${Math.min(a, b)}-${Math.max(a, b)}-${forward}`;
+      const n = used.get(key) || 0; used.set(key, n + 1);
+      const y = forward ? TOP : TOP + H;
+      const bend = (near ? 26 : 50) + n * 16;
+      const sx = forward ? a + W : a, ex = forward ? b : b + W;
+      const cy = forward ? y - bend : y + bend;
+      const path = near && forward && n === 0 ? `M${sx} ${y + H / 2}L${ex} ${y + H / 2}` : `M${a + W / 2} ${y}C${a + W / 2} ${cy} ${b + W / 2} ${cy} ${b + W / 2} ${y}`;
+      svg.append(el('path', { d: path, fill: 'none', stroke: 'currentColor', 'stroke-width': '1.4', 'marker-end': 'url(#flow-head)', class: 'flow-line' }));
+      const lx = (a + b + W) / 2, ly = near && forward && n === 0 ? y + H / 2 - 7 : (forward ? y - bend * 0.75 - 6 : y + bend * 0.75 + 14);
+      top = Math.min(top, ly - 14); bottom = Math.max(bottom, ly + 6);
+      svg.append(el('text', { x: lx, y: ly, 'text-anchor': 'middle', class: 'flow-label' }, m.label));
+    });
+    svg.setAttribute('viewBox', `0 ${top} ${width} ${bottom - top}`);
+    stages.forEach((s) => {
+      svg.append(el('rect', { x: x.get(s.id), y: TOP, width: W, height: H, rx: 6, class: 'flow-box' }));
+      svg.append(el('text', { x: x.get(s.id) + W / 2, y: TOP + H / 2 + 5, 'text-anchor': 'middle', class: 'flow-name' }, s.name));
+    });
+    box.replaceChildren(h('div', { class: 'table-wrap' }, svg), h('p', { class: 'muted' }, h('a', { href: '#/r/workflow_transitions/new' }, 'Add a move')));
+  })();
+  return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'The flow')), box);
+}
+
 async function recordScreen(r, id) {
   const isNew = id === 'new';
   const started = renderToken;
@@ -583,7 +644,9 @@ async function recordScreen(r, id) {
     h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, grid)),
     linesPanel, totals,
   ];
+  if (!isNew && r.name === 'workflows') parts.push(workflowDiagram(rec));
   if (!isNew) parts.push(activityPanel(r, id), h('div', { class: 'files-gap' }, filesPanel(r, id)));
+  if (!isNew && (state.meta.staged || []).includes(r.name)) parts.unshift(stagePanel(r, id));
   shell(parts, { title: headerTitle, tag: statusTag(rec.status || rec.stage), back: `#/r/${r.name}`, actions });
 }
 
@@ -958,11 +1021,36 @@ function scanScreen() {
             h('tbody', {}, d.places.map((p) => h('tr', {}, h('td', {}, p.warehouse), h('td', {}, p.bin || ''), h('td', {}, p.lot || ''), h('td', { class: 'n' }, qty(p.qty)))))))
         : h('p', { class: 'muted' }, 'None in stock.'));
   };
+  // Counting and packing keep working with no signal: scans wait on this device, and each carries an id so a resend cannot count twice.
+  const QUEUE = 'ks-scan-queue';
+  const readQueue = () => { try { return JSON.parse(localStorage.getItem(QUEUE) || '[]'); } catch { return []; } };
+  const writeQueue = (q) => { try { localStorage.setItem(QUEUE, JSON.stringify(q)); } catch { /* private mode */ } };
+  const waiting = h('p', { class: 'muted scan-waiting' });
+  const showWaiting = () => { const n = readQueue().length; waiting.textContent = n ? `${n} scan${n === 1 ? '' : 's'} waiting to send.` : ''; };
+  const uuid = () => { const b = crypto.getRandomValues(new Uint8Array(16)); b[6] = (b[6] & 15) | 64; b[8] = (b[8] & 63) | 128; const x = [...b].map((v) => v.toString(16).padStart(2, '0')).join(''); return `${x.slice(0, 8)}-${x.slice(8, 12)}-${x.slice(12, 16)}-${x.slice(16, 20)}-${x.slice(20)}`; };
+  const pathFor = (target) => (target.startsWith('pack:') ? `/shipments/${target.slice(5)}/pack` : `/stock-counts/${target}/scan`);
+  const flush = async () => {
+    for (const q of readQueue()) {
+      try { await api('POST', pathFor(q.target), { code: q.code, scan_id: q.id }); } catch (e) {
+        if (e.status === undefined) break; // still no signal
+        setMsg(`${q.code}: ${e.message}`, 'error');
+      }
+      writeQueue(readQueue().filter((x) => x.id !== q.id));
+    }
+    showWaiting();
+  };
+  window.addEventListener('online', flush);
   const scan = guard(async () => {
     const code = box.value.trim();
     box.value = '';
     box.focus();
     if (!code) return;
+    if (picker.value && !navigator.onLine) {
+      writeQueue([...readQueue(), { id: uuid(), target: picker.value, code }]);
+      showWaiting();
+      result.replaceChildren(h('div', { class: 'big' }, code), h('p', {}, 'Saved. It will send when the signal returns.'));
+      return;
+    }
     const d = await api('GET', `/scan/${encodeURIComponent(code)}`);
     let counted = null;
     let packedNote = null;
@@ -974,7 +1062,31 @@ function scanScreen() {
   });
   box.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); scan(); } });
   guard(async () => { const c = await api('GET', '/r/stock_counts?filter.status=counting'); c.rows.forEach((x) => { known.add(x.id); picker.append(h('option', { value: x.id }, `Count ${x.number}`)); }); const w = await api('GET', '/r/shipments?filter.status=draft'); w.rows.forEach(addShipment); })();
-  shell([h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, h('div', { class: 'scan-row' }, box, picker))), h('div', { class: 'panel' }, result)], { title: 'Scan' });
+  // The camera, on devices whose browser can read barcodes. Those without one still have the box.
+  const video = h('video', { class: 'scan-video', hidden: true, playsinline: true, muted: true });
+  let stream = null;
+  const stopCamera = () => { if (stream) stream.getTracks().forEach((t) => t.stop()); stream = null; video.hidden = true; };
+  const cameraButton = 'BarcodeDetector' in window ? h('button', { onclick: guard(async () => {
+    if (stream) { stopCamera(); return; }
+    const detector = new window.BarcodeDetector();
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+    video.srcObject = stream;
+    video.hidden = false;
+    await video.play();
+    let last = '';
+    const look = async () => {
+      if (!stream) return;
+      const found = await detector.detect(video).catch(() => []);
+      const value = found[0] && found[0].rawValue;
+      if (value && value !== last) { last = value; box.value = value; await scan(); setTimeout(() => { last = ''; }, 1500); }
+      setTimeout(look, 250);
+    };
+    look();
+  }) }, 'Use camera') : null;
+  window.addEventListener('hashchange', stopCamera, { once: true });
+  shell([h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, h('div', { class: 'scan-row' }, box, picker, cameraButton), video, waiting)), h('div', { class: 'panel' }, result)], { title: 'Scan' });
+  showWaiting();
+  flush();
   box.focus();
 }
 

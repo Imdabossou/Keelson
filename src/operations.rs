@@ -151,10 +151,19 @@ pub async fn lookup(ctx: Ctx, State(st): State<AppState>, Path(code): Path<Strin
 
 #[derive(Deserialize)]
 pub struct ScanCount {
+    /// Set by a device that queues scans when offline, so a resend after a lost answer is not counted twice.
+    pub scan_id: Option<Uuid>,
     pub code: String,
     pub qty: Option<Decimal>,
     pub bin: Option<String>,
     pub lot: Option<String>,
+}
+
+/// True if this scan has already been applied. Recorded in the same transaction as the scan, so it cannot be half true.
+async fn already_seen(c: &mut PgConnection, scan: Option<Uuid>) -> Result<bool> {
+    let Some(scan) = scan else { return Ok(false) };
+    let done = sqlx::query("insert into scan_receipts (scan_id) values ($1) on conflict do nothing").bind(scan).execute(&mut *c).await?;
+    Ok(done.rows_affected() == 0)
 }
 
 /// One scan on a count: adds to the line for that item and place, or starts a line for something the books say is not there.
@@ -170,6 +179,9 @@ pub async fn scan_count(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uui
         return rule("The quantity must be greater than zero.");
     }
     let item = find_item(&mut tx, &b.code).await?;
+    if already_seen(&mut tx, b.scan_id).await? {
+        return Ok(Json(json!({"sku": item.get::<String, _>("sku"), "name": item.get::<String, _>("name"), "duplicate": true})));
+    }
     let item_id: Uuid = item.get("id");
     let bin = b.bin.filter(|s| !s.trim().is_empty());
     let lot = b.lot.filter(|s| !s.trim().is_empty());
@@ -463,6 +475,7 @@ pub async fn wave_release(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<(
 
 #[derive(Deserialize)]
 pub struct ScanPack {
+    pub scan_id: Option<Uuid>,
     pub code: String,
     pub qty: Option<Decimal>,
 }
@@ -481,6 +494,9 @@ pub async fn scan_pack(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid
     }
     let item = find_item(&mut tx, &b.code).await?;
     let sku: String = item.get("sku");
+    if already_seen(&mut tx, b.scan_id).await? {
+        return Ok(Json(json!({"sku": sku, "name": item.get::<String, _>("name"), "duplicate": true})));
+    }
     let line = sqlx::query("select id, qty, packed_qty from shipment_lines where shipment_id = $1 and item_id = $2 and packed_qty < qty order by line_no limit 1").bind(id).bind(item.get::<Uuid, _>("id")).fetch_optional(&mut *tx).await?;
     let Some(line) = line else { return rule(format!("{sku} is not on this shipment, or is already fully packed.")) };
     let (need, done): (Decimal, Decimal) = (line.get("qty"), line.get("packed_qty"));
@@ -524,5 +540,27 @@ pub async fn refuse_unconfirmed(c: &mut PgConnection, run: Uuid) -> Result<()> {
     if !names.is_empty() {
         return rule(format!("New bank details are waiting for a second person to confirm: {}.", names.join(", ")));
     }
+    Ok(())
+}
+
+// ---------- engineering changes
+
+/// A bill of material changes only through an approved change. The old lines are kept, and orders not yet completed use the new ones.
+pub async fn approve_engineering_change(c: &mut PgConnection, id: Uuid) -> Result<()> {
+    let e = sqlx::query("select status, bom_id from engineering_changes where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
+    if e.get::<String, _>("status") != "draft" {
+        return rule("Only a draft change can be approved.");
+    }
+    let bom: Uuid = e.get("bom_id");
+    let revision: i32 = sqlx::query_scalar("select revision from boms where id = $1 for update").bind(bom).fetch_one(&mut *c).await?;
+    let n: i64 = sqlx::query_scalar("select count(*) from engineering_change_lines where change_id = $1").bind(id).fetch_one(&mut *c).await?;
+    if n == 0 {
+        return rule("A change needs the new list of components.");
+    }
+    sqlx::query("insert into bom_revisions (bom_id, revision, lines) select $1, $2, coalesce(jsonb_agg(jsonb_build_object('item_id', item_id, 'qty', qty, 'uom', uom) order by line_no), '[]'::jsonb) from bom_lines where bom_id = $1").bind(bom).bind(revision).execute(&mut *c).await?;
+    sqlx::query("delete from bom_lines where bom_id = $1").bind(bom).execute(&mut *c).await?;
+    sqlx::query("insert into bom_lines (bom_id, line_no, item_id, qty, uom) select $1, line_no, item_id, qty, uom from engineering_change_lines where change_id = $2").bind(bom).bind(id).execute(&mut *c).await?;
+    sqlx::query("update boms set revision = revision + 1, version = version + 1 where id = $1").bind(bom).execute(&mut *c).await?;
+    sqlx::query("update engineering_changes set status = 'approved', revision = $2, version = version + 1 where id = $1").bind(id).bind(revision + 1).execute(&mut *c).await?;
     Ok(())
 }

@@ -227,6 +227,53 @@ async function act(page, label, { dialog = false } = {}) {
   assert.ok(pwa.active, 'the worker runs');
   console.log('installable');
 
+  // No signal on the warehouse floor: scans wait on the device, and arrive once, when it returns.
+  const counted = await page.evaluate(async () => {
+    const wh = (await fetch('/api/r/warehouses?limit=1').then((r) => r.json())).rows[0].id;
+    const made = await fetch('/api/r/stock_counts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ warehouse_id: wh }) }).then((r) => r.json());
+    await fetch(`/api/r/stock_counts/${made.id}/actions/start`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    return made.id;
+  });
+  await page.reload();
+  await page.waitForSelector(`.scan-row select option[value="${counted}"]`, { state: 'attached' });
+  await page.selectOption('.scan-row select', counted);
+  await page.context().setOffline(true);
+  for (let i = 0; i < 2; i++) {
+    await page.fill('.scan-row input', 'RM-OAK');
+    await page.keyboard.press('Enter');
+  }
+  await page.waitForSelector('text=2 scans waiting to send');
+  await page.context().setOffline(false);
+  await page.waitForFunction(() => !document.querySelector('.scan-waiting').textContent);
+  const countLine = await page.evaluate(async (id) => (await fetch(`/api/r/stock_counts/${id}`).then((r) => r.json())).lines.find((l) => l.counted != null), counted);
+  assert.strictEqual(Number(countLine.counted), 2, 'both scans arrived, once each');
+  console.log('offline scanning works');
+
+  // A company draws its own flow, and records then show where they are.
+  const flowId = await page.evaluate(async () => {
+    const post = (p, b) => fetch(p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b) }).then((r) => r.json());
+    const flow = await post('/api/r/workflows', { name: 'Lead review', resource: 'leads', lines: [{ name: 'New' }, { name: 'Checked' }, { name: 'Done' }] });
+    const row = await fetch(`/api/r/workflows/${flow.id}`).then((r) => r.json());
+    const [a, b, c] = row.lines;
+    await post('/api/r/workflow_transitions', { workflow_id: flow.id, from_state: a.id, to_state: b.id, label: 'Check it' });
+    await post('/api/r/workflow_transitions', { workflow_id: flow.id, from_state: b.id, to_state: c.id, label: 'Finish' });
+    await post('/api/r/workflow_transitions', { workflow_id: flow.id, from_state: b.id, to_state: a.id, label: 'Send back' });
+    return flow.id;
+  });
+  await page.goto(BASE + `/#/r/workflows/${flowId}`);
+  await page.waitForSelector('svg.flow text.flow-name');
+  assert.strictEqual(await page.locator('svg.flow text.flow-name').count(), 3, 'the stages are drawn');
+  assert.strictEqual(await page.locator('svg.flow path.flow-line').count(), 3, 'the moves are drawn');
+  await page.reload();
+  const leadId = await page.evaluate(async () => (await fetch('/api/r/leads?limit=1').then((r) => r.json())).rows[0].id);
+  await page.goto(BASE + `/#/r/leads/${leadId}`);
+  await page.waitForSelector('.stages li.on');
+  assert.strictEqual(await page.locator('.stages li.on').innerText(), 'New');
+  await page.getByRole('button', { name: 'Check it' }).click();
+  await page.waitForFunction(() => document.querySelector('.stages li.on').textContent === 'Checked');
+  await page.evaluate((id) => fetch(`/api/r/workflows/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ active: false }) }), flowId);
+  console.log('workflow works');
+
   // Duplicate is a message-free redirect; a held approval shows its message and leaves the screen in place.
   await page.goto(BASE + '/#/r/expense_claims');
   await page.waitForSelector('tbody tr.link');
