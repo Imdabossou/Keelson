@@ -158,20 +158,21 @@ impl World {
 
 /// The real test of an ERP: every subledger must agree with the general ledger, to the penny.
 pub async fn assert_books_balance(c: &mut Client) {
-    let tb = c.report("trial_balance", "").await;
+    // The whole ledger, including anything dated ahead, such as deferred amounts recognised early.
+    let tb = c.report("trial_balance", "as_of=2100-01-01").await;
     let t = tb.last().unwrap();
     assert_eq!(num(&t["debit"]), num(&t["credit"]), "trial balance out of balance: {t}");
 
-    let bs = c.report("balance_sheet", "").await;
+    let bs = c.report("balance_sheet", "as_of=2100-01-01").await;
     let find = |name: &str| num(&bs.iter().find(|r| r["name"] == name).unwrap()["amount"]);
     assert_eq!(find("Total assets"), find("Total liabilities and equity"), "balance sheet does not balance");
 
     let gl_balance = |code: &str| {
         tb.iter().find(|r| r["code"] == code).map(|r| num(&r["debit"]) - num(&r["credit"])).unwrap_or_default()
     };
-    let ar = c.report("ar_aging", "").await;
+    let ar = c.report("ar_aging", "as_of=2100-01-01").await;
     assert_eq!(num(&ar.last().unwrap()["total"]), gl_balance("1100"), "receivables aging does not match the ledger");
-    let ap = c.report("ap_aging", "").await;
+    let ap = c.report("ap_aging", "as_of=2100-01-01").await;
     assert_eq!(num(&ap.last().unwrap()["total"]), -gl_balance("2000"), "payables aging does not match the ledger");
     // The stored open balances, which screens and the dashboard show, must agree too.
     let stored = |rows: Value| rows["rows"].as_array().unwrap().iter().map(|r| num(&r["balance"])).sum::<Decimal>();
@@ -197,6 +198,16 @@ pub async fn assert_books_balance(c: &mut Client) {
     .await
     .unwrap();
     assert_eq!(off, None, "stock by location does not add up to the stock balance");
+    // Balances that only exist on the ledger's say-so must match the records behind them.
+    let sum = async |tx: &mut db::Tx, sql: &str| -> Decimal { sqlx::query_scalar::<_, Decimal>(sqlx::AssertSqlSafe(sql.to_string())).fetch_one(&mut **tx).await.unwrap() };
+    let deferred = sum(&mut tx, "select coalesce(sum(total_base - recognized), 0)::numeric from deferrals where side = 'ar' and status <> 'cancelled'").await;
+    assert_eq!(deferred, -gl_balance("2300"), "deferred revenue does not match its schedule");
+    let prepaid = sum(&mut tx, "select coalesce(sum(total_base - recognized), 0)::numeric from deferrals where side = 'ap' and status <> 'cancelled'").await;
+    assert_eq!(prepaid, gl_balance("1350"), "prepaid costs do not match their schedule");
+    let accrued = sum(&mut tx, "select coalesce(sum(amount), 0)::numeric from commission_entries where status = 'accrued'").await;
+    assert_eq!(accrued, -gl_balance("2240"), "commissions owed do not match the entries");
+    let claims = sum(&mut tx, "select coalesce(sum(total), 0)::numeric from expense_claims where status = 'released'").await;
+    assert_eq!(claims, -gl_balance("2230"), "expenses owed do not match released claims");
     let neg: Option<String> = sqlx::query_scalar("select i.sku from stock_balances b join items i on i.id = b.item_id where (b.qty = 0) <> (b.value = 0) and abs(b.value) > 0.01 limit 1").fetch_optional(&mut *tx).await.unwrap();
     assert_eq!(neg, None, "an empty location is holding value");
     drop(tx);

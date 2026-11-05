@@ -319,6 +319,9 @@ async fn save_lines(c: &mut PgConnection, r: &Res, id: Uuid, body: &Map<String, 
 /// Defaults missing prices and tax from the item, works out each line, and totals the header.
 pub async fn recalc(c: &mut PgConnection, r: &Res, id: Uuid) -> Result<()> {
     let Some(kind) = r.recalc else { return Ok(()) };
+    if kind == "exp" {
+        return crate::processes::recalc_claim(c, id).await;
+    }
     let (lines, fk, price, hdr) = match kind {
         "ar" => ("invoice_lines", "invoice_id", "sale_price", "invoices"),
         "ap" => ("invoice_lines", "invoice_id", "last_cost", "invoices"),

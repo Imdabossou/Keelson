@@ -147,7 +147,8 @@ pub async fn create_sales_invoice(c: &mut PgConnection, id: Uuid) -> Result<Uuid
     }
     let number = gl::next_number(c, "ar_invoice", "INV-").await?;
     let inv: Uuid = sqlx::query_scalar(
-        "insert into invoices (side, number, party_id, date, currency, branch_id, source_order_id, reference) values ('ar',$1,$2,current_date,$3,$4,$5,$6) returning id",
+        "insert into invoices (side, number, party_id, date, currency, branch_id, source_order_id, reference, salesperson_id)
+         select 'ar',$1,$2,current_date,$3,$4,$5,$6, salesperson_id from sales_orders where id = $5 returning id",
     )
     .bind(number)
     .bind(o.get::<Uuid, _>("party_id"))

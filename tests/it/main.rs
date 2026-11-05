@@ -4,5 +4,6 @@ mod accounting;
 mod external;
 mod flows;
 mod platform;
+mod processes;
 mod random_walk;
 mod support;

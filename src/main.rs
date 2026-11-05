@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use keelson::{AppState, auth, config::Config, db, demo, mail, router, secrets};
+use keelson::{AppState, auth, config::Config, db, demo, mail, processes, router, secrets};
 use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 
@@ -73,7 +73,23 @@ async fn main() -> Result<()> {
                 db::migrate(admin, &cfg.database_url).await?;
             }
             let bind = cfg.bind.clone();
-            let app = router(state(cfg).await?);
+            let admin = cfg.admin_database_url.clone();
+            let st = state(cfg).await?;
+            // Raises recurring documents when they fall due, for as long as the server runs.
+            if let Some(url) = admin {
+                let owner = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&url).await?;
+                let sched = st.clone();
+                tokio::spawn(async move {
+                    let mut every = tokio::time::interval(std::time::Duration::from_secs(3600));
+                    loop {
+                        every.tick().await;
+                        if let Err(e) = processes::scheduler_tick(&sched, &owner).await {
+                            tracing::error!("scheduled documents: {e:#}");
+                        }
+                    }
+                });
+            }
+            let app = router(st);
             let listener = tokio::net::TcpListener::bind(&bind).await.with_context(|| format!("bind {bind}"))?;
             tracing::info!("listening on {bind}");
             axum::serve(listener, app).with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; }).await?;

@@ -59,6 +59,7 @@ async fn walk(seed: u64, steps: usize, require_coverage: bool) {
     let wc = c.make("work_centers", json!({"code":"WC","name":"Bench","labor_rate":"17.77","overhead_rate":"3.33"})).await;
     c.make("routing_steps", json!({"bom_id":bom,"work_center_id":wc,"setup_hours":"0.5","run_hours_per_unit":"0.37"})).await;
     let mut payroll_period = 1;
+    let rep = c.make("employees", json!({"code":"RP","name":"Rep","commission_rate":"7.5"})).await;
 
     let (mut sos, mut pos, mut ar, mut ap, mut credits_ar, mut pays_ar, mut pays_ap, mut journals) = (vec![], vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
     let mut released = 0;
@@ -66,7 +67,7 @@ async fn walk(seed: u64, steps: usize, require_coverage: bool) {
     let mut unapplied: Vec<(&str, String)> = vec![];
 
     for i in 0..steps {
-        let op = r.random_range(0..25);
+        let op = r.random_range(0..28);
         let item = items[r.random_range(0..items.len())].clone();
         let (q, p, rate) = (pick(&mut r, QTYS), pick(&mut r, PRICES), pick(&mut r, RATES));
         let foreign = r.random_bool(0.4);
@@ -248,6 +249,30 @@ async fn walk(seed: u64, steps: usize, require_coverage: bool) {
                     }
                 }
             }
+            25 => {
+                // Deferred lines, and taking months of them.
+                let party = w.customer.clone();
+                let d = c.call("POST", "/api/r/ar_invoices", Some(json!({"party_id":party,"salesperson_id":rep,"lines":[{"description":"Support","qty":q,"unit_price":p,"defer_months":r.random_range(1..14)}]}))).await;
+                if tally.ok("deferred invoice", &d) {
+                    let id = d.1["id"].as_str().unwrap().to_string();
+                    if tally.ok("release deferred", &c.act_raw("ar_invoices", &id, "release", json!({})).await) { ar.push(id); }
+                }
+                let through = chrono::Local::now().date_naive() + chrono::Duration::days(r.random_range(0..400));
+                tally.ok("recognize", &c.call("POST", "/api/r/deferrals/actions/recognize", Some(json!({"through":through}))).await);
+            }
+            26 => {
+                let d = c.call("POST", "/api/r/expense_claims", Some(json!({"employee_id":rep,"lines":[{"account_id":rent,"amount":p,"tax_code_id":w.std},{"account_id":rent,"amount":"3.33"}]}))).await;
+                if tally.ok("claim", &d) {
+                    let id = d.1["id"].as_str().unwrap().to_string();
+                    if tally.ok("release claim", &c.act_raw("expense_claims", &id, "release", json!({})).await) && r.random_bool(0.6) {
+                        tally.ok("pay claim", &c.act_raw("expense_claims", &id, "pay", json!({"bank_account_id":w.bank})).await);
+                    }
+                }
+            }
+            27 => {
+                let today = chrono::Local::now().date_naive();
+                tally.ok("settle", &c.call("POST", "/api/r/commission_entries/actions/settle", Some(json!({"through":today,"bank_account_id":w.bank}))).await);
+            }
             17 => {
                 // A backdated receipt or issue, so later issues get recosted.
                 let when = chrono::Local::now().date_naive() - chrono::Duration::days(r.random_range(1..40));
@@ -367,7 +392,7 @@ async fn walk(seed: u64, steps: usize, require_coverage: bool) {
     if !require_coverage {
         return;
     }
-    for step in ["release receipt", "release bill", "release shipment", "release invoice", "release direct", "release direct bill", "release payment", "complete", "release stock move", "post", "apply payment", "void payment", "revalue", "release backdated", "release landed", "release customer return", "release vendor return", "drop po", "release pay run", "pay", "complete service", "release service invoice"] {
+    for step in ["release receipt", "release bill", "release shipment", "release invoice", "release direct", "release direct bill", "release payment", "complete", "release stock move", "post", "apply payment", "void payment", "revalue", "release backdated", "release landed", "release customer return", "release vendor return", "drop po", "release pay run", "pay", "complete service", "release service invoice", "release deferred", "recognize", "release claim", "settle"] {
         assert!(tally.0.get(step).is_some_and(|x| x.0 > 0), "seed {seed}: '{step}' never succeeded, so this walk proves little: {:?}", tally.0);
     }
     assert!(released > steps as i32 / 8, "seed {seed}: too few steps did anything ({released}), so this walk proves little");

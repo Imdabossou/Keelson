@@ -465,6 +465,7 @@ async function recordScreen(r, id) {
     if (out === false) return;
     if (out && out.redirect) { go(`#/r/${out.redirect.res}/${out.redirect.id}`); return; }
     if (a.name === 'email') { setMsg('Email sent.', 'ok'); return; }
+    if (out && out.message) { state.dirty = false; await render(); setMsg(out.message, 'ok'); return; }
     state.dirty = false;
     await render();
     setMsg(`${a.label}: done.`, 'ok');
@@ -635,7 +636,7 @@ async function dashboard() {
   if (started !== renderToken) return;
   const code = state.me.tenant ? state.me.tenant.base_currency : '';
   const tiles = h('div', { class: 'tiles' }, d.tiles.map((t) => h('a', { class: 'tile' + (t.alert ? ' alert' : ''), href: `#/r/${t.link}` },
-    h('div', { class: 'k' }, t.label), h('div', { class: 'v' }, money(t.value)))));
+    h('div', { class: 'k' }, t.label), h('div', { class: 'v' }, t.kind === 'count' ? t.value : money(t.value)))));
   const parts = [d.tiles.length ? tiles : h('div', { class: 'panel' }, h('div', { class: 'empty' }, 'Use the menu to get to your work.'))];
   if (Array.isArray(d.chart)) {
     let showTable = false;

@@ -50,7 +50,7 @@ fn find_action<'a>(list: &'a [Action], name: &str) -> Result<&'a Action> {
 }
 
 /// Copies a document's editable fields and lines to a new draft, dated today.
-async fn duplicate(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid) -> Result<Uuid> {
+pub async fn duplicate(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid) -> Result<Uuid> {
     let row = crud::read_row(c, r, id).await?;
     let mut body = serde_json::Map::new();
     for f in r.fields.iter().filter(|f| !f.readonly && !matches!(f.name, "date" | "due_date")) {
@@ -81,6 +81,12 @@ pub async fn run(ctx: Ctx, State(st): State<AppState>, Path((name, id, action)):
     }
     let mut tx = ctx.begin(&st).await?;
     let before = crud::read_row(&mut tx, r, id).await?;
+    // A rule may need someone else's approval first. The request is kept, and the action does not run.
+    if let Some(message) = crate::processes::gate(&mut tx, &ctx, r, id, &action, &before).await? {
+        gl::audit(&mut tx, &ctx, r.name, Some(id), "request approval", None, None).await?;
+        tx.commit().await?;
+        return Ok(Json(json!({"record": before, "redirect": null, "message": message})));
+    }
     // The row read above honours the resource's fixed filter, so a bill's id can't act through the invoice screen.
     let redirect = dispatch(&mut tx, &ctx, r, id, &action, &params).await?;
     let after = crud::read_row(&mut tx, r, id).await?;
@@ -124,6 +130,14 @@ fn go(res: &str, id: Uuid) -> Option<Value> {
 pub async fn dispatch(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action: &str, p: &Value) -> Result<Option<Value>> {
     match (r.name, action) {
         (_, "duplicate") => return Ok(go(r.name, duplicate(c, ctx, r, id).await?)),
+        (_, "make_recurring") => return Ok(go("recurring_templates", crate::processes::make_recurring(c, ctx, r, id, p).await?)),
+        ("approval_requests", "approve") => crate::processes::decide(c, ctx, id, true, p.get("comment").and_then(Value::as_str)).await?,
+        ("approval_requests", "reject") => crate::processes::decide(c, ctx, id, false, p.get("comment").and_then(Value::as_str)).await?,
+        ("recurring_templates", "run_now") => {
+            Box::pin(crate::processes::run_due(c, ctx, today(), Some(id))).await?;
+        }
+        ("expense_claims", "release") => crate::processes::release_claim(c, ctx, id).await?,
+        ("expense_claims", "pay") => crate::processes::pay_claim(c, ctx, id, p_uuid(p, "bank_account_id")?, p_date(p, "date")?).await?,
         ("journals", "post") => gl::post_manual(c, ctx, id).await?,
         ("journals", "reverse") => {
             let src: String = sqlx::query_scalar("select source from journals where id = $1").bind(id).fetch_one(&mut *c).await?;
@@ -238,6 +252,9 @@ pub async fn dispatch_collection(c: &mut PgConnection, ctx: &Ctx, res: &str, act
         ("assets", "depreciate") => depreciate(c, ctx, p_date(p, "through")?).await,
         ("fx_revaluations", "run") => revalue(c, ctx, p_date(p, "date")?).await,
         ("payroll_rates", "load_uk") => crate::payroll::load_uk_rates(c).await,
+        ("recurring_templates", "run_due") => crate::processes::run_due(c, ctx, p_date(p, "through")?, None).await,
+        ("deferrals", "recognize") => crate::processes::recognize(c, ctx, p_date(p, "through")?).await,
+        ("commission_entries", "settle") => crate::processes::settle_commissions(c, ctx, p_date(p, "through")?, p_uuid(p, "bank_account_id")?, p_date(p, "date")?).await,
         _ => Err(AppError::NotFound),
     }
 }

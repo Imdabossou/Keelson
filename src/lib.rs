@@ -20,6 +20,7 @@ pub mod openapi;
 pub mod orders;
 pub mod payroll;
 pub mod portal;
+pub mod processes;
 pub mod reports;
 pub mod secrets;
 pub mod seed;

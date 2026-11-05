@@ -24,6 +24,8 @@ struct Inv {
     rate: Option<Decimal>,
     branch_id: Option<Uuid>,
     terms_id: Option<Uuid>,
+    salesperson_id: Option<Uuid>,
+    source_order_id: Option<Uuid>,
     status: String,
     total: Decimal,
     open_balance: Decimal,
@@ -31,7 +33,7 @@ struct Inv {
     journal_id: Option<Uuid>,
 }
 
-const INV: &str = "select side, doc_type, number, party_id, date, due_date, currency, rate, branch_id, terms_id, status, total, open_balance, open_base, journal_id from invoices where id = $1 for update";
+const INV: &str = "select side, doc_type, number, party_id, date, due_date, currency, rate, branch_id, terms_id, salesperson_id, source_order_id, status, total, open_balance, open_base, journal_id from invoices where id = $1 for update";
 
 fn control_role(side: &str) -> &'static str {
     if side == "ar" { "ar" } else { "ap" }
@@ -56,7 +58,7 @@ pub async fn release_invoice(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resul
     let line_sign = if ar != credit { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
 
     let rows = sqlx::query(
-        "select l.id, l.item_id, l.description, l.qty, l.amount, l.tax_amount, l.tax_code_id, l.account_id, l.project_id, l.so_line_id, l.receipt_line_id,
+        "select l.id, l.item_id, l.description, l.qty, l.amount, l.tax_amount, l.tax_code_id, l.account_id, l.project_id, l.so_line_id, l.receipt_line_id, l.defer_months, l.defer_start,
                 i.type as item_type, l.unit_price
          from invoice_lines l left join items i on i.id = l.item_id where l.invoice_id = $1 order by l.line_no",
     )
@@ -69,6 +71,7 @@ pub async fn release_invoice(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resul
     let mut lines: Vec<Line> = vec![];
     let mut total_base = Decimal::ZERO;
     let mut total = Decimal::ZERO;
+    let mut net_base_total = Decimal::ZERO;
     for l in &rows {
         let amount: Decimal = l.get("amount");
         let tax: Decimal = l.get("tax_amount");
@@ -76,6 +79,7 @@ pub async fn release_invoice(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resul
         let base = round_dp(amount * rate, ctx.base_dp);
         let tax_base = round_dp(tax * rate, ctx.base_dp);
         total_base += base + tax_base;
+        net_base_total += base;
         let item: Option<Uuid> = l.get("item_id");
         let item_type: Option<String> = l.get("item_type");
         let project: Option<Uuid> = l.get("project_id");
@@ -135,7 +139,19 @@ pub async fn release_invoice(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resul
                     }
                 }
             };
-            lines.push(Line::new(acct, line_sign * base).desc(desc.clone()).project(project).branch(h.branch_id).txn(&h.currency, line_sign * amount));
+            // A deferred line goes to the balance sheet first, and to its real account month by month.
+            let defer: Option<i32> = l.get("defer_months");
+            let posted_to = if let Some(months) = defer {
+                if credit {
+                    return rule("A credit note cannot be spread over months. Credit the invoice's deferred amount with a journal instead.");
+                }
+                let start = l.get::<Option<NaiveDate>, _>("defer_start").unwrap_or(h.date);
+                crate::processes::create_deferral(c, &h.side, id, &desc, acct, project, h.branch_id, base, months, start).await?;
+                gl::default_account(c, if ar { "deferred_revenue" } else { "prepaid_expense" }).await?
+            } else {
+                acct
+            };
+            lines.push(Line::new(posted_to, line_sign * base).desc(desc.clone()).project(if defer.is_some() { None } else { project }).branch(h.branch_id).txn(&h.currency, line_sign * amount));
         }
         let code: Option<Uuid> = l.get("tax_code_id");
         let doc_sign = if credit { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
@@ -233,6 +249,17 @@ pub async fn release_invoice(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resul
         .execute(&mut *c)
         .await?;
     if ar {
+        // Whoever sold it: named on the document, else on its order, else the customer's usual person.
+        let sp: Option<Uuid> = sqlx::query_scalar(
+            "select coalesce($1, (select salesperson_id from sales_orders where id = $2), (select salesperson_id from business_accounts where id = $3))",
+        )
+        .bind(h.salesperson_id)
+        .bind(h.source_order_id)
+        .bind(h.party_id)
+        .fetch_one(&mut *c)
+        .await?;
+        let net = if credit { -net_base_total } else { net_base_total };
+        crate::processes::accrue_commission(c, ctx, id, sp, h.date, net, &h.number).await?;
         crate::orders::refresh_sales_status(c, id).await?;
     } else {
         crate::orders::refresh_purchase_status(c, id).await?;
@@ -248,6 +275,12 @@ pub async fn void_invoice(c: &mut PgConnection, ctx: &Ctx, id: Uuid, date: Naive
     if h.open_balance != h.total {
         return rule("Payments or credits are applied to this document. Remove them first.");
     }
+    let spread: Decimal = sqlx::query_scalar("select coalesce(sum(recognized), 0)::numeric from deferrals where invoice_id = $1").bind(id).fetch_one(&mut *c).await?;
+    if !spread.is_zero() {
+        return rule("Some of this document's deferred amount has already been recognised, so it cannot be voided. Use a credit note and a journal.");
+    }
+    sqlx::query("update deferrals set status = 'cancelled', version = version + 1 where invoice_id = $1").bind(id).execute(&mut *c).await?;
+    crate::processes::reverse_commission(c, ctx, id, date, &h.number).await?;
     if let Some(j) = h.journal_id {
         gl::reverse(c, ctx, j, date).await?;
     }

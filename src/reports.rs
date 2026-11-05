@@ -532,10 +532,14 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
              from service_appointments a join employees e on e.id = a.employee_id join service_orders o on o.id = a.order_id join business_accounts b on b.id = o.party_id
              where a.starts_at::date between '{from}' and '{to}' order by e.name, a.starts_at"),
         ),
+        "deferred_schedule" => (
+            vec![col("description","Description","text"), col("type","Type","text"), col("total_base","Total","money"), col("recognized","Recognised","money"), col("remaining","Still deferred","money"), col("months_left","Months left","qty")],
+            "select description, case side when 'ar' then 'Revenue' else 'Cost' end as type, total_base, recognized, total_base - recognized as remaining, months - months_done as months_left from deferrals where status = 'active' order by start_date".into(),
+        ),
         "tax_detail" => (
             vec![col("date","Date","date"), col("number","Document","text"), col("party","Customer or vendor","text"), col("component","Tax","text"), col("net_base","Net","money"), col("tax_base","Tax","money"), col("return_no","On return","text")],
-            format!("select l.date, i.number, b.name as party, coalesce(l.component, 'No tax') as component, l.net_base, l.tax_base, r.number as return_no
-             from invoice_tax_lines l join invoices i on i.id = l.invoice_id join business_accounts b on b.id = i.party_id left join tax_returns r on r.id = l.return_id
+            format!("select l.date, coalesce(i.number, x.number) as number, coalesce(b.name, 'Expense claim') as party, coalesce(l.component, 'No tax') as component, l.net_base, l.tax_base, r.number as return_no
+             from invoice_tax_lines l left join invoices i on i.id = l.invoice_id left join business_accounts b on b.id = i.party_id left join expense_claims x on x.id = l.expense_claim_id left join tax_returns r on r.id = l.return_id
              where l.date between '{from}' and '{to}' order by l.date, i.number"),
         ),
         "asset_register" => (
@@ -643,6 +647,12 @@ pub async fn dashboard(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Valu
     if ctx.can("sales.read") {
         let v = scalar("select coalesce(sum(total),0) from sales_orders where status='open'").fetch_one(&mut *tx).await?;
         tiles.push(json!({"label": "Open sales orders", "value": n(v), "kind": "money", "link": "sales_orders"}));
+    }
+    if ctx.can("approvals.read") {
+        let v: i64 = sqlx::query_scalar("select count(*) from approval_requests where status = 'pending'").fetch_one(&mut *tx).await?;
+        if v > 0 {
+            tiles.push(json!({"label": "Waiting for approval", "value": v, "kind": "count", "link": "approval_requests"}));
+        }
     }
     let mut chart = Value::Null;
     if ctx.can("gl.read") {

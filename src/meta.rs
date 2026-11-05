@@ -229,10 +229,22 @@ fn invoice_lines_meta(ar: bool) -> Lines {
             rf("tax_code_id", "Tax", "tax_codes"),
             rf("account_id", "Account", "accounts"),
             rf("project_id", "Project", "projects"),
+            int("defer_months", "Spread over months"),
+            date("defer_start", "Spread from"),
             money("amount", "Amount").ro(),
             money("tax_amount", "Tax amount").ro(),
         ],
     }
+}
+
+fn recurring_action(perm: &'static str) -> Action {
+    act("make_recurring", "Make recurring", &[], perm).params(vec![
+        text("name", "Name this series").req(),
+        en("frequency", "How often", &["weekly", "monthly", "quarterly", "yearly"]).req().def("monthly"),
+        date("next_date", "First date").req().def("today"),
+        date("end_date", "Last date, blank to keep going"),
+        boolean("auto_release", "Release each one automatically"),
+    ])
 }
 
 fn invoice(side: &'static str) -> Res {
@@ -247,6 +259,7 @@ fn invoice(side: &'static str) -> Res {
         .params(vec![date("date", "Reversal date").req().def("today")]);
     let release = act("release", "Release", &["draft"], if ar { "ar.post" } else { "ap.post" }).primary();
     let duplicate = act("duplicate", "Duplicate", &[], if ar { "ar.write" } else { "ap.write" });
+    let repeat = recurring_action(if ar { "ar.post" } else { "ap.post" });
     let apply = act("apply_credit", "Apply credit", &["released"], if ar { "ar.post" } else { "ap.post" }).params(vec![
         rf("invoice_id", "Open invoice", if ar { "ar_invoices" } else { "ap_bills" }).req(),
         money("amount", "Amount").req(),
@@ -262,6 +275,7 @@ fn invoice(side: &'static str) -> Res {
         dec("rate", "Exchange rate"),
         rf("branch_id", "Branch", "branches"),
         rf("terms_id", "Terms", "payment_terms"),
+        rf("salesperson_id", "Salesperson", "employees"),
         text("reference", if ar { "Customer reference" } else { "Vendor reference" }),
         long("notes", "Notes"),
         money("subtotal", "Subtotal").ro(),
@@ -278,9 +292,9 @@ fn invoice(side: &'static str) -> Res {
         fields,
         lines: Some(invoice_lines_meta(ar)),
         actions: if ar {
-            vec![release, act("email", "Email", &["released"], "ar.post").params(vec![text("to", "Send to")]), apply, void, duplicate]
+            vec![release, act("email", "Email", &["released"], "ar.post").params(vec![text("to", "Send to")]), apply, void, duplicate, repeat]
         } else {
-            vec![release, apply, void, duplicate]
+            vec![release, apply, void, duplicate, repeat]
         },
         printable: true,
         ..base(name, title, singular, module, "invoices", "number", "date desc, number desc")
@@ -396,6 +410,7 @@ fn all() -> Vec<Res> {
                 .confirm("Post a mirror-image journal to reverse this one?")
                 .params(vec![date("date", "Reversal date").req().def("today")]),
             act("duplicate", "Duplicate", &[], "gl.write"),
+            recurring_action("gl.post"),
         ],
         ..base("journals", "Journal entries", "Journal entry", "gl", "journals", "number", "date desc, number desc")
     }));
@@ -554,6 +569,128 @@ fn all() -> Vec<Res> {
         }),
         ..base("tax_zones", "Tax zones", "Tax zone", "gl", "tax_zones", "code || ' ' || name", "code")
     });
+    v.push(Res {
+        search: vec!["name"],
+        can_create: false,
+        fields: vec![
+            text("name", "Name").req().ls(),
+            en("resource", "Document", &["ar_invoices", "ap_bills", "journals"]).ro().ls(),
+            en("frequency", "How often", &["weekly", "monthly", "quarterly", "yearly"]).req().ls(),
+            date("next_date", "Next date").req().ls(),
+            date("end_date", "Last date").ls(),
+            boolean("auto_release", "Release automatically").ls(),
+            boolean("active", "Active").ls(),
+            int("runs", "Raised so far").ro().ls(),
+            text("last_error", "Last problem").ro(),
+        ],
+        actions: vec![act("run_now", "Raise what is due", &[], "gl.post")],
+        collection_actions: vec![act("run_due", "Raise everything due", &[], "gl.post").params(vec![date("through", "Up to").req().def("today")])],
+        ..base("recurring_templates", "Recurring documents", "Recurring document", "gl", "recurring_templates", "name", "next_date")
+    });
+    v.push(Res {
+        search: vec!["description"],
+        can_create: false,
+        can_edit: false,
+        can_delete: false,
+        fields: vec![
+            en("side", "Type", &["ar", "ap"]).ro().ls(),
+            text("description", "Description").ro().ls(),
+            rf("account_id", "Goes to account", "accounts").ro().ls(),
+            money("total_base", "Total").ro().ls(),
+            int("months", "Months").ro().ls(),
+            date("start_date", "From").ro().ls(),
+            money("recognized", "Recognised so far").ro().ls(),
+            status(&["active", "complete", "cancelled"]),
+        ],
+        collection_actions: vec![act("recognize", "Recognise up to a date", &[], "gl.post").params(vec![date("through", "Through").req().def("today")])],
+        ..base("deferrals", "Deferred amounts", "Deferred amount", "gl", "deferrals", "description", "start_date desc")
+    });
+    v.push(master(
+        Res { importable: false, ..base("approval_rules", "Approval rules", "Approval rule", "admin", "approval_rules", "resource", "resource, min_amount") },
+        &["resource"],
+        vec![
+            en("resource", "Document", &["purchase_orders", "sales_orders", "ap_bills", "ar_invoices", "ap_payments", "journals", "expense_claims"]).req().ls(),
+            money("min_amount", "From amount, base currency").req().ls(),
+            rf("role_id", "Approved by role", "roles").req().ls(),
+            boolean("active", "Active").def("true").ls(),
+        ],
+    ));
+    v.push(Res {
+        search: vec!["doc_number", "entity", "requested_by_name"],
+        can_create: false,
+        can_edit: false,
+        can_delete: false,
+        fields: vec![
+            text("doc_number", "Document").ro().ls(),
+            text("entity", "Type").ro().ls(),
+            money("amount", "Amount").ro().ls(),
+            rf("role_id", "Needs role", "roles").ro().ls(),
+            text("requested_by_name", "Asked by").ro().ls(),
+            text("decided_by_name", "Decided by").ro().ls(),
+            text("comment", "Comment").ro(),
+            status(&["pending", "approved", "rejected", "superseded"]),
+        ],
+        actions: vec![
+            act("approve", "Approve", &["pending"], "approvals.read").primary().params(vec![text("comment", "Comment")]),
+            act("reject", "Reject", &["pending"], "approvals.read").params(vec![text("comment", "Reason").req()]),
+        ],
+        ..base("approval_requests", "Approvals", "Approval request", "approvals", "approval_requests", "doc_number", "created_at desc")
+    });
+    v.push(doc_status_rules(Res {
+        search: vec!["number", "notes"],
+        number: Some(("expense_claim", "EXP-")),
+        recalc: Some("exp"),
+        fields: vec![
+            text("number", "Number").ro().ls(),
+            rf("employee_id", "Employee", "employees").req().ls(),
+            date("date", "Date").req().def("today").ls(),
+            text("notes", "Notes"),
+            money("subtotal", "Subtotal").ro(),
+            money("tax_total", "Tax").ro(),
+            money("total", "Total").ro().ls(),
+            status(&["draft", "released", "paid"]),
+        ],
+        lines: Some(Lines {
+            table: "expense_claim_lines",
+            fk: "claim_id",
+            title: "Receipts",
+            fixed: false,
+            fields: vec![
+                date("spent_on", "Spent on"),
+                rf("account_id", "Expense type", "accounts").req(),
+                text("description", "Description"),
+                money("amount", "Amount before tax").req(),
+                rf("tax_code_id", "Tax", "tax_codes"),
+                money("tax_amount", "Tax").ro(),
+                rf("project_id", "Project", "projects"),
+            ],
+        }),
+        actions: vec![
+            act("release", "Release", &["draft"], "expenses.post").primary(),
+            act("pay", "Pay", &["released"], "expenses.post").primary().params(vec![rf("bank_account_id", "Pay from", "bank_accounts").req(), date("date", "Date").req().def("today")]),
+        ],
+        ..base("expense_claims", "Expense claims", "Expense claim", "expenses", "expense_claims", "number", "date desc, number desc")
+    }));
+    v.push(Res {
+        can_create: false,
+        can_edit: false,
+        can_delete: false,
+        fields: vec![
+            date("date", "Date").ro().ls(),
+            rf("employee_id", "Salesperson", "employees").ro().ls(),
+            rf("invoice_id", "Invoice", "ar_invoices").ro().ls(),
+            money("net_base", "Net sale").ro().ls(),
+            dec("rate", "Rate %").ro().ls(),
+            money("amount", "Commission").ro().ls(),
+            status(&["accrued", "paid"]),
+        ],
+        collection_actions: vec![act("settle", "Pay commissions", &[], "sales.post").params(vec![
+            date("through", "Earned up to").req().def("today"),
+            rf("bank_account_id", "Pay from", "bank_accounts").req(),
+            date("date", "Pay date").req().def("today"),
+        ])],
+        ..base("commission_entries", "Commissions", "Commission", "sales", "commission_entries", "date::text", "date desc")
+    });
     // ---------- Receivables
     let party_fields = |extra: Vec<Field>| {
         let mut x = vec![
@@ -580,7 +717,7 @@ fn all() -> Vec<Res> {
             ..base("customers", "Customers", "Customer", "ar", "business_accounts", "code || ' ' || name", "code")
         },
         &["code", "name", "email"],
-        party_fields(vec![money("credit_limit", "Credit limit"), money("balance", "Balance").ro().ls()]),
+        party_fields(vec![money("credit_limit", "Credit limit"), rf("salesperson_id", "Salesperson", "employees"), money("balance", "Balance").ro().ls()]),
     ));
     v.push(invoice("ar"));
     v.push(payment("ar"));
@@ -840,6 +977,7 @@ fn all() -> Vec<Res> {
             rf("warehouse_id", "Ship from", "warehouses"),
             rf("branch_id", "Branch", "branches"),
             rf("project_id", "Project", "projects"),
+            rf("salesperson_id", "Salesperson", "employees"),
             text("reference", "Customer reference"),
             long("notes", "Notes"),
             money("subtotal", "Subtotal").ro(),
@@ -980,6 +1118,7 @@ fn all() -> Vec<Res> {
             text("email", "Email").ls(),
             money("cost_rate", "Hourly cost").ls(),
             money("bill_rate", "Hourly bill rate").ls(),
+            dec("commission_rate", "Commission %"),
             boolean("active", "Active").def("true").ls(),
         ],
     ));
@@ -1421,6 +1560,7 @@ pub static REPORTS: LazyLock<Vec<Report>> = LazyLock::new(|| {
         rep("budget_vs_actual", "Budget against actual", "gl", vec![int("year", "Year").req().def("this_year")]),
         rep("tax_summary", "Tax summary", "gl", range()),
         rep("tax_detail", "Tax detail", "gl", range()),
+        rep("deferred_schedule", "Deferred amounts by month", "gl", vec![]),
         rep("ar_aging", "Receivables aging", "ar", asof()),
         rep("customer_statement", "Customer statement", "ar", {
             let mut p = vec![rf("party_id", "Customer", "customers").req()];
@@ -1462,5 +1602,7 @@ pub const MODULES: &[(&str, &str)] = &[
     ("payroll", "Payroll"),
     ("service", "Field service"),
     ("assets", "Fixed assets"),
+    ("approvals", "Approvals"),
+    ("expenses", "Expenses"),
     ("admin", "Administration"),
 ];

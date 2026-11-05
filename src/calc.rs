@@ -144,6 +144,26 @@ pub fn schedule_hours(start: chrono::NaiveDate, hours: Decimal, per_day: Decimal
     out
 }
 
+/// The next date in a repeating series. Monthly series keep their day where the month allows: 31 Jan, 28 Feb, 31 Mar.
+pub fn next_occurrence(from: chrono::NaiveDate, frequency: &str, anchor_day: i32) -> chrono::NaiveDate {
+    use chrono::Datelike;
+    let months = match frequency {
+        "weekly" => return from + chrono::Duration::days(7),
+        "quarterly" => 3,
+        "yearly" => 12,
+        _ => 1,
+    };
+    let total = from.year() * 12 + from.month0() as i32 + months;
+    let (y, m) = (total.div_euclid(12), total.rem_euclid(12) as u32 + 1);
+    let mut day = anchor_day.clamp(1, 31) as u32;
+    loop {
+        if let Some(d) = chrono::NaiveDate::from_ymd_opt(y, m, day) {
+            return d;
+        }
+        day -= 1;
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tracking {
     None,
@@ -392,6 +412,18 @@ mod tests {
         assert_eq!(schedule_hours(friday, d("12"), d("8"), &free), vec![(friday, d("8")), (next_monday, d("4"))]);
         let busy = move |x| if x == monday { d("6") } else { d("0") };
         assert_eq!(schedule_hours(monday, d("4"), d("8"), &busy), vec![(monday, d("2")), (monday.succ_opt().unwrap(), d("2"))]);
+    }
+
+    #[test]
+    fn repeating_dates_keep_their_day_where_they_can() {
+        let dt = |y, m, d| chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        assert_eq!(next_occurrence(dt(2027, 1, 31), "monthly", 31), dt(2027, 2, 28));
+        assert_eq!(next_occurrence(dt(2027, 2, 28), "monthly", 31), dt(2027, 3, 31), "back to the 31st, not stuck on the 28th");
+        assert_eq!(next_occurrence(dt(2028, 1, 31), "monthly", 31), dt(2028, 2, 29));
+        assert_eq!(next_occurrence(dt(2026, 12, 15), "monthly", 15), dt(2027, 1, 15));
+        assert_eq!(next_occurrence(dt(2026, 11, 30), "quarterly", 30), dt(2027, 2, 28));
+        assert_eq!(next_occurrence(dt(2028, 2, 29), "yearly", 29), dt(2029, 2, 28));
+        assert_eq!(next_occurrence(dt(2026, 12, 28), "weekly", 28), dt(2027, 1, 4));
     }
 
     #[test]

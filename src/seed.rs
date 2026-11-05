@@ -10,7 +10,7 @@ const TRIAL_DAYS: i32 = 30;
 
 pub const ROLE_TEMPLATES: &[(&str, &[&str])] = &[
     ("Administrator", &["*"]),
-    ("Accountant", &["gl.*", "ar.*", "ap.*", "cash.*", "assets.*", "inventory.read", "sales.read", "purchasing.read", "projects.read"]),
+    ("Accountant", &["gl.*", "ar.*", "ap.*", "cash.*", "assets.*", "expenses.*", "inventory.read", "sales.read", "purchasing.read", "projects.read"]),
     ("Sales", &["sales.*", "crm.*", "ar.read", "inventory.read"]),
     ("Purchasing", &["purchasing.*", "ap.read", "inventory.read"]),
     ("Warehouse", &["inventory.*", "manufacturing.*", "sales.read", "purchasing.read"]),
@@ -31,6 +31,7 @@ const CHART: &[ChartLine] = &[
     ("1200", "Inventory", "asset", "Inventory", Some("inventory"), &["inventory"]),
     ("1210", "Work in progress", "asset", "Inventory", None, &["wip"]),
     ("1400", "Intercompany balances", "asset", "Other current assets", None, &["intercompany"]),
+    ("1350", "Prepaid expenses", "asset", "Other current assets", None, &["prepaid_expense"]),
     ("1300", "Input tax recoverable", "asset", "Other current assets", None, &["tax_input"]),
     ("1500", "Equipment", "asset", "Fixed assets", None, &[]),
     ("1510", "Accumulated depreciation", "asset", "Fixed assets", None, &[]),
@@ -42,6 +43,9 @@ const CHART: &[ChartLine] = &[
     ("2200", "Accrued wages", "liability", "Accruals", None, &["labor_accrual"]),
     ("2210", "Net pay owed", "liability", "Accruals", None, &["net_pay"]),
     ("2220", "Payroll taxes owed", "liability", "Tax", None, &["payroll_liability"]),
+    ("2230", "Employee expenses owed", "liability", "Accruals", None, &["employee_expenses"]),
+    ("2240", "Commissions owed", "liability", "Accruals", None, &["commission_accrual"]),
+    ("2300", "Deferred revenue", "liability", "Accruals", None, &["deferred_revenue"]),
     ("2500", "Loans", "liability", "Long-term liabilities", None, &[]),
     ("3000", "Owner's capital", "equity", "Equity", None, &[]),
     ("3100", "Retained earnings", "equity", "Equity", None, &["retained"]),
@@ -64,9 +68,22 @@ const CHART: &[ChartLine] = &[
     ("6300", "Software and subscriptions", "expense", "Overheads", None, &[]),
     ("6400", "Travel", "expense", "Overheads", None, &[]),
     ("6500", "Professional fees", "expense", "Overheads", None, &[]),
+    ("6600", "Sales commissions", "expense", "Overheads", None, &["commission_expense"]),
     ("6900", "General expenses", "expense", "Overheads", None, &["expense"]),
     ("7000", "Depreciation", "expense", "Overheads", None, &[]),
 ];
+
+/// Everyone on staff can see requests waiting for approval and claim their own expenses.
+fn staff_perms(role: &str, perms: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = perms.iter().map(|s| s.to_string()).collect();
+    if !matches!(role, "Administrator" | "Customer portal") {
+        out.push("approvals.read".into());
+        if !perms.contains(&"expenses.*") && role != "Viewer" {
+            out.extend(["expenses.read".to_string(), "expenses.write".to_string()]);
+        }
+    }
+    out
+}
 
 /// Creates a company and makes `user` its administrator. Runs inside the caller's transaction.
 pub async fn create_tenant(c: &mut PgConnection, user: Uuid, name: &str, currency: &str) -> Result<Uuid> {
@@ -88,7 +105,7 @@ pub async fn create_tenant(c: &mut PgConnection, user: Uuid, name: &str, currenc
     for (role, perms) in ROLE_TEMPLATES {
         let id: Uuid = sqlx::query_scalar("insert into roles (name, perms, builtin) values ($1,$2,true) returning id")
             .bind(role)
-            .bind(perms.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+            .bind(staff_perms(role, perms))
             .fetch_one(&mut *c)
             .await?;
         if *role == "Administrator" {
