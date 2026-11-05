@@ -97,6 +97,7 @@ set `SECURE_COOKIES=true`, and set `PUBLIC_ORIGIN` to that address.
 | `PUBLIC_ORIGIN` | The public address, used for emailed links and the cross-site check |
 | `SECURE_COOKIES` | Default `true`. Set `false` only for plain HTTP on your own machine |
 | `ALLOW_SIGNUP` | Default `true`. Set `false` to allow joining by invitation only |
+| `SELF_HOSTED` | Default `false`. Set `true` when running this for yourself: no plans, no trial and no limit on users |
 | `TRUST_PROXY` | Default `false`. Turn on only behind a proxy that overwrites client address headers. A company's address limit needs it, and cannot be saved without it |
 | `SMTP_URL`, `MAIL_FROM` | Optional email for confirmation, password resets, invitations and invoices |
 | `ENCRYPTION_KEY` | 64 hex characters. Needed for two-factor sign-in, single sign-on and HMRC. Keep it safe, and do not change it once in use |

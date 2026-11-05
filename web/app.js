@@ -94,7 +94,7 @@ function actionFits(a, rec) {
   const n = (k) => Number(rec[k] || 0);
   switch (a.name) {
     case 'apply_credit': case 'refund': return rec.doc_type === 'credit';
-    case 'release_held': return n('retained') > 0;
+    case 'release_retention': return n('retained') > 0;
     case 'write_off': return n('open_balance') > 0;
     case 'undo': return 'unapplied' in rec ? n('unapplied') !== n('amount') : n('open_balance') !== n('total');
     case 'void': return !('open_balance' in rec) || n('open_balance') === n('total');
@@ -901,7 +901,7 @@ async function recordScreen(r, id) {
   var saveBtn = editable ? h('button', { disabled: !isNew, onclick: guard(async () => { await save(); if (!isNew) { await render(); setMsg('Saved.', 'ok'); } }) }, isNew ? 'Create' : 'Save') : null;
   const actions = [
     others.map((a) => h('button', { onclick: act(a) }, a.label)),
-        !isNew ? (r.links || []).filter((l) => l.when.includes(rec.status || '')).map((l) => h('a', { class: 'btn', href: l.path.replace('{id}', id), target: '_blank', rel: 'noopener' }, l.label)) : null,
+        !isNew ? (r.links || []).filter((l) => l.when.includes(rec.status || '') && (l.label !== 'Pro forma' || rec.doc_type === 'invoice') && (l.label !== 'EDI file' || (state.meta.features || {}).edi)).map((l) => h('a', { class: 'btn', href: l.path.replace('{id}', id), target: '_blank', rel: 'noopener' }, l.label)) : null,
     !isNew && r.can_delete && writable && (!r.delete_when.length || r.delete_when.includes(rec.status)) ? h('button', { class: 'danger', onclick: guard(async () => {
       const ok = await dialog(`Delete this ${r.singular.toLowerCase()}?`, () => h('div', {}, 'This cannot be undone.'), 'Delete', () => api('DELETE', `/r/${r.name}/${id}`));
       if (ok) go(`#/r/${r.name}`);
@@ -1941,8 +1941,8 @@ function settingsScreen() {
     panels.push(h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Company')), h('div', { class: 'panel-body' }, h('div', { class: 'form-grid' },
       h('div', { class: 'field' }, h('label', {}, 'Name'), h('div', { class: 'value' }, t.name)),
       h('div', { class: 'field' }, h('label', {}, 'Base currency'), h('div', { class: 'value' }, t.base_currency)),
-      h('div', { class: 'field' }, h('label', {}, 'Plan'), h('div', { class: 'value' }, nice(t.plan))),
-      t.plan === 'trial' && t.trial_ends_at ? h('div', { class: 'field' }, h('label', {}, 'Trial ends'), h('div', { class: 'value' }, fmtDate(t.trial_ends_at))) : null,
+      state.me.self_hosted ? null : h('div', { class: 'field' }, h('label', {}, 'Plan'), h('div', { class: 'value' }, nice(t.plan))),
+      !state.me.self_hosted && t.plan === 'trial' && t.trial_ends_at ? h('div', { class: 'field' }, h('label', {}, 'Trial ends'), h('div', { class: 'value' }, fmtDate(t.trial_ends_at))) : null,
       h('div', { class: 'field' }, h('label', {}, 'Your role'), h('div', { class: 'value' }, t.role)),
       can('admin.write') ? h('div', { class: 'field' }, h('label', {}, 'Financial year starts in'), h('select', { 'aria-label': 'Financial year starts in', onchange: guard(async (e) => { await api('POST', '/admin/company', { year_start_month: Number(e.target.value) }); await loadSession(); setMsg('Saved.', 'ok'); }) },
         ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'].map((name, i) => h('option', { value: i + 1, selected: (state.meta.year_start_month || 1) === i + 1 }, name)))) : null,
@@ -1976,7 +1976,7 @@ function settingsScreen() {
     field({ name: 'company', label: 'Company name', kind: 'text' }, newCo, false),
     field({ name: 'base_currency', label: 'Base currency', kind: 'ref', target: 'currencies' }, { ...newCo, base_currency__label: 'GBP' }, false, (f, v) => { newCo.base_currency = v; }),
     h('div', { class: 'field' }, h('label', {}, ' '), h('button', { onclick: guard(async () => { await api('POST', '/auth/company', newCo); await loadSession(); go('#/'); }) }, 'Create company'))))));
-  if (can('admin.read') && t) panels.push(billingPanel());
+  if (can('admin.read') && t && !state.me.self_hosted) panels.push(billingPanel());
   if (can('gl.read') && t) panels.push(hmrcPanel());
   if (can('payroll.read') && t) panels.push(payrollPanel());
   if (can('admin.write')) panels.push(brandingPanel(), onlinePaymentsPanel(), ssoPanel(), portalInvitePanel());

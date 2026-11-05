@@ -260,7 +260,7 @@ async fn finish(st: &AppState, headers: &HeaderMap, q: &HashMap<String, String>)
                     let Some(role) = role else { return Err(AppError::Forbidden("no default role is set for new people".into())) };
                     let used: i64 = sqlx::query_scalar("select count(*) from memberships where active and party_id is null").fetch_one(&mut *tx).await?;
                     let max: i32 = sqlx::query_scalar("select p.max_users from tenants t join plans p on p.code = t.plan_code where t.id = $1").bind(company).fetch_one(&mut *tx).await?;
-                    if used >= max as i64 {
+                    if used >= max as i64 && !st.cfg.self_hosted {
                         return Err(AppError::Forbidden("the plan's user limit has been reached".into()));
                     }
                     // No usable password: this person can only arrive through their identity provider.

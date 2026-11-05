@@ -602,7 +602,7 @@ pub async fn export_saved_pdf(ctx: Ctx, State(st): State<AppState>, Path(id): Pa
     let (table, name, out) = saved_table(&ctx, &st, id, &q).await?;
     let title = out["title"].as_str().filter(|t| !t.trim().is_empty()).unwrap_or(&name).to_string();
     let mut tx = ctx.begin(&st).await?;
-    let bytes = crate::documents::report_pdf(&mut tx, ctx.tenant_id, &title, &table).await?;
+    let bytes = crate::documents::report_pdf(&mut tx, ctx.tenant_id, &title, None, &table).await?;
     tx.commit().await?;
     Ok(attachment(&name, "pdf", "application/pdf", bytes))
 }

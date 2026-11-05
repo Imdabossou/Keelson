@@ -29,6 +29,7 @@ services:
       DATABASE_ADMIN_URL: postgres://ks_owner:${POSTGRES_PASSWORD}@db:5432/keelson
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-}
       SECURE_COOKIES: ${SECURE_COOKIES:-true}
+      SELF_HOSTED: ${SELF_HOSTED:-true}
       ALLOW_SIGNUP: ${ALLOW_SIGNUP:-true}
       TRUST_PROXY: ${TRUST_PROXY:-false}
       SMTP_URL: ${SMTP_URL:-}

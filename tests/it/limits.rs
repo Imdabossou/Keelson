@@ -641,3 +641,29 @@ async fn the_warehouse_ships_and_receives_and_sales_does_not() {
     assert_eq!(sales.call("POST", "/api/r/ar_invoices", Some(json!({"party_id":w.customer}))).await.0, StatusCode::FORBIDDEN);
     assert_books_balance(&mut w.c).await;
 }
+
+#[tokio::test]
+async fn running_it_yourself_has_no_trial_and_no_limit_on_users() {
+    let hosted = state().await;
+    let mut own = hosted.clone();
+    let mut cfg = (*hosted.cfg).clone();
+    cfg.self_hosted = true;
+    own.cfg = Arc::new(cfg);
+    let owner_pool = sqlx::PgPool::connect(&admin_url()).await.unwrap();
+    let mut c = company(&own, "GBP").await;
+    let id = c.get("/api/me").await["tenant"]["id"].as_str().unwrap().to_string();
+    assert_eq!(c.get("/api/me").await["self_hosted"], true);
+    // Past the end of the trial.
+    sqlx::query("update tenants set trial_ends_at = now() - interval '1 day' where id = $1::uuid").bind(&id).execute(&owner_pool).await.unwrap();
+    assert_eq!(c.call("POST", "/api/r/customers", Some(json!({"code":"C1","name":"Still fine"}))).await.0, StatusCode::OK);
+    // More people than the trial allows.
+    for i in 0..7 {
+        let role = c.get("/api/r/roles?limit=50").await["rows"][1]["id"].clone();
+        assert_eq!(c.call("POST", "/api/admin/invites", Some(json!({"email":format!("p{i}@t.example"),"role_id":role}))).await.0, StatusCode::OK, "{i}");
+    }
+    // The same company on a hosted service is held to its plan.
+    let mut paid = anon(&hosted);
+    paid.cookie = c.cookie.clone();
+    assert_eq!(paid.get("/api/me").await["self_hosted"], false);
+    assert_eq!(paid.call("POST", "/api/r/customers", Some(json!({"code":"C2","name":"Read only now"}))).await.0, StatusCode::FORBIDDEN);
+}

@@ -863,7 +863,13 @@ pub async fn export_pdf(ctx: Ctx, State(st): State<AppState>, Path(name): Path<S
         columns: out["columns"].as_array().into_iter().flatten().map(|c| (c["key"].as_str().unwrap_or("").to_string(), c["label"].as_str().unwrap_or("").to_string(), c["kind"].as_str().unwrap_or("text").to_string())).collect(),
         rows: out["rows"].as_array().cloned().unwrap_or_default(),
     };
-    let bytes = crate::documents::report_pdf(&mut tx, ctx.tenant_id, m.title, &table).await?;
+    let day = |k: &str| q.get(k).and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()).map(crate::documents::fmt_date);
+    let period = match (day("from"), day("to"), day("as_of")) {
+        (Some(a), Some(b), _) => Some(format!("{a} to {b}")),
+        (_, _, Some(d)) => Some(format!("As of {d}")),
+        _ => None,
+    };
+    let bytes = crate::documents::report_pdf(&mut tx, ctx.tenant_id, m.title, period, &table).await?;
     tx.commit().await?;
     Ok(axum::response::IntoResponse::into_response(([(axum::http::header::CONTENT_TYPE, "application/pdf".to_string()), (axum::http::header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}.pdf\""))], bytes)))
 }

@@ -10,6 +10,8 @@ pub struct Config {
     pub secure_cookies: bool,
     pub allow_signup: bool,
     pub trust_proxy: bool,
+    /// Running on your own machine: no plans, no trial and no limit on users.
+    pub self_hosted: bool,
     pub db_connections: u32,
     pub smtp_url: Option<String>,
     pub mail_from: Option<String>,
@@ -52,6 +54,7 @@ impl Config {
             secure_cookies: flag("SECURE_COOKIES", true),
             allow_signup: flag("ALLOW_SIGNUP", true),
             trust_proxy: flag("TRUST_PROXY", false),
+            self_hosted: flag("SELF_HOSTED", false),
             db_connections: std::env::var("DB_CONNECTIONS").ok().and_then(|s| s.parse().ok()).unwrap_or(20),
             smtp_url: std::env::var("SMTP_URL").ok().filter(|s| !s.is_empty()),
             mail_from: std::env::var("MAIL_FROM").ok().filter(|s| !s.is_empty()),

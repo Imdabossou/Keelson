@@ -547,7 +547,7 @@ pub async fn me(State(state): State<AppState>, headers: HeaderMap) -> Result<Jso
     .await?;
     tx.commit().await?;
     let two_factor: bool = sqlx::query_scalar("select totp_enabled from users where id = $1").bind(su.user_id).fetch_one(&state.pool).await?;
-    let mut out = json!({"id": su.user_id, "name": su.name, "email": su.email, "companies": companies, "tenant": null, "perms": [], "two_factor": two_factor, "sso": su.sso_tenant.is_some()});
+    let mut out = json!({"self_hosted": state.cfg.self_hosted, "id": su.user_id, "name": su.name, "email": su.email, "companies": companies, "tenant": null, "perms": [], "two_factor": two_factor, "sso": su.sso_tenant.is_some()});
     if let Some(t) = su.active_tenant {
         let mut tx = db::tenant_tx(&state.pool, t, su.user_id).await?;
         let row = sqlx::query(
@@ -660,7 +660,7 @@ pub async fn create_invite(ctx: Ctx, State(state): State<AppState>, Json(b): Jso
     .bind(ctx.tenant_id)
     .fetch_one(&mut *tx)
     .await?;
-    if used >= max as i64 {
+    if used >= max as i64 && !state.cfg.self_hosted {
         return rule(format!("This plan allows {max} users. Upgrade the plan or remove a user first."));
     }
     let token = new_token();

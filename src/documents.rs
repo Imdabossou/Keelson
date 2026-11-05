@@ -42,7 +42,7 @@ fn fmt_qty(d: Decimal) -> String {
     d.normalize().to_string()
 }
 
-fn fmt_date(d: NaiveDate) -> String {
+pub fn fmt_date(d: NaiveDate) -> String {
     d.format("%-d %b %Y").to_string()
 }
 
@@ -125,7 +125,7 @@ impl Sheet {
             small.push(e.clone());
         }
         if let Some(t) = &self.brand.tax_number {
-            small.push(format!("Tax number: {t}"));
+            small.push(format!("VAT number: {t}"));
         }
         for line in small {
             self.pdf.text(LEFT, y, &line, 8.5, false);
@@ -310,26 +310,28 @@ async fn invoice_sheet(c: &mut PgConnection, tenant: Uuid, id: Uuid, pro_forma: 
         s.paragraph(None, "DRAFT: this document has not been issued.");
     }
     let cols = [
-        Col { label: "Description", x: LEFT, width: 255.0, right: false },
-        Col { label: "Quantity", x: 300.0, width: 45.0, right: true },
-        Col { label: "Unit price", x: 350.0, width: 55.0, right: true },
-        Col { label: "Tax", x: 410.0, width: 50.0, right: true },
-        Col { label: "Amount", x: 465.0, width: 90.0, right: true },
+        Col { label: "Description", x: LEFT, width: 215.0, right: false },
+        Col { label: "Quantity", x: 260.0, width: 45.0, right: true },
+        Col { label: "Unit price", x: 310.0, width: 55.0, right: true },
+        Col { label: "VAT rate", x: 370.0, width: 40.0, right: true },
+        Col { label: "VAT", x: 415.0, width: 50.0, right: true },
+        Col { label: "Amount", x: 470.0, width: 85.0, right: true },
     ];
     s.table_head(&cols);
-    let lines = sqlx::query("select coalesce(l.description, i.name, '') || case when coalesce(l.discount_percent, 0) > 0 then ' (less ' || trim_scale(l.discount_percent) || '%)' else '' end as description, l.qty, l.uom, coalesce(l.unit_price, 0) as price, l.tax_amount, l.amount from invoice_lines l left join items i on i.id = l.item_id where l.invoice_id = $1 order by l.line_no").bind(id).fetch_all(&mut *c).await?;
+    let lines = sqlx::query("select coalesce(l.description, i.name, '') || case when coalesce(l.discount_percent, 0) > 0 then ' (less ' || trim_scale(l.discount_percent) || '%)' else '' end as description, l.qty, l.uom, coalesce(l.unit_price, 0) as price, l.tax_amount, l.amount, t.rate as vat_rate from invoice_lines l left join items i on i.id = l.item_id left join tax_codes t on t.id = l.tax_code_id where l.invoice_id = $1 order by l.line_no").bind(id).fetch_all(&mut *c).await?;
     for l in &lines {
         let qty = fmt_qty(l.get("qty"));
         let qty = match l.get::<Option<String>, _>("uom").filter(|u| u != "each") {
             Some(u) => format!("{qty} {u}"),
             None => qty,
         };
-        s.row(&cols, &[l.get("description"), qty, l.get::<Decimal, _>("price").normalize().to_string(), fmt_money(l.get("tax_amount"), dp), fmt_money(l.get("amount"), dp)], false);
+        let rate = l.get::<Option<Decimal>, _>("vat_rate").map(|r| format!("{}%", r.normalize())).unwrap_or_default();
+        s.row(&cols, &[l.get("description"), qty, l.get::<Decimal, _>("price").normalize().to_string(), rate, fmt_money(l.get("tax_amount"), dp), fmt_money(l.get("amount"), dp)], false);
     }
     let currency: String = h.get("currency");
     let total: Decimal = h.get("total");
     let open: Decimal = h.get("open_balance");
-    s.totals(&[("Subtotal".to_string(), fmt_money(h.get("subtotal"), dp)), ("Tax".to_string(), fmt_money(h.get("tax_total"), dp))], (format!("Total {currency}"), fmt_money(total, dp)));
+    s.totals(&[("Subtotal".to_string(), fmt_money(h.get("subtotal"), dp)), ("VAT".to_string(), fmt_money(h.get("tax_total"), dp))], (format!("Total {currency}"), fmt_money(total, dp)));
     if ar && !credit && h.get::<String, _>("status") == "released" && open != total {
         s.paragraph(None, &format!("Still to pay: {} {currency}", fmt_money(open, dp)));
     }
@@ -366,7 +368,7 @@ async fn order_pdf(c: &mut PgConnection, tenant: Uuid, id: Uuid, sales: bool) ->
         Col { label: "Description", x: LEFT, width: 255.0, right: false },
         Col { label: "Quantity", x: 300.0, width: 45.0, right: true },
         Col { label: "Unit price", x: 350.0, width: 55.0, right: true },
-        Col { label: "Tax", x: 410.0, width: 50.0, right: true },
+        Col { label: "VAT", x: 410.0, width: 50.0, right: true },
         Col { label: "Amount", x: 465.0, width: 90.0, right: true },
     ];
     s.table_head(&cols);
@@ -380,7 +382,7 @@ async fn order_pdf(c: &mut PgConnection, tenant: Uuid, id: Uuid, sales: bool) ->
         s.row(&cols, &[l.get("description"), qty, l.get::<Decimal, _>("price").normalize().to_string(), fmt_money(l.get("tax_amount"), dp), fmt_money(l.get("amount"), dp)], false);
     }
     let currency: String = h.get("currency");
-    s.totals(&[("Subtotal".to_string(), fmt_money(h.get("subtotal"), dp)), ("Tax".to_string(), fmt_money(h.get("tax_total"), dp))], (format!("Total {currency}"), fmt_money(h.get("total"), dp)));
+    s.totals(&[("Subtotal".to_string(), fmt_money(h.get("subtotal"), dp)), ("VAT".to_string(), fmt_money(h.get("tax_total"), dp))], (format!("Total {currency}"), fmt_money(h.get("total"), dp)));
     if let Some(n) = h.get::<Option<String>, _>("notes").filter(|n| !n.is_empty()) {
         s.paragraph(Some("Notes"), &n);
     }
@@ -407,19 +409,20 @@ async fn pension_letter_pdf(c: &mut PgConnection, tenant: Uuid, id: Uuid) -> Res
 }
 
 /// Any report as a printed page, in the company's letterhead. Columns share the width, and text wraps inside its own.
-pub async fn report_pdf(c: &mut PgConnection, tenant: Uuid, title: &str, t: &crate::scenarios::Table) -> Result<Vec<u8>> {
+pub async fn report_pdf(c: &mut PgConnection, tenant: Uuid, title: &str, period: Option<String>, t: &crate::scenarios::Table) -> Result<Vec<u8>> {
     let brand = branding(c, tenant).await?;
     let today = chrono::Local::now().date_naive();
-    let mut s = Sheet::new(brand, title, &fmt_date(today));
+    // What period a report covers is the first thing anyone asks of it.
+    let mut s = Sheet::new(brand, title, &period.unwrap_or_else(|| fmt_date(today)));
     let width = (RIGHT - LEFT) / t.columns.len().max(1) as f32;
     let cols: Vec<Col> = t.columns.iter().enumerate().map(|(i, c)| Col { label: &c.1, x: LEFT + i as f32 * width, width: width - 6.0, right: matches!(c.2.as_str(), "money" | "qty") }).collect();
     s.table_head(&cols);
     for r in &t.rows {
         let cells: Vec<String> = t.columns.iter().map(|c| match (&r[&c.0], c.2.as_str()) {
             (serde_json::Value::Null, _) => String::new(),
-            (serde_json::Value::String(v), "money") => v.parse::<Decimal>().map(|d| format!("{:.2}", d.round_dp(2))).unwrap_or_else(|_| v.clone()),
+            (serde_json::Value::String(v), "money") => v.parse::<Decimal>().map(|d| fmt_money(d, 2)).unwrap_or_else(|_| v.clone()),
             (serde_json::Value::String(v), _) => v.clone(),
-            (v, "money") => v.to_string().parse::<Decimal>().map(|d| format!("{:.2}", d.round_dp(2))).unwrap_or_default(),
+            (v, "money") => v.to_string().parse::<Decimal>().map(|d| fmt_money(d, 2)).unwrap_or_default(),
             (v, _) => v.to_string(),
         }).collect();
         s.row(&cols, &cells, r.get("_style").is_some());
