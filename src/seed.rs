@@ -29,6 +29,7 @@ const CHART: &[ChartLine] = &[
     ("1100", "Trade receivables", "asset", "Receivables", Some("ar"), &["ar"]),
     ("1200", "Inventory", "asset", "Inventory", Some("inventory"), &["inventory"]),
     ("1210", "Work in progress", "asset", "Inventory", None, &["wip"]),
+    ("1400", "Intercompany balances", "asset", "Other current assets", None, &["intercompany"]),
     ("1300", "Input tax recoverable", "asset", "Other current assets", None, &["tax_input"]),
     ("1500", "Equipment", "asset", "Fixed assets", None, &[]),
     ("1510", "Accumulated depreciation", "asset", "Fixed assets", None, &[]),
@@ -113,6 +114,7 @@ pub async fn create_tenant(c: &mut PgConnection, user: Uuid, name: &str, currenc
     for (code, nm, days) in [("DUE", "Due on receipt", 0), ("NET14", "Net 14 days", 14), ("NET30", "Net 30 days", 30), ("NET60", "Net 60 days", 60)] {
         sqlx::query("insert into payment_terms (code, name, net_days) values ($1,$2,$3)").bind(code).bind(nm).bind(days).execute(&mut *c).await?;
     }
+    sqlx::query("update accounts set intercompany = true where code = '1400'").execute(&mut *c).await?;
     sqlx::query("insert into warehouses (code, name) values ('MAIN','Main warehouse')").execute(&mut *c).await?;
     let year = chrono::Local::now().year();
     for y in [year - 1, year, year + 1] {

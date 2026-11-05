@@ -18,12 +18,14 @@ name = "it"
 path = "tests/it/main.rs"
 
 [dependencies]
+aes-gcm = "0.10"
 anyhow = "1"
 argon2 = "0.5"
 axum = { version = "0.8", features = ["macros"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 csv = "1"
 hex = "0.4"
+hmac = "0.12"
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls-tls", "hostname", "pool", "ring", "rustls-native-certs"] }
 mime_guess = "2"
 rand = "0.9"
@@ -31,6 +33,7 @@ rust-embed = "8"
 rust_decimal = { version = "1", features = ["serde-str"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
+sha1 = "0.10"
 sha2 = "0.10"
 sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-webpki", "uuid", "chrono", "rust_decimal", "json", "migrate", "macros"] }
 thiserror = "2"

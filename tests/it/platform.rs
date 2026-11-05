@@ -392,11 +392,24 @@ async fn mail_state() -> (keelson::AppState, std::sync::Arc<std::sync::Mutex<Vec
     (st, outbox)
 }
 
+/// A company on a server with email, past the confirm-your-address step.
+async fn confirmed_company(st: &keelson::AppState, outbox: &std::sync::Arc<std::sync::Mutex<Vec<keelson::mail::Sent>>>) -> Client {
+    let email = format!("{}@test.example", uuid::Uuid::new_v4());
+    let mut c = anon(st);
+    c.post("/api/auth/signup", json!({"name":"N","email":email,"password":"correct-horse-battery","company":"Co"})).await;
+    let body = outbox.lock().unwrap().iter().rev().find(|m| m.to == email).unwrap().body.clone();
+    let token = body.split("/#/verify/").nth(1).unwrap().split_whitespace().next().unwrap().to_string();
+    c.post("/api/auth/verify-email", json!({"token":token})).await;
+    c.post("/api/auth/login", json!({"email":email,"password":"correct-horse-battery"})).await;
+    c
+}
+
 #[tokio::test]
 async fn password_reset_works_once_and_reveals_nothing_about_accounts() {
     let (st, outbox) = mail_state().await;
-    let mut c = company(&st, "GBP").await;
+    let mut c = confirmed_company(&st, &outbox).await;
     let email = c.get("/api/me").await["email"].as_str().unwrap().to_string();
+    outbox.lock().unwrap().clear();
 
     let mut anon1 = anon(&st);
     let known = anon1.post("/api/auth/forgot", json!({"email":email})).await;
@@ -422,7 +435,7 @@ async fn password_reset_works_once_and_reveals_nothing_about_accounts() {
 #[tokio::test]
 async fn invoices_and_invitations_can_be_emailed() {
     let (st, outbox) = mail_state().await;
-    let mut c = company(&st, "GBP").await;
+    let mut c = confirmed_company(&st, &outbox).await;
     let cust = c.make("customers", json!({"code":"C","name":"Cust","email":"cust@test.example"})).await;
     let inv = c.make("ar_invoices", json!({"party_id":cust,"lines":[{"description":"Work","qty":"1","unit_price":"50"}]})).await;
     let (s, _) = c.act_raw("ar_invoices", &inv, "email", json!({})).await;
@@ -512,4 +525,120 @@ async fn income_statement_can_be_limited_to_a_branch() {
     let net = |rows: Vec<serde_json::Value>| num(&rows.iter().find(|r| r["name"] == "Net profit").unwrap()["amount"]);
     assert_eq!(net(w.c.report("income_statement", "from=2000-01-01&to=2100-01-01").await), d("130"));
     assert_eq!(net(w.c.report("income_statement", &format!("from=2000-01-01&to=2100-01-01&branch_id={north}")).await), d("100"));
+}
+
+fn totp_now(secret_b32: &str) -> String {
+    // Decodes the key as an authenticator app would, then asks the library for the current code.
+    let alpha = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let (mut buf, mut bits, mut out) = (0u32, 0, vec![]);
+    for ch in secret_b32.bytes() {
+        let v = alpha.iter().position(|x| *x == ch).unwrap() as u32;
+        buf = (buf << 5) | v;
+        bits += 5;
+        if bits >= 8 {
+            out.push((buf >> (bits - 8)) as u8);
+            bits -= 8;
+            buf &= (1 << bits) - 1;
+        }
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    keelson::totp::code_at(&out, now / 30)
+}
+
+#[tokio::test]
+async fn two_factor_guards_sign_in_and_cannot_be_replayed() {
+    let st = state().await;
+    let mut c = company(&st, "GBP").await;
+    let email = c.get("/api/me").await["email"].as_str().unwrap().to_string();
+    let setup = c.post("/api/auth/2fa/setup", json!({})).await;
+    let secret = setup["secret"].as_str().unwrap().to_string();
+    assert!(setup["uri"].as_str().unwrap().starts_with("otpauth://totp/Keelson:"));
+    let (s, _) = c.call("POST", "/api/auth/2fa/enable", Some(json!({"code":"000000"}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(c.get("/api/me").await["two_factor"], false, "not on until a real code proves the device");
+    let en = c.post("/api/auth/2fa/enable", json!({"code":totp_now(&secret)})).await;
+    let codes: Vec<String> = en["recovery_codes"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
+    assert_eq!(codes.len(), 10);
+
+    // The password alone only gets a challenge, which opens nothing.
+    let mut l = anon(&st);
+    let step1 = l.post("/api/auth/login", json!({"email":email,"password":"correct-horse-battery"})).await;
+    assert_eq!(step1["two_factor"], true);
+    assert!(l.cookie.is_none(), "no session yet");
+    let (s, _) = l.call("GET", "/api/me", None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let ch = step1["challenge"].clone();
+    let (s, _) = l.call("POST", "/api/auth/2fa/verify", Some(json!({"challenge":ch,"code":"123456"}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    // The code that enabled it was already used, so it cannot sign in too: replay is refused.
+    let (s, _) = l.call("POST", "/api/auth/2fa/verify", Some(json!({"challenge":ch,"code":totp_now(&secret)}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "a used code cannot be replayed");
+    // A recovery code works, once.
+    let mut r = anon(&st);
+    let c1 = r.post("/api/auth/login", json!({"email":email,"password":"correct-horse-battery"})).await;
+    r.post("/api/auth/2fa/verify", json!({"challenge":c1["challenge"],"code":codes[0]})).await;
+    r.get("/api/me").await;
+    let mut r2 = anon(&st);
+    let c2 = r2.post("/api/auth/login", json!({"email":email,"password":"correct-horse-battery"})).await;
+    let (s, _) = r2.call("POST", "/api/auth/2fa/verify", Some(json!({"challenge":c2["challenge"],"code":codes[0]}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "recovery codes work once");
+    r2.post("/api/auth/2fa/verify", json!({"challenge":c2["challenge"],"code":codes[1]})).await;
+
+    // Guessing is rate limited across fresh challenges.
+    let mut g = anon(&st);
+    let mut last = StatusCode::OK;
+    for _ in 0..12 {
+        let c3 = g.post("/api/auth/login", json!({"email":email,"password":"correct-horse-battery"})).await;
+        last = g.call("POST", "/api/auth/2fa/verify", Some(json!({"challenge":c3["challenge"],"code":"000000"}))).await.0;
+        if last == StatusCode::TOO_MANY_REQUESTS { break; }
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn a_company_can_require_two_factor() {
+    let st = state().await;
+    let mut admin = company(&st, "GBP").await;
+    let (s, v) = admin.call("POST", "/api/admin/company", Some(json!({"require_2fa":true}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "would lock the admin out: {v}");
+    let setup = admin.post("/api/auth/2fa/setup", json!({})).await;
+    admin.post("/api/auth/2fa/enable", json!({"code":totp_now(setup["secret"].as_str().unwrap())})).await;
+    let mut staff = invite_user(&st, &mut admin, "Viewer").await;
+    staff.get("/api/r/customers").await;
+    admin.post("/api/admin/company", json!({"require_2fa":true})).await;
+    let (s, v) = staff.call("GET", "/api/r/customers", None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("two-factor"), "{v}");
+    staff.get("/api/me").await;
+    let s2 = staff.post("/api/auth/2fa/setup", json!({})).await;
+    staff.post("/api/auth/2fa/enable", json!({"code":totp_now(s2["secret"].as_str().unwrap())})).await;
+    staff.get("/api/r/customers").await;
+}
+
+#[tokio::test]
+async fn sign_up_with_email_must_be_confirmed_first() {
+    let (st, outbox) = mail_state().await;
+    let email = format!("{}@test.example", uuid::Uuid::new_v4());
+    let mut c = anon(&st);
+    let r = c.post("/api/auth/signup", json!({"name":"N","email":email,"password":"correct-horse-battery","company":"Co"})).await;
+    assert_eq!(r["verify_email"], true);
+    assert!(c.cookie.is_none(), "no session until confirmed");
+    let (s, v) = c.call("POST", "/api/auth/login", Some(json!({"email":email,"password":"correct-horse-battery"}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(v["error"].as_str().unwrap().contains("Confirm"), "{v}");
+    // A wrong password learns nothing about the state of the account.
+    let (_, v2) = c.call("POST", "/api/auth/login", Some(json!({"email":email,"password":"wrong-password-here"}))).await;
+    assert!(v2["error"].as_str().unwrap().contains("wrong"), "{v2}");
+    let body = outbox.lock().unwrap().last().unwrap().body.clone();
+    let token = body.split("/#/verify/").nth(1).unwrap().split_whitespace().next().unwrap().to_string();
+    assert!(body.contains("https://erp.test/#/verify/"));
+    c.post("/api/auth/verify-email", json!({"token":token})).await;
+    let (s, _) = c.call("POST", "/api/auth/verify-email", Some(json!({"token":token}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "one use");
+    c.post("/api/auth/login", json!({"email":email,"password":"correct-horse-battery"})).await;
+    c.get("/api/me").await;
+    // Asking to resend answers the same whether or not the address exists.
+    let a = c.post("/api/auth/resend-verification", json!({"email":email})).await;
+    let b = c.post("/api/auth/resend-verification", json!({"email":"nobody@test.example"})).await;
+    assert_eq!(a, b);
 }

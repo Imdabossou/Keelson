@@ -105,10 +105,11 @@ pub async fn session_user(state: &AppState, headers: &HeaderMap) -> Result<Sessi
     })
 }
 
-async fn load(state: &AppState, user_id: Uuid, name: String, tenant_id: Uuid) -> Result<Ctx> {
+pub async fn load(state: &AppState, user_id: Uuid, name: String, tenant_id: Uuid) -> Result<Ctx> {
     let mut tx = db::tenant_tx(&state.pool, tenant_id, user_id).await?;
     let row = sqlx::query(
-        "select r.perms, t.base_currency, t.status, t.plan_code, t.trial_ends_at < now() as trial_over, ks_dp(t.base_currency) as dp
+        "select r.perms, t.base_currency, t.status, t.plan_code, t.trial_ends_at < now() as trial_over, ks_dp(t.base_currency) as dp, t.require_2fa,
+                (select u.totp_enabled from users u where u.id = m.user_id) as has_2fa
          from memberships m join roles r on r.id = m.role_id join tenants t on t.id = m.tenant_id
          where m.user_id = $1 and m.active",
     )
@@ -119,6 +120,9 @@ async fn load(state: &AppState, user_id: Uuid, name: String, tenant_id: Uuid) ->
     tx.commit().await?;
     if row.get::<String, _>("status") != "active" {
         return Err(AppError::Forbidden("This company is suspended.".into()));
+    }
+    if row.get::<bool, _>("require_2fa") && !row.get::<bool, _>("has_2fa") {
+        return Err(AppError::Forbidden("This company requires two-factor sign-in. Turn it on under Settings to continue.".into()));
     }
     let plan: String = row.get("plan_code");
     Ok(Ctx {

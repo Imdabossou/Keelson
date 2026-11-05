@@ -32,6 +32,7 @@ services:
       ALLOW_SIGNUP: ${ALLOW_SIGNUP:-true}
       TRUST_PROXY: ${TRUST_PROXY:-false}
       SMTP_URL: ${SMTP_URL:-}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:-}
       MAIL_FROM: ${MAIL_FROM:-}
     ports:
       - "127.0.0.1:${PORT:-8080}:8080"

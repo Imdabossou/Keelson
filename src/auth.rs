@@ -138,6 +138,10 @@ pub struct Signup {
 
 /// Creates a user and their first company. Also the entry point for the demo seeder.
 pub async fn create_account(state: &AppState, b: Signup) -> Result<(Uuid, Uuid)> {
+    create_account_with(state, b, true).await
+}
+
+async fn create_account_with(state: &AppState, b: Signup, verified: bool) -> Result<(Uuid, Uuid)> {
     let email = b.email.trim().to_lowercase();
     if !valid_email(&email) {
         return rule("Enter a valid email address.");
@@ -149,11 +153,12 @@ pub async fn create_account(state: &AppState, b: Signup) -> Result<(Uuid, Uuid)>
     let hash = hash_password(b.password).await?;
     let mut tx = state.pool.begin().await?;
     let user_id: Option<Uuid> = sqlx::query_scalar(
-        "insert into users (email, name, password_hash) values ($1,$2,$3) on conflict (lower(email)) do nothing returning id",
+        "insert into users (email, name, password_hash, email_verified_at) values ($1,$2,$3, case when $4 then now() end) on conflict (lower(email)) do nothing returning id",
     )
     .bind(&email)
     .bind(b.name.trim())
     .bind(&hash)
+    .bind(verified)
     .fetch_optional(&mut *tx)
     .await?;
     let Some(user_id) = user_id else {
@@ -170,9 +175,53 @@ pub async fn signup(State(state): State<AppState>, headers: HeaderMap, Json(b): 
     }
     ctx::check_origin(&state, &axum::http::Method::POST, &headers)?;
     state.limiter.hit(&format!("signup:{}", client_ip(&state, &headers)), 20, Duration::from_secs(3600))?;
-    let (user, tenant) = create_account(&state, b).await?;
+    // With email available, an address must prove itself first, so nobody can sit on someone else's.
+    let email = b.email.trim().to_lowercase();
+    let must_verify = state.mailer.enabled() && state.cfg.public_origin.is_some();
+    let (user, tenant) = create_account_with(&state, b, !must_verify).await?;
+    if must_verify {
+        send_verification(&state, user, &email).await?;
+        return Ok(Json(json!({"ok": true, "verify_email": true})).into_response());
+    }
     let token = start_session(&state, user, Some(tenant)).await?;
     Ok(with_cookie(&state, &token, json!({"ok": true})))
+}
+
+async fn send_verification(state: &AppState, user: Uuid, email: &str) -> Result<()> {
+    let Some(origin) = state.cfg.public_origin.clone() else { return Ok(()) };
+    let token = new_token();
+    sqlx::query("insert into email_verifications (token_hash, user_id, expires_at) values ($1,$2, now() + interval '2 days')").bind(sha256_hex(&token)).bind(user).execute(&state.pool).await?;
+    let body = format!("Confirm your email address to start using Keelson:\n\n{origin}/#/verify/{token}\n\nThe link works for two days. If you did not sign up, you can ignore this email.");
+    if let Err(e) = state.mailer.send(email, "Confirm your Keelson email address", body).await {
+        tracing::error!("verification email failed: {e:#}");
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+pub struct TokenBody {
+    pub token: String,
+}
+
+pub async fn verify_email(State(state): State<AppState>, headers: HeaderMap, Json(b): Json<TokenBody>) -> Result<Json<Value>> {
+    ctx::check_origin(&state, &axum::http::Method::POST, &headers)?;
+    state.limiter.hit(&format!("verify:{}", client_ip(&state, &headers)), 30, Duration::from_secs(300))?;
+    let user: Option<Uuid> = sqlx::query_scalar("delete from email_verifications where token_hash = $1 and expires_at > now() returning user_id").bind(sha256_hex(&b.token)).fetch_optional(&state.pool).await?;
+    let Some(user) = user else { return rule("This link has expired or was already used. Sign in to get a new one.") };
+    sqlx::query("update users set email_verified_at = now() where id = $1").bind(user).execute(&state.pool).await?;
+    Ok(Json(json!({"ok": true})))
+}
+
+/// Always answers the same way, so this cannot be used to find out who has an account.
+pub async fn resend_verification(State(state): State<AppState>, headers: HeaderMap, Json(b): Json<Forgot>) -> Result<Json<Value>> {
+    ctx::check_origin(&state, &axum::http::Method::POST, &headers)?;
+    let email = b.email.trim().to_lowercase();
+    state.limiter.hit(&format!("verify-send:{email}"), 3, Duration::from_secs(3600))?;
+    let user: Option<Uuid> = sqlx::query_scalar("select id from users where lower(email) = $1 and email_verified_at is null").bind(&email).fetch_optional(&state.pool).await?;
+    if let Some(user) = user {
+        send_verification(&state, user, &email).await?;
+    }
+    Ok(Json(json!({"ok": true})))
 }
 
 #[derive(Deserialize)]
@@ -186,7 +235,7 @@ pub async fn login(State(state): State<AppState>, headers: HeaderMap, Json(b): J
     let email = b.email.trim().to_lowercase();
     state.limiter.hit(&format!("login-ip:{}", client_ip(&state, &headers)), 60, Duration::from_secs(300))?;
     state.limiter.hit(&format!("login:{email}"), 10, Duration::from_secs(300))?;
-    let row = sqlx::query("select id, password_hash from users where lower(email) = $1 and not disabled")
+    let row = sqlx::query("select id, password_hash, email_verified_at is not null as verified, totp_enabled from users where lower(email) = $1 and not disabled")
         .bind(&email)
         .fetch_optional(&state.pool)
         .await?;
@@ -198,14 +247,156 @@ pub async fn login(State(state): State<AppState>, headers: HeaderMap, Json(b): J
     let Some(user) = id.filter(|_| ok) else {
         return Err(AppError::Rule("Email or password is wrong.".into()));
     };
+    // Only someone with the right password learns any of this.
+    let row = row.expect("password matched a real user");
+    if !row.get::<bool, _>("verified") {
+        return Err(AppError::Rule("Confirm your email address first. Check your inbox for the link.".into()));
+    }
+    if row.get::<bool, _>("totp_enabled") {
+        let challenge = new_token();
+        sqlx::query("insert into login_challenges (token_hash, user_id, expires_at) values ($1,$2, now() + interval '5 minutes')").bind(sha256_hex(&challenge)).bind(user).execute(&state.pool).await?;
+        return Ok(Json(json!({"two_factor": true, "challenge": challenge})).into_response());
+    }
+    finish_login(&state, user).await
+}
+
+async fn finish_login(state: &AppState, user: Uuid) -> Result<Response> {
     let mut tx = db::user_tx(&state.pool, Some(user)).await?;
     let tenant: Option<Uuid> = sqlx::query_scalar("select tenant_id from memberships where user_id = $1 and active order by created_at limit 1")
         .bind(user)
         .fetch_optional(&mut *tx)
         .await?;
     tx.commit().await?;
-    let token = start_session(&state, user, tenant).await?;
-    Ok(with_cookie(&state, &token, json!({"ok": true})))
+    let token = start_session(state, user, tenant).await?;
+    Ok(with_cookie(state, &token, json!({"ok": true})))
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Checks a code against the user's authenticator, and burns it, or a recovery code. Locks the user row, so a code cannot race itself.
+async fn check_second_factor(state: &AppState, tx: &mut db::Tx, user: Uuid, code: &str) -> Result<bool> {
+    let row = sqlx::query("select totp_secret_enc, totp_last_step from users where id = $1 for update").bind(user).fetch_one(&mut **tx).await?;
+    let enc: Option<String> = row.get("totp_secret_enc");
+    let Some(enc) = enc else { return Ok(false) };
+    let secret = hex::decode(state.vault.decrypt(&enc)?).map_err(|_| anyhow::anyhow!("bad totp secret"))?;
+    if let Some(step) = crate::totp::verify(&secret, code, now_secs(), row.get("totp_last_step")) {
+        sqlx::query("update users set totp_last_step = $2 where id = $1").bind(user).bind(step).execute(&mut **tx).await?;
+        return Ok(true);
+    }
+    let normal = code.trim().to_lowercase().replace('-', "");
+    let used = sqlx::query("update recovery_codes set used_at = now() where code_hash = $1 and user_id = $2 and used_at is null").bind(sha256_hex(&normal)).bind(user).execute(&mut **tx).await?;
+    Ok(used.rows_affected() == 1)
+}
+
+#[derive(Deserialize)]
+pub struct Verify2fa {
+    pub challenge: String,
+    pub code: String,
+}
+
+pub async fn totp_verify(State(state): State<AppState>, headers: HeaderMap, Json(b): Json<Verify2fa>) -> Result<Response> {
+    ctx::check_origin(&state, &axum::http::Method::POST, &headers)?;
+    let hash = sha256_hex(&b.challenge);
+    let user: Option<Uuid> = sqlx::query_scalar("select user_id from login_challenges where token_hash = $1 and expires_at > now()").bind(&hash).fetch_optional(&state.pool).await?;
+    let Some(user) = user else { return rule("That sign-in attempt has expired. Start again.") };
+    // Counted per user, not per attempt, or a new challenge would reset the guessing budget.
+    state.limiter.hit(&format!("2fa:{user}"), 10, Duration::from_secs(300))?;
+    let mut tx = state.pool.begin().await?;
+    if !check_second_factor(&state, &mut tx, user, &b.code).await? {
+        return rule("That code is not right. Try the next one your app shows.");
+    }
+    sqlx::query("delete from login_challenges where user_id = $1").bind(user).execute(&mut *tx).await?;
+    tx.commit().await?;
+    finish_login(&state, user).await
+}
+
+pub async fn totp_setup(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>> {
+    ctx::check_origin(&state, &axum::http::Method::POST, &headers)?;
+    let su = ctx::session_user(&state, &headers).await?;
+    let enabled: bool = sqlx::query_scalar("select totp_enabled from users where id = $1").bind(su.user_id).fetch_one(&state.pool).await?;
+    if enabled {
+        return rule("Two-factor sign-in is already on. Turn it off first to set up a new device.");
+    }
+    let mut secret = [0u8; 20];
+    rand::rng().fill_bytes(&mut secret);
+    let enc = state.vault.encrypt(&hex::encode(secret))?;
+    sqlx::query("update users set totp_secret_enc = $2, totp_last_step = null where id = $1").bind(su.user_id).bind(enc).execute(&state.pool).await?;
+    let b32 = crate::totp::base32(&secret);
+    let label = su.email.replace(':', "");
+    Ok(Json(json!({"secret": b32, "uri": format!("otpauth://totp/Keelson:{label}?secret={b32}&issuer=Keelson&algorithm=SHA1&digits=6&period=30")})))
+}
+
+#[derive(Deserialize)]
+pub struct CodeBody {
+    pub code: String,
+}
+
+pub async fn totp_enable(State(state): State<AppState>, headers: HeaderMap, Json(b): Json<CodeBody>) -> Result<Json<Value>> {
+    ctx::check_origin(&state, &axum::http::Method::POST, &headers)?;
+    let su = ctx::session_user(&state, &headers).await?;
+    state.limiter.hit(&format!("2fa:{}", su.user_id), 10, Duration::from_secs(300))?;
+    let mut tx = state.pool.begin().await?;
+    if !check_second_factor(&state, &mut tx, su.user_id, &b.code).await? {
+        return rule("That code is not right. Check your app is set up, and try the next code it shows.");
+    }
+    sqlx::query("update users set totp_enabled = true where id = $1").bind(su.user_id).execute(&mut *tx).await?;
+    sqlx::query("delete from recovery_codes where user_id = $1").bind(su.user_id).execute(&mut *tx).await?;
+    let mut codes = vec![];
+    for _ in 0..10 {
+        let mut raw = [0u8; 8];
+        rand::rng().fill_bytes(&mut raw);
+        let c = hex::encode(raw);
+        sqlx::query("insert into recovery_codes (code_hash, user_id) values ($1,$2)").bind(sha256_hex(&c)).bind(su.user_id).execute(&mut *tx).await?;
+        codes.push(format!("{}-{}", &c[..8], &c[8..]));
+    }
+    tx.commit().await?;
+    Ok(Json(json!({"recovery_codes": codes})))
+}
+
+#[derive(Deserialize)]
+pub struct Disable2fa {
+    pub password: String,
+    pub code: String,
+}
+
+pub async fn totp_disable(State(state): State<AppState>, headers: HeaderMap, Json(b): Json<Disable2fa>) -> Result<Json<Value>> {
+    ctx::check_origin(&state, &axum::http::Method::POST, &headers)?;
+    let su = ctx::session_user(&state, &headers).await?;
+    state.limiter.hit(&format!("2fa:{}", su.user_id), 10, Duration::from_secs(300))?;
+    let hash: String = sqlx::query_scalar("select password_hash from users where id = $1").bind(su.user_id).fetch_one(&state.pool).await?;
+    if !verify_password(b.password, hash).await {
+        return rule("That password is not right.");
+    }
+    let mut tx = state.pool.begin().await?;
+    if !check_second_factor(&state, &mut tx, su.user_id, &b.code).await? {
+        return rule("That code is not right.");
+    }
+    sqlx::query("update users set totp_enabled = false, totp_secret_enc = null, totp_last_step = null where id = $1").bind(su.user_id).execute(&mut *tx).await?;
+    sqlx::query("delete from recovery_codes where user_id = $1").bind(su.user_id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+pub struct CompanySettings {
+    pub require_2fa: Option<bool>,
+}
+
+pub async fn company_settings(ctx: Ctx, State(state): State<AppState>, Json(b): Json<CompanySettings>) -> Result<Json<Value>> {
+    ctx.need("admin.write")?;
+    let mut tx = ctx.begin(&state).await?;
+    if let Some(v) = b.require_2fa {
+        let mine: bool = sqlx::query_scalar("select totp_enabled from users where id = $1").bind(ctx.user_id).fetch_one(&mut *tx).await?;
+        if v && !mine {
+            return rule("Turn on two-factor sign-in for your own account first, or this would lock you out.");
+        }
+        sqlx::query("update tenants set require_2fa = $2 where id = $1").bind(ctx.tenant_id).bind(v).execute(&mut *tx).await?;
+        crate::gl::audit(&mut tx, &ctx, "tenants", Some(ctx.tenant_id), "require_2fa", None, Some(&json!({"require_2fa": v}))).await?;
+    }
+    tx.commit().await?;
+    Ok(Json(json!({"ok": true})))
 }
 
 pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<Response> {
@@ -229,11 +420,12 @@ pub async fn me(State(state): State<AppState>, headers: HeaderMap) -> Result<Jso
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
-    let mut out = json!({"id": su.user_id, "name": su.name, "email": su.email, "companies": companies, "tenant": null, "perms": []});
+    let two_factor: bool = sqlx::query_scalar("select totp_enabled from users where id = $1").bind(su.user_id).fetch_one(&state.pool).await?;
+    let mut out = json!({"id": su.user_id, "name": su.name, "email": su.email, "companies": companies, "tenant": null, "perms": [], "two_factor": two_factor});
     if let Some(t) = su.active_tenant {
         let mut tx = db::tenant_tx(&state.pool, t, su.user_id).await?;
         let row = sqlx::query(
-            "select t.name, t.base_currency, ks_dp(t.base_currency) as dp, t.plan_code, t.trial_ends_at, r.perms, r.name as role
+            "select t.name, t.base_currency, ks_dp(t.base_currency) as dp, t.plan_code, t.trial_ends_at, t.require_2fa, r.perms, r.name as role
              from tenants t join memberships m on m.tenant_id = t.id join roles r on r.id = m.role_id
              where t.id = $1 and m.user_id = $2 and m.active",
         )
@@ -245,7 +437,7 @@ pub async fn me(State(state): State<AppState>, headers: HeaderMap) -> Result<Jso
         if let Some(r) = row {
             out["tenant"] = json!({
                 "id": t, "name": r.get::<String,_>("name"), "base_currency": r.get::<String,_>("base_currency"), "base_decimals": r.get::<i32,_>("dp"),
-                "plan": r.get::<String,_>("plan_code"), "role": r.get::<String,_>("role"),
+                "plan": r.get::<String,_>("plan_code"), "require_2fa": r.get::<bool,_>("require_2fa"), "role": r.get::<String,_>("role"),
                 "trial_ends_at": r.get::<Option<chrono::DateTime<chrono::Utc>>,_>("trial_ends_at"),
             });
             out["perms"] = json!(r.get::<Vec<String>, _>("perms"));
@@ -395,7 +587,7 @@ pub async fn accept_invite(State(state): State<AppState>, headers: HeaderMap, Js
             check_password_rules(&b.password)?;
             let name = b.name.as_deref().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| AppError::Rule("Enter your name.".into()))?;
             let h = hash_password(b.password.clone()).await?;
-            sqlx::query_scalar("insert into users (email, name, password_hash) values ($1,$2,$3) returning id")
+            sqlx::query_scalar("insert into users (email, name, password_hash, email_verified_at) values ($1,$2,$3, now()) returning id")
                 .bind(&email)
                 .bind(name)
                 .bind(h)
@@ -461,7 +653,8 @@ pub async fn reset(State(state): State<AppState>, headers: HeaderMap, Json(b): J
         .fetch_optional(&mut *tx)
         .await?;
     let Some(user) = user else { return rule("This link has expired or was already used. Ask for a new one.") };
-    sqlx::query("update users set password_hash = $1 where id = $2").bind(hash).bind(user).execute(&mut *tx).await?;
+    // The reset email reached them, which also proves the address.
+    sqlx::query("update users set password_hash = $1, email_verified_at = coalesce(email_verified_at, now()) where id = $2").bind(hash).bind(user).execute(&mut *tx).await?;
     sqlx::query("delete from sessions where user_id = $1").bind(user).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(json!({"ok": true})))

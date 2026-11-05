@@ -367,3 +367,70 @@ async fn tax_return_boxes_reverse_charge_and_late_entries() {
     assert_eq!(num(&sum.iter().find(|r| r["name"] == "Total").unwrap()["output_tax"]), d("20"));
     w.c.get("/api/reports/tax_detail?from=2000-01-01&to=2100-01-01").await;
 }
+
+async fn two_companies(st: &keelson::AppState) -> (Client, String, String) {
+    let mut c = company(st, "GBP").await;
+    let parent = c.get("/api/me").await["tenant"]["id"].as_str().unwrap().to_string();
+    c.post("/api/auth/company", json!({"company":"Euro Sub","base_currency":"EUR"})).await;
+    let sub = c.get("/api/me").await["tenant"]["id"].as_str().unwrap().to_string();
+    c.post("/api/auth/switch", json!({"tenant_id":parent})).await;
+    (c, parent, sub)
+}
+
+#[tokio::test]
+async fn group_report_translates_and_eliminates_intercompany() {
+    let st = state().await;
+    let (mut c, parent, sub) = two_companies(&st).await;
+    let today = chrono::Local::now().date_naive();
+    c.make("exchange_rates", json!({"currency":"EUR","rate_date":today,"rate":"0.80"})).await;
+    let (cash, capital) = (c.lookup_id("accounts", "1000").await, c.lookup_id("accounts", "3000").await);
+    let j = c.make("journals", json!({"lines":[{"account_id":cash,"debit":"10000"},{"account_id":capital,"credit":"10000"}]})).await;
+    c.act("journals", &j, "post", json!({})).await;
+
+    // Find the sub's rent account while in it, then pay rent for it: EUR 500 at GBP 400.
+    c.post("/api/auth/switch", json!({"tenant_id":sub})).await;
+    let their_rent = c.lookup_id("accounts", "6100").await;
+    c.post("/api/auth/switch", json!({"tenant_id":parent})).await;
+    let (s, v) = c.call("POST", "/api/group/intercompany", Some(json!({"to_company":sub,"date":today,"description":"Rent for sub","amount":"400","from_account":cash,"to_account":their_rent}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "a rate is needed across currencies: {v}");
+    c.post("/api/group/intercompany", json!({"to_company":sub,"date":today,"description":"Rent for sub","amount":"400","from_account":cash,"to_account":their_rent,"rate":"1.25"})).await;
+    assert_books_balance(&mut c).await;
+    c.post("/api/auth/switch", json!({"tenant_id":sub})).await;
+    let tb = c.report("trial_balance", "").await;
+    assert_eq!(num(&tb.iter().find(|r| r["code"] == "6100").unwrap()["debit"]), d("500"));
+    assert_eq!(num(&tb.iter().find(|r| r["code"] == "1400").unwrap()["credit"]), d("500"));
+    assert_books_balance(&mut c).await;
+    c.post("/api/auth/switch", json!({"tenant_id":parent})).await;
+
+    let g = c.get(&format!("/api/group/report?report=balance_sheet&companies={parent},{sub}")).await;
+    let rows = g["rows"].as_array().unwrap();
+    let row = |name: &str| rows.iter().find(|r| r["name"] == name).unwrap_or_else(|| panic!("{name}: {rows:?}"));
+    assert_eq!(num(&row("Intercompany balances")["total"]), d("0"), "owed within the group is eliminated: {rows:?}");
+    assert_eq!(num(&row("Total assets")["total"]), d("9600"));
+    assert_eq!(num(&row("Total assets")["total"]), num(&row("Total liabilities and equity")["total"]), "{rows:?}");
+    assert_eq!(num(&row("Intercompany out of balance")["total"]), d("0"));
+    let g = c.get(&format!("/api/group/report?report=income_statement&from=2000-01-01&companies={parent},{sub}")).await;
+    let rows = g["rows"].as_array().unwrap();
+    assert_eq!(num(&rows.iter().find(|r| r["name"] == "Net profit").unwrap()["total"]), d("-400"), "the rent, translated");
+    assert_eq!(c.get("/api/group/companies").await["rows"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn group_access_needs_rights_in_every_company() {
+    let st = state().await;
+    let (mut c, parent, _) = two_companies(&st).await;
+    let mut stranger = company(&st, "GBP").await;
+    let mine = stranger.get("/api/me").await["tenant"]["id"].as_str().unwrap().to_string();
+    let (s, _) = stranger.call("GET", &format!("/api/group/report?companies={mine},{parent}"), None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "cannot include a company you are not in");
+    let cash = stranger.lookup_id("accounts", "1000").await;
+    let (s, _) = stranger.call("POST", "/api/group/intercompany", Some(json!({"to_company":parent,"date":"2030-01-01","description":"x","amount":"1","from_account":cash,"to_account":cash}))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "cannot post into a company you are not in");
+    assert_eq!(c.get("/api/r/journals").await["total"], 0);
+
+    // A failure on the second company's side leaves nothing on the first.
+    let (cash2, sub) = (c.lookup_id("accounts", "1000").await, c.get("/api/group/companies").await["rows"].as_array().unwrap().iter().find(|r| r["id"] != parent.as_str()).unwrap()["id"].as_str().unwrap().to_string());
+    let (s, _) = c.call("POST", "/api/group/intercompany", Some(json!({"to_company":sub,"date":"2031-01-01","description":"x","amount":"1","from_account":cash2,"to_account":uuid::Uuid::new_v4(),"rate":"1"}))).await;
+    assert_ne!(s, StatusCode::OK);
+    assert_eq!(c.get("/api/r/journals").await["total"], 0, "all or nothing");
+}

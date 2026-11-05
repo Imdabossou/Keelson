@@ -27,20 +27,9 @@ pub async fn state() -> AppState {
         .join()
         .unwrap();
     });
-    let cfg = Config {
-        database_url: app_url(),
-        admin_database_url: None,
-        bind: String::new(),
-        public_origin: None,
-        secure_cookies: false,
-        allow_signup: true,
-        trust_proxy: false,
-        db_connections: 8,
-        smtp_url: None,
-        mail_from: None,
-    };
+    let cfg = Config { database_url: app_url(), db_connections: 8, allow_signup: true, ..Default::default() };
     let pool = db::connect(&cfg.database_url, cfg.db_connections).await.unwrap();
-    AppState { pool, cfg: Arc::new(cfg), limiter: Arc::new(auth::Limiter::default()), mailer: keelson::mail::Mailer::None }
+    AppState { pool, cfg: Arc::new(cfg), limiter: Arc::new(auth::Limiter::default()), mailer: keelson::mail::Mailer::None, vault: keelson::secrets::Vault::from_hex(Some(&"ab".repeat(32))).unwrap() }
 }
 
 #[derive(Clone)]

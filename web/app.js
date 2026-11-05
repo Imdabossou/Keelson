@@ -287,6 +287,7 @@ function shell(content, { title, tag, actions, back }) {
     h('div', { class: 'side-search' }, search),
     nav,
     h('div', { class: 'side-foot' }, company,
+      state.me.companies.length > 1 && can('gl.read') ? h('a', { class: 'btn', href: '#/group' }, 'Group reports') : null,
       h('div', { class: 'who', title: state.me.email }, state.me.name),
       h('div', { class: 'foot-row' }, h('a', { class: 'btn', href: '#/settings' }, 'Settings'),
         h('button', { onclick: guard(async () => { await api('POST', '/auth/logout', {}); state.me = null; go('#/login'); }) }, 'Sign out'))));
@@ -696,6 +697,66 @@ function themeControl() {
   } }, ['system', 'light', 'dark'].map((o) => h('option', { value: o, selected: o === cur }, o === 'system' ? 'Match this device' : nice(o))));
 }
 
+function twoFactorPanel() {
+  const body = h('div', { class: 'panel-body' });
+  const showOff = () => {
+    const v = { code: '' };
+    body.replaceChildren(h('p', {}, 'Off. Turn it on so a stolen password alone cannot open your account.'),
+      h('button', { onclick: guard(async () => {
+        const d = await api('POST', '/auth/2fa/setup', {});
+        body.replaceChildren(
+          h('p', {}, 'Add this key to your authenticator app, then enter the code it shows.'),
+          h('p', {}, h('div', { class: 'secret' }, d.secret)), h('p', {}, h('a', { href: d.uri }, 'Open in an authenticator app on this device')),
+          h('div', { class: 'form-grid' }, field({ name: 'code', label: 'Code', kind: 'text' }, v, false),
+            h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('button', { onclick: guard(async () => {
+              const r = await api('POST', '/auth/2fa/enable', v);
+              state.me.two_factor = true;
+              body.replaceChildren(h('p', {}, 'On. Keep these recovery codes somewhere safe. Each works once if you lose your device, and they are not shown again.'), h('div', { class: 'secret' }, r.recovery_codes.join('  ')));
+            }) }, 'Turn on'))));
+      }) }, 'Set up two-factor sign-in'));
+  };
+  const showOn = () => {
+    const v = { password: '', code: '' };
+    body.replaceChildren(h('p', {}, 'On.'), h('div', { class: 'form-grid' },
+      field({ name: 'password', label: 'Password', kind: 'text' }, v, false), field({ name: 'code', label: 'Code', kind: 'text' }, v, false),
+      h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('button', { onclick: guard(async () => { await api('POST', '/auth/2fa/disable', v); state.me.two_factor = false; showOff(); setMsg('Two-factor sign-in is off.', 'ok'); }) }, 'Turn off'))));
+    body.querySelector('input[aria-label="Password"]').type = 'password';
+  };
+  if (state.me.two_factor) showOn(); else showOff();
+  return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Two-factor sign-in')), body);
+}
+
+// ---------- group reports
+async function groupScreen() {
+  const list = await api('GET', '/group/companies');
+  const chosen = new Set(list.rows.map((r) => r.id));
+  const vals = { report: 'balance_sheet', from: new Date().getFullYear() + '-01-01', to: today() };
+  const holder = h('div');
+  const run = guard(async () => {
+    const d = await api('GET', '/group/report' + qs({ ...vals, companies: [...chosen].join(',') }));
+    holder.replaceChildren(h('div', { class: 'panel report' }, h('div', { class: 'table-wrap' }, h('table', {},
+      h('thead', {}, h('tr', {}, d.columns.map((c) => h('th', { class: c.kind === 'money' ? 'n' : '', scope: 'col' }, c.label)))),
+      h('tbody', {}, d.rows.map((row) => h('tr', { class: row._style || '' }, d.columns.map((c) => h('td', { class: c.kind === 'money' ? 'n' : '' }, c.kind === 'money' ? money(row[c.key]) : (row[c.key] ?? ''))))))))));
+  });
+  const reportField = field({ name: 'report', label: 'Report', kind: 'enum', options: ['balance_sheet', 'income_statement'], default: 'balance_sheet', required: true }, vals, false);
+  const picks = h('div', { class: 'field wide' }, h('label', {}, 'Companies'), h('div', { class: 'toolbar' }, list.rows.map((c) => {
+    const id = 'g' + (++uid);
+    return h('span', {}, h('input', { type: 'checkbox', id, checked: true, onchange: (e) => { if (e.target.checked) chosen.add(c.id); else chosen.delete(c.id); } }), ' ', h('label', { for: id }, `${c.name} (${c.base_currency})`));
+  })));
+  const ic = { to_company: '', date: today(), description: '', amount: '', from_account: null, to_account: null, rate: '' };
+  const others = list.rows.filter((r) => r.can_post && state.me.tenant && r.id !== state.me.tenant.id);
+  const icPanel = others.length && can('gl.post') ? h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Record an intercompany payment')), h('div', { class: 'panel-body' }, h('div', { class: 'form-grid' },
+    h('div', { class: 'field' }, h('label', {}, 'On behalf of'), h('select', { onchange: (e) => { ic.to_company = e.target.value; } }, h('option', { value: '' }, ''), others.map((o) => h('option', { value: o.id }, o.name)))),
+    field({ name: 'date', label: 'Date', kind: 'date' }, ic, false), field({ name: 'description', label: 'Description', kind: 'text' }, ic, false), field({ name: 'amount', label: 'Amount', kind: 'money' }, ic, false),
+    field({ name: 'from_account', label: 'Paid from, this company', kind: 'ref', target: 'accounts' }, ic, false),
+    h('div', { class: 'field' }, h('label', {}, 'Charged to, their account id'), h('input', { type: 'text', 'aria-label': 'Their account', oninput: (e) => { ic.to_account = e.target.value; } })),
+    field({ name: 'rate', label: 'Their currency per one of ours', kind: 'decimal' }, ic, false),
+    h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('button', { onclick: guard(async () => { await api('POST', '/group/intercompany', { ...ic, rate: ic.rate || null }); setMsg('Posted in both companies.', 'ok'); run(); }) }, 'Post in both'))))) : null;
+  shell([h('form', { class: 'params', onsubmit: (e) => { e.preventDefault(); run(); } }, reportField,
+    field({ name: 'from', label: 'From (income statement)', kind: 'date' }, vals, false), field({ name: 'to', label: 'To', kind: 'date' }, vals, false), picks, h('button', { class: 'primary', type: 'submit' }, 'Run')), holder, icPanel], { title: 'Group reports' });
+  run();
+}
+
 function settingsScreen() {
   const t = state.me.tenant;
   const panels = [];
@@ -709,13 +770,17 @@ function settingsScreen() {
       h('div', { class: 'field' }, h('label', {}, ' '), h('button', { onclick: guard(async () => { await api('POST', '/auth/password', pw); setMsg('Password changed. Other devices are signed out.', 'ok'); }) }, 'Change password')))
   )));
   panels[0].querySelectorAll('input[aria-label$="password"]').forEach((i) => { i.type = 'password'; i.autocomplete = 'off'; });
+  panels.push(twoFactorPanel());
   if (t) {
     panels.push(h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Company')), h('div', { class: 'panel-body' }, h('div', { class: 'form-grid' },
       h('div', { class: 'field' }, h('label', {}, 'Name'), h('div', { class: 'value' }, t.name)),
       h('div', { class: 'field' }, h('label', {}, 'Base currency'), h('div', { class: 'value' }, t.base_currency)),
       h('div', { class: 'field' }, h('label', {}, 'Plan'), h('div', { class: 'value' }, nice(t.plan))),
       t.plan === 'trial' && t.trial_ends_at ? h('div', { class: 'field' }, h('label', {}, 'Trial ends'), h('div', { class: 'value' }, fmtDate(t.trial_ends_at))) : null,
-      h('div', { class: 'field' }, h('label', {}, 'Your role'), h('div', { class: 'value' }, t.role))))));
+      h('div', { class: 'field' }, h('label', {}, 'Your role'), h('div', { class: 'value' }, t.role)),
+      can('admin.write') ? h('div', { class: 'field check' }, h('input', { type: 'checkbox', id: 'req2fa', checked: !!t.require_2fa, onchange: guard(async (e) => {
+        try { await api('POST', '/admin/company', { require_2fa: e.target.checked }); await loadSession(); setMsg('Saved.', 'ok'); } catch (err) { e.target.checked = !e.target.checked; throw err; }
+      }) }), h('label', { for: 'req2fa' }, 'Require two-factor sign-in for everyone')) : null))));
   }
   const newCo = { company: '', base_currency: 'GBP' };
   panels.push(h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Add another company')), h('div', { class: 'panel-body' }, h('div', { class: 'form-grid' },
@@ -763,10 +828,21 @@ function authField(label, type, vals, key, extra = {}) {
   return h('div', { class: 'field' }, h('label', { for: id }, label), h('input', { id, type, required: true, value: vals[key] || '', oninput: (e) => { vals[key] = e.target.value; }, ...extra }));
 }
 
+function twoFactorScreen(challenge) {
+  const v = { challenge };
+  authBox('Enter your code', [authField('Code from your authenticator app, or a recovery code', 'text', v, 'code', { autocomplete: 'one-time-code', inputmode: 'text' })], 'Sign in',
+    async () => { await api('POST', '/auth/2fa/verify', v); await afterAuth(); },
+    h('a', { href: '#/login', onclick: () => loginScreen() }, 'Start again'));
+}
+
 function loginScreen() {
   const v = {};
   authBox('Sign in', [authField('Email', 'email', v, 'email', { autocomplete: 'username' }), authField('Password', 'password', v, 'password', { autocomplete: 'current-password' })], 'Sign in',
-    async () => { await api('POST', '/auth/login', v); await afterAuth(); },
+    async () => {
+      const d = await api('POST', '/auth/login', v);
+      if (d.two_factor) return twoFactorScreen(d.challenge);
+      await afterAuth();
+    },
     [h('a', { href: '#/signup' }, 'New here? Start a free trial'), ' or ', h('a', { href: '#/forgot' }, 'reset your password')]);
 }
 
@@ -776,7 +852,14 @@ function signupScreen() {
     ['GBP', 'USD', 'EUR', 'CAD', 'AUD', 'NZD', 'CHF', 'SEK', 'NOK', 'DKK', 'ZAR', 'INR', 'SGD', 'HKD', 'PLN', 'MXN', 'BRL', 'JPY', 'CNY', 'AED'].map((c) => h('option', { value: c }, c))));
   authBox('Start a free trial', [authField('Your name', 'text', v, 'name', { autocomplete: 'name' }), authField('Company name', 'text', v, 'company', { autocomplete: 'organization' }), cur,
     authField('Email', 'email', v, 'email', { autocomplete: 'username' }), authField('Password, at least 10 characters', 'password', v, 'password', { autocomplete: 'new-password', minlength: 10 })], 'Create company',
-    async () => { await api('POST', '/auth/signup', v); await afterAuth(); },
+    async () => {
+      const d = await api('POST', '/auth/signup', v);
+      if (d.verify_email) {
+        $app.replaceChildren(h('div', { class: 'auth' }, h('div', { class: 'auth-box' }, h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, h('h1', {}, 'Check your email'), h('p', {}, `We sent a link to ${v.email}. Open it to confirm your address, then sign in.`), h('a', { href: '#/login' }, 'Back to sign in'))))));
+        return;
+      }
+      await afterAuth();
+    },
     h('a', { href: '#/login' }, 'Already have an account? Sign in'));
 }
 
@@ -787,6 +870,17 @@ function forgotScreen() {
     if (!d.email_enabled) throw new Error('Email is not set up on this server. Ask your administrator to reset your password.');
     $app.replaceChildren(h('div', { class: 'auth' }, h('div', { class: 'auth-box' }, h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, h('h1', {}, 'Check your email'), h('p', {}, 'If that address has an account, a reset link is on its way. It works for one hour.'), h('a', { href: '#/login' }, 'Back to sign in'))))));
   }, h('a', { href: '#/login' }, 'Back to sign in'));
+}
+
+async function verifyScreen(token) {
+  const box = h('div', { class: 'panel-body' }, h('h1', {}, 'Confirming your email'));
+  $app.replaceChildren(h('div', { class: 'auth' }, h('div', { class: 'auth-box' }, h('div', { class: 'panel' }, box))));
+  try {
+    await api('POST', '/auth/verify-email', { token });
+    box.replaceChildren(h('h1', {}, 'Email confirmed'), h('a', { class: 'btn', href: '#/login' }, 'Sign in'));
+  } catch (e) {
+    box.replaceChildren(h('h1', {}, 'That link did not work'), h('p', {}, e.message), h('a', { class: 'btn', href: '#/login' }, 'Back to sign in'));
+  }
 }
 
 function resetScreen(token) {
@@ -826,6 +920,7 @@ async function render() {
   try {
     if (seg[0] === 'invite') return inviteScreen(seg[1]);
     if (seg[0] === 'reset') return resetScreen(seg[1]);
+    if (seg[0] === 'verify') return verifyScreen(seg[1]);
     if (seg[0] === 'forgot' && !state.me) return forgotScreen();
     if (seg[0] === 'signup' && !state.me) return signupScreen();
     if (!state.me) {
@@ -839,6 +934,7 @@ async function render() {
     if (!state.me.tenant) return settingsScreen();
     if (!seg.length) return await dashboard();
     if (seg[0] === 'settings') return settingsScreen();
+    if (seg[0] === 'group') return await groupScreen();
     if (seg[0] === 'report') return reportScreen(seg[1], query);
     if (seg[0] === 'print') return await printView(seg[1], seg[2]);
     if (seg[0] === 'r') {

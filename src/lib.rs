@@ -9,6 +9,7 @@ pub mod db;
 pub mod demo;
 pub mod error;
 pub mod files;
+pub mod group;
 pub mod gl;
 pub mod mail;
 pub mod meta;
@@ -16,9 +17,11 @@ pub mod openapi;
 pub mod orders;
 pub mod payroll;
 pub mod reports;
+pub mod secrets;
 pub mod seed;
 pub mod stock;
 pub mod subledger;
+pub mod totp;
 pub mod web;
 
 use axum::Router;
@@ -32,6 +35,7 @@ pub struct AppState {
     pub cfg: Arc<config::Config>,
     pub limiter: Arc<auth::Limiter>,
     pub mailer: mail::Mailer,
+    pub vault: secrets::Vault,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -43,6 +47,16 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/company", post(auth::new_company))
         .route("/auth/password", post(auth::change_password))
         .route("/auth/accept-invite", post(auth::accept_invite))
+        .route("/auth/verify-email", post(auth::verify_email))
+        .route("/auth/resend-verification", post(auth::resend_verification))
+        .route("/auth/2fa/setup", post(auth::totp_setup))
+        .route("/auth/2fa/enable", post(auth::totp_enable))
+        .route("/auth/2fa/disable", post(auth::totp_disable))
+        .route("/auth/2fa/verify", post(auth::totp_verify))
+        .route("/admin/company", post(auth::company_settings))
+        .route("/group/companies", get(group::companies))
+        .route("/group/report", get(group::report))
+        .route("/group/intercompany", post(group::post_intercompany))
         .route("/auth/forgot", post(auth::forgot))
         .route("/auth/reset", post(auth::reset))
         .route("/me", get(auth::me))

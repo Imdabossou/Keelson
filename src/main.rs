@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use keelson::{AppState, auth, config::Config, db, demo, mail, router};
+use keelson::{AppState, auth, config::Config, db, demo, mail, router, secrets};
 use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 
@@ -91,5 +91,6 @@ async fn owner_pool(cfg: &Config) -> Result<sqlx::PgPool> {
 async fn state(cfg: Config) -> Result<AppState> {
     let pool = db::connect(&cfg.database_url, cfg.db_connections).await?;
     let mailer = mail::Mailer::from_settings(cfg.smtp_url.as_deref(), cfg.mail_from.as_deref())?;
-    Ok(AppState { pool, cfg: Arc::new(cfg), limiter: Arc::new(auth::Limiter::default()), mailer })
+    let vault = secrets::Vault::from_hex(cfg.encryption_key.as_deref())?;
+    Ok(AppState { pool, cfg: Arc::new(cfg), limiter: Arc::new(auth::Limiter::default()), mailer, vault })
 }

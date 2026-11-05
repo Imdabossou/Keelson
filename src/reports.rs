@@ -486,17 +486,6 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
                 format!("select l.expires_on, i.sku, i.name, w.code as warehouse, l.bin, l.lot, l.qty from stock_locations l join items i on i.id = l.item_id join warehouses w on w.id = l.warehouse_id where l.qty > 0 and l.expires_on <= current_date + {days} order by l.expires_on"),
             )
         }
-        "lot_trace" => {
-            let lot = q.get("lot").cloned().unwrap_or_default().replace('\'', "''");
-            (
-                vec![col("date","Date","date"), col("sku","SKU","text"), col("name","Item","text"), col("warehouse","Warehouse","text"), col("bin","Bin","text"), col("lot","Lot or serial","text"), col("qty","Quantity","qty"), col("source","Document type","text"), col("number","Document","text")],
-                format!("select m.date, i.sku, i.name, w.code as warehouse, l.bin, l.lot, l.qty, m.source,
-                    coalesce((select number from shipments x where x.id = m.source_id), (select number from receipts x where x.id = m.source_id), (select number from stock_docs x where x.id = m.source_id),
-                             (select number from production_orders x where x.id = m.source_id), (select number from customer_returns x where x.id = m.source_id), (select number from vendor_returns x where x.id = m.source_id)) as number
-                   from stock_move_lots l join stock_moves m on m.id = l.move_id join items i on i.id = m.item_id join warehouses w on w.id = m.warehouse_id
-                   where l.lot = '{lot}' order by m.created_at"),
-            )
-        }
         "mrp" => (
             vec![col("sku","SKU","text"), col("name","Item","text"), col("on_hand","On hand","qty"), col("sales_demand","Sales demand","qty"), col("production_demand","Needed for production","qty"), col("on_order","On purchase orders","qty"), col("in_production","In production","qty"), col("shortfall","Shortfall","qty"), col("action","Suggested","text")],
             "select * from (select y.*, y.sales_demand + y.production_demand - y.on_hand - y.on_order - y.in_production as shortfall,
@@ -558,8 +547,27 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
     Ok(json!({"columns": cols, "rows": rows(c, &sql).await?}))
 }
 
+/// What came in and went out under one lot or serial number.
+async fn lot_trace(c: &mut PgConnection, q: &Q) -> Result<Value> {
+    let lot = q.get("lot").cloned().unwrap_or_default();
+    let rows: Vec<Value> = sqlx::query_scalar(
+        "select to_jsonb(x) from (
+           select m.date, i.sku, i.name, w.code as warehouse, l.bin, l.lot, l.qty, m.source,
+             coalesce((select number from shipments x where x.id = m.source_id), (select number from receipts x where x.id = m.source_id), (select number from stock_docs x where x.id = m.source_id),
+                      (select number from production_orders x where x.id = m.source_id), (select number from customer_returns x where x.id = m.source_id), (select number from vendor_returns x where x.id = m.source_id),
+                      (select number from service_orders x where x.id = m.source_id)) as number
+           from stock_move_lots l join stock_moves m on m.id = l.move_id join items i on i.id = m.item_id join warehouses w on w.id = m.warehouse_id
+           where l.lot = $1 order by m.created_at) x",
+    )
+    .bind(lot)
+    .fetch_all(&mut *c)
+    .await?;
+    Ok(json!({"columns": [col("date","Date","date"), col("sku","SKU","text"), col("name","Item","text"), col("warehouse","Warehouse","text"), col("bin","Bin","text"), col("lot","Lot or serial","text"), col("qty","Quantity","qty"), col("source","Document type","text"), col("number","Document","text")], "rows": rows}))
+}
+
 async fn build(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
     match name {
+        "lot_trace" => lot_trace(c, q).await,
         "trial_balance" => trial_balance(c, q).await,
         "income_statement" => income_statement(c, q).await,
         "balance_sheet" => balance_sheet(c, q).await,

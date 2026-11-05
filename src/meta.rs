@@ -408,6 +408,7 @@ fn all() -> Vec<Res> {
             en("type", "Type", &["asset", "liability", "equity", "income", "expense"]).req().ls(),
             text("section", "Report section").ls(),
             en("control", "Control account for", &["ar", "ap", "inventory", "grni"]).ls(),
+            boolean("intercompany", "Intercompany, eliminated in group reports"),
             boolean("active", "Active").def("true").ls(),
         ],
     ));

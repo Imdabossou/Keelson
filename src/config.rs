@@ -1,7 +1,7 @@
 //! Settings, read from the environment.
 use anyhow::{Context, Result};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Config {
     pub database_url: String,
     pub admin_database_url: Option<String>,
@@ -13,6 +13,7 @@ pub struct Config {
     pub db_connections: u32,
     pub smtp_url: Option<String>,
     pub mail_from: Option<String>,
+    pub encryption_key: Option<String>,
 }
 
 fn flag(name: &str, default: bool) -> bool {
@@ -32,6 +33,7 @@ impl Config {
             db_connections: std::env::var("DB_CONNECTIONS").ok().and_then(|s| s.parse().ok()).unwrap_or(20),
             smtp_url: std::env::var("SMTP_URL").ok().filter(|s| !s.is_empty()),
             mail_from: std::env::var("MAIL_FROM").ok().filter(|s| !s.is_empty()),
+            encryption_key: std::env::var("ENCRYPTION_KEY").ok().filter(|s| !s.is_empty()),
         })
     }
 }
