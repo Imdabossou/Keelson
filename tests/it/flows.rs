@@ -605,3 +605,204 @@ async fn a_backdated_receipt_corrects_the_cost_of_later_issues() {
     w.c.act("stock_docs", &late2, "release", json!({})).await;
     assert_books_balance(&mut w.c).await;
 }
+
+#[tokio::test]
+async fn production_absorbs_labour_and_overhead_into_stock() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let comp = w.c.make("items", json!({"sku":"C1","name":"Part","type":"stock"})).await;
+    let fg = w.c.make("items", json!({"sku":"F1","name":"Assembly","type":"stock"})).await;
+    w.stock_in(&comp, "10", "7").await;
+    let wc = w.c.make("work_centers", json!({"code":"WC1","name":"Bench","labor_rate":"20","overhead_rate":"5"})).await;
+    let bom = w.c.make("boms", json!({"code":"B1","item_id":fg,"output_qty":"1","lines":[{"item_id":comp,"qty":"2"}]})).await;
+    w.c.make("routing_steps", json!({"bom_id":bom,"seq":10,"work_center_id":wc,"description":"Assemble","setup_hours":"1","run_hours_per_unit":"0.5"})).await;
+    let mo = w.c.make("production_orders", json!({"bom_id":bom,"qty":"4","warehouse_id":w.wh})).await;
+    w.c.act("production_orders", &mo, "schedule", json!({"start":"2030-01-07"})).await;
+    let row = w.c.read("production_orders", &mo).await;
+    assert_eq!(num(&row["lines"][0]["planned_hours"]), d("3"), "1 setup + 4 x 0.5");
+    assert_eq!(row["start_date"], "2030-01-07");
+    // Actually took 4 hours.
+    let mut edit = row.clone();
+    edit["lines"][0]["actual_hours"] = json!("4");
+    let (s, v) = w.c.call("PUT", &format!("/api/r/production_orders/{mo}"), Some(edit)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    w.c.act("production_orders", &mo, "complete", json!({})).await;
+    let row = w.c.read("production_orders", &mo).await;
+    assert_eq!(num(&row["material_cost"]), d("56"));
+    assert_eq!(num(&row["labor_cost"]), d("80"));
+    assert_eq!(num(&row["overhead_cost"]), d("20"));
+    assert_eq!(num(&row["total_cost"]), d("156"));
+    let stock = w.c.report("stock_valuation", "").await;
+    assert_eq!(num(&stock.iter().find(|r| r["sku"] == "F1").unwrap()["value"]), d("156"));
+    let tb = w.c.report("trial_balance", "").await;
+    assert!(tb.iter().all(|r| r["code"] != "1210"), "work in progress clears: {tb:?}");
+    assert_eq!(num(&tb.iter().find(|r| r["code"] == "5310").unwrap()["credit"]), d("80"));
+    assert_books_balance(&mut w.c).await;
+}
+
+#[tokio::test]
+async fn scheduling_queues_orders_on_a_work_center() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let fg = w.c.make("items", json!({"sku":"F1","name":"Assembly","type":"stock"})).await;
+    let comp = w.c.make("items", json!({"sku":"C1","name":"Part","type":"stock"})).await;
+    let wc = w.c.make("work_centers", json!({"code":"WC1","name":"Bench","hours_per_day":"8"})).await;
+    let bom = w.c.make("boms", json!({"code":"B1","item_id":fg,"lines":[{"item_id":comp,"qty":"1"}]})).await;
+    w.c.make("routing_steps", json!({"bom_id":bom,"work_center_id":wc,"run_hours_per_unit":"1"})).await;
+    // Friday 2030-01-04: 6 hours fit, the next order takes 2 hours then rolls over the weekend.
+    let a = w.c.make("production_orders", json!({"bom_id":bom,"qty":"6","warehouse_id":w.wh})).await;
+    w.c.act("production_orders", &a, "schedule", json!({"start":"2030-01-04"})).await;
+    let b = w.c.make("production_orders", json!({"bom_id":bom,"qty":"6","warehouse_id":w.wh})).await;
+    w.c.act("production_orders", &b, "schedule", json!({"start":"2030-01-04"})).await;
+    let row = w.c.read("production_orders", &b).await;
+    assert_eq!(row["lines"][0]["start_date"], "2030-01-04");
+    assert_eq!(row["end_date"], "2030-01-07", "skipped the weekend");
+    assert!(!w.c.report("capacity_load", "").await.is_empty());
+    // Rescheduling frees the old slot rather than double booking it.
+    w.c.act("production_orders", &a, "schedule", json!({"start":"2030-02-04"})).await;
+    let load = w.c.report("capacity_load", "").await;
+    let jan4 = load.iter().find(|r| r["date"] == "2030-01-04").unwrap();
+    assert_eq!(num(&jan4["hours"]), d("2"));
+}
+
+#[tokio::test]
+async fn multi_level_planning_raises_orders_for_short_subassemblies() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let raw = w.c.make("items", json!({"sku":"RAW","name":"Raw","type":"stock"})).await;
+    let sub = w.c.make("items", json!({"sku":"SUB","name":"Subassembly","type":"stock"})).await;
+    let top = w.c.make("items", json!({"sku":"TOP","name":"Product","type":"stock"})).await;
+    let bsub = w.c.make("boms", json!({"code":"BS","item_id":sub,"output_qty":"5","lines":[{"item_id":raw,"qty":"5"}]})).await;
+    let btop = w.c.make("boms", json!({"code":"BT","item_id":top,"lines":[{"item_id":sub,"qty":"2"}]})).await;
+    w.stock_in(&sub, "1", "3").await;
+    let mo = w.c.make("production_orders", json!({"bom_id":btop,"qty":"4","warehouse_id":w.wh})).await;
+    let (s, _) = w.c.act_raw("production_orders", &mo, "complete", json!({})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "subassemblies are short");
+    w.c.act("production_orders", &mo, "plan_components", json!({})).await;
+    let orders = w.c.get("/api/r/production_orders?filter.status=draft").await;
+    assert_eq!(orders["total"], 2);
+    let child = orders["rows"].as_array().unwrap().iter().find(|r| r["id"] != mo.as_str()).unwrap().clone();
+    assert_eq!(num(&child["qty"]), d("10"), "8 needed, 1 on hand, so 7 short: two whole batches of 5");
+    assert_eq!(child["bom_id"], bsub.as_str());
+    // Planning again does not raise more.
+    w.c.act("production_orders", &mo, "plan_components", json!({})).await;
+    assert_eq!(w.c.get("/api/r/production_orders?filter.status=draft").await["total"], 2);
+    let mrp = w.c.report("mrp", "").await;
+    assert_eq!(mrp.iter().find(|r| r["sku"] == "RAW").unwrap()["action"], "Buy");
+    w.stock_in(&raw, "10", "1").await;
+    let cid = child["id"].as_str().unwrap().to_string();
+    w.c.act("production_orders", &cid, "complete", json!({})).await;
+    w.c.act("production_orders", &mo, "complete", json!({})).await;
+    assert_books_balance(&mut w.c).await;
+
+    // Bills that contain each other are caught, not looped on.
+    let x = w.c.make("items", json!({"sku":"X","name":"X","type":"stock"})).await;
+    let y = w.c.make("items", json!({"sku":"Y","name":"Y","type":"stock"})).await;
+    let bx = w.c.make("boms", json!({"code":"BX","item_id":x,"lines":[{"item_id":y,"qty":"1"}]})).await;
+    w.c.make("boms", json!({"code":"BY","item_id":y,"lines":[{"item_id":x,"qty":"1"}]})).await;
+    let cyc = w.c.make("production_orders", json!({"bom_id":bx,"qty":"1","warehouse_id":w.wh})).await;
+    let (s, v) = w.c.act_raw("production_orders", &cyc, "plan_components", json!({})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("contain each other"));
+}
+
+#[tokio::test]
+async fn uk_payroll_matches_hand_worked_figures_and_posts_correctly() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    w.c.post("/api/r/payroll_rates/actions/load_uk", json!({})).await;
+    let (s, _) = w.c.call("POST", "/api/r/payroll_rates/actions/load_uk", Some(json!({}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "loaded once");
+    let a = w.c.make("payroll_employees", json!({"code":"E1","name":"Ana","pay_basis":"salary","annual_salary":"36000","tax_code":"1257L"})).await;
+    let b = w.c.make("payroll_employees", json!({"code":"E2","name":"Ben","pay_basis":"hourly","hourly_wage":"15","tax_code":"BR"})).await;
+    let run = w.c.make("pay_runs", json!({"tax_year_start":"2026-04-06","period_no":1,"bank_account_id":w.bank})).await;
+    w.c.act("pay_runs", &run, "calculate", json!({})).await;
+    let mut row = w.c.read("pay_runs", &run).await;
+    let idx = |row: &serde_json::Value, e: &str| row["lines"].as_array().unwrap().iter().position(|l| l["employee_id"] == e).unwrap();
+    let (ia, ib) = (idx(&row, &a), idx(&row, &b));
+    // Ana: 3,000 gross. Tax 390.20, employee NI 156.16, employer NI 387.45. Net 2,453.64.
+    assert_eq!(num(&row["lines"][ia]["gross"]), d("3000"));
+    assert_eq!(num(&row["lines"][ia]["deductions"]), d("546.36"));
+    assert_eq!(num(&row["lines"][ia]["net"]), d("2453.64"));
+    assert_eq!(num(&row["lines"][ia]["employer_cost"]), d("387.45"));
+    // Hourly pay comes from the hours entered, plus a bonus.
+    row["lines"][ib]["hours"] = json!("100");
+    row["lines"][ib]["extra_pay"] = json!("500");
+    let (s, v) = w.c.call("PUT", &format!("/api/r/pay_runs/{run}"), Some(row)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    w.c.act("pay_runs", &run, "release", json!({})).await;
+    let row = w.c.read("pay_runs", &run).await;
+    // Ben: 2,000 gross. BR tax 400, employee NI 76.16, employer NI 237.45.
+    assert_eq!(num(&row["lines"][ib]["gross"]), d("2000"));
+    assert_eq!(num(&row["lines"][ib]["deductions"]), d("476.16"));
+    let tb = w.c.report("trial_balance", "").await;
+    let bal = |code: &str| tb.iter().find(|r| r["code"] == code).map(|r| num(&r["debit"]) - num(&r["credit"])).unwrap_or_default();
+    assert_eq!(bal("6000"), d("5000"));
+    assert_eq!(bal("6010"), d("624.90"));
+    assert_eq!(bal("2210"), -(d("2453.64") + d("1523.84")));
+    assert_eq!(bal("2220"), -(d("546.36") + d("476.16") + d("624.90")));
+    assert_books_balance(&mut w.c).await;
+    let (s, _) = w.c.call("PUT", &format!("/api/r/pay_runs/{run}"), Some(json!({"period_no":2}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "released runs are locked");
+    w.c.act("pay_runs", &run, "pay", json!({})).await;
+    let tb = w.c.report("trial_balance", "").await;
+    assert!(tb.iter().all(|r| r["code"] != "2210"), "net pay cleared: {tb:?}");
+    assert_books_balance(&mut w.c).await;
+
+    // Month 2 is cumulative: Ana's tax to date is 780.60, so 390.40 this month.
+    let run2 = w.c.make("pay_runs", json!({"tax_year_start":"2026-04-06","period_no":2,"bank_account_id":w.bank})).await;
+    w.c.act("pay_runs", &run2, "calculate", json!({})).await;
+    let row2 = w.c.read("pay_runs", &run2).await;
+    assert_eq!(num(&row2["lines"][idx(&row2, &a)]["deductions"]), d("546.56"), "390.40 tax + 156.16 NI");
+    let slips = w.c.report("payslips", &format!("run_id={run}")).await;
+    assert!(slips.iter().any(|r| r["employee"] == "Ana" && r["item"] == "Income tax" && num(&r["amount"]) == d("-390.20")), "{slips:?}");
+    let ytd = w.c.report("payroll_summary", "tax_year_start=2026-04-06").await;
+    assert_eq!(ytd.len(), 2);
+
+    // A bad tax code stops the run with a clear reason. A Scottish one says why.
+    let c3 = w.c.make("payroll_employees", json!({"code":"E3","name":"Cat","annual_salary":"30000","tax_code":"S1257L"})).await;
+    let (s, v) = w.c.act_raw("pay_runs", &run2, "calculate", json!({})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(v["error"].as_str().unwrap().contains("Scottish"), "{v}");
+    w.c.call("PUT", &format!("/api/r/payroll_employees/{c3}"), Some(json!({"payroll_active":false}))).await;
+    w.c.act("pay_runs", &run2, "calculate", json!({})).await;
+}
+
+#[tokio::test]
+async fn field_service_job_from_booking_to_invoice() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let widget = w.widget.clone();
+    w.stock_in(&widget, "5", "40").await;
+    let tech = w.c.make("employees", json!({"code":"T1","name":"Tech"})).await;
+    let eq = w.c.make("equipment", json!({"code":"EQ1","name":"Boiler","customer_id":w.customer,"serial_number":"B-77"})).await;
+    let so = w.c.make("service_orders", json!({"party_id":w.customer,"equipment_id":eq,"warehouse_id":w.wh,"description":"Leak","lines":[
+        {"item_id":widget,"qty":"2"},{"item_id":w.service,"qty":"1","unit_price":"80"}]})).await;
+    w.c.act("service_orders", &so, "open", json!({})).await;
+    let book = |so: &str, s: &str, e: &str| json!({"order_id":so,"employee_id":tech,"starts_at":s,"ends_at":e});
+    let a1 = book(&so, "2030-05-01T09:00:00Z", "2030-05-01T11:00:00Z");
+    let a2 = book(&so, "2030-05-01T10:00:00Z", "2030-05-01T12:00:00Z");
+    let a3 = book(&so, "2030-05-01T11:00:00Z", "2030-05-01T12:00:00Z");
+    let apt = w.c.make("service_appointments", a1).await;
+    let (s, v) = w.c.call("POST", "/api/r/service_appointments", Some(a2)).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "double booking is refused: {v}");
+    w.c.make("service_appointments", a3).await;
+    assert_eq!(w.c.report("service_schedule", "from=2030-05-01&to=2030-05-01").await.len(), 2);
+
+    let (s, _) = w.c.act_raw("service_orders", &so, "create_invoice", json!({})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "finish the job first");
+    w.c.act("service_orders", &so, "complete", json!({})).await;
+    assert_eq!(w.c.read("service_appointments", &apt).await["status"], "done");
+    assert_eq!(num(&w.c.report("stock_valuation", "").await[0]["qty"]), d("3"), "parts left stock");
+    assert_books_balance(&mut w.c).await;
+    let inv = w.c.act("service_orders", &so, "create_invoice", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    let row = w.c.read("ar_invoices", &inv).await;
+    assert_eq!(num(&row["subtotal"]), d("280"), "2 at 100 plus 80 labour");
+    w.c.act("ar_invoices", &inv, "release", json!({})).await;
+    assert_books_balance(&mut w.c).await;
+    let so2 = w.c.make("service_orders", json!({"party_id":w.customer,"under_warranty":true,"lines":[{"item_id":w.service,"qty":"1"}]})).await;
+    w.c.act("service_orders", &so2, "open", json!({})).await;
+    w.c.act("service_orders", &so2, "complete", json!({})).await;
+    let (s, _) = w.c.act_raw("service_orders", &so2, "create_invoice", json!({})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "warranty work is not invoiced");
+}

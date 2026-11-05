@@ -14,6 +14,7 @@ pub mod mail;
 pub mod meta;
 pub mod openapi;
 pub mod orders;
+pub mod payroll;
 pub mod reports;
 pub mod seed;
 pub mod stock;

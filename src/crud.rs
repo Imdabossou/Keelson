@@ -237,8 +237,20 @@ fn apply_defaults(r: &Res, ctx: &Ctx, obj: &mut Map<String, Value>) {
         if fld.readonly || obj.get(fld.name).is_some_and(|v| !v.is_null()) {
             continue;
         }
-        if fld.default == Some("today") {
-            obj.insert(fld.name.to_string(), json!(chrono::Local::now().date_naive().to_string()));
+        match fld.default {
+            Some("today") => {
+                obj.insert(fld.name.to_string(), json!(chrono::Local::now().date_naive().to_string()));
+            }
+            // A screen's default holds for API callers too, not just people using the form.
+            Some(d) if !matches!(d, "base" | "year_start" | "this_year") => {
+                let v = match d {
+                    "true" => json!(true),
+                    "false" => json!(false),
+                    o => json!(o),
+                };
+                obj.insert(fld.name.to_string(), v);
+            }
+            _ => {}
         }
     }
     if r.field("currency").is_some() && !obj.get("currency").is_some_and(|v| !v.is_null()) {

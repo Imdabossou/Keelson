@@ -193,6 +193,40 @@ pub async fn seed(state: &AppState, email: &str, password: &str) -> Result<()> {
     let inv = redirect_id(act(c,&ctx,"projects",proj,"bill_time",Value::Null).await?);
     act(c,&ctx,"ar_invoices",inv,"release",Value::Null).await?;
 
+    // Payroll: the two employees on the UK rates, for the last three months of pay runs.
+    actions::dispatch_collection(c, &ctx, "payroll_rates", "load_uk", &Value::Null).await?;
+    sqlx::query("update employees set payroll_active = true, pay_basis = 'salary', annual_salary = 38500, tax_code = '1257L' where code = 'E-01'").execute(&mut *c).await?;
+    sqlx::query("update employees set payroll_active = true, pay_basis = 'hourly', hourly_wage = 17.5, tax_code = '1257L' where code = 'E-02'").execute(&mut *c).await?;
+    let april = if today.month() >= 4 { today.year() } else { today.year() - 1 };
+    let tax_year = NaiveDate::from_ymd_opt(april, 4, 6).expect("valid");
+    let this_period = ((today.year() - april) * 12 + today.month() as i32 - 4).max(0) + 1;
+    for back in (1..=3).rev() {
+        let period = this_period - back;
+        if period < 1 {
+            continue;
+        }
+        let run = mk(c, &ctx, "pay_runs", json!({"tax_year_start":tax_year,"period_no":period,"pay_date":month_start(today, back - 1) - Duration::days(4),"bank_account_id":bank})).await?;
+        act(c, &ctx, "pay_runs", run, "calculate", Value::Null).await?;
+        sqlx::query("update pay_run_lines set hours = 150 where run_id = $1").bind(run).execute(&mut *c).await?;
+        act(c, &ctx, "pay_runs", run, "release", Value::Null).await?;
+        act(c, &ctx, "pay_runs", run, "pay", Value::Null).await?;
+    }
+
+    // Manufacturing routings, so new orders carry labour and can be scheduled.
+    let bench = mk(c, &ctx, "work_centers", json!({"code":"BENCH","name":"Joinery bench","labor_rate":"22","overhead_rate":"9"})).await?;
+    let finish = mk(c, &ctx, "work_centers", json!({"code":"FINISH","name":"Finishing room","labor_rate":"18","overhead_rate":"6","hours_per_day":"6"})).await?;
+    mk(c, &ctx, "routing_steps", json!({"bom_id":bom_cab,"seq":10,"work_center_id":bench,"description":"Cut and assemble","setup_hours":"0.5","run_hours_per_unit":"1.5"})).await?;
+    mk(c, &ctx, "routing_steps", json!({"bom_id":bom_cab,"seq":20,"work_center_id":finish,"description":"Oil and finish","run_hours_per_unit":"0.5"})).await?;
+    let planned = mk(c, &ctx, "production_orders", json!({"bom_id":bom_cab,"qty":"8","warehouse_id":main,"date":today})).await?;
+    act(c, &ctx, "production_orders", planned, "schedule", json!({"start":today})).await?;
+
+    // Field service.
+    let boiler = mk(c, &ctx, "equipment", json!({"code":"EQ-101","name":"Library shelving, north wall","customer_id":cust[2].0,"serial_number":"HV-2291","warranty_until":today + Duration::days(200)})).await?;
+    let job = mk(c, &ctx, "service_orders", json!({"party_id":cust[2].0,"equipment_id":boiler,"warehouse_id":main,"priority":"high","description":"Two shelves have dropped on their brackets","lines":[{"item_id":fitting,"qty":"1"}]})).await?;
+    act(c, &ctx, "service_orders", job, "open", Value::Null).await?;
+    let start = chrono::Utc::now() + Duration::days(2);
+    mk(c, &ctx, "service_appointments", json!({"order_id":job,"employee_id":ben,"starts_at":start,"ends_at":start + Duration::hours(3),"notes":"Bring brackets"})).await?;
+
     // Pipeline.
     for (name,company,email,status,source) in [("Priya Raman","Lantern Row Cafés","priya@lanternrow.example","new","Website"),("Tom Haig","Haig & Sons Builders","tom@haigbuild.example","contacted","Trade show"),("Marta Nowak","Nowak Dental","marta@nowakdental.example","qualified","Referral")] {
         mk(c,&ctx,"leads",json!({"name":name,"company":company,"email":email,"status":status,"source":source})).await?;

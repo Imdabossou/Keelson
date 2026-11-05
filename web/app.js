@@ -80,7 +80,7 @@ function displayCell(f, row) {
   if (f.kind === 'money') return money(v, ['subtotal', 'tax_total', 'total', 'open_balance'].includes(f.name) ? row.currency : undefined);
   if (f.kind === 'qty' || f.kind === 'decimal') return qty(v);
   if (f.kind === 'date') return fmtDate(v);
-  if (f.kind === 'datetime') return fmtDateTime(v);
+  if (f.kind === 'datetime' || f.kind === 'datetime_edit') return fmtDateTime(v);
   if (f.kind === 'bool') return v ? 'Yes' : 'No';
   if (f.kind === 'enum') return nice(v);
   if (f.kind === 'tags') return (v || []).join(', ');
@@ -189,6 +189,10 @@ function fieldInput(f, rec, disabled, onChange, opts = {}) {
   if (f.kind === 'tags') return h('input', { type: 'text', disabled, id: opts.id, value: (v || []).join(', '), placeholder: 'For example: gl.read, sales.*', onchange: (e) => set(e.target.value.split(',').map((s) => s.trim()).filter(Boolean)) });
   if (f.kind === 'date') return h('input', { type: 'date', disabled, id: opts.id, 'aria-label': f.label, value: v ? String(v).slice(0, 10) : '', onchange: (e) => set(e.target.value) });
   if (f.kind === 'datetime') return h('input', { type: 'text', disabled: true, value: fmtDateTime(v) });
+  if (f.kind === 'datetime_edit') {
+    const local = v ? new Date(new Date(v) - new Date(v).getTimezoneOffset() * 60000).toISOString().slice(0, 16) : '';
+    return h('input', { type: 'datetime-local', disabled, id: opts.id, 'aria-label': f.label, value: local, onchange: (e) => set(e.target.value ? new Date(e.target.value).toISOString() : null) });
+  }
   if (NUMERIC.has(f.kind)) return h('input', { type: 'text', inputmode: 'decimal', class: 'num', disabled, id: opts.id, 'aria-label': f.label, value: v ?? '', oninput: (e) => set(e.target.value) });
   return h('input', { type: 'text', disabled, id: opts.id, 'aria-label': f.label, value: v ?? '', oninput: (e) => set(e.target.value) });
 }

@@ -1087,11 +1087,33 @@ fn all() -> Vec<Res> {
             text("output_lot", "Finished goods lots or serials"),
             text("output_bin", "Finished goods bin"),
             date("date", "Date").req().def("today").ls(),
+            date("start_date", "Scheduled start").ro().ls(),
+            date("end_date", "Scheduled end").ro().ls(),
+            rf("parent_id", "For order", "production_orders").ro(),
+            money("material_cost", "Material cost").ro(),
+            money("labor_cost", "Labour cost").ro(),
+            money("overhead_cost", "Overhead cost").ro(),
             money("total_cost", "Total cost").ro().ls(),
             long("notes", "Notes"),
             status(&["draft", "completed", "cancelled"]),
         ],
+        lines: Some(Lines {
+            table: "production_operations",
+            fk: "order_id",
+            title: "Operations",
+            fixed: true,
+            fields: vec![
+                rf("work_center_id", "Work center", "work_centers").ro(),
+                text("description", "Operation").ro(),
+                f("planned_hours", "Planned hours", "qty").ro(),
+                f("actual_hours", "Actual hours", "qty"),
+                date("start_date", "Start").ro(),
+                date("end_date", "End").ro(),
+            ],
+        }),
         actions: vec![
+            act("schedule", "Schedule", &["draft"], "manufacturing.post").params(vec![date("start", "Earliest start").req().def("today")]),
+            act("plan_components", "Plan components", &["draft"], "manufacturing.post"),
             act("complete", "Complete production", &["draft"], "manufacturing.post")
                 .primary()
                 .confirm("Consume the components and add the finished goods to stock?"),
@@ -1099,6 +1121,174 @@ fn all() -> Vec<Res> {
         ],
         ..base("production_orders", "Production orders", "Production order", "manufacturing", "production_orders", "number", "date desc, number desc")
     }));
+    v.push(master(
+        base("work_centers", "Work centers", "Work center", "manufacturing", "work_centers", "code || ' ' || name", "code"),
+        &["code", "name"],
+        vec![
+            text("code", "Code").req().ls(),
+            text("name", "Name").req().ls(),
+            money("labor_rate", "Labour per hour").ls(),
+            money("overhead_rate", "Overhead per hour").ls(),
+            f("hours_per_day", "Hours per day", "qty").def("8").ls(),
+        ],
+    ));
+    v.push(master(
+        base("routing_steps", "Routing steps", "Routing step", "manufacturing", "routing_steps", "description", "seq"),
+        &["description"],
+        vec![
+            rf("bom_id", "Bill of material", "boms").req().ls(),
+            int("seq", "Sequence").def("10").ls(),
+            rf("work_center_id", "Work center", "work_centers").req().ls(),
+            text("description", "Operation").ls(),
+            f("setup_hours", "Setup hours", "qty").ls(),
+            f("run_hours_per_unit", "Hours per unit", "qty").ls(),
+        ],
+    ));
+    // ---------- Payroll
+    v.push(Res {
+        search: vec!["number"],
+        number: Some(("pay_run", "PAY-RUN-")),
+        edit_when: vec!["draft"],
+        delete_when: vec!["draft"],
+        printable: false,
+        fields: vec![
+            text("number", "Number").ro().ls(),
+            date("tax_year_start", "Tax year starts").req().ls(),
+            int("period_no", "Period number").req().ls(),
+            en("periods_per_year", "Pay frequency", &["12", "52", "26", "13"]).def("12").ls(),
+            date("pay_date", "Pay date").req().def("today").ls(),
+            rf("bank_account_id", "Pay from", "bank_accounts").req(),
+            money("gross", "Gross pay").ro().ls(),
+            money("deductions", "Deductions").ro().ls(),
+            money("employer_cost", "Employer costs").ro().ls(),
+            money("net", "Net pay").ro().ls(),
+            status(&["draft", "released", "paid"]),
+        ],
+        lines: Some(Lines {
+            table: "pay_run_lines",
+            fk: "run_id",
+            title: "Employees",
+            fixed: true,
+            fields: vec![
+                rf("employee_id", "Employee", "payroll_employees").ro(),
+                f("hours", "Hours", "qty"),
+                money("extra_pay", "Bonus or other pay"),
+                money("gross", "Gross").ro(),
+                money("deductions", "Deductions").ro(),
+                money("employer_cost", "Employer cost").ro(),
+                money("net", "Net").ro(),
+            ],
+        }),
+        actions: vec![
+            act("calculate", "Calculate", &["draft"], "payroll.post").primary(),
+            act("release", "Release", &["draft"], "payroll.post").confirm("Post this pay run to the ledger? Its figures can no longer change."),
+            act("pay", "Record payment", &["released"], "payroll.post").primary().confirm("Record the net pay as paid from the bank?"),
+        ],
+        ..base("pay_runs", "Pay runs", "Pay run", "payroll", "pay_runs", "number", "pay_date desc, number desc")
+    });
+    v.push(master(
+        Res { computed: vec![], ..base("payroll_employees", "Payroll employees", "Payroll employee", "payroll", "employees", "code || ' ' || name", "code") },
+        &["code", "name", "email"],
+        vec![
+            text("code", "Code").req().ls(),
+            text("name", "Name").req().ls(),
+            text("email", "Email"),
+            boolean("payroll_active", "On payroll").def("true").ls(),
+            en("pay_basis", "Paid", &["salary", "hourly"]).def("salary").ls(),
+            money("annual_salary", "Annual salary").ls(),
+            money("hourly_wage", "Hourly wage"),
+            text("tax_code", "Tax code").ls(),
+            text("tax_reference", "National Insurance or tax number"),
+        ],
+    ));
+    v.push(Res {
+        search: vec!["code", "name"],
+        collection_actions: vec![act("load_uk", "Load UK 2026 to 2027 rates", &[], "payroll.post").confirm("Add UK income tax and National Insurance for 2026 to 2027? Check them against GOV.UK before paying anyone.")],
+        fields: vec![
+            text("code", "Code").req().ls(),
+            text("name", "Name").req().ls(),
+            en("paid_by", "Paid by", &["employee", "employer"]).def("employee").ls(),
+            en("method", "Worked out", &["period_bands", "cumulative_bands"]).def("period_bands").ls(),
+            money("allowance_annual", "Yearly allowance").ls(),
+            rf("expense_account_id", "Employer cost account", "accounts"),
+            rf("liability_account_id", "Owed to account", "accounts"),
+            boolean("active", "Active").def("true").ls(),
+        ],
+        lines: Some(Lines {
+            table: "payroll_rate_bands",
+            fk: "rate_id",
+            title: "Yearly bands",
+            fixed: false,
+            fields: vec![money("from_annual", "From").def("0"), money("to_annual", "To, blank for no limit"), dec("rate", "Rate %").req()],
+        }),
+        ..base("payroll_rates", "Taxes and deductions", "Tax or deduction", "payroll", "payroll_rates", "code", "code")
+    });
+    // ---------- Field service
+    v.push(doc_status_rules(Res {
+        search: vec!["number", "description"],
+        number: Some(("service_order", "SVC-")),
+        edit_when: vec!["draft", "open"],
+        delete_when: vec!["draft"],
+        fields: vec![
+            text("number", "Number").ro().ls(),
+            rf("party_id", "Customer", "customers").req().ls(),
+            rf("equipment_id", "Equipment", "equipment").ls(),
+            date("date", "Date").req().def("today").ls(),
+            en("priority", "Priority", &["low", "normal", "high", "urgent"]).def("normal").ls(),
+            rf("warehouse_id", "Parts from", "warehouses"),
+            rf("currency", "Currency", "currencies").def("base"),
+            boolean("under_warranty", "Under warranty").ls(),
+            long("description", "Problem"),
+            long("resolution", "What was done"),
+            status(&["draft", "open", "completed", "invoiced", "cancelled"]),
+        ],
+        lines: Some(Lines {
+            table: "service_order_lines",
+            fk: "order_id",
+            title: "Parts and labour",
+            fixed: false,
+            fields: vec![
+                rf("item_id", "Item", "items").req().fill(&[("description", "name"), ("unit_price", "sale_price"), ("tax_code_id", "tax_code_id")]),
+                text("description", "Description"),
+                qty("qty", "Quantity").def("1"),
+                dec("unit_price", "Unit price"),
+                rf("tax_code_id", "Tax", "tax_codes"),
+                text("lots", "Lots or serials"),
+                text("bin", "Bin"),
+            ],
+        }),
+        actions: vec![
+            act("open", "Open", &["draft"], "service.post").primary(),
+            act("complete", "Complete", &["open"], "service.post").primary().confirm("Complete this job? Parts on it leave stock."),
+            act("create_invoice", "Create invoice", &["completed"], "service.post").primary(),
+            act("cancel", "Cancel", &["draft", "open"], "service.post").confirm("Cancel this service order?"),
+        ],
+        ..base("service_orders", "Service orders", "Service order", "service", "service_orders", "number", "date desc, number desc")
+    }));
+    v.push(master(
+        Res { edit_when: vec!["scheduled"], delete_when: vec!["scheduled"], importable: false, ..base("service_appointments", "Appointments", "Appointment", "service", "service_appointments", "notes", "starts_at desc") },
+        &["notes"],
+        vec![
+            rf("order_id", "Service order", "service_orders").req().ls(),
+            rf("employee_id", "Technician", "employees").req().ls(),
+            f("starts_at", "Starts", "datetime_edit").req().ls(),
+            f("ends_at", "Ends", "datetime_edit").req().ls(),
+            text("notes", "Notes"),
+            status(&["scheduled", "done", "cancelled"]),
+        ],
+    ));
+    v.push(master(
+        base("equipment", "Equipment", "Equipment", "service", "equipment", "code || ' ' || name", "code"),
+        &["code", "name", "serial_number"],
+        vec![
+            text("code", "Code").req().ls(),
+            text("name", "Name").req().ls(),
+            rf("customer_id", "Customer", "customers").ls(),
+            text("serial_number", "Serial number").ls(),
+            text("location", "Location"),
+            date("warranty_until", "Warranty until").ls(),
+        ],
+    ));
     // ---------- Fixed assets
     v.push(master(
         base("asset_classes", "Asset classes", "Asset class", "assets", "asset_classes", "code || ' ' || name", "code"),
@@ -1247,6 +1437,11 @@ pub static REPORTS: LazyLock<Vec<Report>> = LazyLock::new(|| {
         rep("open_purchase_lines", "Open purchase lines", "purchasing", vec![]),
         rep("project_profitability", "Project profitability", "projects", vec![]),
         rep("pipeline", "Sales pipeline", "crm", vec![]),
+        rep("mrp", "Material requirements", "manufacturing", vec![]),
+        rep("capacity_load", "Work center load", "manufacturing", vec![]),
+        rep("payslips", "Payslips", "payroll", vec![rf("run_id", "Pay run", "pay_runs").req()]),
+        rep("payroll_summary", "Payroll year to date", "payroll", vec![date("tax_year_start", "Tax year starts").req()]),
+        rep("service_schedule", "Technician schedule", "service", vec![date("from", "From").req().def("today"), date("to", "To").req()]),
         rep("asset_register", "Asset register", "assets", vec![]),
     ]
 });
@@ -1262,6 +1457,8 @@ pub const MODULES: &[(&str, &str)] = &[
     ("projects", "Projects"),
     ("crm", "Customers & leads"),
     ("manufacturing", "Manufacturing"),
+    ("payroll", "Payroll"),
+    ("service", "Field service"),
     ("assets", "Fixed assets"),
     ("admin", "Administration"),
 ];

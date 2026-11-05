@@ -34,6 +34,116 @@ pub fn grni_portion(received_qty: Decimal, value: Decimal, billed_qty: Decimal, 
     }
 }
 
+/// An employee's UK PAYE tax code, read from its usual written form.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TaxCode {
+    /// Tax-free allowance for the year. `cumulative` is false for week 1 / month 1 codes.
+    Allowance { annual: Decimal, cumulative: bool },
+    /// Added to taxable pay, for K codes.
+    Addition { annual: Decimal, cumulative: bool },
+    /// All pay at one rate, as BR, D0 and D1 do.
+    Flat(Decimal),
+    NoTax,
+}
+
+pub fn parse_tax_code(raw: &str) -> Result<TaxCode, String> {
+    let code = raw.trim().to_uppercase().replace(' ', "");
+    let (code, cumulative) = match code.strip_suffix("W1").or(code.strip_suffix("M1")).or(code.strip_suffix('X')) {
+        Some(c) => (c.to_string(), false),
+        None => (code.clone(), true),
+    };
+    if code.starts_with('S') {
+        return Err("Scottish tax codes use different bands. Add a rate set for Scotland before paying on this code.".into());
+    }
+    // C marks Welsh taxpayers, whose bands currently match England's.
+    let code = code.strip_prefix('C').unwrap_or(&code);
+    match code {
+        "BR" => return Ok(TaxCode::Flat(Decimal::new(20, 0))),
+        "D0" => return Ok(TaxCode::Flat(Decimal::new(40, 0))),
+        "D1" => return Ok(TaxCode::Flat(Decimal::new(45, 0))),
+        "NT" => return Ok(TaxCode::NoTax),
+        "0T" => return Ok(TaxCode::Allowance { annual: Decimal::ZERO, cumulative }),
+        _ => {}
+    }
+    let bad = || format!("'{raw}' is not a tax code this can read.");
+    if let Some(n) = code.strip_prefix('K') {
+        let n: u32 = n.parse().map_err(|_| bad())?;
+        return Ok(TaxCode::Addition { annual: Decimal::from(n * 10 + 9), cumulative });
+    }
+    let digits: String = code.chars().take_while(char::is_ascii_digit).collect();
+    let letter = &code[digits.len()..];
+    if digits.is_empty() || !matches!(letter, "L" | "M" | "N" | "T") {
+        return Err(bad());
+    }
+    let n: u32 = digits.parse().map_err(|_| bad())?;
+    // Codes stand for the allowance with the last digit dropped; PAYE counts the highest it could be.
+    Ok(TaxCode::Allowance { annual: Decimal::from(n * 10 + 9), cumulative })
+}
+
+/// A band of pay, as yearly figures: what falls between from and to is charged at rate percent.
+#[derive(Clone, Copy, Debug)]
+pub struct Band {
+    pub from: Decimal,
+    pub to: Option<Decimal>,
+    pub rate: Decimal,
+}
+
+fn band_charge(amount: Decimal, bands: &[Band], part: Decimal, whole: Decimal, round_threshold: bool) -> Decimal {
+    let mut total = Decimal::ZERO;
+    // Multiply first: a twelfth has no exact decimal, and 1,047.50 must not become 1,047.49.
+    let scale = |x: Decimal| if round_threshold { round_dp(x * part / whole, 0) } else { x * part / whole };
+    for b in bands {
+        let lower = scale(b.from);
+        if amount <= lower {
+            continue;
+        }
+        let top = b.to.map(scale).map_or(amount, |t| amount.min(t));
+        total += (top - lower) * b.rate / Decimal::ONE_HUNDRED;
+    }
+    total
+}
+
+/// Contribution on one period's pay, like National Insurance. Yearly limits become period limits to the nearest pound, as HMRC publishes them.
+pub fn period_contribution(gross: Decimal, bands: &[Band], periods: i32, dp: u32) -> Decimal {
+    round_dp(band_charge(gross, bands, Decimal::ONE, Decimal::from(periods), true), dp)
+}
+
+/// Tax due this period on the cumulative method: tax on all pay so far this year, less tax already paid.
+/// Taxable pay is rounded down to whole pounds, as PAYE tables do. The result can be negative, which is a refund.
+pub fn cumulative_tax(gross_ytd: Decimal, paid_ytd: Decimal, annual_allowance: Decimal, bands: &[Band], period: i32, periods: i32, dp: u32) -> Decimal {
+    let (part, whole) = (Decimal::from(period), Decimal::from(periods));
+    let taxable = (gross_ytd - annual_allowance * part / whole).floor().max(Decimal::ZERO);
+    round_dp(band_charge(taxable, bands, part, whole, false), dp) - paid_ytd
+}
+
+/// Tax on one period by itself, for week 1 / month 1 codes.
+pub fn noncumulative_tax(gross: Decimal, annual_allowance: Decimal, bands: &[Band], periods: i32, dp: u32) -> Decimal {
+    cumulative_tax(gross, Decimal::ZERO, annual_allowance, bands, 1, periods, dp)
+}
+
+/// Fits an operation's hours into a work center's free capacity, working days only, starting from a date.
+/// `booked` says what is already booked on a day. Returns the hours placed on each day.
+pub fn schedule_hours(start: chrono::NaiveDate, hours: Decimal, per_day: Decimal, booked: &dyn Fn(chrono::NaiveDate) -> Decimal) -> Vec<(chrono::NaiveDate, Decimal)> {
+    use chrono::Datelike;
+    let mut left = hours;
+    let mut day = start;
+    let mut out = vec![];
+    let mut guard = 0;
+    while left > Decimal::ZERO && guard < 5000 {
+        guard += 1;
+        if !matches!(day.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun) {
+            let free = per_day - booked(day);
+            if free > Decimal::ZERO {
+                let take = free.min(left);
+                out.push((day, take));
+                left -= take;
+            }
+        }
+        day = day.succ_opt().expect("valid date");
+    }
+    out
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tracking {
     None,
@@ -220,6 +330,68 @@ mod tests {
             acc += monthly_depreciation(DepMethod::ReducingBalance, cost, salvage, acc, 60, d("25"), 2);
         }
         assert_eq!(acc, d("100"));
+    }
+
+    fn uk_tax() -> Vec<Band> {
+        vec![
+            Band { from: d("0"), to: Some(d("37700")), rate: d("20") },
+            Band { from: d("37700"), to: Some(d("125140")), rate: d("40") },
+            Band { from: d("125140"), to: None, rate: d("45") },
+        ]
+    }
+
+    #[test]
+    fn tax_codes_read_like_hmrc_writes_them() {
+        assert_eq!(parse_tax_code("1257L").unwrap(), TaxCode::Allowance { annual: d("12579"), cumulative: true });
+        assert_eq!(parse_tax_code("1257L M1").unwrap(), TaxCode::Allowance { annual: d("12579"), cumulative: false });
+        assert_eq!(parse_tax_code("1257L W1").unwrap(), TaxCode::Allowance { annual: d("12579"), cumulative: false });
+        assert_eq!(parse_tax_code("C1257L").unwrap(), TaxCode::Allowance { annual: d("12579"), cumulative: true });
+        assert_eq!(parse_tax_code("BR").unwrap(), TaxCode::Flat(d("20")));
+        assert_eq!(parse_tax_code("D1").unwrap(), TaxCode::Flat(d("45")));
+        assert_eq!(parse_tax_code("NT").unwrap(), TaxCode::NoTax);
+        assert_eq!(parse_tax_code("0T").unwrap(), TaxCode::Allowance { annual: d("0"), cumulative: true });
+        assert_eq!(parse_tax_code("K100").unwrap(), TaxCode::Addition { annual: d("1009"), cumulative: true });
+        assert!(parse_tax_code("S1257L").unwrap_err().contains("Scottish"));
+        assert!(parse_tax_code("hello").is_err());
+        assert!(parse_tax_code("").is_err());
+    }
+
+    #[test]
+    fn paye_matches_a_worked_example() {
+        // 3,000 a month on 1257L: free pay 1,048.25, taxable 1,951 whole pounds, 20% is 390.20.
+        let m1 = cumulative_tax(d("3000"), d("0"), d("12579"), &uk_tax(), 1, 12, 2);
+        assert_eq!(m1, d("390.20"));
+        // Month 2 on the same pay: taxable 3,903 at 20% is 780.60 to date, so 390.40 this month.
+        assert_eq!(cumulative_tax(d("6000"), m1, d("12579"), &uk_tax(), 2, 12, 2), d("390.40"));
+        // Someone starting on a tax code with room to spare gets a refund when pay falls to nothing.
+        assert!(cumulative_tax(d("6000"), d("1500"), d("12579"), &uk_tax(), 3, 12, 2) < d("0"));
+        // Higher rate: 120,000 a year is 10,000 a month. 1,048.25 free, 8,951 taxable; 628.33 on the first 3,141.67, and 2,323.73 at 40% on the rest.
+        assert_eq!(cumulative_tax(d("10000"), d("0"), d("12579"), &uk_tax(), 1, 12, 2), d("2952.07"));
+    }
+
+    #[test]
+    fn national_insurance_uses_published_period_limits() {
+        let ee = vec![Band { from: d("12570"), to: Some(d("50270")), rate: d("8") }, Band { from: d("50270"), to: None, rate: d("2") }];
+        let er = vec![Band { from: d("5000"), to: None, rate: d("15") }];
+        // Monthly limits are 1,048 and 4,189 and 417, per the GOV.UK 2026 to 2027 tables.
+        assert_eq!(period_contribution(d("3000"), &ee, 12, 2), d("156.16"));
+        assert_eq!(period_contribution(d("5000"), &ee, 12, 2), d("267.50"), "251.28 main rate, plus 2% of 811");
+        assert_eq!(period_contribution(d("1000"), &ee, 12, 2), d("0"));
+        assert_eq!(period_contribution(d("3000"), &er, 12, 2), d("387.45"));
+        // Weekly: 242 and 967 and 96.
+        assert_eq!(period_contribution(d("500"), &ee, 52, 2), d("20.64"));
+        assert_eq!(period_contribution(d("500"), &er, 52, 2), d("60.60"));
+    }
+
+    #[test]
+    fn scheduling_skips_weekends_and_booked_time() {
+        let monday = chrono::NaiveDate::from_ymd_opt(2026, 11, 2).unwrap();
+        let friday = chrono::NaiveDate::from_ymd_opt(2026, 11, 6).unwrap();
+        let next_monday = chrono::NaiveDate::from_ymd_opt(2026, 11, 9).unwrap();
+        let free = |_| d("0");
+        assert_eq!(schedule_hours(friday, d("12"), d("8"), &free), vec![(friday, d("8")), (next_monday, d("4"))]);
+        let busy = move |x| if x == monday { d("6") } else { d("0") };
+        assert_eq!(schedule_hours(monday, d("4"), d("8"), &busy), vec![(monday, d("2")), (monday.succ_opt().unwrap(), d("2"))]);
     }
 
     #[test]

@@ -9,7 +9,7 @@ fn schema(f: &Field) -> Value {
         "money" | "qty" | "decimal" => json!({"type": "number"}),
         "bool" => json!({"type": "boolean"}),
         "date" => json!({"type": "string", "format": "date"}),
-        "datetime" => json!({"type": "string", "format": "date-time"}),
+        "datetime" | "datetime_edit" => json!({"type": "string", "format": "date-time"}),
         "enum" => json!({"type": "string", "enum": f.options}),
         "tags" => json!({"type": "array", "items": {"type": "string"}}),
         "ref" if f.target == Some("currencies") => json!({"type": "string"}),

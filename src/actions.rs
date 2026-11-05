@@ -177,6 +177,28 @@ pub async fn dispatch(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action
             sqlx::query("update production_orders set status = 'cancelled', version = version + 1 where id = $1 and status = 'draft'").bind(id).execute(&mut *c).await?;
         }
         ("assets", "dispose") => dispose_asset(c, ctx, id, p).await?,
+        ("production_orders", "schedule") => schedule_production(c, id, p).await?,
+        ("production_orders", "plan_components") => {
+            explode_production(c, id).await?;
+        }
+        ("pay_runs", "calculate") => crate::payroll::calculate(c, ctx, id).await?,
+        ("pay_runs", "release") => crate::payroll::release(c, ctx, id).await?,
+        ("pay_runs", "pay") => crate::payroll::pay(c, ctx, id).await?,
+        ("service_orders", "open") => {
+            let done = sqlx::query("update service_orders set status = 'open', version = version + 1 where id = $1 and status = 'draft'").bind(id).execute(&mut *c).await?;
+            if done.rows_affected() == 0 {
+                return rule("Only a draft service order can be opened.");
+            }
+        }
+        ("service_orders", "complete") => complete_service(c, ctx, id).await?,
+        ("service_orders", "create_invoice") => return Ok(go("ar_invoices", invoice_service(c, id).await?)),
+        ("service_orders", "cancel") => {
+            let done = sqlx::query("update service_orders set status = 'cancelled', version = version + 1 where id = $1 and status in ('draft','open')").bind(id).execute(&mut *c).await?;
+            if done.rows_affected() == 0 {
+                return rule("Only a draft or open service order can be cancelled.");
+            }
+            sqlx::query("update service_appointments set status = 'cancelled' where order_id = $1 and status = 'scheduled'").bind(id).execute(&mut *c).await?;
+        }
         ("items", "set_standard_cost") => set_standard_cost(c, ctx, id, p).await?,
         ("landed_costs", "release") => release_landed_cost(c, ctx, id).await?,
         ("customer_returns", "release") => release_customer_return(c, ctx, id).await?,
@@ -199,17 +221,22 @@ pub async fn run_collection(ctx: Ctx, State(st): State<AppState>, Path((name, ac
     ctx.need(a.perm)?;
     let p = body.map(|b| b.0).unwrap_or(Value::Null);
     let mut tx = ctx.begin(&st).await?;
-    let msg = match (r.name, action.as_str()) {
-        ("fiscal_periods", "generate_year") => generate_year(&mut tx, &p).await?,
-        ("bank_statement_lines", "import_statement") => import_statement(&mut tx, &p).await?,
-        ("bank_statement_lines", "auto_match") => auto_match(&mut tx, &p).await?,
-        ("assets", "depreciate") => depreciate(&mut tx, &ctx, p_date(&p, "through")?).await?,
-        ("fx_revaluations", "run") => revalue(&mut tx, &ctx, p_date(&p, "date")?).await?,
-        _ => return Err(AppError::NotFound),
-    };
+    let msg = dispatch_collection(&mut tx, &ctx, r.name, &action, &p).await?;
     gl::audit(&mut tx, &ctx, r.name, None, &action, None, Some(&json!({"result": msg}))).await?;
     tx.commit().await?;
     Ok(Json(json!({"message": msg})))
+}
+
+pub async fn dispatch_collection(c: &mut PgConnection, ctx: &Ctx, res: &str, action: &str, p: &Value) -> Result<String> {
+    match (res, action) {
+        ("fiscal_periods", "generate_year") => generate_year(c, p).await,
+        ("bank_statement_lines", "import_statement") => import_statement(c, p).await,
+        ("bank_statement_lines", "auto_match") => auto_match(c, p).await,
+        ("assets", "depreciate") => depreciate(c, ctx, p_date(p, "through")?).await,
+        ("fx_revaluations", "run") => revalue(c, ctx, p_date(p, "date")?).await,
+        ("payroll_rates", "load_uk") => crate::payroll::load_uk_rates(c).await,
+        _ => Err(AppError::NotFound),
+    }
 }
 
 pub async fn generate_year(c: &mut PgConnection, p: &Value) -> Result<String> {
@@ -540,18 +567,44 @@ async fn complete_production(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resul
     if comps.is_empty() {
         return rule("This bill of material has no components.");
     }
+    ensure_operations(c, id, bom, qty).await?;
     let wip = gl::default_account(c, "wip").await?;
     let mut lines = vec![];
-    let mut total = Decimal::ZERO;
+    let mut material = Decimal::ZERO;
     for comp in &comps {
         let item: Uuid = comp.get("item_id");
         let need = comp.get::<Decimal, _>("qty") * qty / out_qty;
         let value = stock::issue(c, ctx, item, wh, date, need, "production_orders", Some(id), &stock::Loc::default()).await?.value;
-        total += value;
+        material += value;
         let inv = orders::item_gl(c, item, "inventory_account_id", "inventory").await?;
         lines.push(Line::new(wip, value).desc(number.clone()));
         lines.push(Line::new(inv, -value).desc(number.clone()));
     }
+    // Conversion cost: the hours actually worked, or as planned if none were entered, at each work center's rates.
+    let ops = sqlx::query(
+        "select coalesce(o.actual_hours, o.planned_hours) as hours, w.labor_rate, w.overhead_rate from production_operations o
+         join work_centers w on w.id = o.work_center_id where o.order_id = $1",
+    )
+    .bind(id)
+    .fetch_all(&mut *c)
+    .await?;
+    let (mut labor, mut overhead) = (Decimal::ZERO, Decimal::ZERO);
+    for o in &ops {
+        let hours: Decimal = o.get("hours");
+        labor += hours * o.get::<Decimal, _>("labor_rate");
+        overhead += hours * o.get::<Decimal, _>("overhead_rate");
+    }
+    let labor = crate::calc::round_dp(labor, ctx.base_dp);
+    let overhead = crate::calc::round_dp(overhead, ctx.base_dp);
+    if !labor.is_zero() {
+        lines.push(Line::new(wip, labor).desc(format!("Labour {number}")));
+        lines.push(Line::new(gl::default_account(c, "labor_absorbed").await?, -labor).desc(format!("Labour {number}")));
+    }
+    if !overhead.is_zero() {
+        lines.push(Line::new(wip, overhead).desc(format!("Overhead {number}")));
+        lines.push(Line::new(gl::default_account(c, "overhead_absorbed").await?, -overhead).desc(format!("Overhead {number}")));
+    }
+    let total = material + labor + overhead;
     let loc = stock::Loc { bin: m.get("output_bin"), lots: m.get("output_lot"), expires: None };
     let got = stock::receive(c, ctx, output, wh, date, qty, total, "production_orders", Some(id), &loc).await?;
     let inv = orders::item_gl(c, output, "inventory_account_id", "inventory").await?;
@@ -559,8 +612,136 @@ async fn complete_production(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resul
     lines.push(Line::new(gl::default_account(c, "ppv").await?, got.variance).desc(format!("Standard cost variance {number}")));
     lines.push(Line::new(wip, -total).desc(number.clone()));
     let j = gl::post(c, ctx, Journal { date, description: format!("Production {number}"), source: "production_orders", source_id: Some(id), lines }).await?;
-    sqlx::query("update production_orders set status = 'completed', total_cost = $2, journal_id = $3, version = version + 1 where id = $1").bind(id).bind(total).bind(j).execute(&mut *c).await?;
+    sqlx::query("update production_orders set status = 'completed', total_cost = $2, material_cost = $3, labor_cost = $4, overhead_cost = $5, journal_id = $6, version = version + 1 where id = $1")
+        .bind(id)
+        .bind(total)
+        .bind(material)
+        .bind(labor)
+        .bind(overhead)
+        .bind(j)
+        .execute(&mut *c)
+        .await?;
+    sqlx::query("delete from work_center_load where operation_id in (select id from production_operations where order_id = $1)").bind(id).execute(&mut *c).await?;
     Ok(())
+}
+
+/// Lays out an order's operations from its routing, if that has not been done yet.
+async fn ensure_operations(c: &mut PgConnection, id: Uuid, bom: Uuid, qty: Decimal) -> Result<()> {
+    let have: bool = sqlx::query_scalar("select exists(select 1 from production_operations where order_id = $1)").bind(id).fetch_one(&mut *c).await?;
+    if have {
+        return Ok(());
+    }
+    sqlx::query(
+        "insert into production_operations (order_id, line_no, work_center_id, description, planned_hours)
+         select $1, row_number() over (order by seq, id), work_center_id, description, setup_hours + run_hours_per_unit * $3 from routing_steps where bom_id = $2",
+    )
+    .bind(id)
+    .bind(bom)
+    .bind(qty)
+    .execute(&mut *c)
+    .await?;
+    Ok(())
+}
+
+/// Places each operation in the first free time on its work center, one after another from a start date.
+async fn schedule_production(c: &mut PgConnection, id: Uuid, p: &Value) -> Result<()> {
+    let m = sqlx::query("select status, bom_id, qty from production_orders where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
+    if m.get::<String, _>("status") != "draft" {
+        return rule("Only a draft production order can be scheduled.");
+    }
+    ensure_operations(c, id, m.get("bom_id"), m.get("qty")).await?;
+    sqlx::query("delete from work_center_load where operation_id in (select id from production_operations where order_id = $1)").bind(id).execute(&mut *c).await?;
+    let ops = sqlx::query("select o.id, o.work_center_id, o.planned_hours, w.hours_per_day from production_operations o join work_centers w on w.id = o.work_center_id where o.order_id = $1 order by o.line_no").bind(id).fetch_all(&mut *c).await?;
+    if ops.is_empty() {
+        return rule("This bill of material has no routing to schedule. Add routing steps first.");
+    }
+    let start = p_date(p, "start")?;
+    let mut next = start;
+    let mut last = start;
+    for o in &ops {
+        let wc: Uuid = o.get("work_center_id");
+        // Serialises scheduling per work center, so two orders cannot take the same free hour.
+        sqlx::query("select 1 from work_centers where id = $1 for update").bind(wc).execute(&mut *c).await?;
+        let rows = sqlx::query("select date, sum(hours) as h from work_center_load where work_center_id = $1 and date >= $2 group by date").bind(wc).bind(next).fetch_all(&mut *c).await?;
+        let booked: std::collections::HashMap<NaiveDate, Decimal> = rows.iter().map(|r| (r.get("date"), r.get("h"))).collect();
+        let placed = crate::calc::schedule_hours(next, o.get("planned_hours"), o.get("hours_per_day"), &|d| booked.get(&d).copied().unwrap_or_default());
+        let (first, end) = match (placed.first(), placed.last()) {
+            (Some(a), Some(b)) => (a.0, b.0),
+            _ => (next, next),
+        };
+        for (day, hours) in &placed {
+            sqlx::query("insert into work_center_load (work_center_id, operation_id, date, hours) values ($1,$2,$3,$4)").bind(wc).bind(o.get::<Uuid, _>("id")).bind(day).bind(hours).execute(&mut *c).await?;
+        }
+        sqlx::query("update production_operations set start_date = $2, end_date = $3 where id = $1").bind(o.get::<Uuid, _>("id")).bind(first).bind(end).execute(&mut *c).await?;
+        last = last.max(end);
+        next = end;
+    }
+    sqlx::query("update production_orders set start_date = $2, end_date = $3, version = version + 1 where id = $1").bind(id).bind(start).bind(last).execute(&mut *c).await?;
+    Ok(())
+}
+
+/// Multi-level planning: raises draft orders for any components with their own bill of material that are short.
+async fn explode_production(c: &mut PgConnection, id: Uuid) -> Result<String> {
+    let m = sqlx::query("select status, bom_id, qty, warehouse_id, date from production_orders where id = $1").bind(id).fetch_one(&mut *c).await?;
+    if m.get::<String, _>("status") != "draft" {
+        return rule("Only a draft production order can be planned.");
+    }
+    let mut made = 0;
+    let mut path = vec![];
+    explode_level(c, id, m.get("bom_id"), m.get("qty"), m.get("warehouse_id"), m.get("date"), &mut path, &mut made).await?;
+    Ok(format!("Raised {made} orders for components."))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn explode_level<'a>(c: &'a mut PgConnection, parent: Uuid, bom: Uuid, qty: Decimal, wh: Uuid, date: NaiveDate, path: &'a mut Vec<Uuid>, made: &'a mut i32) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+    Box::pin(async move {
+        if path.contains(&bom) {
+            return rule("These bills of material contain each other, so nothing can be made first.");
+        }
+        path.push(bom);
+        let out_qty: Decimal = sqlx::query_scalar("select output_qty from boms where id = $1").bind(bom).fetch_one(&mut *c).await?;
+        let comps = sqlx::query(
+            "select l.item_id, l.qty, b.id as sub_bom, b.output_qty as sub_out,
+               coalesce((select s.qty from stock_balances s where s.item_id = l.item_id and s.warehouse_id = $2), 0)::numeric as on_hand,
+               coalesce((select sum(p.qty) from production_orders p where p.bom_id = b.id and p.status = 'draft' and p.warehouse_id = $2), 0)::numeric as planned
+             from bom_lines l left join lateral (select id, output_qty from boms where item_id = l.item_id and active order by code limit 1) b on true
+             where l.bom_id = $1 order by l.line_no",
+        )
+        .bind(bom)
+        .bind(wh)
+        .fetch_all(&mut *c)
+        .await?;
+        for comp in &comps {
+            let sub: Option<Uuid> = comp.get("sub_bom");
+            let Some(sub) = sub else { continue };
+            if path.contains(&sub) {
+                return rule("These bills of material contain each other, so nothing can be made first.");
+            }
+            let need = comp.get::<Decimal, _>("qty") * qty / out_qty;
+            let short = need - comp.get::<Decimal, _>("on_hand") - comp.get::<Decimal, _>("planned");
+            if short <= Decimal::ZERO {
+                continue;
+            }
+            // Whole batches of whatever the sub-assembly's bill makes.
+            let sub_out: Decimal = comp.get("sub_out");
+            let batches = (short / sub_out).ceil();
+            let make = batches * sub_out;
+            let number = gl::next_number(c, "production_order", "MO-").await?;
+            let child: Uuid = sqlx::query_scalar("insert into production_orders (number, bom_id, qty, warehouse_id, date, parent_id) values ($1,$2,$3,$4,$5,$6) returning id")
+                .bind(number)
+                .bind(sub)
+                .bind(make)
+                .bind(wh)
+                .bind(date)
+                .bind(parent)
+                .fetch_one(&mut *c)
+                .await?;
+            *made += 1;
+            explode_level(c, child, sub, make, wh, date, path, made).await?;
+        }
+        path.pop();
+        Ok(())
+    })
 }
 
 fn month_end(y: i32, m: u32) -> NaiveDate {
@@ -980,5 +1161,67 @@ async fn vendor_return_credit(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resu
     .await?;
     crud::recalc(c, meta::find("ap_bills").expect("defined"), inv).await?;
     sqlx::query("update vendor_returns set status = 'credited', credit_id = $2, version = version + 1 where id = $1").bind(id).bind(inv).execute(&mut *c).await?;
+    Ok(inv)
+}
+
+/// Finishes a job: parts used leave stock and go to cost of sales.
+async fn complete_service(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
+    let h = sqlx::query("select number, status, warehouse_id, date, party_id from service_orders where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
+    if h.get::<String, _>("status") != "open" {
+        return rule("Open the service order before completing it.");
+    }
+    let number: String = h.get("number");
+    let wh: Option<Uuid> = h.get("warehouse_id");
+    let date = today().max(h.get("date"));
+    let lines = sqlx::query("select l.item_id, l.qty, l.lots, l.bin, i.type from service_order_lines l join items i on i.id = l.item_id where l.order_id = $1 order by l.line_no").bind(id).fetch_all(&mut *c).await?;
+    let mut gl_lines = vec![];
+    for l in &lines {
+        if l.get::<String, _>("type") != "stock" {
+            continue;
+        }
+        let Some(wh) = wh else { return rule("Choose the warehouse the parts come from.") };
+        let item: Uuid = l.get("item_id");
+        let loc = stock::Loc { bin: l.get("bin"), lots: l.get("lots"), expires: None };
+        let value = stock::issue(c, ctx, item, wh, date, l.get("qty"), "service_orders", Some(id), &loc).await?.value;
+        gl_lines.push(Line::new(orders::item_gl(c, item, "cogs_account_id", "cogs").await?, value).desc(format!("Parts {number}")));
+        gl_lines.push(Line::new(orders::item_gl(c, item, "inventory_account_id", "inventory").await?, -value).desc(format!("Parts {number}")));
+    }
+    let j = gl::post(c, ctx, Journal { date, description: format!("Service {number}"), source: "service_orders", source_id: Some(id), lines: gl_lines }).await?;
+    sqlx::query("update service_orders set status = 'completed', journal_id = $2, version = version + 1 where id = $1").bind(id).bind(j).execute(&mut *c).await?;
+    sqlx::query("update service_appointments set status = 'done' where order_id = $1 and status = 'scheduled'").bind(id).execute(&mut *c).await?;
+    Ok(())
+}
+
+/// Bills a finished job. Work under warranty is free to the customer, so it is invoiced at nothing.
+async fn invoice_service(c: &mut PgConnection, id: Uuid) -> Result<Uuid> {
+    let h = sqlx::query("select number, status, party_id, currency, under_warranty from service_orders where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
+    if h.get::<String, _>("status") != "completed" {
+        return rule("Complete the service order before invoicing it.");
+    }
+    if h.get::<bool, _>("under_warranty") {
+        return rule("This job is under warranty, so there is nothing to invoice.");
+    }
+    let number = gl::next_number(c, "ar_invoice", "INV-").await?;
+    let inv: Uuid = sqlx::query_scalar("insert into invoices (side, number, party_id, date, currency, reference) values ('ar',$1,$2,current_date,$3,$4) returning id")
+        .bind(number)
+        .bind(h.get::<Uuid, _>("party_id"))
+        .bind(h.get::<String, _>("currency"))
+        .bind(h.get::<String, _>("number"))
+        .fetch_one(&mut *c)
+        .await?;
+    // Parts already left stock on completion, so these lines carry an account and skip the sales order check.
+    let revenue = gl::default_account(c, "service_revenue").await?;
+    sqlx::query(
+        "insert into invoice_lines (invoice_id, line_no, item_id, description, qty, unit_price, tax_code_id, account_id)
+         select $1, l.line_no, l.item_id, coalesce(l.description, i.name), l.qty, coalesce(l.unit_price, i.sale_price), coalesce(l.tax_code_id, i.tax_code_id), coalesce(i.revenue_account_id, $3)
+         from service_order_lines l join items i on i.id = l.item_id where l.order_id = $2",
+    )
+    .bind(inv)
+    .bind(id)
+    .bind(revenue)
+    .execute(&mut *c)
+    .await?;
+    crud::recalc(c, meta::find("ar_invoices").expect("defined"), inv).await?;
+    sqlx::query("update service_orders set status = 'invoiced', invoice_id = $2, version = version + 1 where id = $1").bind(id).bind(inv).execute(&mut *c).await?;
     Ok(inv)
 }

@@ -497,6 +497,52 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
                    where l.lot = '{lot}' order by m.created_at"),
             )
         }
+        "mrp" => (
+            vec![col("sku","SKU","text"), col("name","Item","text"), col("on_hand","On hand","qty"), col("sales_demand","Sales demand","qty"), col("production_demand","Needed for production","qty"), col("on_order","On purchase orders","qty"), col("in_production","In production","qty"), col("shortfall","Shortfall","qty"), col("action","Suggested","text")],
+            "select * from (select y.*, y.sales_demand + y.production_demand - y.on_hand - y.on_order - y.in_production as shortfall,
+                 case when y.sales_demand + y.production_demand - y.on_hand - y.on_order - y.in_production <= 0 then 'Covered'
+                      when exists (select 1 from boms b where b.item_id = y.item_id and b.active) then 'Make' else 'Buy' end as action
+               from (select i.id as item_id, i.sku, i.name,
+                 coalesce((select sum(b.qty) from stock_balances b where b.item_id = i.id), 0) as on_hand,
+                 coalesce((select sum(l.qty - l.shipped_qty) from sales_order_lines l join sales_orders o on o.id = l.order_id where l.item_id = i.id and o.status = 'open' and not l.drop_ship), 0) as sales_demand,
+                 coalesce((select sum(bl.qty * p.qty / bm.output_qty) from production_orders p join boms bm on bm.id = p.bom_id join bom_lines bl on bl.bom_id = bm.id where bl.item_id = i.id and p.status = 'draft'), 0) as production_demand,
+                 coalesce((select sum(l.qty - l.received_qty) from purchase_order_lines l join purchase_orders o on o.id = l.order_id where l.item_id = i.id and o.status = 'open' and l.so_line_id is null), 0) as on_order,
+                 coalesce((select sum(p.qty) from production_orders p join boms bm on bm.id = p.bom_id where bm.item_id = i.id and p.status = 'draft'), 0) as in_production
+               from items i where i.type = 'stock' and i.active) y) z
+             where z.sales_demand + z.production_demand + z.on_order + z.in_production > 0 order by z.shortfall desc, z.sku".into(),
+        ),
+        "capacity_load" => (
+            vec![col("date","Date","date"), col("work_center","Work center","text"), col("hours","Booked hours","qty"), col("capacity","Hours available","qty"), col("use_pct","Used %","qty")],
+            "select l.date, w.code || ' ' || w.name as work_center, sum(l.hours) as hours, w.hours_per_day as capacity, round(sum(l.hours) * 100 / w.hours_per_day, 1) as use_pct
+             from work_center_load l join work_centers w on w.id = l.work_center_id where l.date >= current_date group by l.date, w.code, w.name, w.hours_per_day order by l.date, w.code".into(),
+        ),
+        "payslips" => {
+            let run = p_uuid(q, "run_id")?;
+            (
+                vec![col("employee","Employee","text"), col("item","Item","text"), col("amount","Amount","money")],
+                format!("select * from (
+                   select e.name as employee, 0 as ord, 'Gross pay' as item, l.gross as amount, e.code from pay_run_lines l join employees e on e.id = l.employee_id where l.run_id = '{run}'
+                   union all select e.name, 1, r.name, -a.amount, e.code from pay_run_amounts a join pay_run_lines l on l.id = a.line_id join employees e on e.id = l.employee_id join payroll_rates r on r.id = a.rate_id where l.run_id = '{run}' and r.paid_by = 'employee'
+                   union all select e.name, 2, 'Net pay', l.net, e.code from pay_run_lines l join employees e on e.id = l.employee_id where l.run_id = '{run}'
+                   union all select e.name, 3, 'Employer paid: ' || r.name, a.amount, e.code from pay_run_amounts a join pay_run_lines l on l.id = a.line_id join employees e on e.id = l.employee_id join payroll_rates r on r.id = a.rate_id where l.run_id = '{run}' and r.paid_by = 'employer'
+                 ) x order by code, ord, item"),
+            )
+        }
+        "payroll_summary" => {
+            let start = p_date(q, "tax_year_start", year_start())?;
+            (
+                vec![col("code","Code","text"), col("name","Employee","text"), col("gross","Gross pay","money"), col("deductions","Deductions","money"), col("net","Net pay","money"), col("employer_cost","Employer costs","money")],
+                format!("select e.code, e.name, sum(l.gross) as gross, sum(l.deductions) as deductions, sum(l.net) as net, sum(l.employer_cost) as employer_cost
+                   from pay_run_lines l join pay_runs r on r.id = l.run_id join employees e on e.id = l.employee_id
+                   where r.tax_year_start = '{start}' and r.status <> 'draft' group by e.code, e.name order by e.code"),
+            )
+        }
+        "service_schedule" => (
+            vec![col("starts_at","Starts","text"), col("ends_at","Ends","text"), col("technician","Technician","text"), col("number","Service order","text"), col("customer","Customer","text"), col("priority","Priority","text"), col("status","Status","text")],
+            format!("select to_char(a.starts_at, 'YYYY-MM-DD HH24:MI') as starts_at, to_char(a.ends_at, 'YYYY-MM-DD HH24:MI') as ends_at, e.name as technician, o.number, b.name as customer, o.priority, a.status
+             from service_appointments a join employees e on e.id = a.employee_id join service_orders o on o.id = a.order_id join business_accounts b on b.id = o.party_id
+             where a.starts_at::date between '{from}' and '{to}' order by e.name, a.starts_at"),
+        ),
         "tax_detail" => (
             vec![col("date","Date","date"), col("number","Document","text"), col("party","Customer or vendor","text"), col("component","Tax","text"), col("net_base","Net","money"), col("tax_base","Tax","money"), col("return_no","On return","text")],
             format!("select l.date, i.number, b.name as party, coalesce(l.component, 'No tax') as component, l.net_base, l.tax_base, r.number as return_no

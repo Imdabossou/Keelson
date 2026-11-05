@@ -15,7 +15,9 @@ pub const ROLE_TEMPLATES: &[(&str, &[&str])] = &[
     ("Purchasing", &["purchasing.*", "ap.read", "inventory.read"]),
     ("Warehouse", &["inventory.*", "manufacturing.*", "sales.read", "purchasing.read"]),
     ("Projects", &["projects.*", "ar.read"]),
-    ("Viewer", &["gl.read", "ar.read", "ap.read", "cash.read", "inventory.read", "sales.read", "purchasing.read", "projects.read", "crm.read", "manufacturing.read", "assets.read"]),
+    ("Payroll", &["payroll.*", "projects.read"]),
+    ("Service", &["service.*", "inventory.read", "ar.read"]),
+    ("Viewer", &["gl.read", "ar.read", "ap.read", "cash.read", "inventory.read", "sales.read", "purchasing.read", "projects.read", "crm.read", "manufacturing.read", "assets.read", "service.read"]),
 ];
 
 /// Code, name, type, report section, control account, and the default-account roles it fills.
@@ -36,6 +38,8 @@ const CHART: &[ChartLine] = &[
     ("2030", "Vendor returns clearing", "liability", "Payables", None, &["returns_clearing"]),
     ("2100", "Output tax payable", "liability", "Tax", None, &["tax_output"]),
     ("2200", "Accrued wages", "liability", "Accruals", None, &["labor_accrual"]),
+    ("2210", "Net pay owed", "liability", "Accruals", None, &["net_pay"]),
+    ("2220", "Payroll taxes owed", "liability", "Tax", None, &["payroll_liability"]),
     ("2500", "Loans", "liability", "Long-term liabilities", None, &[]),
     ("3000", "Owner's capital", "equity", "Equity", None, &[]),
     ("3100", "Retained earnings", "equity", "Equity", None, &["retained"]),
@@ -49,7 +53,10 @@ const CHART: &[ChartLine] = &[
     ("5100", "Purchase price variance", "expense", "Cost of sales", None, &["ppv"]),
     ("5200", "Stock adjustments", "expense", "Cost of sales", None, &["inventory_adjustment"]),
     ("5300", "Project labour", "expense", "Cost of sales", None, &["labor_expense"]),
-    ("6000", "Wages and salaries", "expense", "Overheads", None, &[]),
+    ("5310", "Production labour absorbed", "expense", "Cost of sales", None, &["labor_absorbed"]),
+    ("5320", "Production overhead absorbed", "expense", "Cost of sales", None, &["overhead_absorbed"]),
+    ("6000", "Wages and salaries", "expense", "Overheads", None, &["wages"]),
+    ("6010", "Employer payroll costs", "expense", "Overheads", None, &["employer_costs"]),
     ("6100", "Rent", "expense", "Overheads", None, &[]),
     ("6200", "Utilities", "expense", "Overheads", None, &[]),
     ("6300", "Software and subscriptions", "expense", "Overheads", None, &[]),
