@@ -560,6 +560,23 @@ pub async fn recalc(c: &mut PgConnection, r: &Res, id: Uuid) -> Result<()> {
         .execute(&mut *c)
         .await?;
     }
+    // A vendor's agreed price beats the last one paid, unless someone typed a different one.
+    if kind == "po" {
+        sqlx::query(
+            "with best as (
+               select l.id as line, v.price * l.uom_factor as price
+               from purchase_order_lines l join purchase_orders h on h.id = l.order_id join items i on i.id = l.item_id
+               cross join lateral (
+                 select x.price from vendor_items x where x.party_id = h.party_id and x.item_id = l.item_id and x.price is not null
+                   and x.min_qty <= l.qty * l.uom_factor and (x.currency is null or x.currency = h.currency) and (x.valid_to is null or x.valid_to >= h.date)
+                 order by x.min_qty desc limit 1) v
+               where l.order_id = $1 and (l.unit_price is null or l.unit_price = i.last_cost * l.uom_factor))
+             update purchase_order_lines l set unit_price = best.price from best where l.id = best.line",
+        )
+        .bind(id)
+        .execute(&mut *c)
+        .await?;
+    }
     let party = "(select party_id from {hdr} where id = $1)".replace("{hdr}", hdr);
     // A rule for the party's tax zone beats the item's usual tax, unless someone chose a different code on the line.
     sqlx::query(AssertSqlSafe(format!(
@@ -621,6 +638,8 @@ pub async fn recalc(c: &mut PgConnection, r: &Res, id: Uuid) -> Result<()> {
                  select p.id, p.discount_percent from promotions p
                  where p.active and h.date between p.start_date and p.end_date and (p.item_id is null or p.item_id = l.item_id)
                    and (p.party_id is null or p.party_id = h.party_id) and p.min_qty <= {base_qty}
+                   and (p.customer_class_id is null or p.customer_class_id = b.customer_class_id)
+                   and (p.item_class_id is null or p.item_class_id = (select i.class_id from items i where i.id = l.item_id))
                  order by p.discount_percent desc, p.code limit 1) x
                where l.{fk} = $1 and l.discount_percent is null and x.discount_percent > b.discount_percent {sells} {unlocked})
              update {lines} l set discount_percent = best.percent, promotion_id = best.promotion from best where l.id = best.line"
@@ -664,8 +683,36 @@ fn body_map(v: Value) -> Result<Map<String, Value>> {
     }
 }
 
+/// A new record in a class starts with whatever the class says, for anything not chosen. A form's usual tax is
+/// only a starting point, so a class with its own tax beats it.
+async fn apply_class(c: &mut PgConnection, r: &Res, body: &mut Map<String, Value>) -> Result<()> {
+    let (column, table): (&str, &str) = match r.name {
+        "customers" => ("customer_class_id", "customer_classes"),
+        "vendors" => ("vendor_class_id", "vendor_classes"),
+        "items" => ("class_id", "item_classes"),
+        _ => return Ok(()),
+    };
+    let Some(class) = body.get(column).and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok()) else { return Ok(()) };
+    let row: Option<Value> = sqlx::query_scalar(AssertSqlSafe(format!("select to_jsonb(t) from {table} t where t.id = $1"))).bind(class).fetch_optional(&mut *c).await?;
+    let Some(Value::Object(row)) = row else { return rule("That class does not exist.") };
+    let usual_tax: Option<Uuid> = sqlx::query_scalar("select default_tax_code_id from tenants where id = app_tenant()").fetch_one(&mut *c).await?;
+    let usual_tax = usual_tax.map(|t| t.to_string());
+    for (k, v) in row {
+        if matches!(k.as_str(), "id" | "tenant_id" | "code" | "name" | "version") || v.is_null() {
+            continue;
+        }
+        let unset = body.get(&k).is_none_or(|x| x.is_null() || x == "");
+        let only_the_usual_tax = k == "tax_code_id" && body.get(&k).and_then(Value::as_str).map(str::to_string) == usual_tax;
+        if unset || only_the_usual_tax {
+            body.insert(k, v);
+        }
+    }
+    Ok(())
+}
+
 pub async fn create_record(c: &mut PgConnection, ctx: &Ctx, r: &Res, mut body: Map<String, Value>) -> Result<Uuid> {
     drop_closed_fields(ctx, r, &mut body);
+    apply_class(c, r, &mut body).await?;
     check_branch(ctx, r, &mut body, true)?;
     // A customer's usual delivery site, unless someone chose another.
     if r.table == "sales_orders" && body.get("ship_to_id").is_none_or(|v| v.is_null() || v == "") {

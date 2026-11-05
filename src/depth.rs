@@ -120,6 +120,7 @@ pub async fn replenish(c: &mut PgConnection, ctx: &Ctx) -> Result<String> {
     let short = sqlx::query(
         "select i.id, i.preferred_vendor_id, i.reorder_point
               - coalesce((select sum(qty) from stock_balances b where b.item_id = i.id), 0)
+              + coalesce((select sum(r.open_qty) from stock_reservations r where r.item_id = i.id), 0)
               - coalesce((select sum((l.qty - l.received_qty) * l.uom_factor) from purchase_order_lines l join purchase_orders o on o.id = l.order_id where l.item_id = i.id and o.status = 'open'), 0)
               - coalesce((select sum(l.qty) from requisition_lines l join requisitions r on r.id = l.requisition_id where l.item_id = i.id and r.status in ('draft','approved')), 0) as shortfall
          from items i where i.active and i.type = 'stock' and i.reorder_point > 0 order by i.sku",

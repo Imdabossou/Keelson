@@ -413,3 +413,99 @@ async fn a_till_sale_goes_ahead_of_waiting_orders_but_never_past_what_is_there()
     assert_eq!(w.c.call("POST", "/api/pos/sale", Some(json!({"session_id":t.session,"lines":[{"item_id":t.item,"qty":"10"}],"cash":"500"}))).await.0, StatusCode::UNPROCESSABLE_ENTITY, "nine left");
     assert_books_balance(&mut w.c).await;
 }
+
+#[tokio::test]
+async fn classes_fill_in_new_records_and_never_overrule_a_choice() {
+    let st = state().await;
+    let mut c = company(&st, "GBP").await;
+    let terms = c.get("/api/r/payment_terms?filter.code=NET30").await["rows"][0]["id"].clone();
+    let other_terms = c.get("/api/r/payment_terms?filter.code=NET14").await["rows"][0]["id"].clone();
+    let zero = c.get("/api/r/tax_codes?filter.code=ZERO").await["rows"][0]["id"].clone();
+    let std = c.get("/api/r/tax_codes?filter.code=STD").await["rows"][0]["id"].clone();
+    let trade = c.make("customer_classes", json!({"code":"TRADE","name":"Trade","terms_id":terms,"tax_code_id":zero,"discount_percent":"12","credit_limit":"5000"})).await;
+    let a = c.make("customers", json!({"code":"A","name":"Blank","customer_class_id":trade})).await;
+    let row = c.get(&format!("/api/r/customers/{a}")).await;
+    assert_eq!(row["terms_id"], terms);
+    assert_eq!(row["tax_code_id"], zero);
+    assert_eq!(num(&row["discount_percent"]), d("12"));
+    assert_eq!(num(&row["credit_limit"]), d("5000"));
+    // Something chosen stays. The usual tax a form starts with is not a choice.
+    let b = c.make("customers", json!({"code":"B","name":"Chose","customer_class_id":trade,"terms_id":other_terms,"tax_code_id":std})).await;
+    let row = c.get(&format!("/api/r/customers/{b}")).await;
+    assert_eq!(row["terms_id"], other_terms);
+    assert_eq!(row["tax_code_id"], zero, "the form's starting tax gives way to the class");
+    let red = c.get("/api/r/tax_codes?filter.code=RED").await["rows"][0]["id"].clone();
+    let e = c.make("customers", json!({"code":"E","name":"Reduced","customer_class_id":trade,"tax_code_id":red})).await;
+    assert_eq!(c.get(&format!("/api/r/customers/{e}")).await["tax_code_id"], red, "a tax someone picked stays");
+    // Changing a class later leaves existing records alone.
+    c.call("PUT", &format!("/api/r/customer_classes/{trade}"), Some(json!({"discount_percent":"1"}))).await;
+    assert_eq!(num(&c.get(&format!("/api/r/customers/{a}")).await["discount_percent"]), d("12"));
+    // Items and vendors too.
+    let cogs = c.lookup_id("accounts", "5000").await;
+    let timber = c.make("item_classes", json!({"code":"TMB","name":"Timber","uom":"board","cogs_account_id":cogs,"cost_method":"fifo"})).await;
+    let i = c.make("items", json!({"sku":"T1","name":"Plank","type":"stock","class_id":timber})).await;
+    let row = c.get(&format!("/api/r/items/{i}")).await;
+    assert_eq!(row["uom"], "board");
+    assert_eq!(row["cost_method"], "fifo");
+    assert_eq!(row["cogs_account_id"], json!(cogs));
+    let vc = c.make("vendor_classes", json!({"code":"MAT","name":"Materials","terms_id":terms})).await;
+    let v = c.make("vendors", json!({"code":"V","name":"V","vendor_class_id":vc})).await;
+    assert_eq!(c.get(&format!("/api/r/vendors/{v}")).await["terms_id"], terms);
+}
+
+#[tokio::test]
+async fn a_vendors_agreed_price_comes_through_by_quantity_and_their_code_is_on_the_order() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let item = w.c.make("items", json!({"sku":"VP","name":"Bought in","type":"stock","last_cost":"10"})).await;
+    let v = w.vendor.clone();
+    w.c.make("vendor_items", json!({"party_id":v,"item_id":item,"vendor_sku":"ACME-77","price":"9","min_qty":"0","lead_days":5})).await;
+    w.c.make("vendor_items", json!({"party_id":v,"item_id":item,"price":"8","min_qty":"100"})).await;
+    let order = |qty: &str, price: Option<&str>, w: &World| json!({"party_id":v,"warehouse_id":w.wh,"lines":[{"item_id":item,"qty":qty,"unit_price":price}]});
+    let few = w.c.make("purchase_orders", order("10", None, &w)).await;
+    assert_eq!(num(&w.c.get(&format!("/api/r/purchase_orders/{few}")).await["subtotal"]), d("90"));
+    let many = w.c.make("purchase_orders", order("100", None, &w)).await;
+    assert_eq!(num(&w.c.get(&format!("/api/r/purchase_orders/{many}")).await["subtotal"]), d("800"), "the better price from 100");
+    let typed = w.c.make("purchase_orders", order("10", Some("7.50"), &w)).await;
+    assert_eq!(num(&w.c.get(&format!("/api/r/purchase_orders/{typed}")).await["subtotal"]), d("75"), "a typed price stands");
+    // Another vendor pays nothing special: the last cost.
+    let elsewhere = w.c.make("vendors", json!({"code":"VO","name":"Elsewhere"})).await;
+    let o = w.c.make("purchase_orders", json!({"party_id":elsewhere,"warehouse_id":w.wh,"lines":[{"item_id":item,"qty":"1"}]})).await;
+    assert_eq!(num(&w.c.get(&format!("/api/r/purchase_orders/{o}")).await["subtotal"]), d("10"));
+    let (s, _, pdf) = crate::external::get_bytes(&w.c, &format!("/api/pdf/purchase_orders/{few}")).await;
+    assert_eq!(s, StatusCode::OK);
+    let path = std::env::temp_dir().join(format!("{}.pdf", uuid::Uuid::new_v4()));
+    std::fs::write(&path, &pdf).unwrap();
+    if let Ok(o) = std::process::Command::new("pdftotext").args([path.to_str().unwrap(), "-"]).output() {
+        assert!(String::from_utf8_lossy(&o.stdout).contains("ACME-77"));
+    }
+}
+
+#[tokio::test]
+async fn a_discount_can_be_for_a_class_of_customer_or_item_and_reorder_counts_whats_promised() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let trade = w.c.make("customer_classes", json!({"code":"TR","name":"Trade"})).await;
+    let tools = w.c.make("item_classes", json!({"code":"TL","name":"Tools"})).await;
+    let hammer = w.c.make("items", json!({"sku":"HM","name":"Hammer","type":"service","sale_price":"100","class_id":tools})).await;
+    let other = w.c.make("items", json!({"sku":"NL","name":"Nails","type":"service","sale_price":"100"})).await;
+    let pro = w.c.make("customers", json!({"code":"PRO","name":"Pro","customer_class_id":trade})).await;
+    w.c.make("promotions", json!({"code":"TT","name":"Trade tools","start_date":"2026-01-01","end_date":"2026-12-31","customer_class_id":trade,"item_class_id":tools,"discount_percent":"25"})).await;
+    let total = |who: &String, item: &String| json!({"party_id":who,"date":"2026-06-01","lines":[{"item_id":item,"qty":"1"}]});
+    let (a, b, c) = (total(&pro, &hammer), total(&pro, &other), total(&w.customer, &hammer));
+    let a = w.c.make("sales_orders", a).await;
+    let b = w.c.make("sales_orders", b).await;
+    let c = w.c.make("sales_orders", c).await;
+    assert_eq!(num(&w.c.get(&format!("/api/r/sales_orders/{a}")).await["subtotal"]), d("75"), "trade buying a tool");
+    assert_eq!(num(&w.c.get(&format!("/api/r/sales_orders/{b}")).await["subtotal"]), d("100"), "not a tool");
+    assert_eq!(num(&w.c.get(&format!("/api/r/sales_orders/{c}")).await["subtotal"]), d("100"), "not trade");
+    // 10 on the shelf, 8 promised, reorder at 5: 3 available, so 2 short, though the shelf looks fine.
+    let item = stock_up(&mut w, "RO", "10").await;
+    w.c.call("PUT", &format!("/api/r/items/{item}"), Some(json!({"reorder_point":"5"}))).await;
+    open_order(&mut w, &item, "8", "2026-02-01", 5).await;
+    w.c.post("/api/r/requisitions/actions/replenish", json!({})).await;
+    let reqs = w.c.get("/api/r/requisitions?limit=5").await;
+    let req = w.c.get(&format!("/api/r/requisitions/{}", reqs["rows"][0]["id"].as_str().unwrap())).await;
+    let line = req["lines"].as_array().unwrap().iter().find(|l| l["item_id"] == json!(item)).expect("on the requisition").clone();
+    assert_eq!(num(&line["qty"]), d("3"), "up to the reorder point from 2 available: {req}");
+}

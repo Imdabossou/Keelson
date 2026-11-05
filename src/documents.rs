@@ -372,7 +372,9 @@ async fn order_pdf(c: &mut PgConnection, tenant: Uuid, id: Uuid, sales: bool) ->
         Col { label: "Amount", x: 465.0, width: 90.0, right: true },
     ];
     s.table_head(&cols);
-    let lines = sqlx::query(sqlx::AssertSqlSafe(format!("select coalesce(l.description, i.name, '') as description, l.qty, l.uom, coalesce(l.unit_price, 0) as price, l.tax_amount, l.amount from {lines_table} l join items i on i.id = l.item_id where l.order_id = $1 order by l.line_no"))).bind(id).fetch_all(&mut *c).await?;
+    // A vendor looks things up by their own code.
+    let their_code = if sales { "''" } else { "coalesce((select ' (' || v.vendor_sku || ')' from vendor_items v where v.item_id = l.item_id and v.party_id = (select party_id from purchase_orders where id = l.order_id) and v.vendor_sku is not null limit 1), '')" };
+    let lines = sqlx::query(sqlx::AssertSqlSafe(format!("select coalesce(l.description, i.name, '') || {their_code} as description, l.qty, l.uom, coalesce(l.unit_price, 0) as price, l.tax_amount, l.amount from {lines_table} l join items i on i.id = l.item_id where l.order_id = $1 order by l.line_no"))).bind(id).fetch_all(&mut *c).await?;
     for l in &lines {
         let qty = fmt_qty(l.get("qty"));
         let qty = match l.get::<Option<String>, _>("uom").filter(|u| u != "each") {

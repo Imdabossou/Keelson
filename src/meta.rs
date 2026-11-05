@@ -861,7 +861,66 @@ fn all() -> Vec<Res> {
         vec![rf("item_id", "Item", "items").req().ls(), rf("substitute_id", "Can be replaced by", "items").req().ls(), text("notes", "Notes").ls()],
     ));
     v.push(master(
-        base("promotions", "Promotions", "Promotion", "sales", "promotions", "code || ' ' || name", "start_date desc"),
+        base("customer_classes", "Customer classes", "Customer class", "ar", "customer_classes", "code || ' ' || name", "code"),
+        &["code", "name"],
+        vec![
+            text("code", "Code").req().ls(),
+            text("name", "Name").req().ls(),
+            rf("currency", "Currency", "currencies"),
+            rf("terms_id", "Payment terms", "payment_terms").ls(),
+            rf("tax_code_id", "Tax", "tax_codes").ls(),
+            rf("tax_zone_id", "Tax zone", "tax_zones"),
+            rf("price_list_id", "Price list", "price_lists").ls(),
+            dec("discount_percent", "Discount %"),
+            money("credit_limit", "Credit limit"),
+        ],
+    ));
+    v.push(master(
+        base("vendor_classes", "Vendor classes", "Vendor class", "ap", "vendor_classes", "code || ' ' || name", "code"),
+        &["code", "name"],
+        vec![
+            text("code", "Code").req().ls(),
+            text("name", "Name").req().ls(),
+            rf("currency", "Currency", "currencies"),
+            rf("terms_id", "Payment terms", "payment_terms").ls(),
+            rf("tax_code_id", "Tax", "tax_codes").ls(),
+            rf("tax_zone_id", "Tax zone", "tax_zones"),
+        ],
+    ));
+    v.push(master(
+        base("item_classes", "Item classes", "Item class", "inventory", "item_classes", "code || ' ' || name", "code"),
+        &["code", "name"],
+        vec![
+            text("code", "Code").req().ls(),
+            text("name", "Name").req().ls(),
+            en("tracking", "Tracking", &["none", "lot", "serial"]),
+            en("cost_method", "Costing", &["average", "standard", "fifo"]),
+            text("uom", "Unit"),
+            rf("tax_code_id", "Tax", "tax_codes").ls(),
+            text("tax_category", "Tax category"),
+            rf("revenue_account_id", "Revenue account", "accounts"),
+            rf("expense_account_id", "Expense account", "accounts"),
+            rf("cogs_account_id", "Cost of sales account", "accounts"),
+            rf("inventory_account_id", "Inventory account", "accounts"),
+            rf("preferred_vendor_id", "Usual vendor", "vendors"),
+        ],
+    ));
+    v.push(master(
+        base("vendor_items", "Vendor prices", "Vendor price", "purchasing", "vendor_items", "vendor_sku", "item_id"),
+        &["vendor_sku"],
+        vec![
+            rf("party_id", "Vendor", "vendors").req().ls(),
+            rf("item_id", "Item", "items").req().ls(),
+            text("vendor_sku", "Their code").ls(),
+            rf("currency", "Currency, blank for any", "currencies"),
+            qty("min_qty", "From quantity").def("0").ls(),
+            dec("price", "Price").ls(),
+            int("lead_days", "Lead time, days").ls(),
+            date("valid_to", "Valid until").ls(),
+        ],
+    ));
+    v.push(master(
+        base("promotions", "Discounts and promotions", "Discount or promotion", "sales", "promotions", "code || ' ' || name", "start_date desc"),
         &["code", "name"],
         vec![
             text("code", "Code").req().ls(),
@@ -870,6 +929,8 @@ fn all() -> Vec<Res> {
             date("end_date", "To").req().ls(),
             rf("item_id", "Item, blank for all", "items").ls(),
             rf("party_id", "Customer, blank for all", "customers").ls(),
+            rf("customer_class_id", "Customer class, blank for all", "customer_classes"),
+            rf("item_class_id", "Item class, blank for all", "item_classes"),
             qty("min_qty", "From quantity").def("0"),
             dec("discount_percent", "Discount %").req().ls(),
             boolean("active", "Active").def("true").ls(),
@@ -1089,13 +1150,14 @@ fn all() -> Vec<Res> {
     v.push(master(
         Res {
             fixed: vec![("is_customer", "true")],
-            hidden: vec!["bank_name", "sort_code", "account_number", "iban", "bic", "bank_changed_by", "bank_changed_at", "bank_confirmed_by", "bank_confirmed_at"],
+            hidden: vec!["vendor_class_id", "bank_name", "sort_code", "account_number", "iban", "bic", "bank_changed_by", "bank_changed_at", "bank_confirmed_by", "bank_confirmed_at"],
             lookup_extra: vec!["currency", "terms_id", "tax_code_id"],
             computed: vec![("balance", "(select coalesce(sum(case i.doc_type when 'credit' then -i.open_base else i.open_base end),0) from invoices i where i.party_id = t.id and i.side = 'ar' and i.status = 'released') - (select coalesce(sum(p.unapplied_base),0) from payments p where p.party_id = t.id and p.side = 'ar' and p.status = 'released')")],
             ..base("customers", "Customers", "Customer", "ar", "business_accounts", "code || ' ' || name", "code")
         },
         &["code", "name", "email"],
         party_fields(vec![
+            rf("customer_class_id", "Class", "customer_classes").ls(),
             money("credit_limit", "Credit limit"),
             dec("latitude", "Latitude"),
             dec("longitude", "Longitude"),
@@ -1141,12 +1203,13 @@ fn all() -> Vec<Res> {
         Res {
             fixed: vec![("is_vendor", "true")],
             lookup_extra: vec!["currency", "terms_id", "tax_code_id"],
-            hidden: vec!["latitude", "longitude", "credit_limit", "salesperson_id", "price_list_id", "discount_percent", "bank_changed_by", "bank_confirmed_by"],
+            hidden: vec!["customer_class_id", "latitude", "longitude", "credit_limit", "salesperson_id", "price_list_id", "discount_percent", "bank_changed_by", "bank_confirmed_by"],
             computed: vec![("bank_check", "(case when t.bank_changed_at is null then 'No details' when t.bank_confirmed_at is null then 'Waiting for a second person' else 'Confirmed' end)"), ("balance", "(select coalesce(sum(case i.doc_type when 'credit' then -i.open_base else i.open_base end),0) from invoices i where i.party_id = t.id and i.side = 'ap' and i.status = 'released') - (select coalesce(sum(p.unapplied_base),0) from payments p where p.party_id = t.id and p.side = 'ap' and p.status = 'released')")],
             ..base("vendors", "Vendors", "Vendor", "ap", "business_accounts", "code || ' ' || name", "code")
         },
         &["code", "name", "email"],
         party_fields(vec![
+            rf("vendor_class_id", "Class", "vendor_classes").ls(),
             boolean("on_hold", "On hold, leave out of payment runs").ls(),
             text("bank_name", "Bank name"),
             text("sort_code", "Sort code"),
@@ -1502,6 +1565,7 @@ fn all() -> Vec<Res> {
             text("barcode", "Barcode"),
             rf("variant_of", "Variant of", "items"),
             text("attributes", "Options"),
+            rf("class_id", "Class", "item_classes").ls(),
             en("type", "Type", &["stock", "nonstock", "service", "kit"]).req().def("stock").ls(),
             en("tracking", "Tracking", &["none", "lot", "serial"]).def("none"),
             en("cost_method", "Costing", &["average", "standard", "fifo"]).def("average"),
