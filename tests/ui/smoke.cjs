@@ -232,7 +232,20 @@ async function act(page, label, { dialog = false } = {}) {
   await page.locator('.till-bar button.primary').click();
   await page.waitForSelector('text=/Change:/');
   assert.ok(due, 'a total was shown');
-  await page.locator('details.design > summary').click();
+  // The receipt, then bringing it back.
+  const saleNumber = (await page.locator('.msg').innerText()).split(' ')[0];
+  await page.locator('a.btn', { hasText: 'Receipt for' }).click();
+  await page.waitForSelector('.receipt');
+  assert.match(await page.locator('.receipt').innerText(), /Annual care plan/);
+  await page.goBack();
+  await page.waitForSelector('input[aria-label="Scan or search for an item"]');
+  await page.locator('summary', { hasText: 'Give a refund' }).click();
+  await page.locator('.field', { hasText: 'Number on the receipt' }).locator('input').fill(saleNumber);
+  await page.locator('button', { hasText: 'Find sale' }).click();
+  await page.fill('input[aria-label^="Coming back"]', '1');
+  await page.locator('button', { hasText: 'Give refund' }).click();
+  await page.waitForSelector('text=/refunded/');
+  await page.locator('summary', { hasText: 'Close the till' }).click();
   await page.locator('button', { hasText: 'Count and close' }).scrollIntoViewIfNeeded();
   console.log('till works');
 

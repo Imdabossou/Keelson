@@ -128,6 +128,20 @@ pub async fn build(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>, J
     if b.choices.len() != picked.len() {
         return rule("One of those choices is not part of this product.");
     }
+    let chosen_as = |feature: &str, choice: &str| picked.iter().any(|o| o.get::<String, _>("feature") == feature && o.get::<String, _>("choice") == choice);
+    for r in sqlx::query("select if_feature, if_choice, rule, then_feature, then_choice from configurator_rules where configurator_id = $1").bind(id).fetch_all(&mut *tx).await? {
+        let (a, b_, x, y): (String, String, String, String) = (r.get("if_feature"), r.get("if_choice"), r.get("then_feature"), r.get("then_choice"));
+        if !chosen_as(&a, &b_) {
+            continue;
+        }
+        let has = chosen_as(&x, &y);
+        if r.get::<String, _>("rule") == "requires" && !has {
+            return rule(format!("{a}: {b_} needs {x}: {y}."));
+        }
+        if r.get::<String, _>("rule") == "excludes" && has {
+            return rule(format!("{a}: {b_} cannot go with {x}: {y}."));
+        }
+    }
     let base: Decimal = k.get("base_price");
     let unit = base + picked.iter().map(|o| o.get::<Decimal, _>("price_add")).sum::<Decimal>();
     if unit < Decimal::ZERO {
@@ -199,6 +213,8 @@ pub struct MachineEvent {
     pub scrap_qty: Decimal,
     pub reason: Option<String>,
     pub at: Option<DateTime<Utc>>,
+    /// The production order number it has started on. It carries on with that order after a fault, until idle.
+    pub order: Option<String>,
 }
 
 /// One message from a machine, or something watching it: its state changed, or it made some.
@@ -217,18 +233,53 @@ pub async fn machine_event(ctx: Ctx, State(st): State<AppState>, Json(b): Json<M
         return rule("That time is in the future.");
     }
     let mut tx = ctx.begin(&st).await?;
-    let machine: Uuid = sqlx::query_scalar("select id from machines where code = $1 and active").bind(&b.machine).fetch_optional(&mut *tx).await?.ok_or_else(|| AppError::Rule(format!("No machine called {}.", b.machine)))?;
-    let id: Uuid = sqlx::query_scalar("insert into machine_events (machine_id, at, state, good_qty, scrap_qty, reason) values ($1, coalesce($2, now()), $3, $4, $5, $6) returning id")
+    let m = sqlx::query("select id, work_center_id, current_order_id, run_started_at from machines where code = $1 and active for update").bind(&b.machine).fetch_optional(&mut *tx).await?.ok_or_else(|| AppError::Rule(format!("No machine called {}.", b.machine)))?;
+    let machine: Uuid = m.get("id");
+    let at = b.at.unwrap_or_else(Utc::now);
+    let named: Option<Uuid> = match &b.order {
+        Some(number) => Some(sqlx::query_scalar("select id from production_orders where number = $1").bind(number).fetch_optional(&mut *tx).await?.ok_or_else(|| AppError::Rule(format!("No production order {number}.")))?),
+        None => None,
+    };
+    let current: Option<Uuid> = m.get("current_order_id");
+    let id: Uuid = sqlx::query_scalar("insert into machine_events (machine_id, at, state, good_qty, scrap_qty, reason, order_id) values ($1,$2,$3,$4,$5,$6,$7) returning id")
         .bind(machine)
-        .bind(b.at)
-        .bind(b.state)
+        .bind(at)
+        .bind(&b.state)
         .bind(b.good_qty)
         .bind(b.scrap_qty)
-        .bind(b.reason)
+        .bind(&b.reason)
+        .bind(named.or(current))
         .fetch_one(&mut *tx)
         .await?;
+    if let Some(state) = &b.state {
+        let started: Option<DateTime<Utc>> = m.get("run_started_at");
+        // The run that was going has ended, whatever comes next. A message that can't be booked is still kept, with why.
+        if let (Some(order), Some(from)) = (current, started) {
+            let mut sp = sqlx::Connection::begin(&mut *tx).await?;
+            match book_run(&mut sp, machine, m.get("work_center_id"), order, from, at).await {
+                Ok(()) => sp.commit().await?,
+                Err(e) => {
+                    sp.rollback().await?;
+                    sqlx::query("update machine_events set problem = $2 where id = $1").bind(id).bind(e.to_string()).execute(&mut *tx).await?;
+                }
+            }
+        }
+        let next = named.or(current).filter(|_| state != "idle");
+        sqlx::query("update machines set current_order_id = $2, run_started_at = $3 where id = $1").bind(machine).bind(next).bind(next.filter(|_| state == "running").map(|_| at)).execute(&mut *tx).await?;
+    }
     tx.commit().await?;
     Ok(Json(json!({"id": id})))
+}
+
+/// Books a machine's run to its order, the same as someone clocking on and off: hours on the step, scrap with them.
+async fn book_run(c: &mut PgConnection, machine: Uuid, center: Option<Uuid>, order: Uuid, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<()> {
+    let Some(center) = center else { return rule("This machine has no work centre to book to.") };
+    let scrap: Decimal = sqlx::query_scalar("select coalesce(sum(scrap_qty), 0) from machine_events where machine_id = $1 and at >= $2 and at <= $3").bind(machine).bind(from).bind(to).fetch_one(&mut *c).await?;
+    let hours = Decimal::from((to - from).num_seconds()) / Decimal::from(3600);
+    let log: Uuid = sqlx::query_scalar("insert into shop_floor_logs (order_id, work_center_id, started_at, notes) values ($1,$2,$3,'From the machine') returning id").bind(order).bind(center).bind(from).fetch_one(&mut *c).await?;
+    crate::actions::clock_out(c, log, Some(hours.round_dp(2)), Some(scrap)).await?;
+    sqlx::query("update shop_floor_logs set ended_at = $2 where id = $1").bind(log).bind(to).execute(&mut *c).await?;
+    Ok(())
 }
 
 #[cfg(test)]

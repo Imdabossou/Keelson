@@ -277,3 +277,10 @@ details.design > summary { cursor: pointer; padding: 8px 0; font-weight: 600; }
 .article-body { white-space: pre-line; margin: 8px 0 4px; }
 .qty-input { width: 90px; text-align: right; }
 .till-bar { position: sticky; bottom: 0; }
+.receipt { max-width: 340px; margin: 0 auto; background: var(--surface); padding: 16px; border: 1px solid var(--line); border-radius: 8px; }
+.receipt h2 { margin: 0 0 4px; font-size: 16px; }
+.receipt p { margin: 2px 0 8px; font-size: 13px; white-space: pre-line; }
+.receipt-row { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; padding: 2px 0; }
+.receipt-total { font-weight: 700; }
+.receipt hr { border: 0; border-top: 1px solid var(--line-strong); margin: 8px 0; }
+@media print { .receipt { border: 0; padding: 0; max-width: 72mm; margin: 0; } }

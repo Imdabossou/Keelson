@@ -348,6 +348,7 @@ pub async fn dispatch(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action
             sqlx::query("update cases set status = 'closed', version = version + 1 where id = $1").bind(id).execute(&mut *c).await?;
         }
         ("ar_invoices" | "ap_bills", "void") => subledger::void_invoice(c, ctx, id, p_date(p, "date")?).await?,
+        ("ar_invoices" | "ap_bills", "refund") => subledger::refund_credit(c, ctx, id, p_uuid(p, "bank_account_id")?, p_dec(p, "amount")?, p_date(p, "date")?).await?,
         ("ar_invoices" | "ap_bills", "apply_credit") => {
             let amount = p_dec(p, "amount")?.ok_or_else(|| AppError::Rule("Enter an amount.".into()))?;
             subledger::apply(c, ctx, Source::Credit(id), p_uuid(p, "invoice_id")?, amount, p_date(p, "date")?).await?;
@@ -938,7 +939,7 @@ async fn bill_subcontract(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<U
 }
 
 /// Clocks off. Hours land on the operation, so they cost the order at that center's rates.
-async fn clock_out(c: &mut PgConnection, id: Uuid, hours: Option<Decimal>, scrap: Option<Decimal>) -> Result<()> {
+pub async fn clock_out(c: &mut PgConnection, id: Uuid, hours: Option<Decimal>, scrap: Option<Decimal>) -> Result<()> {
     let l = sqlx::query("select status, order_id, work_center_id, round(extract(epoch from now() - started_at) / 3600, 2)::numeric as worked from shop_floor_logs where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
     if l.get::<String, _>("status") != "open" {
         return rule("This has already been clocked off.");

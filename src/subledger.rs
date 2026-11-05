@@ -421,6 +421,39 @@ pub async fn release_payment(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resul
     Ok(())
 }
 
+/// Hands the money for a credit note back, from a bank account, instead of setting it against another invoice.
+/// Company currency only: a foreign one would have an exchange difference that nobody has yet decided how to treat.
+pub async fn refund_credit(c: &mut PgConnection, ctx: &Ctx, id: Uuid, bank: Uuid, amount: Option<Decimal>, date: NaiveDate) -> Result<()> {
+    let h: Inv = sqlx::query_as(INV).bind(id).fetch_one(&mut *c).await?;
+    if h.doc_type != "credit" || h.status != "released" {
+        return rule("Only a released credit note can be refunded.");
+    }
+    if h.currency != ctx.base_currency {
+        return rule("Only a credit note in the company's own currency can be refunded here. Use a journal for this one.");
+    }
+    let amount = amount.unwrap_or(h.open_balance);
+    if amount <= Decimal::ZERO {
+        return rule("There is nothing left on this credit note to refund.");
+    }
+    if amount > h.open_balance {
+        return rule(format!("Only {} of this credit note is still open.", h.open_balance.normalize()));
+    }
+    let b = sqlx::query("select account_id, currency from bank_accounts where id = $1").bind(bank).fetch_one(&mut *c).await?;
+    if b.get::<String, _>("currency") != h.currency {
+        return rule("Choose a bank account in the same currency.");
+    }
+    let sign = control_sign(&h.side, false);
+    let control = gl::default_account(c, control_role(&h.side)).await?;
+    let lines = vec![
+        Line::new(control, sign * amount).desc(format!("Refund of {}", h.number)).party(h.party_id),
+        Line::new(b.get("account_id"), -sign * amount).desc(format!("Refund of {}", h.number)).party(h.party_id),
+    ];
+    let journal = gl::post(c, ctx, Journal { date, description: format!("Refund of {}", h.number), source: "credit_refunds", source_id: Some(id), lines }).await?;
+    sqlx::query("update invoices set open_balance = open_balance - $2, open_base = open_base - $2, version = version + 1 where id = $1").bind(id).bind(amount).execute(&mut *c).await?;
+    sqlx::query("insert into credit_refunds (invoice_id, bank_account_id, date, amount, journal_id) values ($1,$2,$3,$4,$5)").bind(id).bind(bank).bind(date).bind(amount).bind(journal).execute(&mut *c).await?;
+    Ok(())
+}
+
 pub async fn void_payment(c: &mut PgConnection, ctx: &Ctx, id: Uuid, date: NaiveDate) -> Result<()> {
     let p: Pay = sqlx::query_as(PAY).bind(id).fetch_one(&mut *c).await?;
     if p.status != "released" {

@@ -362,7 +362,8 @@ async fn aging(c: &mut PgConnection, q: &Q, side: &str) -> Result<Value> {
                + coalesce((select sum(f.adjustment) from fx_revaluation_lines f where f.invoice_id = i.id and f.date <= $2), 0)
                - coalesce((select sum(a.base_target) from applications a where a.invoice_id = i.id and a.date <= $2), 0)
                - coalesce((select sum(a.base) from invoice_adjustments a where a.invoice_id = i.id and a.date <= $2), 0)
-               - coalesce((select sum(a.base_source) from applications a where a.credit_id = i.id and a.date <= $2), 0)) as open
+               - coalesce((select sum(a.base_source) from applications a where a.credit_id = i.id and a.date <= $2), 0)
+               - coalesce((select sum(a.amount) from credit_refunds a where a.invoice_id = i.id and a.date <= $2), 0)) as open
            from invoices i where i.side = $1 and i.status = 'released' and i.date <= $2
            union all
            select p.party_id, p.date,
@@ -418,6 +419,7 @@ pub async fn customer_statement(c: &mut PgConnection, q: &Q) -> Result<Value> {
            union all select a.date, i.number, case a.kind when 'discount' then 'Settlement discount' when 'retention' then 'Retention held' else 'Written off' end, -a.base from invoice_adjustments a join invoices i on i.id = a.invoice_id where i.side='ar' and i.party_id=$1
            union all select f.date, i.number, 'Revaluation', case when i.doc_type='credit' then -f.adjustment else f.adjustment end from fx_revaluation_lines f join invoices i on i.id = f.invoice_id where i.side='ar' and i.party_id=$1
            union all select f.date, p.number, 'Revaluation', -f.adjustment from fx_revaluation_lines f join payments p on p.id = f.payment_id where p.side='ar' and p.party_id=$1
+           union all select r.date, i.number, 'Refund', r.amount from credit_refunds r join invoices i on i.id = r.invoice_id where i.side='ar' and i.party_id=$1
          ) x where date <= $3 order by date, number",
     )
     .bind(party)

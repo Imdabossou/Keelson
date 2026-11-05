@@ -18,6 +18,7 @@ use sqlx::Row;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use rust_decimal::Decimal;
 use uuid::Uuid;
 
 pub const COOKIE: &str = "ks_session";
@@ -471,6 +472,7 @@ pub async fn totp_disable(State(state): State<AppState>, headers: HeaderMap, Jso
 pub struct CompanySettings {
     pub require_2fa: Option<bool>,
     pub hidden_modules: Option<Vec<String>>,
+    pub ownership_percent: Option<Decimal>,
 }
 
 pub async fn company_settings(ctx: Ctx, State(state): State<AppState>, Json(b): Json<CompanySettings>) -> Result<Json<Value>> {
@@ -483,6 +485,13 @@ pub async fn company_settings(ctx: Ctx, State(state): State<AppState>, Json(b): 
         }
         sqlx::query("update tenants set require_2fa = $2 where id = $1").bind(ctx.tenant_id).bind(v).execute(&mut *tx).await?;
         crate::gl::audit(&mut tx, &ctx, "tenants", Some(ctx.tenant_id), "require_2fa", None, Some(&json!({"require_2fa": v}))).await?;
+    }
+    if let Some(owned) = b.ownership_percent {
+        if owned <= Decimal::ZERO || owned > Decimal::ONE_HUNDRED {
+            return rule("Enter a share above 0 and up to 100.");
+        }
+        sqlx::query("update tenants set ownership_percent = $2 where id = $1").bind(ctx.tenant_id).bind(owned).execute(&mut *tx).await?;
+        crate::gl::audit(&mut tx, &ctx, "tenants", Some(ctx.tenant_id), "ownership", None, Some(&json!({"ownership_percent": owned}))).await?;
     }
     if let Some(hidden) = &b.hidden_modules {
         if let Some(bad) = hidden.iter().find(|h| !crate::meta::MODULES.iter().any(|(k, _)| k == h)) {
@@ -526,7 +535,7 @@ pub async fn me(State(state): State<AppState>, headers: HeaderMap) -> Result<Jso
     if let Some(t) = su.active_tenant {
         let mut tx = db::tenant_tx(&state.pool, t, su.user_id).await?;
         let row = sqlx::query(
-            "select t.name, t.base_currency, ks_dp(t.base_currency) as dp, t.plan_code, t.trial_ends_at, t.require_2fa, r.perms, r.name as role, m.party_id
+            "select t.name, t.ownership_percent, t.base_currency, ks_dp(t.base_currency) as dp, t.plan_code, t.trial_ends_at, t.require_2fa, r.perms, r.name as role, m.party_id
              from tenants t join memberships m on m.tenant_id = t.id join roles r on r.id = m.role_id
              where t.id = $1 and m.user_id = $2 and m.active",
         )
@@ -538,7 +547,7 @@ pub async fn me(State(state): State<AppState>, headers: HeaderMap) -> Result<Jso
         if let Some(r) = row {
             out["tenant"] = json!({
                 "id": t, "name": r.get::<String,_>("name"), "base_currency": r.get::<String,_>("base_currency"), "base_decimals": r.get::<i32,_>("dp"),
-                "plan": r.get::<String,_>("plan_code"), "require_2fa": r.get::<bool,_>("require_2fa"), "role": r.get::<String,_>("role"),
+                "ownership_percent": r.get::<rust_decimal::Decimal,_>("ownership_percent"), "plan": r.get::<String,_>("plan_code"), "require_2fa": r.get::<bool,_>("require_2fa"), "role": r.get::<String,_>("role"),
                 "trial_ends_at": r.get::<Option<chrono::DateTime<chrono::Utc>>,_>("trial_ends_at"),
             });
             out["perms"] = json!(r.get::<Vec<String>, _>("perms"));

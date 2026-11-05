@@ -82,9 +82,13 @@ A row in `branch_access` limits a person to branches. A restrictive row policy o
 
 `contract_bills` is unique per contract and period, so a period can't bill twice. Every charge is an ordinary invoice or credit note. A spread charge cancelled part way credits only unearned months: the deferral's total and months are cut to what was earned, and the credit goes against deferred revenue, not revenue.
 
+## Hiding areas
+
+`tenants.hidden_modules` only affects what the menus and home screen show, in `shownScreens` in `web/app.js`. Rights, the API and records are untouched. A screen that a visible area requires stays in the menu, so hiding Payables leaves Vendors while Purchasing is in use.
+
 ## The till
 
-A sale runs the normal documents in one transaction: order, shipment, invoice, payments. A preview does all of that and rolls back, which is how the customer sees a total with the right tax and offers. Closing posts any count difference as a cash entry against `cash_over_short`.
+A sale runs the normal documents in one transaction: order, shipment, invoice, payments. A preview does all of that and rolls back, which is how the customer sees a total with the right tax and offers. Closing posts any count difference as a cash entry against `cash_over_short`. A refund is a customer return, a credit note at what was paid, and `subledger::refund_credit`, which the aging and statement replay from `credit_refunds`.
 
 ## Settlements are never edited
 

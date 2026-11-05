@@ -292,6 +292,11 @@ fn invoice(side: &'static str) -> Res {
         money("amount", "Amount").req(),
         date("date", "Date").req().def("today"),
     ]);
+    let refund = act("refund", "Refund", &["released"], if ar { "ar.post" } else { "ap.post" }).params(vec![
+        rf("bank_account_id", "From bank account", "bank_accounts").req(),
+        money("amount", "Amount, blank for all that is open"),
+        date("date", "Date").req().def("today"),
+    ]);
     let fields = vec![
         text("number", "Number").ro().ls(),
         en("doc_type", "Type", &["invoice", "credit"]).def("invoice").ls(),
@@ -328,9 +333,9 @@ fn invoice(side: &'static str) -> Res {
             vec![Link { label: "PDF", path: "/api/pdf/ap_bills/{id}", when: vec!["draft", "released", "void"] }]
         },
         actions: if ar {
-            vec![release, act("email", "Email", &["released"], "ar.post").params(vec![text("to", "Send to")]), act("pay_link", "Card payment link", &["released"], "ar.post"), apply, write_off, undo, release_held, void, duplicate, repeat]
+            vec![release, act("email", "Email", &["released"], "ar.post").params(vec![text("to", "Send to")]), act("pay_link", "Card payment link", &["released"], "ar.post"), apply, refund, write_off, undo, release_held, void, duplicate, repeat]
         } else {
-            vec![release, apply, write_off, undo, release_held, void, duplicate, repeat]
+            vec![release, apply, refund, write_off, undo, release_held, void, duplicate, repeat]
         },
         printable: true,
         computed: vec![("retained", "(select coalesce(sum(a.amount), 0) from invoice_adjustments a where a.invoice_id = t.id and a.kind = 'retention')")],
@@ -713,7 +718,19 @@ fn all() -> Vec<Res> {
         ..base("configurators", "Configured products", "Configured product", "sales", "configurators", "code || ' ' || name", "code")
     });
     v.push(master(
-        base("machines", "Machines", "Machine", "manufacturing", "machines", "code || ' ' || name", "code"),
+        base("configurator_rules", "Configuration rules", "Configuration rule", "sales", "configurator_rules", "if_feature || ' ' || if_choice", "if_feature"),
+        &["if_feature", "if_choice", "then_feature", "then_choice"],
+        vec![
+            rf("configurator_id", "Product", "configurators").req().ls(),
+            text("if_feature", "If this feature").req().ls(),
+            text("if_choice", "Is this choice").req().ls(),
+            en("rule", "Then it", &["requires", "excludes"]).req().ls(),
+            text("then_feature", "This feature").req().ls(),
+            text("then_choice", "Being this choice").req().ls(),
+        ],
+    ));
+    v.push(master(
+        Res { hidden: vec!["current_order_id", "run_started_at"], ..base("machines", "Machines", "Machine", "manufacturing", "machines", "code || ' ' || name", "code") },
         &["code", "name"],
         vec![text("code", "Code").req().ls(), text("name", "Name").req().ls(), rf("work_center_id", "Work centre", "work_centers").ls(), boolean("active", "Active").def("true").ls()],
     ));
@@ -729,6 +746,8 @@ fn all() -> Vec<Res> {
             qty("good_qty", "Good").ro().ls(),
             qty("scrap_qty", "Scrap").ro().ls(),
             text("reason", "Reason").ro().ls(),
+            rf("order_id", "Production order", "production_orders").ro().ls(),
+            text("problem", "Could not book").ro(),
         ],
         ..base("machine_events", "Machine messages", "Machine message", "manufacturing", "machine_events", "at::text", "at desc")
     });

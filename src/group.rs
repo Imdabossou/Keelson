@@ -102,6 +102,7 @@ pub async fn report(ctx: Ctx, State(st): State<AppState>, Query(q): Query<HashMa
     let mut accts: BTreeMap<String, Acct> = BTreeMap::new();
     let mut names = vec![];
     let mut translation = Decimal::ZERO;
+    let mut minority = Decimal::ZERO;
     for (i, id) in ids.iter().enumerate() {
         // Refuses anyone who is not a member with ledger rights in that company.
         let other = ctx::load(&st, ctx.user_id, ctx.user_name.clone(), *id).await.map_err(|_| AppError::Forbidden("You do not have access to one of those companies.".into()))?;
@@ -111,6 +112,7 @@ pub async fn report(ctx: Ctx, State(st): State<AppState>, Query(q): Query<HashMa
         parent_tx.commit().await?;
         let mut tx = other.begin(&st).await?;
         let name: String = sqlx::query_scalar("select name from tenants where id = $1").bind(id).fetch_one(&mut *tx).await?;
+        let owned: Decimal = sqlx::query_scalar("select ownership_percent from tenants where id = $1").bind(id).fetch_one(&mut *tx).await?;
         names.push(json!({"id": id, "name": name, "currency": other.base_currency, "rate": n(rate)}));
         let rows = sqlx::query(
             "select a.code, a.name, a.type, a.intercompany, coalesce(sum(l.debit - l.credit), 0)::numeric as bal,
@@ -123,6 +125,15 @@ pub async fn report(ctx: Ctx, State(st): State<AppState>, Query(q): Query<HashMa
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
+        // What belongs to outside shareholders: their share of this company's net assets, or of its profit for the period.
+        let outside = (Decimal::ONE_HUNDRED - owned) / Decimal::ONE_HUNDRED;
+        let own_value = |r: &sqlx::postgres::PgRow, col: &str| round_dp(r.get::<Decimal, _>(col) * rate, ctx.base_dp);
+        let share: Decimal = if kind == "balance_sheet" {
+            rows.iter().filter(|r| matches!(r.get::<String, _>("type").as_str(), "asset" | "liability")).map(|r| own_value(r, "bal")).sum()
+        } else {
+            -rows.iter().filter(|r| matches!(r.get::<String, _>("type").as_str(), "income" | "expense")).map(|r| own_value(r, "period")).sum::<Decimal>()
+        };
+        minority += round_dp(share * outside, ctx.base_dp);
         let mut local_earnings = Decimal::ZERO;
         let mut translated_total = Decimal::ZERO;
         for r in &rows {
@@ -202,9 +213,17 @@ pub async fn report(ctx: Ctx, State(st): State<AppState>, Query(q): Query<HashMa
         out.push(json!({"name": "Intercompany out of balance", "total": n(outstanding)}));
         let le = grand.get("Liabilities").copied().unwrap_or_default() + grand.get("Equity").copied().unwrap_or_default();
         out.push(json!({"name": "Total liabilities and equity", "total": n(le + translation + outstanding), "_style": "total"}));
+        if !minority.is_zero() {
+            out.push(json!({"name": "Of the equity, held by outside shareholders", "total": n(minority)}));
+            out.push(json!({"name": "Of the equity, held by the group's owners", "total": n(grand.get("Equity").copied().unwrap_or_default() - minority)}));
+        }
     } else {
         let net = grand.get("Income").copied().unwrap_or_default() - grand.get("Expenses").copied().unwrap_or_default();
         out.push(json!({"name": "Net profit", "total": n(net), "_style": "total"}));
+        if !minority.is_zero() {
+            out.push(json!({"name": "Of the profit, for outside shareholders", "total": n(minority)}));
+            out.push(json!({"name": "Of the profit, for the group's owners", "total": n(net - minority)}));
+        }
     }
     Ok(Json(json!({"columns": columns, "rows": out, "companies": names})))
 }

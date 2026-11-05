@@ -1252,6 +1252,27 @@ async function configureScreen(id) {
   }) }, 'Add to order')] });
 }
 
+// A till receipt, narrow enough for a receipt printer, with the menus left off the paper.
+async function receiptScreen(id) {
+  const started = renderToken;
+  const r = await api('GET', `/pos/receipt/${id}`);
+  if (started !== renderToken) return;
+  const row = (a, b) => h('div', { class: 'receipt-row' }, h('span', {}, a), h('span', {}, b));
+  const slip = h('div', { class: 'receipt' },
+    h('h2', {}, r.company),
+    r.address ? h('p', {}, r.address) : null,
+    r.tax_number ? h('p', {}, `VAT number ${r.tax_number}`) : null,
+    h('p', {}, `${r.refund ? 'Refund' : 'Sale'} ${r.number}, ${fmtDateTime(r.at)}`),
+    r.lines.map((l) => row(`${qty(l.qty)} x ${l.description}${l.tax ? ` (${l.tax})` : ''}`, money(l.amount))),
+    h('hr', {}),
+    row('Net', money(r.subtotal)), row('VAT', money(r.tax_total)), h('div', { class: 'receipt-total' }, row(r.refund ? 'Refunded' : 'Total', money(r.total))),
+    Number(r.cash) ? row(r.refund ? 'In cash' : 'Cash', money(Number(r.cash) + Number(r.change))) : null,
+    Number(r.card) ? row(r.refund ? 'To card' : 'Card', money(r.card)) : null,
+    Number(r.change) ? row('Change', money(r.change)) : null,
+    r.footer ? h('p', {}, r.footer) : null);
+  shell([slip], { title: 'Receipt', back: '#/pos', actions: [h('button', { class: 'primary', onclick: () => window.print() }, 'Print')] });
+}
+
 // The till. The things pressed all day sit at the bottom, and stay where they are as the basket grows.
 async function posScreen() {
   const started = renderToken;
@@ -1261,6 +1282,7 @@ async function posScreen() {
   const remembered = localStorage.getItem('ks-till');
   let till = tills.find((t) => t.id === remembered) || tills[0];
   const basket = [];
+  let lastSale = null;
   const pay = { cash: '', card: '' };
   let total = null;
   const body = h('div', {});
@@ -1305,13 +1327,33 @@ async function posScreen() {
       basket.length = 0;
       pay.cash = ''; pay.card = '';
       sum.textContent = money(0);
+      lastSale = r;
       await draw();
       setMsg(`${r.number} done. Change: ${money(r.change)}.`, 'ok');
     });
     const counted = { counted: '' };
+    // Back over the counter: find the sale, say what came back and how the money goes.
+    const backBox = h('div', {});
+    const back = { number: '', method: 'cash' };
+    const findSale = guard(async () => {
+      const found = await api('GET', `/pos/sales/${encodeURIComponent(back.number.trim())}`);
+      const qtys = found.lines.map(() => '0');
+      backBox.replaceChildren(h('table', { class: 'access' }, h('tbody', {}, found.lines.map((l, i) => h('tr', {}, h('td', {}, l.label), h('td', { class: 'n' }, h('input', { type: 'number', min: '0', max: l.qty, step: 'any', class: 'qty-input', 'aria-label': `Coming back: ${l.label}`, value: '0', oninput: (e) => { qtys[i] = e.target.value; } })), h('td', {}, `of ${qty(l.qty)}`))))),
+        h('div', { class: 'form-grid' }, h('div', { class: 'field' }, h('label', {}, 'Money goes back by'), h('select', { 'aria-label': 'Refund by', onchange: (e) => { back.method = e.target.value; } }, h('option', { value: 'cash' }, 'Cash'), h('option', { value: 'card' }, 'Card'))),
+          h('div', { class: 'field' }, h('label', {}, ' '), h('button', { onclick: guard(async () => {
+            const lines = found.lines.map((l, i) => ({ item_id: l.item_id, qty: qtys[i] })).filter((l) => Number(l.qty) > 0);
+            const r = await api('POST', '/pos/refund', { session_id: st.session_id, sale_id: found.sale_id, lines, method: back.method });
+            lastSale = { invoice_id: r.invoice_id, number: r.number };
+            await draw();
+            setMsg(`${r.number}: ${money(r.total)} refunded.`, 'ok');
+          }) }, 'Give refund'))));
+    });
     body.replaceChildren(
+      lastSale ? h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, h('a', { class: 'btn', href: `#/receipt/${lastSale.invoice_id}` }, `Receipt for ${lastSale.number}`))) : null,
       h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, h('div', { class: 'field' }, h('label', {}, 'Item'), scan))),
       h('div', { class: 'panel' }, h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', { scope: 'col' }, 'Item'), h('th', { class: 'n', scope: 'col' }, 'Quantity'), h('th', { scope: 'col' }, ''))), rows))),
+      h('details', { class: 'design' }, h('summary', {}, 'Give a refund'),
+        h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, h('div', { class: 'form-grid' }, field({ name: 'number', label: 'Number on the receipt', kind: 'text' }, back, false), h('div', { class: 'field' }, h('label', {}, ' '), h('button', { onclick: findSale }, 'Find sale'))), backBox))),
       h('details', { class: 'design' }, h('summary', {}, `Close the till (${money(st.takings)} taken, ${money(st.expected_cash)} should be in the drawer)`),
         h('div', { class: 'panel' }, h('div', { class: 'panel-body form-grid' }, field({ name: 'counted', label: 'Cash counted', kind: 'money' }, counted, false),
           h('div', { class: 'field' }, h('label', {}, ' '), h('button', { onclick: guard(async () => { await api('POST', `/r/pos_sessions/${st.session_id}/actions/close`, counted); setMsg('Till closed.', 'ok'); await draw(); }) }, 'Count and close'))))),
@@ -1707,6 +1749,12 @@ function settingsScreen() {
         try { await api('POST', '/admin/company', { require_2fa: e.target.checked }); await loadSession(); setMsg('Saved.', 'ok'); } catch (err) { e.target.checked = !e.target.checked; throw err; }
       }) }), h('label', { for: 'req2fa' }, 'Require two-factor sign-in for everyone')) : null))));
   }
+  if (t && can('admin.write') && state.me.companies.length > 1) {
+    const own = { ownership_percent: t.ownership_percent == null ? '100' : String(t.ownership_percent) };
+    panels.push(h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'In group reports')), h('div', { class: 'panel-body form-grid' },
+      field({ name: 'ownership_percent', label: 'Share of this company the group owns, %', kind: 'decimal' }, own, false),
+      h('div', { class: 'field' }, h('label', {}, ' '), h('button', { onclick: guard(async () => { await api('POST', '/admin/company', { ownership_percent: own.ownership_percent }); await loadSession(); setMsg('Saved.', 'ok'); }) }, 'Save share')))));
+  }
   if (t && can('admin.write')) {
     const hidden = new Set(state.meta.hidden_modules || []);
     const box = h('div', { class: 'col-picks' }, state.meta.modules.filter((mod) => mod.key !== 'admin').map((mod) => {
@@ -1919,6 +1967,7 @@ async function render() {
     if (seg[0] === 'group') return await groupScreen();
     if (seg[0] === 'scan') return scanScreen();
     if (seg[0] === 'pos') return posScreen();
+    if (seg[0] === 'receipt' && seg[1]) return receiptScreen(seg[1]);
     if (seg[0] === 'configure' && seg[1]) return configureScreen(seg[1]);
     if (seg[0] === 'system') return await systemScreen();
     if (seg[0] === 'designer') return await designerScreen(seg[1]);

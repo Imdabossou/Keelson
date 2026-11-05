@@ -444,6 +444,14 @@ async fn walk(seed: u64, steps: usize, require_coverage: bool) {
                 let cash = if r.random_bool(0.85) { "100000" } else { "0.01" };
                 let sold = c.call("POST", "/api/pos/sale", Some(json!({"session_id":session,"lines":[{"item_id":item,"qty":q},{"item_id":w.service,"qty":"1"}],"cash":cash,"card":"0"}))).await;
                 released += tally.ok("till sale", &sold) as i32;
+                if sold.0.is_success() && r.random_bool(0.3) {
+                    let found = c.call("GET", &format!("/api/pos/sales/{}", sold.1["number"].as_str().unwrap()), None).await;
+                    if tally.ok("find sale", &found) {
+                        let method = if r.random_bool(0.5) { "cash" } else { "card" };
+                        let line = &found.1["lines"][0];
+                        tally.ok("till refund", &c.call("POST", "/api/pos/refund", Some(json!({"session_id":session,"sale_id":found.1["sale_id"],"lines":[{"item_id":line["item_id"],"qty":line["qty"]}],"method":method}))).await);
+                    }
+                }
                 if r.random_bool(0.2) {
                     let counted = format!("{}", r.random_range(0..500));
                     if tally.ok("close till", &c.act_raw("pos_sessions", &session, "close", json!({"counted":counted})).await) {
@@ -627,7 +635,7 @@ async fn walk(seed: u64, steps: usize, require_coverage: bool) {
     if !require_coverage {
         return;
     }
-    for step in ["release receipt", "release bill", "release shipment", "release invoice", "release direct", "release direct bill", "release payment", "complete", "release stock move", "post", "bill contract", "till sale", "close till", "apply payment", "void payment", "revalue", "release backdated", "release landed", "release customer return", "release vendor return", "drop po", "release pay run", "pay", "complete service", "release service invoice", "release deferred", "recognize", "release claim", "settle", "release fifo", "write off", "release early", "release run", "undo", "release count", "release kit invoice", "confirm call off", "receive transfer", "release held", "complete floor", "release outside bill"] {
+    for step in ["release receipt", "release bill", "release shipment", "release invoice", "release direct", "release direct bill", "release payment", "complete", "release stock move", "post", "bill contract", "till sale", "close till", "till refund", "apply payment", "void payment", "revalue", "release backdated", "release landed", "release customer return", "release vendor return", "drop po", "release pay run", "pay", "complete service", "release service invoice", "release deferred", "recognize", "release claim", "settle", "release fifo", "write off", "release early", "release run", "undo", "release count", "release kit invoice", "confirm call off", "receive transfer", "release held", "complete floor", "release outside bill"] {
         assert!(tally.0.get(step).is_some_and(|x| x.0 > 0), "seed {seed}: '{step}' never succeeded, so this walk proves little: {:?}", tally.0);
     }
     assert!(released > steps as i32 / 8, "seed {seed}: too few steps did anything ({released}), so this walk proves little");

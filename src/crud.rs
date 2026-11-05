@@ -966,7 +966,7 @@ pub async fn export_all(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Val
                 out.insert(l.table.to_string(), Value::Array(rows));
             }
     }
-    for table in ["invoice_adjustments", "allocation_runs", "applications", "depreciation_entries", "stock_balances", "numbering", "notes", "fx_revaluation_lines", "invoice_tax_lines", "stock_locations", "stock_move_lots", "stock_layers", "deferral_entries", "pay_run_amounts", "pay_run_statutory", "custom_values"] {
+    for table in ["credit_refunds", "contract_bills", "contract_bill_lines", "pos_sales", "pos_refunds", "pos_refund_lines", "invoice_adjustments", "allocation_runs", "applications", "depreciation_entries", "stock_balances", "numbering", "notes", "fx_revaluation_lines", "invoice_tax_lines", "stock_locations", "stock_move_lots", "stock_layers", "deferral_entries", "pay_run_amounts", "pay_run_statutory", "custom_values"] {
         let rows: Vec<Value> = sqlx::query_scalar(AssertSqlSafe(format!("select to_jsonb(t) from {table} t"))).fetch_all(&mut *tx).await?;
         out.insert(table.to_string(), Value::Array(rows));
     }

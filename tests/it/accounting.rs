@@ -368,7 +368,7 @@ async fn tax_return_boxes_reverse_charge_and_late_entries() {
     w.c.get("/api/reports/tax_detail?from=2000-01-01&to=2100-01-01").await;
 }
 
-async fn two_companies(st: &keelson::AppState) -> (Client, String, String) {
+pub async fn two_companies(st: &keelson::AppState) -> (Client, String, String) {
     let mut c = company(st, "GBP").await;
     let parent = c.get("/api/me").await["tenant"]["id"].as_str().unwrap().to_string();
     c.post("/api/auth/company", json!({"company":"Euro Sub","base_currency":"EUR"})).await;
