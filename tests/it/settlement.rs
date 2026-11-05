@@ -158,8 +158,10 @@ async fn payment_run_pays_what_is_due_and_produces_bank_files() {
     let shown = w.c.read("customers", &both).await.to_string();
     assert!(!shown.contains("iban") && !shown.contains("sort_code"));
     let f = w.c.report("cash_forecast", "").await;
-    assert_eq!(f.len(), 14);
-    assert!(num(&f[13]["money_out"]) == d("0") || !f.is_empty());
+    assert_eq!(f.len(), 14, "cash now, then 13 weeks");
+    assert_eq!(num(&f[0]["closing"]), d("-345"), "the run has left the bank");
+    assert_eq!(num(&f[1]["money_out"]), d("7"), "overdue lands in the first week");
+    assert_eq!(num(&f[13]["closing"]), d("-1351"), "less the 999 due in 60 days: {f:?}");
 }
 
 #[tokio::test]

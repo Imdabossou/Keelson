@@ -69,3 +69,19 @@ A request either commits entirely or leaves no trace.
 
 Permissions are `module.read`, `module.write` and `module.post`, with `module.*` and `*` as wildcards. Read sees,
 write edits drafts and master data, post does anything that affects the books.
+
+## Settlements are never edited
+
+`applications` and `invoice_adjustments` only grow. Undoing one adds its opposite with a negative amount and marks the original `reversed`, and reverses any journal. Aging as of a past date sums rows up to that date, so old reports do not move when something is undone later.
+
+## Blanket order totals
+
+`blanket_lines.called_qty` is kept by triggers on order lines and order status, not by application code, so an over-call is refused however it arrives. See `ks_blanket_refresh`.
+
+## Outbound events
+
+`webhooks::emit` runs inside the action's transaction and only inserts into `webhook_deliveries`, so a rolled back action announces nothing. Payloads hold the event, id, number, status and tracking, and no business figures: a receiver fetches details with its own API token. `X-Keelson-Signature` is `t=<unix>,v1=<hex HMAC-SHA256 of "t.body">`.
+
+## The service worker
+
+`web/sw.js` only ever stores the app's own files, and returns early for anything under `/api/`, so company data is never kept on a device.

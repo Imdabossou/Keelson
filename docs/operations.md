@@ -63,3 +63,11 @@ Rates are data, under Payroll, Taxes and deductions. The UK rates load for 2026 
 Income and expense accounts are not closed out. The balance sheet shows their running total as earnings to date.
 Close each period under Financial periods, once its drafts are dealt with. Each new company gets periods for last
 year, this year and next year; use Generate year for more.
+
+## Background work
+
+`keelson serve` runs two loops when it has the owner database connection (`DATABASE_ADMIN_URL`): recurring documents every hour, and webhook deliveries every 30 seconds. Without that connection neither runs, and webhooks wait in the queue. Failed deliveries retry up to 8 times, waiting longer each time, then show as failed under Webhook deliveries. Several servers can run together: a delivery is claimed before it is sent.
+
+## Campaign email
+
+Needs SMTP and `PUBLIC_ORIGIN`, because each message carries an unsubscribe link. The company address under Settings is required, and printed in the footer. Whether a company may email a given person, under PECR and UK GDPR or their local law, is for that company: Keelson records who opted out, not who opted in.
