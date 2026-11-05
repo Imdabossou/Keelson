@@ -916,6 +916,24 @@ fn all() -> Vec<Res> {
         ],
         ..base("bank_statement_lines", "Bank statements", "Statement line", "cash", "bank_statement_lines", "description", "date desc")
     });
+    v.push(Res {
+        search: vec!["code", "name"],
+        fields: vec![
+            text("code", "Code").req().ls(),
+            text("name", "Name").req().ls(),
+            rf("source_account_id", "Move out of", "accounts").req().ls(),
+            boolean("active", "Active").def("true").ls(),
+        ],
+        lines: Some(Lines {
+            table: "allocation_lines",
+            fk: "rule_id",
+            title: "Where it goes",
+            fixed: false,
+            fields: vec![rf("target_account_id", "To account", "accounts").req(), rf("cost_center_id", "Cost centre", "cost_centers"), rf("project_id", "Project", "projects"), dec("percent", "Share %").req()],
+        }),
+        actions: vec![act("run", "Run allocation", &[], "gl.post").primary().confirm("Post this allocation? It moves the period's balance by these shares.").params(vec![date("from", "From").req(), date("to", "To").req().def("today")])],
+        ..base("allocation_rules", "Allocations", "Allocation", "gl", "allocation_rules", "code || ' ' || name", "code")
+    });
     v.push(master(
         base("cost_centers", "Cost centres", "Cost centre", "gl", "cost_centers", "code || ' ' || name", "code"),
         &["code", "name"],
@@ -983,6 +1001,8 @@ fn all() -> Vec<Res> {
             text("sku", "SKU").req().ls(),
             text("name", "Name").req().ls(),
             text("barcode", "Barcode"),
+            rf("variant_of", "Variant of", "items"),
+            text("attributes", "Options"),
             en("type", "Type", &["stock", "nonstock", "service", "kit"]).req().def("stock").ls(),
             en("tracking", "Tracking", &["none", "lot", "serial"]).def("none"),
             en("cost_method", "Costing", &["average", "standard", "fifo"]).def("average"),
@@ -1011,7 +1031,7 @@ fn all() -> Vec<Res> {
             fixed: false,
             fields: vec![rf("component_id", "Part", "items").req(), qty("qty", "Quantity in each kit").req()],
         });
-        i.actions = vec![act("set_standard_cost", "Set standard cost", &[], "inventory.post").params(vec![money("cost", "New standard cost").req(), date("date", "Effective").req().def("today")])];
+        i.actions = vec![act("set_standard_cost", "Set standard cost", &[], "inventory.post").params(vec![money("cost", "New standard cost").req(), date("date", "Effective").req().def("today")]), act("make_variants", "Make variants", &[], "inventory.write").params(vec![text("options", "Options: Red, Blue; S, M, L").req()])];
     }
     v.push(master(
         base("warehouses", "Warehouses", "Warehouse", "inventory", "warehouses", "code || ' ' || name", "code"),
@@ -1404,6 +1424,7 @@ fn all() -> Vec<Res> {
                 rf("order_id", "Purchase order", "purchase_orders").ro(),
             ],
         }),
+        collection_actions: vec![act("replenish", "Raise from reorder points", &[], "purchasing.post")],
         actions: vec![
             act("approve", "Approve", &["draft"], "purchasing.post").primary(),
             act("reject", "Reject", &["draft"], "purchasing.post").confirm("Reject this requisition?"),
@@ -1583,13 +1604,16 @@ fn all() -> Vec<Res> {
             money("budget", "Budget").ls(),
             money("actual_cost", "Spent").ls(),
             long("notes", "Notes"),
+            text("email_subject", "Email subject"),
+            long("email_body", "Email message"),
         ],
+        actions: vec![act("email_members", "Email everyone", &[], "crm.post").confirm("Email everyone on this campaign who has not had it yet? People who asked to stop are left out.")],
         lines: Some(Lines {
             table: "campaign_members",
             fk: "campaign_id",
             title: "Who it reached",
             fixed: false,
-            fields: vec![rf("lead_id", "Lead", "leads"), rf("contact_id", "Contact", "contacts"), boolean("responded", "Responded")],
+            fields: vec![rf("lead_id", "Lead", "leads"), rf("contact_id", "Contact", "contacts"), boolean("responded", "Responded"), f("emailed_at", "Emailed", "date").ro()],
         }),
         ..base("campaigns", "Campaigns", "Campaign", "crm", "campaigns", "code || ' ' || name", "start_date desc nulls last, code")
     });
@@ -1603,6 +1627,7 @@ fn all() -> Vec<Res> {
             text("phone", "Phone"),
             text("source", "Source").ls(),
             rf("campaign_id", "From campaign", "campaigns"),
+            boolean("do_not_contact", "Do not market to"),
             en("status", "Status", &["new", "contacted", "qualified", "converted", "lost"]).def("new").ls(),
             long("notes", "Notes"),
         ],
@@ -1621,6 +1646,7 @@ fn all() -> Vec<Res> {
             text("title", "Job title").ls(),
             text("email", "Email").ls(),
             text("phone", "Phone").ls(),
+            boolean("do_not_contact", "Do not market to"),
         ],
     ));
     v.push(Res {

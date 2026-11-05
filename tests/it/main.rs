@@ -1,6 +1,7 @@
 //! End-to-end tests through the real HTTP router against a real PostgreSQL.
 //! Needs TEST_DATABASE_URL (unprivileged role) and TEST_DATABASE_ADMIN_URL (owner role); see README.
 mod accounting;
+mod depth;
 mod external;
 mod flows;
 mod operations;

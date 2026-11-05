@@ -9,6 +9,7 @@ pub mod crud;
 pub mod ctx;
 pub mod db;
 pub mod demo;
+pub mod depth;
 pub mod designer;
 pub mod documents;
 pub mod edi;
@@ -67,6 +68,7 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/password", post(auth::change_password))
         .route("/auth/accept-invite", post(auth::accept_invite))
         .route("/auth/verify-email", post(auth::verify_email))
+        .route("/unsubscribe", post(depth::unsubscribe))
         .route("/auth/resend-verification", post(auth::resend_verification))
         .route("/auth/2fa/setup", post(auth::totp_setup))
         .route("/auth/2fa/enable", post(auth::totp_enable))

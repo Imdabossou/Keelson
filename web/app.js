@@ -1212,6 +1212,16 @@ function forgotScreen() {
   }, h('a', { href: '#/login' }, 'Back to sign in'));
 }
 
+// Needs a click, so a mail scanner following the link changes nothing.
+function unsubscribeScreen(token) {
+  const form = h('form', { onsubmit: guard(async (e) => {
+    e.preventDefault();
+    await api('POST', '/unsubscribe', { token });
+    form.replaceChildren(h('p', {}, 'Done. You will not get these emails again.'));
+  }) }, h('p', {}, 'Stop these marketing emails?'), h('button', { type: 'submit', class: 'primary' }, 'Unsubscribe'));
+  $app.replaceChildren(h('div', { class: 'auth' }, h('div', { class: 'auth-box' }, h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, h('h1', {}, 'Unsubscribe'), form)))));
+}
+
 async function verifyScreen(token) {
   const box = h('div', { class: 'panel-body' }, h('h1', {}, 'Confirming your email'));
   $app.replaceChildren(h('div', { class: 'auth' }, h('div', { class: 'auth-box' }, h('div', { class: 'panel' }, box))));
@@ -1265,6 +1275,7 @@ async function render() {
     if (seg[0] === 'invite') return inviteScreen(seg[1]);
     if (seg[0] === 'reset') return resetScreen(seg[1]);
     if (seg[0] === 'verify') return verifyScreen(seg[1]);
+    if (seg[0] === 'unsubscribe') return unsubscribeScreen(seg[1]);
     if (seg[0] === 'sso-error') {
       const why = seg[1] === 'not-invited' ? 'You have not been given access to this company yet. Ask its administrator to invite you.' : 'Single sign-on did not finish. Try again, or ask your administrator to check the setup.';
       $app.replaceChildren(h('div', { class: 'auth' }, h('div', { class: 'auth-box' }, h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, h('h1', {}, 'Could not sign you in'), h('p', {}, why), h('a', { href: '#/login' }, 'Back to sign in'))))));

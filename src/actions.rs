@@ -99,6 +99,9 @@ pub async fn run(ctx: Ctx, State(st): State<AppState>, Path((name, id, action)):
         let message = crate::bankfiles::sync_feed(&ctx, &st, id).await?;
         return Ok(Json(json!({"message": message})));
     }
+    if action == "email_members" {
+        return crate::depth::email_campaign(&ctx, &st, id).await;
+    }
     if action == "new_secret" {
         return Ok(Json(crate::webhooks::new_secret(&ctx, &st, id, r).await?));
     }
@@ -196,6 +199,12 @@ pub async fn dispatch(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action
             subledger::adjust(c, ctx, id, "write_off", amount, p_date(p, "date")?, account, None).await?;
         }
         ("payment_runs", "release") => crate::payruns::release(c, ctx, id).await?,
+        ("allocation_rules", "run") => {
+            crate::depth::run_allocation(c, ctx, id, p_date(p, "from")?, p_date(p, "to")?).await?;
+        }
+        ("items", "make_variants") => {
+            crate::depth::make_variants(c, ctx, id, p.get("options").and_then(Value::as_str).unwrap_or("")).await?;
+        }
         ("webhook_endpoints", "ping") => {
             sqlx::query("insert into webhook_deliveries (endpoint_id, event, payload) values ($1,'ping',$2)").bind(id).bind(json!({"event": "ping", "id": id, "at": chrono::Utc::now().to_rfc3339()})).execute(&mut *c).await?;
         }
@@ -338,6 +347,7 @@ pub async fn dispatch_collection(c: &mut PgConnection, ctx: &Ctx, res: &str, act
         ("assets", "depreciate") => depreciate(c, ctx, p_date(p, "through")?).await,
         ("fx_revaluations", "run") => revalue(c, ctx, p_date(p, "date")?).await,
         ("payroll_rates", "load_uk") => crate::payroll::load_uk_rates(c).await,
+        ("requisitions", "replenish") => crate::depth::replenish(c, ctx).await,
         ("payment_runs", "propose") => crate::payruns::propose(c, p_uuid(p, "bank_account_id")?, p_date(p, "date")?, p_date(p, "through")?).await,
         ("dunning_letters", "run") => crate::documents::dunning_run(c, p_date(p, "date")?).await,
         ("recurring_templates", "run_due") => crate::processes::run_due(c, ctx, p_date(p, "through")?, None).await,
