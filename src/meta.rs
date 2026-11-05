@@ -349,6 +349,13 @@ fn invoice(side: &'static str) -> Res {
             vec![release, apply, refund, write_off, undo, release_held, void, duplicate, repeat]
         },
         printable: true,
+        collection_actions: if ar {
+            vec![act("charge_interest", "Charge late payment interest", &[], "ar.post")
+                .confirm("Raise interest invoices for overdue amounts, for customers marked for it?")
+                .params(vec![date("date", "Up to").req().def("today"), dec("annual_percent", "Yearly rate, %").req()])]
+        } else {
+            vec![]
+        },
         computed: vec![("retained", "(select coalesce(sum(a.amount), 0) from invoice_adjustments a where a.invoice_id = t.id and a.kind = 'retention')")],
         ..base(name, title, singular, module, "invoices", "number", "date desc, number desc")
     })
@@ -389,6 +396,7 @@ fn payment(side: &'static str) -> Res {
                 money("discount", "Discount taken").def("0"),
             ],
         }),
+        collection_actions: vec![act("auto_apply", "Apply to oldest automatically", &[], post).confirm("Set unapplied payments and credits against each party's oldest open documents?").params(vec![date("date", "Date").req().def("today")])],
         actions: vec![
             act("release", "Release", &["draft"], post).primary(),
             act("apply", "Apply", &["released"], post).params(vec![
@@ -473,6 +481,12 @@ fn all() -> Vec<Res> {
             act("reverse", "Reverse", &["posted"], "gl.post")
                 .confirm("Post a mirror-image journal to reverse this one?")
                 .params(vec![date("date", "Reversal date").req().def("today")]),
+            act("reclassify", "Move to another account", &["posted"], "gl.post").params(vec![
+                rf("from_account", "From account", "accounts").req(),
+                rf("to_account", "To account", "accounts").req(),
+                money("amount", "Amount").req(),
+                date("date", "Date").req().def("today"),
+            ]),
             act("duplicate", "Duplicate", &[], "gl.write"),
             recurring_action("gl.post"),
         ],
@@ -1159,6 +1173,7 @@ fn all() -> Vec<Res> {
         party_fields(vec![
             rf("customer_class_id", "Class", "customer_classes").ls(),
             money("credit_limit", "Credit limit"),
+            boolean("charge_interest", "Charge interest on late payment"),
             dec("latitude", "Latitude"),
             dec("longitude", "Longitude"),
             boolean("on_hold", "On hold").ls(),
@@ -1170,6 +1185,7 @@ fn all() -> Vec<Res> {
     ));
     if let Some(c) = v.last_mut() {
         c.links = vec![Link { label: "Statement", path: "/api/pdf/statement/{id}", when: vec![""] }];
+        c.collection_actions = vec![act("email_statements", "Email all statements", &[], "ar.post").confirm("Email a statement to every customer with a balance?").params(vec![date("from", "From").req().def("year_start")])];
         c.actions = vec![act("email_statement", "Email statement", &[], "ar.post").params(vec![date("from", "Since").req(), text("to", "Send to, blank for their email")])];
     }
     v.push(invoice("ar"));
@@ -1203,7 +1219,7 @@ fn all() -> Vec<Res> {
         Res {
             fixed: vec![("is_vendor", "true")],
             lookup_extra: vec!["currency", "terms_id", "tax_code_id"],
-            hidden: vec!["customer_class_id", "latitude", "longitude", "credit_limit", "salesperson_id", "price_list_id", "discount_percent", "bank_changed_by", "bank_confirmed_by"],
+            hidden: vec!["charge_interest", "customer_class_id", "latitude", "longitude", "credit_limit", "salesperson_id", "price_list_id", "discount_percent", "bank_changed_by", "bank_confirmed_by"],
             computed: vec![("bank_check", "(case when t.bank_changed_at is null then 'No details' when t.bank_confirmed_at is null then 'Waiting for a second person' else 'Confirmed' end)"), ("balance", "(select coalesce(sum(case i.doc_type when 'credit' then -i.open_base else i.open_base end),0) from invoices i where i.party_id = t.id and i.side = 'ap' and i.status = 'released') - (select coalesce(sum(p.unapplied_base),0) from payments p where p.party_id = t.id and p.side = 'ap' and p.status = 'released')")],
             ..base("vendors", "Vendors", "Vendor", "ap", "business_accounts", "code || ' ' || name", "code")
         },
@@ -1288,6 +1304,27 @@ fn all() -> Vec<Res> {
         &["match_text"],
         vec![text("match_text", "When the description contains").req().ls(), rf("account_id", "Book to account", "accounts").req().ls(), text("description", "Description").ls(), boolean("active", "Active").def("true").ls()],
     ));
+    v.push(doc_status_rules(Res {
+        search: vec!["number", "reference"],
+        number: Some(("bank_transfer", "BT-")),
+        fields: vec![
+            text("number", "Number").ro().ls(),
+            rf("from_bank_account_id", "From", "bank_accounts").req().ls(),
+            rf("to_bank_account_id", "To", "bank_accounts").req().ls(),
+            date("date", "Date").req().def("today").ls(),
+            money("amount", "Amount leaving").req().ls(),
+            money("to_amount", "Amount arriving, if another currency"),
+            dec("rate", "Exchange rate"),
+            text("reference", "Reference").ls(),
+            status(&["draft", "released", "void"]),
+        ],
+        hidden: vec!["journal_id"],
+        actions: vec![
+            act("release", "Release", &["draft"], "cash.post").primary(),
+            act("void", "Void", &["released"], "cash.post").confirm("Reverse this transfer?").params(vec![date("date", "Date").req().def("today")]),
+        ],
+        ..base("bank_transfers", "Bank transfers", "Bank transfer", "cash", "bank_transfers", "number", "date desc, number desc")
+    }));
     v.push(doc_status_rules(Res {
         search: vec!["number", "description"],
         number: Some(("cash_txn", "CASH-")),

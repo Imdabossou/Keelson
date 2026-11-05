@@ -509,3 +509,145 @@ async fn a_discount_can_be_for_a_class_of_customer_or_item_and_reorder_counts_wh
     let line = req["lines"].as_array().unwrap().iter().find(|l| l["item_id"] == json!(item)).expect("on the requisition").clone();
     assert_eq!(num(&line["qty"]), d("3"), "up to the reorder point from 2 available: {req}");
 }
+
+async fn gl2(w: &mut World, code: &str) -> rust_decimal::Decimal { gl(&mut w.c, code).await }
+
+#[tokio::test]
+async fn money_moves_between_bank_accounts_and_can_be_put_back() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let sav = w.c.lookup_id("accounts", "1010").await;
+    let saver = w.c.make("bank_accounts", json!({"code":"SAV","name":"Savings","account_id":sav,"currency":"GBP"})).await;
+    let today = chrono::Local::now().date_naive();
+    let bank = w.bank.clone();
+    let t = w.c.make("bank_transfers", json!({"from_bank_account_id":bank,"to_bank_account_id":saver,"date":today,"amount":"250"})).await;
+    let (b0, s0) = (gl2(&mut w, "1000").await, gl2(&mut w, "1010").await);
+    w.c.act("bank_transfers", &t, "release", json!({})).await;
+    assert_eq!(gl2(&mut w, "1000").await - b0, d("-250"));
+    assert_eq!(gl2(&mut w, "1010").await - s0, d("250"));
+    assert_books_balance(&mut w.c).await;
+    w.c.act("bank_transfers", &t, "void", json!({"date":today})).await;
+    assert_eq!(gl2(&mut w, "1010").await, s0);
+    // To itself, or different amounts in one currency, is refused.
+    assert_ne!(w.c.call("POST", "/api/r/bank_transfers", Some(json!({"from_bank_account_id":saver,"to_bank_account_id":saver,"date":today,"amount":"1"}))).await.0, StatusCode::OK);
+    let wrong = w.c.make("bank_transfers", json!({"from_bank_account_id":bank,"to_bank_account_id":saver,"date":today,"amount":"10","to_amount":"11"})).await;
+    assert_eq!(w.c.act_raw("bank_transfers", &wrong, "release", json!({})).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    // Another currency: 100 GBP becomes 115 EUR in the euro account, and the books still add up in pounds.
+    let gl3 = w.c.make("accounts", json!({"code":"1030","name":"Euro bank","type":"asset","section":"Cash and bank"})).await;
+    let euro = w.c.make("bank_accounts", json!({"code":"EUR","name":"Euro","account_id":gl3,"currency":"EUR"})).await;
+    let abroad = w.c.make("bank_transfers", json!({"from_bank_account_id":bank,"to_bank_account_id":euro,"date":today,"amount":"100"})).await;
+    assert_eq!(w.c.act_raw("bank_transfers", &abroad, "release", json!({})).await.0, StatusCode::UNPROCESSABLE_ENTITY, "how much arrives?");
+    w.c.call("PUT", &format!("/api/r/bank_transfers/{abroad}"), Some(json!({"to_amount":"115"}))).await;
+    w.c.act("bank_transfers", &abroad, "release", json!({})).await;
+    assert_eq!(gl2(&mut w, "1030").await, d("100"), "worth 100 pounds");
+    assert_eq!(num(&w.c.get(&format!("/api/r/bank_accounts/{euro}")).await["balance"]), d("115"), "and 115 euros");
+    assert_books_balance(&mut w.c).await;
+}
+
+#[tokio::test]
+async fn late_payment_interest_is_worked_out_by_day_and_never_charged_twice() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let late = w.c.make("customers", json!({"code":"LATE","name":"Late payer","charge_interest":true})).await;
+    let inv = w.c.make("ar_invoices", json!({"party_id":late,"date":"2026-01-01","due_date":"2026-01-31","lines":[{"description":"Work","qty":"1","unit_price":"1000"}]})).await;
+    w.c.act("ar_invoices", &inv, "release", json!({})).await;
+    // Someone not marked for it, also late, is left alone.
+    let polite = w.c.make("ar_invoices", json!({"party_id":w.customer,"date":"2026-01-01","due_date":"2026-01-31","lines":[{"description":"Work","qty":"1","unit_price":"1000"}]})).await;
+    w.c.act("ar_invoices", &polite, "release", json!({})).await;
+    let url = "/api/r/ar_invoices/actions/charge_interest";
+    // 30 days overdue at 8%: 1000 x 0.08 x 30 / 365 = 6.58. A VAT rate would add to it, so it must carry none.
+    w.c.post(url, json!({"date":"2026-03-02","annual_percent":"8"})).await;
+    let list = w.c.get("/api/r/ar_invoices?filter.reference=Late%20payment%20interest").await;
+    assert_eq!(list["total"], json!(1), "{list}");
+    let charge = w.c.get(&format!("/api/r/ar_invoices/{}", list["rows"][0]["id"].as_str().unwrap())).await;
+    assert_eq!(charge["party_id"], json!(late));
+    assert_eq!(num(&charge["total"]), d("6.58"), "{charge}");
+    assert_eq!(charge["status"], "released");
+    assert_eq!(gl2(&mut w, "4950").await, d("-6.58"));
+    assert_books_balance(&mut w.c).await;
+    // Again the same day: nothing new. Ten days on: only those ten. 1000 x 0.08 x 10 / 365 = 2.19.
+    w.c.post(url, json!({"date":"2026-03-02","annual_percent":"8"})).await;
+    assert_eq!(w.c.get("/api/r/ar_invoices?filter.reference=Late%20payment%20interest").await["total"], json!(1));
+    w.c.post(url, json!({"date":"2026-03-12","annual_percent":"8"})).await;
+    assert_eq!(gl2(&mut w, "4950").await, d("-8.77"));
+    assert_eq!(w.c.call("POST", url, Some(json!({"date":"2026-03-12","annual_percent":"0"}))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    // Interest does not earn interest, and it stays off the VAT return.
+    let ret = w.c.make("tax_returns", json!({"from_date":"2026-03-01","to_date":"2026-03-31"})).await;
+    w.c.act("tax_returns", &ret, "calculate", json!({})).await;
+    // The first return takes in the two invoices from January as late entries, and no interest.
+    assert_eq!(num(&w.c.get(&format!("/api/r/tax_returns/{ret}")).await["box6"]), d("2000"));
+}
+
+#[tokio::test]
+async fn unapplied_money_settles_the_oldest_documents_first() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let make = |date: &str, due: &str, price: &str, w: &World| json!({"party_id":w.customer,"date":date,"due_date":due,"lines":[{"description":"X","qty":"1","unit_price":price}]});
+    let new = w.c.make("ar_invoices", make("2026-03-01", "2026-03-31", "100", &w)).await;
+    w.c.act("ar_invoices", &new, "release", json!({})).await;
+    let old = w.c.make("ar_invoices", make("2026-01-01", "2026-01-31", "60", &w)).await;
+    w.c.act("ar_invoices", &old, "release", json!({})).await;
+    let pay = w.c.make("ar_payments", json!({"party_id":w.customer,"bank_account_id":w.bank,"date":"2026-04-01","amount":"80"})).await;
+    w.c.act("ar_payments", &pay, "release", json!({})).await;
+    let said = w.c.post("/api/r/ar_payments/actions/auto_apply", json!({"date":"2026-04-02"})).await;
+    assert!(said.to_string().contains("settling 80"), "{said}");
+    // 60 clears the oldest, and the last 20 goes on the newer one.
+    assert_eq!(num(&w.c.get(&format!("/api/r/ar_invoices/{old}")).await["open_balance"]), d("0"));
+    assert_eq!(num(&w.c.get(&format!("/api/r/ar_invoices/{new}")).await["open_balance"]), d("80"));
+    assert_eq!(num(&w.c.get(&format!("/api/r/ar_payments/{pay}")).await["unapplied"]), d("0"));
+    // A credit note goes the same way.
+    let cr = w.c.make("ar_invoices", json!({"party_id":w.customer,"date":"2026-04-01","doc_type":"credit","lines":[{"description":"X","qty":"1","unit_price":"30"}]})).await;
+    w.c.act("ar_invoices", &cr, "release", json!({})).await;
+    w.c.post("/api/r/ar_payments/actions/auto_apply", json!({"date":"2026-04-02"})).await;
+    assert_eq!(num(&w.c.get(&format!("/api/r/ar_invoices/{new}")).await["open_balance"]), d("50"));
+    assert_eq!(num(&w.c.get(&format!("/api/r/ar_invoices/{cr}")).await["open_balance"]), d("0"));
+    assert_books_balance(&mut w.c).await;
+    // Run again and nothing changes.
+    assert!(w.c.post("/api/r/ar_payments/actions/auto_apply", json!({"date":"2026-04-02"})).await.to_string().contains("Made 0"));
+}
+
+#[tokio::test]
+async fn a_posted_entry_can_be_moved_to_the_right_account_with_a_trail() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let (rent, travel, ar) = (w.c.lookup_id("accounts", "6100").await, w.c.lookup_id("accounts", "6400").await, w.c.lookup_id("accounts", "1100").await);
+    let bill = w.c.make("ap_bills", json!({"party_id":w.vendor,"lines":[{"description":"Train","qty":"1","unit_price":"90","account_id":rent}]})).await;
+    w.c.act("ap_bills", &bill, "release", json!({})).await;
+    let journal = w.c.get(&format!("/api/r/ap_bills/{bill}")).await["journal_id"].clone();
+    let j = journal.as_str().unwrap_or_default().to_string();
+    let today = chrono::Local::now().date_naive();
+    let go = |from: &String, to: &String, amount: &str| json!({"from_account":from,"to_account":to,"amount":amount,"date":today});
+    // Too much, a control account, or an account the journal never touched: refused.
+    assert_eq!(w.c.act_raw("journals", &j, "reclassify", go(&rent, &travel, "91")).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(w.c.act_raw("journals", &j, "reclassify", go(&rent, &ar, "1")).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(w.c.act_raw("journals", &j, "reclassify", go(&travel, &rent, "1")).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    let made = w.c.act("journals", &j, "reclassify", go(&rent, &travel, "60")).await["redirect"]["id"].as_str().unwrap().to_string();
+    assert_eq!(gl2(&mut w, "6100").await, d("30"));
+    assert_eq!(gl2(&mut w, "6400").await, d("60"));
+    assert!(w.c.get(&format!("/api/r/journals/{made}")).await["description"].as_str().unwrap().contains("Reclassified from"));
+    // Only what is left of it can move.
+    assert_eq!(w.c.act_raw("journals", &j, "reclassify", go(&rent, &travel, "31")).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    w.c.act("journals", &j, "reclassify", go(&rent, &travel, "30")).await;
+    assert_eq!(gl2(&mut w, "6100").await, d("0"));
+    assert_books_balance(&mut w.c).await;
+}
+
+#[tokio::test]
+async fn statements_go_to_everyone_with_a_balance_in_one_run() {
+    let mut st = state().await;
+    let outbox = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    st.mailer = keelson::mail::Mailer::Capture(outbox.clone());
+    let mut w = world(&st).await;
+    let a = w.c.make("customers", json!({"code":"A1","name":"Has email","email":"a@example.com"})).await;
+    let b = w.c.make("customers", json!({"code":"B1","name":"No email"})).await;
+    w.c.make("customers", json!({"code":"C9","name":"Nothing owed","email":"c@example.com"})).await;
+    for p in [&a, &b] {
+        let i = w.c.make("ar_invoices", json!({"party_id":p,"lines":[{"description":"X","qty":"1","unit_price":"5"}]})).await;
+        w.c.act("ar_invoices", &i, "release", json!({})).await;
+    }
+    let said = w.c.post("/api/r/customers/actions/email_statements", json!({"from":"2026-01-01"})).await;
+    assert!(said.to_string().contains("Sent 1 statements") && said.to_string().contains("No email"), "{said}");
+    let sent = outbox.lock().unwrap();
+    assert_eq!(sent.iter().filter(|m| m.subject.contains("Statement")).count(), 1);
+    assert_eq!(sent.last().unwrap().to, "a@example.com");
+}

@@ -249,6 +249,13 @@ pub async fn dispatch(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action
             let counted = p_dec(p, "counted")?.ok_or_else(|| AppError::Rule("Enter what is in the drawer.".into()))?;
             Box::pin(crate::pos::close(c, ctx, id, counted)).await?;
         }
+        ("bank_transfers", "release") => crate::treasury::release_transfer(c, ctx, id).await?,
+        ("bank_transfers", "void") => crate::treasury::void_transfer(c, ctx, id, p_date(p, "date")?).await?,
+        ("journals", "reclassify") => {
+            let amount = p_dec(p, "amount")?.ok_or_else(|| AppError::Rule("Enter an amount.".into()))?;
+            let made = crate::treasury::reclassify(c, ctx, id, p_uuid(p, "from_account")?, p_uuid(p, "to_account")?, amount, p_date(p, "date")?).await?;
+            return Ok(go("journals", made));
+        }
         ("contracts", "activate") => crate::contracts::activate(c, id).await?,
         ("contracts", "renew") => {
             crate::contracts::renew(c, id).await?;
@@ -448,11 +455,47 @@ pub async fn run_collection(ctx: Ctx, State(st): State<AppState>, Path((name, ac
     if r.name == "rti_submissions" && action == "submit_eps" {
         return Ok(Json(crate::rti::submit(&ctx, &st, "eps", None, Some(p_date(&p, "date")?)).await?));
     }
+    if r.name == "customers" && action == "email_statements" {
+        return statement_run(&ctx, &st, &p).await;
+    }
     let mut tx = ctx.begin(&st).await?;
     let msg = dispatch_collection(&mut tx, &ctx, r.name, &action, &p).await?;
     gl::audit(&mut tx, &ctx, r.name, None, &action, None, Some(&json!({"result": msg}))).await?;
     tx.commit().await?;
     Ok(Json(json!({"message": msg})))
+}
+
+/// Statements for everyone who has a balance. Each goes on its own, so one bad address does not stop the rest.
+async fn statement_run(ctx: &Ctx, st: &AppState, p: &Value) -> Result<Json<Value>> {
+    if !st.mailer.enabled() {
+        return rule("Email is not set up on this server.");
+    }
+    let mut tx = ctx.begin(st).await?;
+    let rows = sqlx::query(
+        "select b.id, b.name, b.email from business_accounts b where b.is_customer and b.active
+           and (select coalesce(sum(case i.doc_type when 'credit' then -i.open_base else i.open_base end), 0) from invoices i where i.party_id = b.id and i.side = 'ar' and i.status = 'released') <> 0
+         order by b.code",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let (mut sent, mut skipped) = (0, vec![]);
+    for r in &rows {
+        let name: String = r.get("name");
+        if r.get::<Option<String>, _>("email").is_none() {
+            skipped.push(name);
+            continue;
+        }
+        match crate::documents::email_statement(ctx, st, r.get("id"), &json!({"from": p.get("from")})).await {
+            Ok(_) => sent += 1,
+            Err(e) => {
+                tracing::error!("statement failed: {e:#}");
+                skipped.push(name);
+            }
+        }
+    }
+    let message = if skipped.is_empty() { format!("Sent {sent} statements.") } else { format!("Sent {sent} statements. Not sent: {}.", skipped.join(", ")) };
+    Ok(Json(json!({"message": message})))
 }
 
 pub async fn dispatch_collection(c: &mut PgConnection, ctx: &Ctx, res: &str, action: &str, p: &Value) -> Result<String> {
@@ -473,6 +516,12 @@ pub async fn dispatch_collection(c: &mut PgConnection, ctx: &Ctx, res: &str, act
         ("dunning_letters", "run") => crate::documents::dunning_run(c, p_date(p, "date")?).await,
         ("recurring_templates", "run_due") => crate::processes::run_due(c, ctx, p_date(p, "through")?, None).await,
         ("service_appointments", "plan_routes") => crate::routes::plan(c, p_date(p, "date")?).await,
+        ("ar_invoices", "charge_interest") => {
+            let rate = p_dec(p, "annual_percent")?.ok_or_else(|| AppError::Rule("Enter a yearly rate.".into()))?;
+            Box::pin(crate::treasury::charge_interest(c, ctx, p_date(p, "date")?, rate)).await
+        }
+        ("ar_payments", "auto_apply") => crate::treasury::auto_apply(c, ctx, "ar", p_date(p, "date")?).await,
+        ("ap_payments", "auto_apply") => crate::treasury::auto_apply(c, ctx, "ap", p_date(p, "date")?).await,
         ("contracts", "run_due") => Box::pin(crate::contracts::run_due(c, ctx, p_date(p, "through")?, None)).await,
         ("deferrals", "recognize") => crate::processes::recognize(c, ctx, p_date(p, "through")?).await,
         ("commission_entries", "settle") => crate::processes::settle_commissions(c, ctx, p_date(p, "through")?, p_uuid(p, "bank_account_id")?, p_date(p, "date")?).await,
@@ -507,6 +556,7 @@ async fn close_period(c: &mut PgConnection, id: Uuid) -> Result<()> {
         ("payments", "payments"),
         ("cash_txns", "cash transactions"),
         ("stock_docs", "stock adjustments"),
+        ("bank_transfers", "bank transfers"),
         ("shipments", "shipments"),
         ("receipts", "receipts"),
     ] {

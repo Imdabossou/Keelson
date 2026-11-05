@@ -80,6 +80,7 @@ const CHART: &[ChartLine] = &[
     ("6720", "Bad debts", "expense", "Overheads", None, &["bad_debts"]),
     ("6600", "Sales commissions", "expense", "Overheads", None, &["commission_expense"]),
     ("6900", "General expenses", "expense", "Overheads", None, &["expense"]),
+    ("4950", "Interest charged", "income", "Other income", None, &["interest_income"]),
     ("6950", "Cash over and short", "expense", "Overheads", None, &["cash_over_short"]),
     ("7000", "Depreciation", "expense", "Overheads", None, &[]),
 ];

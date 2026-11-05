@@ -51,6 +51,7 @@ pub mod pos;
 pub mod routes;
 pub mod explore;
 pub mod opening;
+pub mod treasury;
 pub mod web;
 pub mod webhooks;
 pub mod workflow;
