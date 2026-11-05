@@ -53,9 +53,27 @@ pub async fn check(c: &mut PgConnection, resource: &str, action: &str, row: &Val
     Ok(None)
 }
 
-/// Runs after an action, in its transaction. Tasks are written now; emails come back to be sent once it has committed.
+/// Fills `{{field}}` from the record. Only plain values, and only into plain text.
+pub fn fill(template: &str, row: &Value) -> String {
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(i) = rest.find("{{") {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 2..];
+        let Some(end) = after.find("}}") else {
+            out.push_str(&rest[i..]);
+            return out;
+        };
+        out.push_str(&text_of(row.get(after[..end].trim()).unwrap_or(&Value::Null)));
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Runs after an event, in its transaction. Tasks and webhooks are queued now; emails come back to be sent once it has committed.
 pub async fn after(c: &mut PgConnection, ctx: &Ctx, resource: &str, action: &str, id: Uuid, row: &Value) -> Result<Vec<(String, String, String)>> {
-    let rules = sqlx::query("select name, field, op, value, effect, message, email_to from automation_rules where active and effect <> 'block' and resource = $1 and action = $2 order by name").bind(resource).bind(action).fetch_all(&mut *c).await?;
+    let rules = sqlx::query("select name, field, op, value, effect, message, email_to, email_body from automation_rules where active and effect <> 'block' and resource = $1 and action = $2 order by name").bind(resource).bind(action).fetch_all(&mut *c).await?;
     let mut mail = vec![];
     let label = row.get("number").map(text_of).filter(|s| !s.is_empty()).unwrap_or_else(|| id.to_string());
     for r in &rules {
@@ -63,14 +81,53 @@ pub async fn after(c: &mut PgConnection, ctx: &Ctx, resource: &str, action: &str
             continue;
         }
         let name: String = r.get("name");
-        let message = r.get::<Option<String>, _>("message").filter(|m| !m.trim().is_empty()).unwrap_or_else(|| name.clone());
-        if r.get::<String, _>("effect") == "task" {
-            sqlx::query("insert into activities (type, subject, due_date) values ('task', $1, current_date)").bind(format!("{message}: {label}")).execute(&mut *c).await?;
-        } else if let Some(to) = r.get::<Option<String>, _>("email_to").filter(|t| t.contains('@')) {
-            mail.push((to, format!("{message}: {label}"), format!("{name}\n\n{resource} {label} was changed by {} ({action}). Its status is now {}.\n", ctx.user_name, text_of(row.get("status").unwrap_or(&Value::Null)))));
+        let message = fill(&r.get::<Option<String>, _>("message").filter(|m| !m.trim().is_empty()).unwrap_or_else(|| name.clone()), row);
+        match r.get::<String, _>("effect").as_str() {
+            "task" => {
+                sqlx::query("insert into activities (type, subject, due_date) values ('task', $1, current_date)").bind(format!("{message}: {label}")).execute(&mut *c).await?;
+            }
+            "webhook" => crate::webhooks::emit(c, resource, action, id, row).await?,
+            _ => {
+                if let Some(to) = r.get::<Option<String>, _>("email_to").filter(|t| t.contains('@')) {
+                    let body = match r.get::<Option<String>, _>("email_body").filter(|b| !b.trim().is_empty()) {
+                        Some(b) => fill(&b, row),
+                        None => format!("{name}\n\n{resource} {label} was changed by {} ({action}). Its status is now {}.\n", ctx.user_name, text_of(row.get("status").unwrap_or(&Value::Null))),
+                    };
+                    mail.push((to, format!("{message}: {label}"), body));
+                }
+            }
         }
     }
     Ok(mail)
+}
+
+/// A record was created or edited. Rules named `created`, `updated` or `changed:field` apply, and a blocking one stops the save.
+pub async fn on_change(c: &mut PgConnection, ctx: &Ctx, resource: &str, id: Uuid, before: Option<&Value>, row: &Value) -> Result<Vec<(String, String, String)>> {
+    let events: Vec<String> = sqlx::query_scalar("select distinct action from automation_rules where active and resource = $1 and (action in ('created','updated') or action like 'changed:%')").bind(resource).fetch_all(&mut *c).await?;
+    let mut mail = vec![];
+    for event in events {
+        let applies = match (event.as_str(), before) {
+            ("created", None) | ("updated", Some(_)) => true,
+            (e, Some(old)) => e.strip_prefix("changed:").is_some_and(|f| old.get(f.trim()) != row.get(f.trim())),
+            _ => false,
+        };
+        if !applies {
+            continue;
+        }
+        if let Some(why) = check(c, resource, &event, row).await? {
+            return crate::error::rule(why);
+        }
+        mail.extend(after(c, ctx, resource, &event, id, row).await?);
+    }
+    Ok(mail)
+}
+
+pub async fn send_all(st: &crate::AppState, mail: Vec<(String, String, String)>) {
+    for (to, subject, text) in mail {
+        if let Err(e) = st.mailer.send(&to, &subject, text).await {
+            tracing::error!("rule email failed: {e:#}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -90,6 +147,8 @@ mod tests {
         assert!(!matches(&row, Some("status"), "gt", Some("a")), "text has no order here");
         assert!(matches(&row, Some("status"), "ne", Some("released")));
         assert!(matches(&row, None, "always", None));
+        assert_eq!(fill("Order {{ status }} for {{n}}, {{nothing}}!", &row), "Order draft for 7, !");
+        assert_eq!(fill("no end {{status", &row), "no end {{status");
         assert!(!matches(&row, Some("status"), "sideways", None));
     }
 }

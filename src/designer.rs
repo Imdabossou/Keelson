@@ -274,6 +274,12 @@ async fn saved(c: &mut PgConnection, id: Uuid) -> Result<Definition> {
     serde_json::from_value(v).map_err(|_| AppError::Rule("This report's definition cannot be read. Open and save it again.".into()))
 }
 
+/// A saved report's rows, for schedules and exports.
+pub async fn run_definition(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<Value> {
+    let def = saved(c, id).await?;
+    execute(c, ctx, &def).await
+}
+
 pub async fn run_saved(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>) -> Result<Json<Value>> {
     let mut tx = ctx.begin(&st).await?;
     let def = saved(&mut tx, id).await?;

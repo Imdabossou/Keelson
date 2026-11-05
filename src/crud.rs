@@ -211,7 +211,7 @@ fn build_where(r: &Res, q: &HashMap<String, String>) -> ListQuery {
     ListQuery { where_sql: w, binds }
 }
 
-async fn list_rows(c: &mut PgConnection, r: &Res, q: &HashMap<String, String>, limit: i64, offset: i64) -> Result<(Vec<Value>, i64)> {
+pub async fn list_rows(c: &mut PgConnection, r: &Res, q: &HashMap<String, String>, limit: i64, offset: i64) -> Result<(Vec<Value>, i64)> {
     let lq = build_where(r, q);
     let order = checked_order(r, q.get("sort").map(String::as_str), q.get("dir").map(String::as_str));
     let sql = format!("select {} from {} t where {} order by {order} limit {limit} offset {offset}", row_expr(r), r.table, lq.where_sql);
@@ -325,6 +325,10 @@ fn clean(fields: &[Field], body: &Map<String, Value>, creating: bool) -> Result<
             }
             Some(Value::Null) if fld.required => return rule(format!("{} is required.", fld.label)),
             Some(v) => {
+                // The list on screen is enforced here too, since the API takes anything.
+                if fld.kind == "enum" && !fld.options.is_empty() && !v.is_null() && !fld.options.contains(&v.as_str().map_or_else(|| v.to_string(), str::to_string).as_str()) {
+                    return rule(format!("{} cannot be that. Choose from: {}.", fld.label, fld.options.join(", ")));
+                }
                 out.insert(fld.name.to_string(), v.clone());
             }
             None if creating && fld.required && fld.default.is_none() => {
@@ -574,7 +578,9 @@ pub async fn create(ctx: Ctx, State(st): State<AppState>, Path(name): Path<Strin
     guard_admin_write(&ctx, r, &body)?;
     let id = create_record(&mut tx, &ctx, r, body).await?;
     let row = read_row(&mut tx, r, id).await?;
+    let mail = crate::automation::on_change(&mut tx, &ctx, r.name, id, None, &row).await?;
     tx.commit().await?;
+    crate::automation::send_all(&st, mail).await;
     Ok(Json(row))
 }
 
@@ -639,7 +645,9 @@ pub async fn update(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Path
     }
     let after = read_row(&mut tx, r, id).await?;
     gl::audit(&mut tx, &ctx, r.name, Some(id), "update", Some(&before), Some(&after)).await?;
+    let mail = crate::automation::on_change(&mut tx, &ctx, r.name, id, Some(&before), &after).await?;
     tx.commit().await?;
+    crate::automation::send_all(&st, mail).await;
     Ok(Json(after))
 }
 
@@ -744,6 +752,12 @@ async fn resolve_ref(tx: &mut Tx, target: &str, text: &str) -> Result<Value> {
 /// All-or-nothing CSV import. A single bad row rejects the whole file and names the row.
 pub async fn import_csv(ctx: Ctx, State(st): State<AppState>, Path(name): Path<String>, body: String) -> Result<Json<Value>> {
     let r = res(&name)?;
+    let count = import_text(&ctx, &st, r, body).await?;
+    Ok(Json(json!({"imported": count})))
+}
+
+/// All or nothing: one bad row stops the whole file, and says which row.
+pub async fn import_text(ctx: &Ctx, st: &AppState, r: &'static Res, body: String) -> Result<i64> {
     ctx.need_res(r, "write")?;
     if !r.importable {
         return rule(format!("{} cannot be imported.", r.title));
@@ -754,10 +768,10 @@ pub async fn import_csv(ctx: Ctx, State(st): State<AppState>, Path(name): Path<S
         .iter()
         .map(|h| r.fields.iter().find(|f| f.name.eq_ignore_ascii_case(h) || f.label.eq_ignore_ascii_case(h)))
         .collect();
-    let mut tx = ctx.begin(&st).await?;
+    let mut tx = ctx.begin(st).await?;
     let defs = custom_defs(&mut tx, r).await?;
     let custom_cols: Vec<Option<String>> = headers.iter().map(|h| defs.iter().find(|d| d.name.eq_ignore_ascii_case(h) || d.label.eq_ignore_ascii_case(h)).map(|d| d.name.clone())).collect();
-    let mut count = 0;
+    let mut count = 0i64;
     for (i, rec) in rd.records().enumerate() {
         let row_no = i + 2;
         let rec = rec.map_err(|e| AppError::BadRequest(format!("Row {row_no}: {e}")))?;
@@ -778,11 +792,11 @@ pub async fn import_csv(ctx: Ctx, State(st): State<AppState>, Path(name): Path<S
         if !custom.is_empty() {
             m.insert("custom".into(), Value::Object(custom));
         }
-        create_record(&mut tx, &ctx, r, m).await.map_err(|e| prefix_row(e, row_no))?;
+        create_record(&mut tx, ctx, r, m).await.map_err(|e| prefix_row(e, row_no))?;
         count += 1;
     }
     tx.commit().await?;
-    Ok(Json(json!({"imported": count})))
+    Ok(count)
 }
 
 fn prefix_row(e: AppError, row: usize) -> AppError {

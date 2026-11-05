@@ -50,12 +50,12 @@ async fn resolve(st: &AppState, host: &str, port: u16) -> std::result::Result<st
     Ok(first)
 }
 
-struct SftpTarget {
-    host: String,
-    port: u16,
-    user: String,
-    pin: Option<String>,
-    secret: String,
+pub struct SftpTarget {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub pin: Option<String>,
+    pub secret: String,
 }
 
 async fn open_sftp(st: &AppState, t: &SftpTarget) -> std::result::Result<(russh::client::Handle<PinnedKey>, SftpSession), String> {
@@ -90,6 +90,33 @@ async fn open_sftp(st: &AppState, t: &SftpTarget) -> std::result::Result<(russh:
     channel.request_subsystem(true, "sftp").await.map_err(|_| "The server does not offer SFTP.".to_string())?;
     let sftp = SftpSession::new(channel.into_stream()).await.map_err(|_| "The server does not offer SFTP.".to_string())?;
     Ok((session, sftp))
+}
+
+/// Puts a whole file in place: written under a temporary name and then renamed, so nobody watching the folder picks up half of it.
+pub async fn put_file(st: &AppState, t: &SftpTarget, dir: Option<&str>, name: &str, bytes: &[u8]) -> std::result::Result<(), String> {
+    if t.host.trim().is_empty() {
+        return Err("Enter the SFTP host.".to_string());
+    }
+    let (_session, sftp) = open_sftp(st, t).await?;
+    let part = join(dir, &format!("{name}.part"));
+    let done = join(dir, name);
+    let mut file = sftp.create(&part).await.map_err(|e| format!("The file could not be created: {e}."))?;
+    tokio::io::AsyncWriteExt::write_all(&mut file, bytes).await.map_err(|e| format!("The file could not be written: {e}."))?;
+    tokio::io::AsyncWriteExt::shutdown(&mut file).await.map_err(|e| format!("The file could not be finished: {e}."))?;
+    sftp.rename(&part, &done).await.map_err(|e| format!("The file could not be renamed: {e}."))?;
+    let _ = sftp.close().await;
+    Ok(())
+}
+
+/// Posts a file to an address a company chose, signed when there is a secret to sign with.
+pub async fn post_file(st: &AppState, url: &str, media: &str, secret: Option<&str>, name: &str, bytes: Vec<u8>) -> std::result::Result<(), String> {
+    let (client, parsed) = net::safe_client(url, st.cfg.allow_private_urls).await.map_err(|e| e.to_string())?;
+    let mut req = client.post(parsed).header("content-type", media).header("user-agent", "Keelson").header("x-keelson-file", name);
+    if let Some(s) = secret {
+        req = req.header("x-keelson-signature", signature(s, &bytes));
+    }
+    let res = req.body(bytes).send().await.map_err(|_| "The address could not be reached.".to_string())?;
+    if res.status().is_success() { Ok(()) } else { Err(format!("The address answered {}.", res.status().as_u16())) }
 }
 
 /// What the server presents, for a person to check with the partner and save.
@@ -143,17 +170,8 @@ async fn deliver(st: &AppState, d: &sqlx::postgres::PgRow) -> std::result::Resul
     match d.get::<String, _>("transport").as_str() {
         "sftp" => {
             let t = target(st, d)?;
-            let (_session, sftp) = open_sftp(st, &t).await?;
             let dir: Option<String> = d.get("out_dir");
-            // Written under a temporary name and then renamed, so a partner watching the folder never picks up half a file.
-            let part = join(dir.as_deref(), &format!("{name}.part"));
-            let done = join(dir.as_deref(), &name);
-            let mut file = sftp.create(&part).await.map_err(|e| format!("The file could not be created: {e}."))?;
-            tokio::io::AsyncWriteExt::write_all(&mut file, content.as_bytes()).await.map_err(|e| format!("The file could not be written: {e}."))?;
-            tokio::io::AsyncWriteExt::shutdown(&mut file).await.map_err(|e| format!("The file could not be finished: {e}."))?;
-            sftp.rename(&part, &done).await.map_err(|e| format!("The file could not be renamed: {e}."))?;
-            let _ = sftp.close().await;
-            Ok(())
+            put_file(st, &t, dir.as_deref(), &name, content.as_bytes()).await
         }
         kind @ ("https" | "as2") => {
             let url = d.get::<Option<String>, _>("url").ok_or("This partner has no address.")?;

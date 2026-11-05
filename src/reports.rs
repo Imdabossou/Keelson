@@ -709,7 +709,7 @@ async fn cash_forecast(c: &mut PgConnection) -> Result<Value> {
     Ok(json!({"columns": [col("week","Week starting","text"), col("money_in","Due from customers","money"), col("money_out","Due to vendors","money"), col("closing","Cash at end of week","money")], "rows": out}))
 }
 
-async fn build(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
+pub async fn build(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
     match name {
         "cash_forecast" => cash_forecast(c).await,
         "p32" => p32(c, q).await,
@@ -742,6 +742,22 @@ pub async fn run(ctx: Ctx, State(st): State<AppState>, Path(name): Path<String>,
     let out = build(&mut tx, &name, &q).await?;
     tx.commit().await?;
     Ok(Json(out))
+}
+
+pub async fn export_xlsx(ctx: Ctx, State(st): State<AppState>, Path(name): Path<String>, Query(q): Query<Q>) -> Result<Response> {
+    let m = report_meta(&name)?;
+    if !ctx.can_report(m.name, m.module) {
+        return Err(AppError::Forbidden("Your role does not allow this report.".into()));
+    }
+    let mut tx = ctx.begin(&st).await?;
+    let out = build(&mut tx, &name, &q).await?;
+    tx.commit().await?;
+    let table = crate::scenarios::Table {
+        columns: out["columns"].as_array().into_iter().flatten().map(|c| (c["key"].as_str().unwrap_or("").to_string(), c["label"].as_str().unwrap_or("").to_string(), c["kind"].as_str().unwrap_or("text").to_string())).collect(),
+        rows: out["rows"].as_array().cloned().unwrap_or_default(),
+    };
+    let bytes = crate::scenarios::to_xlsx(&table)?;
+    Ok(axum::response::IntoResponse::into_response(([(axum::http::header::CONTENT_TYPE, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".to_string()), (axum::http::header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}.xlsx\""))], bytes)))
 }
 
 pub async fn export(ctx: Ctx, State(st): State<AppState>, Path(name): Path<String>, Query(q): Query<Q>) -> Result<Response> {

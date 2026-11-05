@@ -953,6 +953,66 @@ fn all() -> Vec<Res> {
         vec![text("code", "Code").req().ls(), text("name", "Name").req().ls(), boolean("active", "Active").def("true").ls()],
     ));
     v.push(Res {
+        search: vec!["name"],
+        hidden: vec!["secret_enc"],
+        links: vec![Link { label: "Download", path: "/api/export-scenarios/{id}/download", when: vec![""] }],
+        fields: vec![
+            text("name", "Name").req().ls(),
+            en("source_kind", "From", &["screen", "report", "saved"]).def("saved").ls(),
+            text("source", "Screen or report name, like customers"),
+            rf("saved_report_id", "Saved report", "custom_reports"),
+            en("format", "As", &["csv", "json", "xlsx"]).def("csv").ls(),
+            en("destination", "Goes to", &["download", "email", "sftp", "https"]).def("download").ls(),
+            text("email_to", "Email to"),
+            text("url", "HTTPS address"),
+            text("sftp_host", "SFTP host"),
+            int("sftp_port", "SFTP port").def("22"),
+            text("sftp_user", "SFTP user"),
+            text("sftp_host_key", "SFTP host key, like SHA256:..."),
+            text("directory", "SFTP folder"),
+            f("last_run_at", "Last ran", "datetime").ro().ls(),
+            text("last_status", "Result").ro().ls(),
+            text("last_message", "Said").ro(),
+        ],
+        actions: vec![
+            act("run", "Run now", &[], "admin.write").primary(),
+            act("set_export_secret", "Set password, key or secret", &[], "admin.write").params(vec![long("secret", "Password, private key or signing secret").req()]),
+        ],
+        ..base("export_scenarios", "Data exports", "Data export", "admin", "export_scenarios", "name", "name")
+    });
+    v.push(Res {
+        search: vec!["name"],
+        fields: vec![text("name", "Name").req().ls(), text("resource", "Screen to import into, like customers").req().ls()],
+        lines: Some(Lines {
+            table: "import_mappings",
+            fk: "scenario_id",
+            title: "Columns",
+            fixed: false,
+            fields: vec![text("field", "Our field").req(), text("source_column", "Their column"), text("constant", "Or always this value")],
+        }),
+        actions: vec![act("run", "Import a file", &[], "admin.write").primary().params(vec![long("csv", "Paste the CSV file").req()])],
+        ..base("import_scenarios", "Data imports", "Data import", "admin", "import_scenarios", "name", "name")
+    });
+    v.push(Res {
+        search: vec!["name"],
+        hidden: vec!["created_by"],
+        fields: vec![
+            text("name", "Name").req().ls(),
+            en("what", "Does", &["export", "report_email", "report_alert", "action"]).req().ls(),
+            rf("export_scenario_id", "Export to run", "export_scenarios"),
+            rf("saved_report_id", "Saved report", "custom_reports"),
+            text("email_to", "Email to"),
+            en("action_key", "Job to run", &["recurring_templates.run_due", "deferrals.recognize", "assets.depreciate", "fx_revaluations.run", "dunning_letters.run", "production_orders.schedule_plant", "pension_letters.enrol_due", "requisitions.replenish"]),
+            en("frequency", "How often", &["hourly", "daily", "weekly", "monthly"]).def("daily").ls(),
+            f("next_run_at", "Next run", "datetime").req().ls(),
+            boolean("active", "Active").def("true").ls(),
+            f("last_run_at", "Last ran", "datetime").ro().ls(),
+            text("last_status", "Result").ro().ls(),
+            text("last_message", "Said").ro(),
+        ],
+        ..base("automation_schedules", "Automation schedules", "Automation schedule", "admin", "automation_schedules", "name", "next_run_at")
+    });
+    v.push(Res {
         search: vec!["name", "kind"],
         can_create: false,
         can_edit: false,
@@ -1007,16 +1067,17 @@ fn all() -> Vec<Res> {
         fields: vec![
             text("name", "Name").req().ls(),
             text("resource", "Screen, like ar_invoices").req().ls(),
-            text("action", "When this happens, like release").req().ls(),
+            text("action", "When: created, updated, changed:field, enter:stage, or an action like release").req().ls(),
             text("field", "Only if this field").ls(),
             en("op", "Is", &["always", "eq", "ne", "gt", "lt", "empty", "not_empty"]).def("always").ls(),
             text("value", "This value").ls(),
-            en("effect", "Then", &["block", "task", "email"]).req().ls(),
-            text("message", "Message"),
+            en("effect", "Then", &["block", "task", "email", "webhook"]).req().ls(),
+            text("message", "Message. {{number}} fills in a field"),
             text("email_to", "Email to"),
+            long("email_body", "Email text. {{status}} fills in a field"),
             boolean("active", "Active").def("true").ls(),
         ],
-        ..base("automation_rules", "Rules", "Rule", "admin", "automation_rules", "name", "name")
+        ..base("automation_rules", "Business events", "Business event", "admin", "automation_rules", "name", "name")
     });
     v.push(Res {
         search: vec!["name", "url"],

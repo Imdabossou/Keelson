@@ -94,6 +94,9 @@ async fn main() -> Result<()> {
                         if let Err(e) = keelson::edi_transport::collect_due(&sender, &sender_owner).await {
                             tracing::error!("EDI collecting: {e:#}");
                         }
+                        if let Err(e) = keelson::scenarios::schedules_due(&sender, &sender_owner).await {
+                            tracing::error!("schedules: {e:#}");
+                        }
                         if let Err(e) = keelson::rti::poll_due(&sender, &sender_owner).await {
                             tracing::error!("HMRC polling: {e:#}");
                         }
