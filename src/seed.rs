@@ -11,8 +11,8 @@ const TRIAL_DAYS: i32 = 30;
 pub const ROLE_TEMPLATES: &[(&str, &[&str])] = &[
     ("Administrator", &["*"]),
     ("Accountant", &["gl.*", "ar.*", "ap.*", "cash.*", "assets.*", "expenses.*", "inventory.read", "sales.read", "purchasing.read", "projects.read"]),
-    ("Sales", &["sales.*", "crm.*", "ar.read", "inventory.read"]),
-    ("Purchasing", &["purchasing.*", "ap.read", "inventory.read"]),
+    ("Sales", &["sales.*", "crm.*", "ar.read", "inventory.read", "screen:customers=edit"]),
+    ("Purchasing", &["purchasing.*", "ap.read", "inventory.read", "screen:vendors=edit"]),
     ("Warehouse", &["inventory.*", "manufacturing.*", "sales.read", "purchasing.read"]),
     ("Projects", &["projects.*", "ar.read"]),
     ("Payroll", &["payroll.*", "projects.read"]),

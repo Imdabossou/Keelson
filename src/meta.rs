@@ -512,7 +512,7 @@ fn all() -> Vec<Res> {
             act("close", "Close period", &["open"], "gl.post").confirm("Close this period? Nothing can post into it until it is reopened."),
             act("reopen", "Reopen period", &["closed"], "gl.post").confirm("Reopen this closed period?"),
         ],
-        collection_actions: vec![act("generate_year", "Generate year", &[], "gl.post").params(vec![int("year", "Calendar year").req()])],
+        collection_actions: vec![act("close_year", "Close a year", &[], "gl.post").confirm("Close every period of this financial year? Nothing can post into it until a period is reopened.").params(vec![date("year_end", "Last day of the year").req()]), act("generate_year", "Generate year", &[], "gl.post").params(vec![int("year", "Calendar year").req()])],
         ..base("fiscal_periods", "Financial periods", "Financial period", "gl", "fiscal_periods", "name", "start_date desc")
     });
     v.push(master(
@@ -2440,8 +2440,8 @@ fn all() -> Vec<Res> {
         printable: false,
         fields: vec![
             text("number", "Number").ro().ls(),
-            date("tax_year_start", "Tax year starts").req().ls(),
-            int("period_no", "Period number").req().ls(),
+            date("tax_year_start", "Tax year starts").req().def("tax_year_now").ls(),
+            int("period_no", "Period number").req().def("tax_month_now").ls(),
             en("periods_per_year", "Pay frequency", &["12", "52", "26", "13"]).def("12").ls(),
             date("pay_date", "Pay date").req().def("today").ls(),
             date("period_start", "Period from, blank for the pay date's month"),

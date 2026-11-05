@@ -98,6 +98,7 @@ function actionFits(a, rec) {
     case 'write_off': return n('open_balance') > 0;
     case 'undo': return 'unapplied' in rec ? n('unapplied') !== n('amount') : n('open_balance') !== n('total');
     case 'void': return !('open_balance' in rec) || n('open_balance') === n('total');
+    case 'bill_subcontract': return n('subcontract_cost') > 0;
     case 'email': return f.email !== false;
     case 'pay_link': return f.card_payments !== false && rec.doc_type !== 'credit' && n('open_balance') > 0;
     default: return true;
@@ -117,7 +118,21 @@ function defaultValue(f) {
   if (f.default === 'today') return today();
   if (f.default === 'company_tax') return (state.meta && state.meta.default_tax_code) || '';
   if (f.default === 'base') return (state.me && state.me.tenant && state.me.tenant.base_currency) || '';
-  if (f.default === 'year_start') return new Date().getFullYear() + '-01-01';
+  if (f.default === 'year_start') {
+    const now = new Date();
+    const m = (state.meta && state.meta.year_start_month) || 1;
+    const y = now.getMonth() + 1 >= m ? now.getFullYear() : now.getFullYear() - 1;
+    return `${y}-${String(m).padStart(2, '0')}-01`;
+  }
+  // The UK tax year starts on 6 April, and tax month one runs to 5 May.
+  if (f.default === 'tax_year_now' || f.default === 'tax_month_now') {
+    const now = new Date();
+    const [mo, day] = [now.getMonth() + 1, now.getDate()];
+    const started = mo > 4 || (mo === 4 && day >= 6);
+    if (f.default === 'tax_year_now') return `${started ? now.getFullYear() : now.getFullYear() - 1}-04-06`;
+    const inMonth = day >= 6 ? mo : mo - 1;
+    return String(((inMonth - 4 + 12) % 12) + 1);
+  }
   if (f.default === 'this_year') return String(new Date().getFullYear());
   if (f.default === 'true') return true;
   if (f.default === 'false') return false;
@@ -237,6 +252,8 @@ function fieldInput(f, rec, disabled, onChange, opts = {}) {
   }
   if (f.kind === 'longtext') return h('textarea', { disabled, id: opts.id, 'aria-label': f.label, oninput: (e) => set(e.target.value) }, v ?? '');
   if (f.kind === 'tags') return h('input', { type: 'text', disabled, id: opts.id, value: (v || []).join(', '), placeholder: 'For example: gl.read, sales.*', onchange: (e) => set(e.target.value.split(',').map((s) => s.trim()).filter(Boolean)) });
+  // An empty date that can't be changed shows nothing, rather than a pattern to type into.
+  if (f.kind === 'date' && disabled && !v) return h('input', { type: 'text', disabled, id: opts.id, 'aria-label': f.label, value: '' });
   if (f.kind === 'date') return h('input', { type: 'date', disabled, id: opts.id, 'aria-label': f.label, value: v ? String(v).slice(0, 10) : '', onchange: (e) => set(e.target.value) });
   if (f.kind === 'datetime') return h('input', { type: 'text', disabled: true, value: fmtDateTime(v) });
   if (f.kind === 'datetime_edit') {
@@ -1915,6 +1932,8 @@ function settingsScreen() {
       h('div', { class: 'field' }, h('label', {}, 'Plan'), h('div', { class: 'value' }, nice(t.plan))),
       t.plan === 'trial' && t.trial_ends_at ? h('div', { class: 'field' }, h('label', {}, 'Trial ends'), h('div', { class: 'value' }, fmtDate(t.trial_ends_at))) : null,
       h('div', { class: 'field' }, h('label', {}, 'Your role'), h('div', { class: 'value' }, t.role)),
+      can('admin.write') ? h('div', { class: 'field' }, h('label', {}, 'Financial year starts in'), h('select', { 'aria-label': 'Financial year starts in', onchange: guard(async (e) => { await api('POST', '/admin/company', { year_start_month: Number(e.target.value) }); await loadSession(); setMsg('Saved.', 'ok'); }) },
+        ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'].map((name, i) => h('option', { value: i + 1, selected: (state.meta.year_start_month || 1) === i + 1 }, name)))) : null,
       can('admin.write') ? field({ name: 'default_tax_code_id', label: 'Usual tax for new items, customers and vendors', kind: 'ref', target: 'tax_codes' }, usualTax, false, guard(async () => { if (usualTax.default_tax_code_id) { await api('POST', '/admin/company', { default_tax_code_id: usualTax.default_tax_code_id }); await loadSession(); setMsg('Saved.', 'ok'); } })) : null,
       can('admin.write') ? h('div', { class: 'field check' }, h('input', { type: 'checkbox', id: 'req2fa', checked: !!t.require_2fa, onchange: guard(async (e) => {
         try { await api('POST', '/admin/company', { require_2fa: e.target.checked }); await loadSession(); setMsg('Saved.', 'ok'); } catch (err) { e.target.checked = !e.target.checked; throw err; }

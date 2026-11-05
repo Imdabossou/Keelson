@@ -523,3 +523,45 @@ async fn branch_limits_follow_warehouses_bank_accounts_and_projects() {
     assert_eq!(w.c.call("GET", &format!("/api/r/stock_docs/{in_s}"), None).await.0, StatusCode::OK);
     assert_books_balance(&mut w.c).await;
 }
+
+#[tokio::test]
+async fn a_financial_year_splits_the_balance_sheet_and_closes_as_one() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    w.c.post("/api/admin/company", json!({"year_start_month":4})).await;
+    assert_eq!(w.c.call("POST", "/api/admin/company", Some(json!({"year_start_month":13}))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    // Last year's sale is in March 2026, this year's in May, for a year that starts in April.
+    let sell = |date: &str, price: &str, w: &World| json!({"party_id":w.customer,"date":date,"lines":[{"description":"X","qty":"1","unit_price":price}]});
+    let a = w.c.make("ar_invoices", sell("2026-03-15", "100", &w)).await;
+    w.c.act("ar_invoices", &a, "release", json!({})).await;
+    let b = w.c.make("ar_invoices", sell("2026-05-01", "30", &w)).await;
+    w.c.act("ar_invoices", &b, "release", json!({})).await;
+    let bs = w.c.get("/api/reports/balance_sheet?as_of=2026-06-01").await;
+    let rows = bs["rows"].as_array().unwrap();
+    let row = |name: &str| rows.iter().find(|r| r["name"] == name).unwrap_or_else(|| panic!("{name}: {rows:?}"));
+    assert_eq!(num(&row("Profit from earlier years")["amount"]), d("100"), "{bs}");
+    assert_eq!(num(&row("Profit this year")["amount"]), d("30"));
+    assert_books_balance(&mut w.c).await;
+
+    let close = |end: &str| json!({"year_end":end});
+    // Not before it has finished, and not with something left in it.
+    assert_eq!(w.c.call("POST", "/api/r/fiscal_periods/actions/close_year", Some(close("2099-03-31"))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    let draft = w.c.make("ar_invoices", sell("2026-02-10", "5", &w)).await;
+    let (s, v) = w.c.call("POST", "/api/r/fiscal_periods/actions/close_year", Some(close("2026-03-31"))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(v.to_string().contains("Feb 2026"), "says which month: {v}");
+    assert_eq!(w.c.get("/api/r/fiscal_periods?filter.status=closed").await["total"], json!(0), "and closes none of it");
+    w.c.call("DELETE", &format!("/api/r/ar_invoices/{draft}"), None).await;
+    let spread = w.c.make("ar_invoices", json!({"party_id":w.customer,"date":"2026-03-01","lines":[{"description":"Spread","qty":"1","unit_price":"12","defer_months":12,"defer_start":"2026-03-01"}]})).await;
+    w.c.act("ar_invoices", &spread, "release", json!({})).await;
+    let (s, v) = w.c.call("POST", "/api/r/fiscal_periods/actions/close_year", Some(close("2026-03-31"))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "March has not been recognised: {v}");
+    w.c.post("/api/r/deferrals/actions/recognize", json!({"through":"2026-03-31"})).await;
+    let said = w.c.post("/api/r/fiscal_periods/actions/close_year", close("2026-03-31")).await;
+    assert!(said.to_string().contains("Closed 12 periods"), "April to March: {said}");
+    // Shut: the last month of that year, but not the next one.
+    let late = w.c.make("ar_invoices", sell("2026-03-20", "1", &w)).await;
+    assert_eq!(w.c.act_raw("ar_invoices", &late, "release", json!({})).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    let ok = w.c.make("ar_invoices", sell("2026-04-02", "1", &w)).await;
+    w.c.act("ar_invoices", &ok, "release", json!({})).await;
+}

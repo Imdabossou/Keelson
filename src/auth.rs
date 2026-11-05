@@ -474,6 +474,7 @@ pub struct CompanySettings {
     pub hidden_modules: Option<Vec<String>>,
     pub ownership_percent: Option<Decimal>,
     pub default_tax_code_id: Option<Uuid>,
+    pub year_start_month: Option<i32>,
 }
 
 pub async fn company_settings(ctx: Ctx, State(state): State<AppState>, Json(b): Json<CompanySettings>) -> Result<Json<Value>> {
@@ -494,6 +495,12 @@ pub async fn company_settings(ctx: Ctx, State(state): State<AppState>, Json(b): 
             return rule("Choose one of this company's tax codes.");
         }
         sqlx::query("update tenants set default_tax_code_id = $2 where id = $1").bind(ctx.tenant_id).bind(code).execute(&mut *tx).await?;
+    }
+    if let Some(month) = b.year_start_month {
+        if !(1..=12).contains(&month) {
+            return rule("Choose a month from 1 to 12.");
+        }
+        sqlx::query("update tenants set year_start_month = $2 where id = $1").bind(ctx.tenant_id).bind(month).execute(&mut *tx).await?;
     }
     if let Some(owned) = b.ownership_percent {
         if owned <= Decimal::ZERO || owned > Decimal::ONE_HUNDRED {

@@ -72,8 +72,8 @@ Rates are data, under Payroll, Taxes and deductions. The UK rates load for 2026 
 
 ## Year end
 
-Income and expense accounts are not closed out. The balance sheet shows their running total as earnings to date.
-Close each period under Financial periods, once its drafts are dealt with. Each new company gets periods for last
+Income and expense accounts are not closed out, so no closing journal is needed. The balance sheet splits what they add up to into profit from earlier years and profit this year, using the month set under Settings.
+Use Close a year under Financial periods when a year is finished. It stops if a month has drafts or deferred amounts have not been recognised. Each new company gets periods for last
 year, this year and next year; use Generate year for more.
 
 ## Background work

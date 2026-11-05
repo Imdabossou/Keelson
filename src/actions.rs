@@ -458,6 +458,7 @@ pub async fn run_collection(ctx: Ctx, State(st): State<AppState>, Path((name, ac
 pub async fn dispatch_collection(c: &mut PgConnection, ctx: &Ctx, res: &str, action: &str, p: &Value) -> Result<String> {
     match (res, action) {
         ("fiscal_periods", "generate_year") => generate_year(c, p).await,
+        ("fiscal_periods", "close_year") => close_year(c, p_date(p, "year_end")?).await,
         ("bank_statement_lines", "import_statement") => import_statement(c, p).await,
         ("bank_statement_lines", "auto_match") => auto_match(c, ctx, p).await,
         ("edi_messages", "receive") => crate::edi::receive(c, ctx, p.get("content").and_then(Value::as_str).unwrap_or("")).await,
@@ -516,6 +517,27 @@ async fn close_period(c: &mut PgConnection, id: Uuid) -> Result<()> {
     }
     sqlx::query("update fiscal_periods set status = 'closed', version = version + 1 where id = $1").bind(id).execute(&mut *c).await?;
     Ok(())
+}
+
+/// Closes every period of a finished financial year, after checking that nothing belonging to it has been left undone.
+/// Earnings need no closing journal: the balance sheet works out what came from earlier years.
+async fn close_year(c: &mut PgConnection, year_end: NaiveDate) -> Result<String> {
+    if year_end >= chrono::Local::now().date_naive() {
+        return rule("That year has not finished yet.");
+    }
+    let began = crate::reports::financial_year_start(c, year_end).await?;
+    let periods: Vec<(Uuid, String)> = sqlx::query_as("select id, name from fiscal_periods where start_date >= $1 and end_date <= $2 and status = 'open' order by start_date").bind(began).bind(year_end).fetch_all(&mut *c).await?;
+    let left: i64 = sqlx::query_scalar("select count(*) from deferrals where status = 'active' and (date_trunc('month', start_date) + (months_done + 1) * interval '1 month' - interval '1 day')::date <= $1").bind(year_end).fetch_one(&mut *c).await?;
+    if left > 0 {
+        return rule(format!("{left} deferred amounts still have months to recognise up to {year_end}. Recognise them first."));
+    }
+    for (id, name) in &periods {
+        close_period(c, *id).await.map_err(|e| match e {
+            AppError::Rule(why) => AppError::Rule(format!("{name}: {why}")),
+            o => o,
+        })?;
+    }
+    Ok(format!("Closed {} periods from {began} to {year_end}.", periods.len()))
 }
 
 pub async fn release_cash(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {

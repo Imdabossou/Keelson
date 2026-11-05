@@ -41,6 +41,13 @@ fn year_start() -> NaiveDate {
     NaiveDate::from_ymd_opt(today().year(), 1, 1).expect("valid")
 }
 
+/// The first day of the financial year a date falls in.
+pub async fn financial_year_start(c: &mut PgConnection, on: NaiveDate) -> Result<NaiveDate> {
+    let month: i32 = sqlx::query_scalar("select year_start_month from tenants where id = app_tenant()").fetch_one(&mut *c).await?;
+    let year = if on.month() as i32 >= month { on.year() } else { on.year() - 1 };
+    Ok(NaiveDate::from_ymd_opt(year, month as u32, 1).expect("a valid month"))
+}
+
 fn n(v: Decimal) -> Value {
     Value::Number(serde_json::Number::from_str(&v.to_string()).unwrap_or_else(|_| 0.into()))
 }
@@ -187,7 +194,8 @@ async fn rfq_comparison(c: &mut PgConnection, q: &Q) -> Result<Value> {
 }
 
 async fn income_statement(c: &mut PgConnection, q: &Q) -> Result<Value> {
-    let from = p_date(q, "from", year_start())?;
+    let this_year = financial_year_start(c, today()).await?;
+    let from = p_date(q, "from", this_year)?;
     let to = p_date(q, "to", today())?;
     let branch = q.get("branch_id").and_then(|s| Uuid::parse_str(s).ok());
     let cost_center = q.get("cost_center_id").and_then(|s| Uuid::parse_str(s).ok());
@@ -199,6 +207,8 @@ async fn income_statement(c: &mut PgConnection, q: &Q) -> Result<Value> {
 async fn balance_sheet(c: &mut PgConnection, q: &Q) -> Result<Value> {
     let d = p_date(q, "as_of", today())?;
     let bal = balances(c, None, d).await?;
+    let began = financial_year_start(c, d).await?;
+    let this_year: Decimal = balances(c, Some(began), d).await?.iter().filter(|x| x.2 == "income" || x.2 == "expense").map(|x| -x.4).sum();
     let mut out = vec![];
     let mut section = |title: &str, ty: &str, sign: Decimal| -> Decimal {
         let mut t = Decimal::ZERO;
@@ -223,9 +233,10 @@ async fn balance_sheet(c: &mut PgConnection, q: &Q) -> Result<Value> {
     };
     let liab = section2("Liabilities", "liability");
     let eq = section2("Equity", "equity");
-    // Income and expense accounts are not closed out: their running total is shown as earnings to date.
+    // Income and expense accounts are not closed out. What they have added up to is split at the start of the year.
     let earnings: Decimal = bal.iter().filter(|x| x.2 == "income" || x.2 == "expense").map(|x| -x.4).sum();
-    out.push(json!({"name": "Earnings to date", "amount": n(earnings)}));
+    out.push(json!({"name": "Profit from earlier years", "amount": n(earnings - this_year)}));
+    out.push(json!({"name": "Profit this year", "amount": n(this_year)}));
     out.push(total("Total liabilities and equity", liab + eq + earnings));
     Ok(json!({"columns": [col("code","Code","text"), col("name","Account","text"), col("amount","Amount","money")], "rows": out}))
 }
