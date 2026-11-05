@@ -850,7 +850,7 @@ pub async fn put_logo(ctx: Ctx, State(st): State<AppState>, body: Bytes) -> Resu
 
 /// Sends a customer their statement, with the PDF attached.
 pub async fn email_statement(ctx: &Ctx, st: &AppState, party: Uuid, p: &Value) -> Result<Json<Value>> {
-    if !st.mailer.enabled() {
+    if !crate::mailbox::enabled(st, ctx.tenant_id).await {
         return rule("Email is not set up on this server.");
     }
     let mut tx = ctx.begin(st).await?;
@@ -864,7 +864,7 @@ pub async fn email_statement(ctx: &Ctx, st: &AppState, party: Uuid, p: &Value) -
     gl::audit(&mut tx, ctx, "customers", Some(party), "email statement", None, Some(&json!({"to": to}))).await?;
     let (subject, body) = crate::rfq::email_wording(&mut tx, "statement", format!("Statement from {company}"), format!("Your statement from {company} is attached."), &json!({"company": company})).await?;
     tx.commit().await?;
-    st.mailer.send_with(&to, &subject, body, Some((name, pdf))).await.map_err(|e| {
+    crate::mailbox::send(st, ctx.tenant_id, &to, &subject, body, Some((name, pdf))).await.map_err(|e| {
         tracing::error!("statement email failed: {e:#}");
         AppError::Rule("The mail server did not accept this message.".into())
     })?;
@@ -903,7 +903,7 @@ pub async fn dunning_run(c: &mut PgConnection, date: NaiveDate) -> Result<String
 
 /// Emails a letter with its PDF, using the words set for its level.
 pub async fn email_letter(ctx: &Ctx, st: &AppState, id: Uuid) -> Result<Json<Value>> {
-    if !st.mailer.enabled() {
+    if !crate::mailbox::enabled(st, ctx.tenant_id).await {
         return rule("Email is not set up on this server.");
     }
     let mut tx = ctx.begin(st).await?;
@@ -911,7 +911,7 @@ pub async fn email_letter(ctx: &Ctx, st: &AppState, id: Uuid) -> Result<Json<Val
     let Some(to) = email else { return rule("This customer has no email address.") };
     let (name, subject, body, pdf) = dunning_pdf(&mut tx, ctx, id).await?;
     tx.commit().await?;
-    st.mailer.send_with(&to, &subject, body, Some((name, pdf))).await.map_err(|e| {
+    crate::mailbox::send(st, ctx.tenant_id, &to, &subject, body, Some((name, pdf))).await.map_err(|e| {
         tracing::error!("reminder email failed: {e:#}");
         AppError::Rule("The mail server did not accept this message.".into())
     })?;

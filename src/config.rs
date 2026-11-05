@@ -19,6 +19,8 @@ pub struct Config {
     /// Lets customer-configured addresses reach private networks. For tests and closed deployments only.
     pub allow_private_urls: bool,
     pub stripe_secret_key: Option<String>,
+    /// For tests only: where the mailbox providers are. Never read from the environment.
+    pub mail_api_base: Option<String>,
     pub stripe_webhook_secret: Option<String>,
     pub stripe_api_base: Option<String>,
     pub stripe_price_team: Option<String>,
@@ -61,6 +63,7 @@ impl Config {
             encryption_key: opt("ENCRYPTION_KEY"),
             allow_private_urls: flag("ALLOW_PRIVATE_URLS", false),
             stripe_secret_key: opt("STRIPE_SECRET_KEY"),
+            mail_api_base: None,
             stripe_webhook_secret: opt("STRIPE_WEBHOOK_SECRET"),
             stripe_api_base: opt("STRIPE_API_BASE"),
             stripe_price_team: opt("STRIPE_PRICE_TEAM"),

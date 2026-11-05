@@ -80,7 +80,7 @@ pub async fn meta(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>> {
     let has_printers: bool = sqlx::query_scalar("select exists(select 1 from printers where active)").fetch_one(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(json!({
-        "features": {"email": st.mailer.enabled(), "card_payments": st.cfg.stripe_secret_key.is_some(), "edi": has_edi, "printers": has_printers},
+        "features": {"email": crate::mailbox::enabled(&st, ctx.tenant_id).await, "card_payments": st.cfg.stripe_secret_key.is_some(), "edi": has_edi, "printers": has_printers},
         "year_start_month": settings.get::<i32, _>("year_start_month"),
         "vat_scheme": settings.get::<String, _>("vat_scheme"),
         "holiday_year_month": settings.get::<i32, _>("holiday_year_month"),

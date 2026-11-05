@@ -769,7 +769,7 @@ pub async fn create(ctx: Ctx, State(st): State<AppState>, Path(name): Path<Strin
     let row = read_row(&mut tx, r, id).await?;
     let mail = crate::automation::on_change(&mut tx, &ctx, r.name, id, None, &row).await?;
     tx.commit().await?;
-    crate::automation::send_all(&st, mail).await;
+    crate::automation::send_all(&st, ctx.tenant_id, mail).await;
     Ok(Json(row))
 }
 
@@ -838,7 +838,7 @@ pub async fn update(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Path
     gl::audit(&mut tx, &ctx, r.name, Some(id), "update", Some(&before), Some(&after)).await?;
     let mail = crate::automation::on_change(&mut tx, &ctx, r.name, id, Some(&before), &after).await?;
     tx.commit().await?;
-    crate::automation::send_all(&st, mail).await;
+    crate::automation::send_all(&st, ctx.tenant_id, mail).await;
     Ok(Json(after))
 }
 

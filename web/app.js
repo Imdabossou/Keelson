@@ -1858,6 +1858,31 @@ function ssoPanel() {
   return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Single sign-on')), body);
 }
 
+function mailboxPanel() {
+  const body = h('div', { class: 'panel-body' }, 'Loading');
+  const show = guard(async () => {
+    const d = await api('GET', '/admin/mailbox');
+    const m = d.mailbox;
+    const v = { provider: (m && m.provider) || 'microsoft', client_id: (m && m.client_id) || '', client_secret: '', directory: (m && m.directory) || 'organizations' };
+    const test = { to: '' };
+    const save = h('button', { onclick: guard(async () => { await api('PUT', '/admin/mailbox', v); setMsg('Saved. Now connect the mailbox.', 'ok'); await show(); }) }, 'Save app details');
+    const connect = m ? h('button', { class: 'primary', onclick: guard(async () => { const r = await api('POST', '/admin/mailbox/connect', {}); location.href = r.url; }) }, m.status === 'connected' ? 'Connect a different mailbox' : 'Connect the mailbox') : null;
+    const status = !m ? 'Not set up. Mail goes through the server\u2019s own address, if it has one.' : m.status === 'connected' ? `Sending from ${m.address}.` : m.status === 'needs_reconnecting' ? `${m.address} has stopped allowing access. Connect it again: nothing is being sent until then.` : 'Not connected yet.';
+    body.replaceChildren(
+      h('p', {}, status), m && m.last_error ? h('p', { class: 'msg error' }, m.last_error) : null,
+      d.callback_url ? h('p', {}, 'In your app registration, set the redirect address to:') : h('p', { class: 'when' }, 'Connecting a mailbox needs PUBLIC_ORIGIN to be set on the server.'), d.callback_url ? h('div', { class: 'secret' }, d.callback_url) : null, h('p', {}),
+      h('div', { class: 'form-grid' },
+        field({ name: 'provider', label: 'Mailbox is on', kind: 'enum', options: ['microsoft', 'google'] }, v, false), field({ name: 'client_id', label: 'Client ID', kind: 'text' }, v, false),
+        field({ name: 'client_secret', label: m ? 'Client secret, blank to keep' : 'Client secret', kind: 'text' }, v, false), field({ name: 'directory', label: 'Microsoft directory, or organizations', kind: 'text' }, v, false),
+        h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('div', { class: 'toolbar' }, save, connect))),
+      m && m.status === 'connected' ? h('div', { class: 'form-grid' }, field({ name: 'to', label: 'Send a test to', kind: 'text' }, test, false), h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('div', { class: 'toolbar' },
+        h('button', { onclick: guard(async () => { await api('POST', '/admin/mailbox/test', { to: test.to }); setMsg('Test sent.', 'ok'); }) }, 'Send test'),
+        h('button', { class: 'danger', onclick: guard(async () => { if (!confirm('Disconnect this mailbox? Mail goes back to the server\u2019s own address, if it has one.')) return; await api('DELETE', '/admin/mailbox'); setMsg('Disconnected.', 'ok'); await show(); }) }, 'Disconnect')))) : null);
+  });
+  show();
+  return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Company mailbox')), body);
+}
+
 function hmrcPanel() {
   const body = h('div', { class: 'panel-body' }, 'Loading');
   guard(async () => {
@@ -2013,7 +2038,7 @@ function settingsScreen() {
   if (can('admin.read') && t && !state.me.self_hosted) panels.push(billingPanel());
   if (can('gl.read') && t) panels.push(hmrcPanel());
   if (can('payroll.read') && t) panels.push(payrollPanel());
-  if (can('admin.write')) panels.push(brandingPanel(), onlinePaymentsPanel(), ssoPanel(), portalInvitePanel());
+  if (can('admin.write')) panels.push(brandingPanel(), mailboxPanel(), onlinePaymentsPanel(), ssoPanel(), portalInvitePanel());
   if (can('admin.write')) {
     const inv = { email: '', role_id: null };
     const linkBox = h('div', { class: 'secret', hidden: true });

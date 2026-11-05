@@ -26,6 +26,7 @@ pub mod group;
 pub mod hmrc;
 pub mod gl;
 pub mod mail;
+pub mod mailbox;
 pub mod meta;
 pub mod net;
 pub mod openapi;
@@ -173,6 +174,10 @@ pub fn router(state: AppState) -> Router {
         .route("/reports/{name}", get(reports::run))
         .route("/reports/{name}/export.csv", get(reports::export))
         .route("/admin/invites", post(auth::create_invite))
+        .route("/admin/mailbox", get(mailbox::get_settings).put(mailbox::put_settings).delete(mailbox::disconnect))
+        .route("/admin/mailbox/connect", post(mailbox::connect))
+        .route("/admin/mailbox/test", post(mailbox::test))
+        .route("/mailbox/callback", get(mailbox::callback))
         .route("/print-agent/jobs", get(printing::next_jobs))
         .route("/print-agent/jobs/{id}/pdf", get(printing::job_pdf))
         .route("/print-agent/jobs/{id}/done", post(printing::job_done))

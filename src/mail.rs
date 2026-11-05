@@ -21,6 +21,18 @@ pub enum Mailer {
     Capture(Arc<Mutex<Vec<Sent>>>),
 }
 
+/// A complete message, for sending as it is or handing to a mail service.
+pub fn build(from: Mailbox, to: &str, subject: &str, body: String, attachment: Option<(String, Vec<u8>)>) -> Result<Message> {
+    let builder = Message::builder().from(from).to(to.parse().context("recipient address")?).subject(subject);
+    Ok(match attachment {
+        Some((name, bytes)) => {
+            let kind = ContentType::parse(mime_guess::from_path(&name).first_or_octet_stream().essence_str()).context("content type")?;
+            builder.multipart(MultiPart::mixed().singlepart(SinglePart::plain(body)).singlepart(Attachment::new(name).body(bytes, kind)))?
+        }
+        None => builder.header(ContentType::TEXT_PLAIN).body(body)?,
+    })
+}
+
 impl Mailer {
     pub fn from_settings(url: Option<&str>, from: Option<&str>) -> Result<Self> {
         let (Some(url), Some(from)) = (url, from) else { return Ok(Mailer::None) };
@@ -44,14 +56,7 @@ impl Mailer {
                 Ok(())
             }
             Mailer::Smtp { transport, from } => {
-                let builder = Message::builder().from(from.clone()).to(to.parse().context("recipient address")?).subject(subject);
-                let msg = match attachment {
-                    Some((name, bytes)) => {
-                        let kind = ContentType::parse("application/pdf").context("content type")?;
-                        builder.multipart(MultiPart::mixed().singlepart(SinglePart::plain(body)).singlepart(Attachment::new(name).body(bytes, kind)))?
-                    }
-                    None => builder.header(ContentType::TEXT_PLAIN).body(body)?,
-                };
+                let msg = build(from.clone(), to, subject, body, attachment)?;
                 transport.send(msg).await.context("send email")?;
                 Ok(())
             }

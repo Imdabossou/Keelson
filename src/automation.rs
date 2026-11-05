@@ -122,9 +122,9 @@ pub async fn on_change(c: &mut PgConnection, ctx: &Ctx, resource: &str, id: Uuid
     Ok(mail)
 }
 
-pub async fn send_all(st: &crate::AppState, mail: Vec<(String, String, String)>) {
+pub async fn send_all(st: &crate::AppState, tenant: uuid::Uuid, mail: Vec<(String, String, String)>) {
     for (to, subject, text) in mail {
-        if let Err(e) = st.mailer.send(&to, &subject, text).await {
+        if let Err(e) = crate::mailbox::send(st, tenant, &to, &subject, text, None).await {
             tracing::error!("rule email failed: {e:#}");
         }
     }

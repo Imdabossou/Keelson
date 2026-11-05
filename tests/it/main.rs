@@ -13,6 +13,7 @@ mod depth;
 mod edi_transport;
 mod external;
 mod flows;
+mod mailbox;
 mod making;
 mod operations;
 mod people;

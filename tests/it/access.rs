@@ -2,7 +2,7 @@ use crate::support::*;
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 
-async fn with_perms(st: &keelson::AppState, c: &mut Client, perms: Value) -> (Client, String) {
+pub(crate) async fn with_perms(st: &keelson::AppState, c: &mut Client, perms: Value) -> (Client, String) {
     let role = c.make("roles", json!({"name":format!("R{}", uuid::Uuid::new_v4()),"perms":perms})).await;
     let inv = c.post("/api/admin/invites", json!({"email":format!("{}@t.example", uuid::Uuid::new_v4()),"role_id":role})).await;
     let mut t = anon(st);

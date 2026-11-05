@@ -143,7 +143,7 @@ pub async fn replenish(c: &mut PgConnection, ctx: &Ctx) -> Result<String> {
 /// Sends the campaign's message to everyone on it who has not had it and has not asked to stop.
 /// Every message carries a way out and who sent it, and mail is sent after the transaction, so a slow server holds no locks.
 pub async fn email_campaign(ctx: &Ctx, st: &AppState, id: Uuid) -> Result<Json<Value>> {
-    if !st.mailer.enabled() {
+    if !crate::mailbox::enabled(st, ctx.tenant_id).await {
         return rule("Email is not set up on this server.");
     }
     let Some(origin) = st.cfg.public_origin.clone() else { return rule("Campaign email needs PUBLIC_ORIGIN, so that people can unsubscribe.") };
@@ -176,7 +176,7 @@ pub async fn email_campaign(ctx: &Ctx, st: &AppState, id: Uuid) -> Result<Json<V
     tx.commit().await?;
     let (mut sent, mut failed) = (0, 0);
     for (to, text) in outgoing {
-        match st.mailer.send(&to, &subject, text).await {
+        match crate::mailbox::send(st, ctx.tenant_id, &to, &subject, text, None).await {
             Ok(()) => sent += 1,
             Err(e) => {
                 tracing::error!("campaign email failed: {e:#}");

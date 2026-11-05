@@ -111,7 +111,7 @@ pub async fn advance(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Pat
     let mail = automation::after(&mut tx, &ctx, r.name, &event, id, &row).await?;
     tx.commit().await?;
     for (to_addr, subject, text) in mail {
-        if let Err(e) = st.mailer.send(&to_addr, &subject, text).await {
+        if let Err(e) = crate::mailbox::send(&st, ctx.tenant_id, &to_addr, &subject, text, None).await {
             tracing::error!("rule email failed: {e:#}");
         }
     }

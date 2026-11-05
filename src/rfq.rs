@@ -91,7 +91,7 @@ pub async fn email_wording(c: &mut PgConnection, kind: &str, subject: String, bo
 
 /// Emails a vendor what is being asked for. Sent after the transaction, so a slow mail server holds no locks.
 pub async fn email_quote(ctx: &Ctx, st: &crate::AppState, id: Uuid) -> Result<axum::Json<Value>> {
-    if !st.mailer.enabled() {
+    if !crate::mailbox::enabled(st, ctx.tenant_id).await {
         return rule("Email is not set up on this server.");
     }
     let mut tx = ctx.begin(st).await?;
@@ -110,7 +110,7 @@ pub async fn email_quote(ctx: &Ctx, st: &crate::AppState, id: Uuid) -> Result<ax
     crate::gl::audit(&mut tx, ctx, "vendor_quotes", Some(id), "email", None, Some(&json!({"to": to}))).await?;
     let row = crud::read_row(&mut tx, crud::res("vendor_quotes")?, id).await?;
     tx.commit().await?;
-    st.mailer.send(&to, &subject, body).await.map_err(|e| {
+    crate::mailbox::send(st, ctx.tenant_id, &to, &subject, body, None).await.map_err(|e| {
         tracing::error!("quote request email failed: {e:#}");
         crate::error::AppError::Rule("The mail server did not accept this message.".into())
     })?;

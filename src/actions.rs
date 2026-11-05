@@ -185,7 +185,7 @@ pub async fn run(ctx: Ctx, State(st): State<AppState>, Path((name, id, action)):
     tx.commit().await?;
     // The action has happened. A mail server's trouble is logged, and does not undo it.
     for (to, subject, text) in mail {
-        if let Err(e) = st.mailer.send(&to, &subject, text).await {
+        if let Err(e) = crate::mailbox::send(&st, ctx.tenant_id, &to, &subject, text, None).await {
             tracing::error!("rule email failed: {e:#}");
         }
     }
@@ -194,7 +194,7 @@ pub async fn run(ctx: Ctx, State(st): State<AppState>, Path((name, id, action)):
 
 /// Emails a plain text copy of an invoice. Sent after the transaction, so a slow mail server holds no locks.
 async fn email_invoice(ctx: &Ctx, st: &AppState, r: &Res, id: Uuid, p: &Value) -> Result<Json<Value>> {
-    if !st.mailer.enabled() {
+    if !crate::mailbox::enabled(st, ctx.tenant_id).await {
         return rule("Email is not set up on this server.");
     }
     let mut tx = ctx.begin(st).await?;
@@ -216,7 +216,7 @@ async fn email_invoice(ctx: &Ctx, st: &AppState, r: &Res, id: Uuid, p: &Value) -
     let (file, pdf) = crate::documents::invoice_pdf(&mut tx, ctx.tenant_id, id).await?;
     gl::audit(&mut tx, ctx, r.name, Some(id), "email", None, Some(&json!({"to": to}))).await?;
     tx.commit().await?;
-    if let Err(e) = st.mailer.send_with(&to, &subject, body, Some((file, pdf))).await {
+    if let Err(e) = crate::mailbox::send(st, ctx.tenant_id, &to, &subject, body, Some((file, pdf))).await {
         tracing::error!("invoice email failed: {e:#}");
         return rule("The mail server did not accept this message. Check the address and try again.");
     }
@@ -485,7 +485,7 @@ pub async fn run_collection(ctx: Ctx, State(st): State<AppState>, Path((name, ac
 
 /// Statements for everyone who has a balance. Each goes on its own, so one bad address does not stop the rest.
 async fn statement_run(ctx: &Ctx, st: &AppState, p: &Value) -> Result<Json<Value>> {
-    if !st.mailer.enabled() {
+    if !crate::mailbox::enabled(st, ctx.tenant_id).await {
         return rule("Email is not set up on this server.");
     }
     let mut tx = ctx.begin(st).await?;
