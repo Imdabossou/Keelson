@@ -130,7 +130,15 @@ pub async fn lookup(ctx: Ctx, State(st): State<AppState>, Path(code): Path<Strin
     let item = find_item(&mut tx, &code).await?;
     let id: Uuid = item.get("id");
     let places: Vec<Value> = sqlx::query_scalar(
-        "select jsonb_build_object('warehouse', w.code, 'bin', s.bin, 'lot', s.lot, 'qty', s.qty, 'expires_on', s.expires_on) from stock_locations s join warehouses w on w.id = s.warehouse_id where s.item_id = $1 and s.qty > 0 order by w.code, s.bin, s.lot",
+        "select x.place from (
+           select w.code, s.bin, s.lot, jsonb_build_object('warehouse', w.code, 'bin', s.bin, 'lot', s.lot, 'qty', s.qty, 'expires_on', s.expires_on) as place
+           from stock_locations s join warehouses w on w.id = s.warehouse_id where s.item_id = $1 and s.qty > 0
+           union all
+           -- Items kept without bins or lots are held only as a warehouse total.
+           select w.code, '', '', jsonb_build_object('warehouse', w.code, 'bin', '', 'lot', '', 'qty', b.qty, 'expires_on', null)
+           from stock_balances b join warehouses w on w.id = b.warehouse_id
+           where b.item_id = $1 and b.qty > 0 and not exists (select 1 from stock_locations s where s.item_id = $1 and s.warehouse_id = b.warehouse_id and s.qty > 0)
+         ) x order by x.code, x.bin, x.lot",
     )
     .bind(id)
     .fetch_all(&mut *tx)

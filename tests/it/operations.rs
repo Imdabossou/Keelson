@@ -23,7 +23,9 @@ async fn a_stock_count_books_only_the_differences() {
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "nothing counted");
 
     // Scanning finds it by barcode, adds up, and refuses codes nobody knows.
-    assert_eq!(w.c.get("/api/scan/5012345678900").await["sku"], "O");
+    let found = w.c.get("/api/scan/5012345678900").await;
+    assert_eq!(found["sku"], "O");
+    assert_eq!(num(&found["places"][0]["qty"]), d("4"), "an item with no bins still shows where it is: {found}");
     assert_eq!(w.c.call("GET", "/api/scan/nope", None).await.0, StatusCode::UNPROCESSABLE_ENTITY);
     for _ in 0..2 {
         w.c.post(&format!("/api/stock-counts/{count}/scan"), json!({"code":"5012345678900"})).await;

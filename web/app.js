@@ -835,8 +835,8 @@ function scanScreen() {
   const known = new Set();
   const show = (d, counted) => {
     (d.counts || []).forEach((x) => { if (!known.has(x.id)) { known.add(x.id); picker.append(h('option', { value: x.id }, `Count ${x.number}`)); } });
-    result.replaceChildren(h('div', { class: 'big' }, `${d.sku} ${d.name}`),
-      counted != null ? h('p', {}, `Counted so far: ${qty(counted)} ${d.uom || ''}`) : null,
+    const line = counted != null ? [h('p', {}, `Counted so far: ${qty(counted)} ${d.uom || ''}`)] : [];
+    result.replaceChildren(h('div', { class: 'big' }, `${d.sku} ${d.name}`), ...line,
       (d.places || []).length
         ? h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Warehouse'), h('th', {}, 'Bin'), h('th', {}, 'Lot'), h('th', { class: 'n' }, 'On hand'))),
             h('tbody', {}, d.places.map((p) => h('tr', {}, h('td', {}, p.warehouse), h('td', {}, p.bin || ''), h('td', {}, p.lot || ''), h('td', { class: 'n' }, qty(p.qty)))))))
