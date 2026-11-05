@@ -388,7 +388,7 @@ pub async fn release_claim(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<
     }
     recalc_claim(c, id).await?;
     let (number, date): (String, NaiveDate) = (h.get("number"), h.get("date"));
-    let rows = sqlx::query("select account_id, description, amount, tax_code_id, project_id from expense_claim_lines where claim_id = $1 order by line_no").bind(id).fetch_all(&mut *c).await?;
+    let rows = sqlx::query("select account_id, description, amount, tax_code_id, project_id, cost_code_id from expense_claim_lines where claim_id = $1 order by line_no").bind(id).fetch_all(&mut *c).await?;
     if rows.is_empty() {
         return rule("Add at least one line before releasing.");
     }
@@ -400,7 +400,7 @@ pub async fn release_claim(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<
         let code: Option<Uuid> = l.get("tax_code_id");
         let desc = l.get::<Option<String>, _>("description").unwrap_or_else(|| number.clone());
         let project: Option<Uuid> = l.get("project_id");
-        lines.push(Line::new(l.get("account_id"), amount).desc(desc.clone()).project(project));
+        lines.push(Line::new(l.get("account_id"), amount).desc(desc.clone()).project(project).cost_code(l.get("cost_code_id")));
         total += amount;
         let parts = sqlx::query("select part_name, purchase_account, tax, reverse_charge from ks_tax_parts($1, $2, app_base_dp())").bind(code).bind(amount).fetch_all(&mut *c).await?;
         let mut net = amount;

@@ -420,6 +420,13 @@ pub async fn dispatch(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action
         }
         ("print_jobs", "retry") => crate::printing::retry(c, id).await?,
         ("print_jobs", "cancel") => crate::printing::cancel(c, id).await?,
+        ("project_rfis", "answer") => crate::jobs::answer_rfi(c, id, p.get("answer").and_then(Value::as_str).unwrap_or("")).await?,
+        ("project_rfis", "close") => crate::jobs::set_status(c, "project_rfis", id, &["answered", "open"], "closed").await?,
+        ("project_submittals", "submit") => crate::jobs::set_status(c, "project_submittals", id, &["draft"], "submitted").await?,
+        ("project_submittals", "approve") => crate::jobs::decide_submittal(c, id, "approved", p).await?,
+        ("project_submittals", "reject") => crate::jobs::decide_submittal(c, id, "rejected", p).await?,
+        ("project_submittals", "resubmit") => crate::jobs::resubmit(c, id).await?,
+        ("projects", "new_from_template") => return Ok(go("projects", crate::jobs::from_template(c, ctx, id, p).await?)),
         ("holiday_requests", "approve") => crate::people::approve_holiday(c, ctx, id).await?,
         ("holiday_requests", "decline") => crate::people::decline_holiday(c, ctx, id).await?,
         ("holiday_requests", "cancel") => crate::people::cancel_holiday(c, id).await?,
@@ -701,7 +708,7 @@ async fn reason_account(c: &mut PgConnection, reason: Uuid, kind: &str) -> Resul
 }
 
 async fn release_stock_doc(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
-    let d = sqlx::query("select number, type, status, date, warehouse_id, to_warehouse_id, offset_account_id, reason_code_id from stock_docs where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
+    let d = sqlx::query("select number, type, status, date, warehouse_id, to_warehouse_id, offset_account_id, reason_code_id, project_id, cost_code_id from stock_docs where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
     if d.get::<String, _>("status") != "draft" {
         return rule("Only a draft adjustment can be released.");
     }
@@ -745,11 +752,11 @@ async fn release_stock_doc(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<
                 let got = stock::receive(c, ctx, item, wh, date, qty, value, "stock_docs", Some(id), &loc).await?;
                 gl_lines.push(Line::new(inv, got.stock_value).desc(number.clone()));
                 gl_lines.push(Line::new(gl::default_account(c, "ppv").await?, got.variance).desc(format!("Standard cost variance {number}")));
-                gl_lines.push(Line::new(offset, -value).desc(number.clone()));
+                gl_lines.push(Line::new(offset, -value).desc(number.clone()).project(d.get("project_id")).cost_code(d.get("cost_code_id")));
             }
             "issue" => {
                 let value = stock::issue(c, ctx, item, wh, date, qty, "stock_docs", Some(id), &loc).await?.value;
-                gl_lines.push(Line::new(offset, value).desc(number.clone()));
+                gl_lines.push(Line::new(offset, value).desc(number.clone()).project(d.get("project_id")).cost_code(d.get("cost_code_id")));
                 gl_lines.push(Line::new(inv, -value).desc(number.clone()));
             }
             _ => {
@@ -773,8 +780,8 @@ async fn release_stock_doc(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<
 
 async fn release_time(c: &mut PgConnection, ctx: &Ctx, id: Uuid, approving: bool) -> Result<()> {
     let t = sqlx::query(
-        "select t.status, t.date, t.hours, t.billable, t.overtime, t.project_id, e.cost_rate, e.bill_rate, e.name, e.overtime_multiplier, (select timesheet_approval from tenants where id = app_tenant()) as must_approve
-         from time_entries t join employees e on e.id = t.employee_id where t.id = $1 for update of t",
+        "select t.status, t.date, t.hours, t.billable, t.overtime, t.project_id, t.cost_code_id, coalesce(r.cost_rate, e.cost_rate) as cost_rate, coalesce(r.bill_rate, e.bill_rate) as bill_rate, e.name, e.overtime_multiplier, (select timesheet_approval from tenants where id = app_tenant()) as must_approve
+         from time_entries t join employees e on e.id = t.employee_id left join project_rates r on r.project_id = t.project_id and r.employee_id = t.employee_id where t.id = $1 for update of t",
     )
     .bind(id)
     .fetch_one(&mut *c)
@@ -799,7 +806,7 @@ async fn release_time(c: &mut PgConnection, ctx: &Ctx, id: Uuid, approving: bool
     let name: String = t.get("name");
     let project: Uuid = t.get("project_id");
     let lines = vec![
-        Line::new(gl::default_account(c, "labor_expense").await?, cost).desc(format!("Time: {name}")).project(Some(project)),
+        Line::new(gl::default_account(c, "labor_expense").await?, cost).desc(format!("Time: {name}")).project(Some(project)).cost_code(t.get("cost_code_id")),
         Line::new(gl::default_account(c, "labor_accrual").await?, -cost).desc(format!("Time: {name}")),
     ];
     let j = gl::post(c, ctx, Journal { date: t.get("date"), description: format!("Time: {name}"), source: "time_entries", source_id: Some(id), lines }).await?;
@@ -812,7 +819,7 @@ async fn bill_time(c: &mut PgConnection, ctx: &Ctx, project: Uuid) -> Result<Uui
     let cust: Option<Uuid> = p.get("customer_id");
     let Some(cust) = cust else { return rule("Set a customer on the project before billing it.") };
     let rows = sqlx::query(
-        "select t.id, t.hours, t.date, t.notes, e.bill_rate, e.name from time_entries t join employees e on e.id = t.employee_id
+        "select t.id, t.hours, t.date, t.notes, t.cost_code_id, coalesce(r.bill_rate, e.bill_rate) as bill_rate, e.name from time_entries t join employees e on e.id = t.employee_id left join project_rates r on r.project_id = t.project_id and r.employee_id = t.employee_id
          where t.project_id = $1 and t.status = 'released' and t.billable order by t.date for update of t",
     )
     .bind(project)
@@ -837,7 +844,7 @@ async fn bill_time(c: &mut PgConnection, ctx: &Ctx, project: Uuid) -> Result<Uui
     for (i, t) in rows.iter().enumerate() {
         let date: NaiveDate = t.get("date");
         let name: String = t.get("name");
-        sqlx::query("insert into invoice_lines (invoice_id, line_no, description, qty, unit_price, account_id, project_id) values ($1,$2,$3,$4,$5,$6,$7)")
+        sqlx::query("insert into invoice_lines (invoice_id, line_no, description, qty, unit_price, account_id, project_id, cost_code_id) values ($1,$2,$3,$4,$5,$6,$7,$8)")
             .bind(inv)
             .bind(i as i32 + 1)
             .bind(format!("{date} {name}"))
@@ -845,6 +852,7 @@ async fn bill_time(c: &mut PgConnection, ctx: &Ctx, project: Uuid) -> Result<Uui
             .bind(t.get::<Decimal, _>("bill_rate"))
             .bind(acct)
             .bind(project)
+            .bind(t.get::<Option<Uuid>, _>("cost_code_id"))
             .execute(&mut *c)
             .await?;
         sqlx::query("update time_entries set status = 'billed', invoice_id = $2, version = version + 1 where id = $1").bind(t.get::<Uuid, _>("id")).bind(inv).execute(&mut *c).await?;

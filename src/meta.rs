@@ -235,6 +235,12 @@ fn doc_status_rules(mut r: Res) -> Res {
     r
 }
 
+fn doc_status_only(mut r: Res, when: &'static [&'static str]) -> Res {
+    r.edit_when = when.to_vec();
+    r.delete_when = when.to_vec();
+    r
+}
+
 fn doc_status_rules_holiday(mut r: Res) -> Res {
     r.edit_when = vec!["requested"];
     r.delete_when = vec!["requested"];
@@ -261,6 +267,7 @@ fn invoice_lines_meta(ar: bool) -> Lines {
             rf("tax_code_id", "Tax", "tax_codes"),
             rf("account_id", "Account", "accounts"),
             rf("project_id", "Project", "projects"),
+            rf("cost_code_id", "Cost code", "cost_codes"),
             rf("cost_center_id", "Cost centre", "cost_centers"),
             dec("discount_percent", "Discount %"),
             boolean("is_materials", "Materials, no CIS"),
@@ -439,6 +446,9 @@ fn order_lines(ar: bool) -> Lines {
         money("amount", "Amount").ro(),
         money("tax_amount", "Tax amount").ro(),
     ];
+    if !ar {
+        fields.push(rf("cost_code_id", "Cost code", "cost_codes"));
+    }
     if ar {
         fields.insert(5, dec("discount_percent", "Discount %"));
         fields.push(rf("promotion_id", "Promotion", "promotions").ro());
@@ -481,6 +491,7 @@ fn all() -> Vec<Res> {
                 money("credit", "Credit").def("0"),
                 rf("branch_id", "Branch", "branches"),
                 rf("project_id", "Project", "projects"),
+                rf("cost_code_id", "Cost code", "cost_codes"),
                 rf("cost_center_id", "Cost centre", "cost_centers"),
             ],
         }),
@@ -1124,6 +1135,7 @@ fn all() -> Vec<Res> {
                 rf("tax_code_id", "Tax", "tax_codes"),
                 money("tax_amount", "Tax").ro(),
                 rf("project_id", "Project", "projects"),
+                rf("cost_code_id", "Cost code", "cost_codes"),
             ],
         }),
         actions: vec![
@@ -1820,6 +1832,8 @@ fn all() -> Vec<Res> {
             rf("to_warehouse_id", "To warehouse", "warehouses").ls(),
             rf("offset_account_id", "Offset account", "accounts"),
             rf("reason_code_id", "Reason", "reason_codes"),
+            rf("project_id", "Used on project", "projects"),
+            rf("cost_code_id", "Cost code", "cost_codes"),
             long("notes", "Notes"),
             status(&["draft", "released"]),
         ],
@@ -2128,6 +2142,7 @@ fn all() -> Vec<Res> {
         recalc: Some("po"),
         printable: true,
         fields: vec![
+            rf("project_id", "Project", "projects"),
             text("number", "Number").ro().ls(),
             rf("party_id", "Vendor", "vendors").req().ls(),
             date("date", "Date").req().def("today").ls(),
@@ -2276,11 +2291,105 @@ fn all() -> Vec<Res> {
             money("budget_hours", "Budget hours").ls(),
             money("budget_cost", "Budget cost").ls(),
             money("budget_revenue", "Budget revenue").ls(),
+            boolean("is_template", "A template for new projects"),
         ],
     ));
     if let Some(p) = v.last_mut() {
-        p.actions = vec![act("bill_time", "Bill unbilled time", &["active", "on_hold", "completed"], "projects.post")];
+        p.actions = vec![
+            act("bill_time", "Bill unbilled time", &["active", "on_hold", "completed"], "projects.post"),
+            act("new_from_template", "New project from this", &[], "projects.write").params(vec![text("code", "New project's code").req(), text("name", "Name").req(), rf("customer_id", "Customer", "customers"), date("start_date", "Start")]),
+        ];
     }
+    v.push(Res {
+        search: vec!["code", "name"],
+        fields: vec![text("code", "Code").req().ls(), text("name", "Name").req().ls(), boolean("active", "Active").def("true").ls()],
+        ..base("cost_codes", "Cost codes", "Cost code", "projects", "cost_codes", "code || ' ' || name", "code")
+    });
+    v.push(Res {
+        fields: vec![
+            rf("project_id", "Project", "projects").req().ls(),
+            rf("cost_code_id", "Cost code", "cost_codes").req().ls(),
+            money("budget_cost", "Budget cost").ls(),
+            money("budget_revenue", "Budget revenue").ls(),
+            money("changes_cost", "Cost from change orders").ro().ls(),
+            money("changes_revenue", "Revenue from change orders").ro(),
+            money("cost_to_complete", "Cost still to come, blank to go by the budget").ls(),
+        ],
+        ..base("project_budgets", "Budgets by cost code", "Budget by cost code", "projects", "project_budgets", "project_id::text", "project_id")
+    });
+    v.push(Res {
+        fields: vec![
+            rf("project_id", "Project", "projects").req().ls(),
+            rf("employee_id", "Employee", "employees").req().ls(),
+            money("bill_rate", "Billed at, blank for their usual rate").ls(),
+            money("cost_rate", "Costed at, blank for their usual rate").ls(),
+        ],
+        ..base("project_rates", "Rates on projects", "Rate on a project", "projects", "project_rates", "project_id::text", "project_id")
+    });
+    v.push(doc_status_only(Res {
+        search: vec!["number", "subject"],
+        number: Some(("project_rfi", "RFI-")),
+        fields: vec![
+            text("number", "Number").ro().ls(),
+            rf("project_id", "Project", "projects").req().ls(),
+            text("subject", "Subject").req().ls(),
+            rf("asked_of", "Asked of", "contacts").ls(),
+            date("due_date", "Answer needed by").ls(),
+            long("question", "Question"),
+            long("answer", "Answer").ro(),
+            status(&["open", "answered", "closed"]),
+        ],
+        actions: vec![
+            act("answer", "Record the answer", &["open"], "projects.write").primary().params(vec![long("answer", "Answer").req()]),
+            act("close", "Close", &["open", "answered"], "projects.write"),
+        ],
+        ..base("project_rfis", "Requests for information", "Request for information", "projects", "project_rfis", "number || ' ' || subject", "created_at desc")
+    }, &["open"]));
+    v.push(doc_status_only(Res {
+        search: vec!["number", "title"],
+        number: Some(("project_submittal", "SUB-")),
+        fields: vec![
+            text("number", "Number").ro().ls(),
+            rf("project_id", "Project", "projects").req().ls(),
+            text("title", "What is being submitted").req().ls(),
+            int("revision", "Revision").ro().ls(),
+            date("due_date", "Decision needed by").ls(),
+            long("comments", "Comments").ro(),
+            status(&["draft", "submitted", "approved", "rejected"]),
+        ],
+        actions: vec![
+            act("submit", "Submit", &["draft"], "projects.write").primary(),
+            act("approve", "Approve", &["submitted"], "projects.post").primary().params(vec![long("comments", "Comments")]),
+            act("reject", "Reject", &["submitted"], "projects.post").params(vec![long("comments", "Why").req()]),
+            act("resubmit", "Start the next revision", &["rejected"], "projects.write"),
+        ],
+        ..base("project_submittals", "Submittals", "Submittal", "projects", "project_submittals", "number || ' ' || title", "number desc")
+    }, &["draft"]));
+    v.push(Res {
+        search: vec!["drawing_no", "title"],
+        can_delete: false,
+        fields: vec![
+            rf("project_id", "Project", "projects").req().ls(),
+            text("drawing_no", "Drawing number").req().ls(),
+            text("title", "Title").req().ls(),
+            text("revision", "Revision").req().ls(),
+            date("received_on", "Received").req().def("today").ls(),
+            f("current", "Current", "bool").ro().ls(),
+        ],
+        ..base("project_drawings", "Drawings", "Drawing", "projects", "project_drawings", "drawing_no || ' rev ' || revision", "drawing_no, received_on desc")
+    });
+    v.push(Res {
+        search: vec!["work_done", "problems"],
+        fields: vec![
+            rf("project_id", "Project", "projects").req().ls(),
+            date("date", "Date").req().def("today").ls(),
+            text("weather", "Weather").ls(),
+            int("workforce", "People on site").ls(),
+            long("work_done", "Work done"),
+            long("problems", "Problems and delays"),
+        ],
+        ..base("daily_reports", "Daily site reports", "Daily site report", "projects", "daily_reports", "date::text", "date desc")
+    });
     v.push(master(
         base("project_tasks", "Project tasks", "Project task", "projects", "project_tasks", "code || ' ' || name", "code"),
         &["code", "name"],
@@ -2316,6 +2425,7 @@ fn all() -> Vec<Res> {
             rf("employee_id", "Employee", "employees").req().ls(),
             rf("project_id", "Project", "projects").req().ls(),
             rf("task_id", "Task", "project_tasks").ls(),
+            rf("cost_code_id", "Cost code", "cost_codes").ls(),
             date("date", "Date").req().def("today").ls(),
             f("hours", "Hours", "money").req().ls(),
             boolean("billable", "Billable").def("true").ls(),
@@ -2480,6 +2590,7 @@ fn all() -> Vec<Res> {
             rf("project_id", "Project", "projects").req().ls(),
             date("date", "Date").req().def("today").ls(),
             text("description", "What changed").req().ls(),
+            rf("cost_code_id", "Cost code", "cost_codes"),
             f("hours", "Extra hours", "money").ls(),
             money("cost", "Extra cost").ls(),
             money("revenue", "Extra revenue").ls(),
@@ -3226,6 +3337,7 @@ pub static REPORTS: LazyLock<Vec<Report>> = LazyLock::new(|| {
         rep("sales_by_item", "Sales by item", "sales", range()),
         rep("open_purchase_lines", "Open purchase lines", "purchasing", vec![]),
         rep("project_profitability", "Project profitability", "projects", vec![]),
+        rep("job_cost", "Job cost", "projects", vec![rf("project_id", "Project", "projects").req()]),
         rep("pipeline", "Sales pipeline", "crm", vec![]),
         rep("mrp", "Material requirements", "manufacturing", vec![]),
         rep("capacity_load", "Work center load", "manufacturing", vec![]),

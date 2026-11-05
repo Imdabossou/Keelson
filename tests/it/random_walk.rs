@@ -70,6 +70,7 @@ async fn walk_on(seed: u64, steps: usize, require_coverage: bool, cash_vat: bool
     let mut payroll_period = 1;
     let paid_by_time = c.make("payroll_employees", json!({"code":"P4","name":"Payee by the hour","pay_basis":"hourly","hourly_wage":"13.37","tax_code":"1257L","overtime_multiplier":"1.5","timesheets_from":"2026-01-01"})).await;
     let time_job = c.make("projects", json!({"code":"TIME","name":"Timesheets"})).await;
+    let time_code = c.make("cost_codes", json!({"code":"T","name":"Time"})).await;
     let cis_vendor = c.make("vendors", json!({"code":"CIS1","name":"Subbie","cis_status":"standard","cis_utr":"1234567890"})).await;
     let mut received: Vec<String> = vec![];
     let mut road: Vec<String> = vec![];
@@ -451,7 +452,7 @@ async fn walk_on(seed: u64, steps: usize, require_coverage: bool, cash_vat: bool
             }
             43 => {
                 // Hours, some overtime, some holiday, for the next pay run to pick up exactly once.
-                let t = c.call("POST", "/api/r/time_entries", Some(json!({"employee_id":paid_by_time,"project_id":time_job,"date":"2026-04-10","hours":"3.5","overtime":r.random_bool(0.3)}))).await;
+                let t = c.call("POST", "/api/r/time_entries", Some(json!({"employee_id":paid_by_time,"project_id":time_job,"date":"2026-04-10","hours":"3.5","overtime":r.random_bool(0.3),"cost_code_id":if r.random_bool(0.5) { Some(&time_code) } else { None }}))).await;
                 if tally.ok("time entry", &t) {
                     tally.ok("release time", &c.act_raw("time_entries", t.1["id"].as_str().unwrap(), "release", json!({})).await);
                 }
@@ -666,6 +667,10 @@ async fn walk_on(seed: u64, steps: usize, require_coverage: bool, cash_vat: bool
     assert_books_balance(c).await;
     assert_grni(c).await;
     println!("seed {seed}: {:?}", tally.0);
+    // Whatever happened, the job's cost by code adds up to the job's cost.
+    let by_code: rust_decimal::Decimal = c.report("job_cost", &format!("project_id={time_job}")).await.iter().map(|x| num(&x["actual"])).sum();
+    let job = c.report("project_profitability", "").await;
+    assert_eq!(by_code, num(&job.iter().find(|x| x["code"] == "TIME").unwrap()["cost"]), "seed {seed}");
     if !require_coverage {
         return;
     }

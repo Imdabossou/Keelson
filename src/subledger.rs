@@ -95,7 +95,7 @@ async fn release_invoice_core(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resu
     let line_sign = if ar != credit { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
 
     let rows = sqlx::query(
-        "select l.id, l.item_id, l.description, l.qty, l.amount, l.tax_amount, l.tax_code_id, l.account_id, l.project_id, l.cost_center_id, l.so_line_id, l.receipt_line_id, l.defer_months, l.defer_start,
+        "select l.id, l.item_id, l.description, l.qty, l.amount, l.tax_amount, l.tax_code_id, l.account_id, l.project_id, l.cost_center_id, l.cost_code_id, l.so_line_id, l.receipt_line_id, l.defer_months, l.defer_start,
                 i.type as item_type, l.unit_price
          from invoice_lines l left join items i on i.id = l.item_id where l.invoice_id = $1 order by l.line_no",
     )
@@ -120,6 +120,7 @@ async fn release_invoice_core(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resu
         let item: Option<Uuid> = l.get("item_id");
         let item_type: Option<String> = l.get("item_type");
         let project: Option<Uuid> = l.get("project_id");
+        let cost_code: Option<Uuid> = l.get("cost_code_id");
         let cost_center: Option<Uuid> = l.get("cost_center_id");
         let qty: Decimal = l.get("qty");
         let desc: Option<String> = l.get("description");
@@ -161,10 +162,10 @@ async fn release_invoice_core(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resu
             let grni = grni_portion(rq, rv.unwrap_or_default(), bq, bv, qty, ctx.base_dp);
             sqlx::query("update receipt_lines set billed_qty = billed_qty + $2, billed_value = billed_value + $3 where id = $1").bind(rl).bind(qty).bind(grni).execute(&mut *c).await?;
             sqlx::query("update invoice_lines set grni_amount = $2 where id = $1").bind(l.get::<Uuid, _>("id")).bind(grni).execute(&mut *c).await?;
-            lines.push(Line::new(gl::default_account(c, "grni").await?, grni).desc(desc.clone()).project(project).branch(h.branch_id));
+            lines.push(Line::new(gl::default_account(c, "grni").await?, grni).desc(desc.clone()).project(project).cost_code(cost_code).branch(h.branch_id));
             let ppv = base - grni;
             if !ppv.is_zero() {
-                lines.push(Line::new(gl::default_account(c, "ppv").await?, ppv).desc(format!("Price variance: {desc}")).project(project).branch(h.branch_id));
+                lines.push(Line::new(gl::default_account(c, "ppv").await?, ppv).desc(format!("Price variance: {desc}")).project(project).cost_code(cost_code).branch(h.branch_id));
             }
         } else {
             let acct = match explicit {
@@ -189,7 +190,7 @@ async fn release_invoice_core(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resu
             } else {
                 acct
             };
-            lines.push(Line::new(posted_to, line_sign * base).desc(desc.clone()).project(if defer.is_some() { None } else { project }).cost_center(if defer.is_some() { None } else { cost_center }).branch(h.branch_id).txn(&h.currency, line_sign * amount));
+            lines.push(Line::new(posted_to, line_sign * base).desc(desc.clone()).project(if defer.is_some() { None } else { project }).cost_code(if defer.is_some() { None } else { cost_code }).cost_center(if defer.is_some() { None } else { cost_center }).branch(h.branch_id).txn(&h.currency, line_sign * amount));
         }
         if opening {
             continue;
@@ -245,7 +246,7 @@ async fn release_invoice_core(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resu
                 // On cash accounting it waits on one side until the money moves.
                 let posted = if on_cash_scheme { pending_vat_account(c, ar).await? } else { acct };
                 real_account = Some(acct);
-                lines.push(Line::new(posted, line_sign * part_base).desc(format!("{part_name}: {desc}")).project(project).branch(h.branch_id));
+                lines.push(Line::new(posted, line_sign * part_base).desc(format!("{part_name}: {desc}")).project(project).cost_code(cost_code).branch(h.branch_id));
             }
             let (report_tax, is_rc) = if reverse && ar { (Decimal::ZERO, false) } else { (doc_sign * part_base, reverse) };
             // A reverse charge belongs to the return at once, on either scheme.

@@ -28,6 +28,7 @@ pub mod group;
 pub mod hmrc;
 pub mod gl;
 pub mod mail;
+pub mod jobs;
 pub mod mailbox;
 pub mod meta;
 pub mod net;

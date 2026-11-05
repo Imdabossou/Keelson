@@ -323,7 +323,7 @@ pub async fn bill_milestone(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result
 }
 
 pub async fn approve_change(c: &mut PgConnection, id: Uuid) -> Result<()> {
-    let d = sqlx::query("select status, project_id, hours, cost, revenue from project_changes where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
+    let d = sqlx::query("select status, project_id, hours, cost, revenue, cost_code_id from project_changes where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
     if d.get::<String, _>("status") != "draft" {
         return rule("This change has already been approved.");
     }
@@ -334,6 +334,19 @@ pub async fn approve_change(c: &mut PgConnection, id: Uuid) -> Result<()> {
         .bind(d.get::<Decimal, _>("revenue"))
         .execute(&mut *c)
         .await?;
+    // A change that names a cost code moves that code's budget too, so the two can't disagree.
+    if let Some(code) = d.get::<Option<Uuid>, _>("cost_code_id") {
+        sqlx::query(
+            "insert into project_budgets (project_id, cost_code_id, changes_cost, changes_revenue) values ($1,$2,$3,$4)
+             on conflict (tenant_id, project_id, cost_code_id) do update set changes_cost = project_budgets.changes_cost + $3, changes_revenue = project_budgets.changes_revenue + $4, version = project_budgets.version + 1",
+        )
+        .bind(d.get::<Uuid, _>("project_id"))
+        .bind(code)
+        .bind(d.get::<Decimal, _>("cost"))
+        .bind(d.get::<Decimal, _>("revenue"))
+        .execute(&mut *c)
+        .await?;
+    }
     sqlx::query("update project_changes set status = 'approved', version = version + 1 where id = $1").bind(id).execute(&mut *c).await?;
     Ok(())
 }

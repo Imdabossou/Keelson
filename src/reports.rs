@@ -666,6 +666,26 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
              from purchase_order_lines l join purchase_orders o on o.id = l.order_id join items i on i.id = l.item_id join business_accounts b on b.id = o.party_id
              where o.status = 'open' and l.qty > l.received_qty order by o.number, l.line_no".into(),
         ),
+        // What a job has cost, what it's committed to, and where it looks like finishing, by cost code.
+        "job_cost" => {
+            let p = p_uuid(q, "project_id")?;
+            (
+                vec![col("code","Code","text"), col("name","Cost code","text"), col("budget","Budget","money"), col("changes","Changes","money"), col("revised","Revised budget","money"), col("actual","Actual","money"), col("committed","Committed","money"), col("to_complete","Still to come","money"), col("projected","Projected final","money"), col("variance","Over or under","money")],
+                format!("with spent as (
+                     select l.cost_code_id as code, sum(l.debit - l.credit) as actual from journal_lines l join journals j on j.id = l.journal_id join accounts a on a.id = l.account_id
+                     where l.project_id = '{p}' and a.type = 'expense' and {NOT_DRAFT} group by l.cost_code_id),
+                   promised as (
+                     select pl.cost_code_id as code, sum(round((pl.qty - pl.received_qty) * coalesce(pl.unit_price, 0) * coalesce(o.rate, 1), app_base_dp())) as committed
+                     from purchase_order_lines pl join purchase_orders o on o.id = pl.order_id where o.project_id = '{p}' and o.status = 'open' and pl.qty > pl.received_qty group by pl.cost_code_id),
+                   codes as (select cost_code_id as code from project_budgets where project_id = '{p}' union select code from spent union select code from promised),
+                   x as (
+                     select k.code, coalesce(b.budget_cost, 0) as budget, coalesce(b.changes_cost, 0) as changes, b.cost_to_complete, coalesce(s.actual, 0) as actual, coalesce(m.committed, 0) as committed
+                     from codes k left join project_budgets b on b.cost_code_id = k.code and b.project_id = '{p}' left join spent s on s.code is not distinct from k.code left join promised m on m.code is not distinct from k.code),
+                   y as (select x.*, x.budget + x.changes as revised, greatest(coalesce(x.cost_to_complete, x.budget + x.changes - x.actual), x.committed, 0) as to_complete from x)
+                   select coalesce(c.code, '') as code, coalesce(c.name, 'No cost code') as name, y.budget, y.changes, y.revised, y.actual, y.committed, y.to_complete, y.actual + y.to_complete as projected, y.revised - y.actual - y.to_complete as variance
+                   from y left join cost_codes c on c.id = y.code order by c.code nulls last"),
+            )
+        }
         "project_profitability" => (
             vec![col("code","Code","text"), col("name","Project","text"), col("hours","Hours","qty"), col("budget_hours","Budget hours","qty"), col("revenue","Revenue","money"), col("budget_revenue","Budget revenue","money"), col("cost","Cost","money"), col("budget_cost","Budget cost","money"), col("margin","Margin","money")],
             format!("select p.code, p.name, p.budget_hours, p.budget_revenue, p.budget_cost,
@@ -674,7 +694,7 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
              from projects p left join lateral (
                select sum(l.credit - l.debit) filter (where a.type='income') as revenue, sum(l.debit - l.credit) filter (where a.type='expense') as cost
                from journal_lines l join journals j on j.id = l.journal_id join accounts a on a.id = l.account_id where l.project_id = p.id and {NOT_DRAFT}) g on true
-             order by p.code"),
+             where not p.is_template order by p.code"),
         ),
         "pipeline" => (
             vec![col("stage","Stage","text"), col("deals","Deals","qty"), col("value","Value","money"), col("weighted","Weighted value","money")],

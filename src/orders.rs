@@ -372,13 +372,13 @@ pub async fn release_receipt(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resul
         return rule("Only a draft receipt can be released.");
     }
     let (number, wh, date, party, order): (String, Option<Uuid>, NaiveDate, Uuid, Uuid) = (s.get("number"), s.get("warehouse_id"), s.get("date"), s.get("party_id"), s.get("order_id"));
-    let o = sqlx::query("select rate, status from purchase_orders where id = $1 for update").bind(order).fetch_one(&mut *c).await?;
+    let o = sqlx::query("select rate, status, project_id from purchase_orders where id = $1 for update").bind(order).fetch_one(&mut *c).await?;
     if o.get::<String, _>("status") != "open" {
         return rule("The order for this receipt is no longer open.");
     }
     let rate = o.get::<Option<Decimal>, _>("rate").unwrap_or(Decimal::ONE);
     let lines = sqlx::query(
-        "select r.id, r.order_line_id, r.item_id, r.qty, r.lots, r.bin, r.expires_on, p.unit_price, p.so_line_id, p.uom_factor, i.type, i.name from receipt_lines r
+        "select r.id, r.order_line_id, r.item_id, r.qty, r.lots, r.bin, r.expires_on, p.unit_price, p.so_line_id, p.uom_factor, p.cost_code_id, i.type, i.name from receipt_lines r
          join purchase_order_lines p on p.id = r.order_line_id join items i on i.id = r.item_id where r.receipt_id = $1 order by r.line_no",
     )
     .bind(id)
@@ -419,7 +419,7 @@ pub async fn release_receipt(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resul
             gl_lines.push(Line::new(item_gl(c, item, "inventory_account_id", "inventory").await?, got.stock_value).desc(number.clone()));
             gl_lines.push(Line::new(gl::default_account(c, "ppv").await?, got.variance).desc(format!("Standard cost variance {number}")));
         } else {
-            gl_lines.push(Line::new(item_gl(c, item, "expense_account_id", "expense").await?, value).desc(number.clone()));
+            gl_lines.push(Line::new(item_gl(c, item, "expense_account_id", "expense").await?, value).desc(number.clone()).project(o.get("project_id")).cost_code(l.get("cost_code_id")));
         }
         gl_lines.push(Line::new(grni, -value).desc(number.clone()).party(party));
     }
@@ -488,12 +488,12 @@ pub async fn create_drop_ship(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resu
 }
 
 pub async fn create_bill(c: &mut PgConnection, id: Uuid) -> Result<Uuid> {
-    let o = sqlx::query("select status, party_id, currency, rate, number, branch_id from purchase_orders where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
+    let o = sqlx::query("select status, party_id, currency, rate, number, branch_id, project_id from purchase_orders where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
     if o.get::<String, _>("status") != "open" {
         return rule("Only an open order can be billed.");
     }
     let rows = sqlx::query(
-        "select r.id, r.item_id, p.description, p.unit_price, p.tax_code_id, p.uom,
+        "select r.id, r.item_id, p.description, p.unit_price, p.tax_code_id, p.uom, p.cost_code_id,
                 r.qty - coalesce((select sum(x.qty) from invoice_lines x join invoices v on v.id = x.invoice_id where x.receipt_line_id = r.id and v.status <> 'void'), 0) as open
          from receipt_lines r join receipts h on h.id = r.receipt_id join purchase_order_lines p on p.id = r.order_line_id
          where h.order_id = $1 and h.status = 'released' order by h.number, r.line_no",
@@ -519,7 +519,7 @@ pub async fn create_bill(c: &mut PgConnection, id: Uuid) -> Result<Uuid> {
     .fetch_one(&mut *c)
     .await?;
     for (i, l) in rows.iter().enumerate() {
-        sqlx::query("insert into invoice_lines (invoice_id, line_no, item_id, description, qty, unit_price, tax_code_id, receipt_line_id, uom) values ($1,$2,$3,$4,$5,$6,$7,$8,$9)")
+        sqlx::query("insert into invoice_lines (invoice_id, line_no, item_id, description, qty, unit_price, tax_code_id, receipt_line_id, uom, project_id, cost_code_id) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)")
             .bind(bill)
             .bind(i as i32 + 1)
             .bind(l.get::<Uuid, _>("item_id"))
@@ -529,6 +529,8 @@ pub async fn create_bill(c: &mut PgConnection, id: Uuid) -> Result<Uuid> {
             .bind(l.get::<Option<Uuid>, _>("tax_code_id"))
             .bind(l.get::<Uuid, _>("id"))
             .bind(l.get::<Option<String>, _>("uom"))
+            .bind(o.get::<Option<Uuid>, _>("project_id"))
+            .bind(l.get::<Option<Uuid>, _>("cost_code_id"))
             .execute(&mut *c)
             .await?;
     }
