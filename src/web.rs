@@ -74,10 +74,13 @@ pub async fn meta(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>> {
     let saved: Vec<Value> = if ctx.can("reports.read") { sqlx::query_scalar("select jsonb_build_object('id', c.id, 'name', c.name) from custom_reports c order by c.name").fetch_all(&mut *tx).await? } else { vec![] };
     let settings = sqlx::query("select hidden_modules, default_tax_code_id from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
     let hidden_modules: Vec<String> = settings.get("hidden_modules");
+    let houses: Vec<uuid::Uuid> = sqlx::query_scalar("select id from warehouses limit 2").fetch_all(&mut *tx).await?;
     let default_tax: Option<uuid::Uuid> = settings.get("default_tax_code_id");
     tx.commit().await?;
     Ok(Json(json!({
+        "features": {"email": st.mailer.enabled(), "card_payments": st.cfg.stripe_secret_key.is_some()},
         "hidden_modules": hidden_modules,
+        "only_warehouse": if houses.len() == 1 { Some(houses[0]) } else { None },
         "default_tax_code": default_tax,
         "currencies": currencies,
         "custom_fields": custom,

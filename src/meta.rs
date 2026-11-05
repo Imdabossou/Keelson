@@ -40,6 +40,10 @@ impl Field {
         self.readonly = true;
         self
     }
+    fn more_(mut self) -> Self {
+        self.more = true;
+        self
+    }
     fn ls(mut self) -> Self {
         self.list = true;
         self
@@ -605,7 +609,7 @@ fn all() -> Vec<Res> {
             text("number", "Number").ro().ls(),
             date("from_date", "From").req().ls(),
             date("to_date", "To").req().ls(),
-            text("period_key", "Filing period key"),
+            text("period_key", "Filing period key").more_(),
             money("box1", "1. Output tax on sales").ro(),
             money("box2", "2. Tax on goods from the EU").ro(),
             money("box3", "3. Total tax due").ro().ls(),
@@ -1204,6 +1208,7 @@ fn all() -> Vec<Res> {
             text("name", "Name").req().ls(),
             rf("account_id", "Ledger account", "accounts").req().ls(),
             rf("currency", "Currency", "currencies").req().def("base").ls(),
+            rf("branch_id", "Branch", "branches"),
             money("balance", "Balance").ro().ls(),
             text("iban", "Account number"),
             boolean("active", "Active").def("true").ls(),
@@ -1516,6 +1521,7 @@ fn all() -> Vec<Res> {
             text("code", "Code").req().ls(),
             text("name", "Name").req().ls(),
             long("address", "Address"),
+            rf("branch_id", "Branch", "branches").ls(),
             boolean("use_bins", "Uses bins").ls(),
             boolean("require_packing", "Check everything at packing"),
             rf("subcontractor_id", "Held by subcontractor", "vendors"),
@@ -2116,6 +2122,7 @@ fn all() -> Vec<Res> {
         base("projects", "Projects", "Project", "projects", "projects", "code || ' ' || name", "code"),
         &["code", "name"],
         vec![
+            rf("branch_id", "Branch", "branches"),
             text("code", "Code").req().ls(),
             text("name", "Name").req().ls(),
             rf("customer_id", "Customer", "customers").ls(),

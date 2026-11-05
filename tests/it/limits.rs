@@ -294,6 +294,10 @@ async fn a_record_shows_what_is_connected_to_it_within_what_you_may_see() {
     let r = t.get(&format!("/api/r/sales_orders/{so}/related")).await;
     assert!(group(&r, "ar_invoices").is_none(), "{r}");
     assert_eq!(t.call("GET", &format!("/api/r/ar_invoices/{inv}/related"), None).await.0, StatusCode::FORBIDDEN);
+    let mut books = with_role(&st, &mut w, "Books only", vec!["ar.*"]).await;
+    let r = books.get(&format!("/api/r/customers/{}/related", w.customer)).await;
+    assert!(group(&r, "ar_invoices").is_some(), "{r}");
+    assert!(group(&r, "sales_orders").is_none(), "orders are not theirs to see: {r}");
     let mut other = world(&st).await;
     assert_eq!(other.c.call("GET", &format!("/api/r/sales_orders/{so}/related"), None).await.0, StatusCode::NOT_FOUND);
 }
@@ -369,8 +373,11 @@ async fn balances_come_across_from_the_old_system_and_prove_they_agree() {
     assert_eq!(num(&inv["tax_total"]), d("0"));
     assert_eq!(inv["due_date"], "2026-01-31");
     let (from, to) = (date, date);
-    let tax_rep = c.get(&format!("/api/reports/tax_summary?from={from}&to={to}")).await;
-    assert!(tax_rep["rows"].as_array().unwrap().iter().all(|r| num(r.get("net").unwrap_or(&json!(0))).is_zero()), "not on any tax return: {tax_rep}");
+    let ret = c.make("tax_returns", json!({"from_date":from,"to_date":to})).await;
+    c.act("tax_returns", &ret, "calculate", json!({})).await;
+    let filed = c.get(&format!("/api/r/tax_returns/{ret}")).await;
+    assert_eq!(num(&filed["box6"]), d("0"), "not sales on any tax return: {filed}");
+    assert_eq!(num(&filed["box7"]), d("0"), "nor purchases");
     let income = c.get(&format!("/api/reports/income_statement?from={from}&to={to}")).await;
     assert!(!income.to_string().contains("300"), "{income}");
     // Overdue in the aging straight away, and it can be paid like any invoice.
@@ -442,4 +449,77 @@ async fn a_new_company_has_a_usual_tax_and_stock_orders_ask_for_a_warehouse_whil
     let svc = c.make("items", json!({"sku":"S1","name":"S","type":"service","sale_price":"10"})).await;
     let so = c.make("sales_orders", json!({"party_id":cust,"lines":[{"item_id":svc,"qty":"1"}]})).await;
     c.act("sales_orders", &so, "confirm", json!({})).await;
+}
+
+#[tokio::test]
+async fn a_field_rule_reaches_lines_and_saving_does_not_wipe_what_was_hidden() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let mut t = with_role(&st, &mut w, "No prices", vec!["sales.*", "field:sales_orders.unit_price=none", "field:sales_orders.description=view"]).await;
+    let so = w.c.make("sales_orders", json!({"party_id":w.customer,"lines":[{"item_id":w.service,"description":"Original","qty":"2","unit_price":"33.50"}]})).await;
+    let row = t.get(&format!("/api/r/sales_orders/{so}")).await;
+    assert!(row["lines"][0].get("unit_price").is_none(), "{row}");
+    assert_eq!(row["lines"][0]["description"], "Original");
+    // They change the quantity and try the rest, and send back what they were given.
+    let mut lines = row["lines"].clone();
+    lines[0]["qty"] = json!("3");
+    lines[0]["description"] = json!("Changed");
+    lines[0]["unit_price"] = json!("1");
+    assert_eq!(t.call("PUT", &format!("/api/r/sales_orders/{so}"), Some(json!({"lines":lines}))).await.0, StatusCode::OK);
+    let after = w.c.get(&format!("/api/r/sales_orders/{so}")).await;
+    assert_eq!(num(&after["lines"][0]["qty"]), d("3"), "the change that was allowed");
+    assert_eq!(num(&after["lines"][0]["unit_price"]), d("33.50"), "a hidden price survives");
+    assert_eq!(after["lines"][0]["description"], "Original", "a read-only one too");
+    // A reference on a line takes its name with it.
+    let tax = w.c.get("/api/r/tax_codes?limit=1").await["rows"][0]["id"].clone();
+    let taxed = w.c.make("sales_orders", json!({"party_id":w.customer,"lines":[{"item_id":w.service,"qty":"1","unit_price":"1","tax_code_id":tax}]})).await;
+    let mut h = with_role(&st, &mut w, "No tax shown", vec!["sales.*", "field:sales_orders.tax_code_id=none"]).await;
+    let row = h.get(&format!("/api/r/sales_orders/{taxed}")).await;
+    assert!(row["lines"][0].get("tax_code_id").is_none() && row["lines"][0].get("tax_code_id__label").is_none(), "{row}");
+    assert_eq!(num(&after["subtotal"]), d("100.50"));
+}
+
+#[tokio::test]
+async fn branch_limits_follow_warehouses_bank_accounts_and_projects() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let north = w.c.make("branches", json!({"code":"N","name":"North"})).await;
+    let south = w.c.make("branches", json!({"code":"S","name":"South"})).await;
+    let shed_n = w.c.make("warehouses", json!({"code":"WN","name":"North shed","branch_id":north})).await;
+    let shed_s = w.c.make("warehouses", json!({"code":"WS","name":"South shed","branch_id":south})).await;
+    let gl = w.c.lookup_id("accounts", "1010").await;
+    let bank_n = w.c.make("bank_accounts", json!({"code":"BN","name":"North bank","account_id":gl,"currency":"GBP","branch_id":north})).await;
+    let bank_s = w.c.make("bank_accounts", json!({"code":"BS","name":"South bank","account_id":gl,"currency":"GBP","branch_id":south})).await;
+    let adj = w.c.lookup_id("accounts", "5200").await;
+    let item = w.c.make("items", json!({"sku":"BR","name":"Branch item","type":"stock"})).await;
+    let doc = |wh: &String| json!({"type":"receipt","warehouse_id":wh,"offset_account_id":adj,"lines":[{"item_id":item,"qty":"2","unit_cost":"3"}]});
+    let (dn, ds) = (doc(&shed_n), doc(&shed_s));
+    let in_n = w.c.make("stock_docs", dn).await;
+    let in_s = w.c.make("stock_docs", ds).await;
+    w.c.act("stock_docs", &in_n, "release", json!({})).await;
+    w.c.act("stock_docs", &in_s, "release", json!({})).await;
+    let pay = |bank: &String| json!({"party_id":w.customer,"bank_account_id":bank,"amount":"5"});
+    let (pn, ps) = (pay(&bank_n), pay(&bank_s));
+    let pay_n = w.c.make("ar_payments", pn).await;
+    let pay_s = w.c.make("ar_payments", ps).await;
+    let pr_n = w.c.make("projects", json!({"code":"PN","name":"North job","branch_id":north,"customer_id":w.customer})).await;
+    let pr_s = w.c.make("projects", json!({"code":"PS","name":"South job","branch_id":south,"customer_id":w.customer})).await;
+
+    let mut t = with_role(&st, &mut w, "North clerk", vec!["ar.*", "inventory.*", "projects.read", "cash.read"]).await;
+    let member = w.c.get("/api/r/memberships?limit=100").await["rows"].as_array().unwrap().iter().find(|m| m["user_id__label"].as_str().unwrap().contains("@t.example")).unwrap()["id"].as_str().unwrap().to_string();
+    assert_eq!(t.call("GET", &format!("/api/r/stock_docs/{in_s}"), None).await.0, StatusCode::OK, "before the limit");
+    w.c.make("branch_access", json!({"membership_id":member,"branch_id":north})).await;
+
+    for (res, mine, theirs) in [("stock_docs", &in_n, &in_s), ("warehouses", &shed_n, &shed_s), ("bank_accounts", &bank_n, &bank_s), ("ar_payments", &pay_n, &pay_s), ("projects", &pr_n, &pr_s)] {
+        assert_eq!(t.call("GET", &format!("/api/r/{res}/{mine}"), None).await.0, StatusCode::OK, "{res}");
+        assert_eq!(t.call("GET", &format!("/api/r/{res}/{theirs}"), None).await.0, StatusCode::NOT_FOUND, "{res}");
+    }
+    assert!(!t.get("/api/r/warehouses/lookup").await.to_string().contains("South shed"), "not offered in pickers");
+    // The world's own warehouse has no branch, so it stays open, and a stock report shows only what they can see.
+    let stock = t.get("/api/reports/stock_valuation").await.to_string();
+    assert!(stock.contains("WN") && !stock.contains("WS"), "{stock}");
+    assert_eq!(t.call("GET", "/api/reports/cash_forecast", None).await.0, StatusCode::FORBIDDEN, "it adds up accounts they can't see");
+    // Everyone else is unaffected, and the books still agree.
+    assert_eq!(w.c.call("GET", &format!("/api/r/stock_docs/{in_s}"), None).await.0, StatusCode::OK);
+    assert_books_balance(&mut w.c).await;
 }

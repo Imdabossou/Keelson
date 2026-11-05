@@ -20,6 +20,9 @@ const LINKS_BY_HAND: &[(&str, &str, &str)] = &[
     ("ar_payments", "ar_invoices", "t.id in (select a.invoice_id from applications a where a.payment_id = $1 and not a.reversed)"),
     ("ap_payments", "ap_bills", "t.id in (select a.invoice_id from applications a where a.payment_id = $1 and not a.reversed)"),
     ("contracts", "ar_invoices", "t.id in (select b.invoice_id from contract_bills b where b.contract_id = $1)"),
+    ("ar_invoices", "sales_orders", "t.id = (select i.source_order_id from invoices i where i.id = $1)"),
+    ("ap_bills", "purchase_orders", "t.id = (select i.source_order_id from invoices i where i.id = $1)"),
+    ("ar_invoices", "contracts", "t.id in (select b.contract_id from contract_bills b where b.invoice_id = $1)"),
 ];
 
 fn label_of(r: &Res) -> String {

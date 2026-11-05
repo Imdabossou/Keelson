@@ -88,6 +88,22 @@ function canRes(r, op) {
   if (right === 'full') return module || widen;
   return module;
 }
+// An action is only offered when it could work on this record, so nobody is left trying buttons to find out.
+function actionFits(a, rec) {
+  const f = (state.meta && state.meta.features) || {};
+  const n = (k) => Number(rec[k] || 0);
+  switch (a.name) {
+    case 'apply_credit': case 'refund': return rec.doc_type === 'credit';
+    case 'release_held': return n('retained') > 0;
+    case 'write_off': return n('open_balance') > 0;
+    case 'undo': return 'unapplied' in rec ? n('unapplied') !== n('amount') : n('open_balance') !== n('total');
+    case 'void': return !('open_balance' in rec) || n('open_balance') === n('total');
+    case 'email': return f.email !== false;
+    case 'pay_link': return f.card_payments !== false && rec.doc_type !== 'credit' && n('open_balance') > 0;
+    default: return true;
+  }
+}
+
 function canAct(r, a) {
   if (state.meta && state.meta.read_only) return false;
   const right = screenRight('screen', r.name);
@@ -97,6 +113,7 @@ function canAct(r, a) {
 }
 
 function defaultValue(f) {
+  if (f.name === 'warehouse_id' && state.meta && state.meta.only_warehouse) return state.meta.only_warehouse;
   if (f.default === 'today') return today();
   if (f.default === 'company_tax') return (state.meta && state.meta.default_tax_code) || '';
   if (f.default === 'base') return (state.me && state.me.tenant && state.me.tenant.base_currency) || '';
@@ -516,7 +533,7 @@ function listScreen(r, query) {
   });
   const drawBulk = () => {
     const rows = rowsNow.filter((x) => selected.has(x.id));
-    const fit = bulkActions.filter((a) => rows.length && rows.some((x) => !a.when.length || a.when.includes(x.status)));
+    const fit = bulkActions.filter((a) => rows.length && rows.some((x) => (!a.when.length || a.when.includes(x.status)) && actionFits(a, x)));
     bulkBar.replaceChildren(h('span', { class: 'muted' }, selected.size ? `${selected.size} selected` : 'Select rows to act on several at once'), ...fit.map((a) => h('button', { class: 'mini', onclick: runBulk(a) }, a.label)));
   };
   const load = guard(async () => {
@@ -713,6 +730,8 @@ async function recordScreen(r, id) {
   if (started !== renderToken) return; // The user has moved on: never draw over the newer screen.
   if (isNew) {
     r.fields.forEach((f) => { const d = defaultValue(f); if (d !== '' && !f.readonly) rec[f.name] = d; });
+    // A reference filled in for them needs its name to show, not just its id.
+    await Promise.all(r.fields.filter((f) => f.kind === 'ref' && rec[f.name] && f.target !== 'currencies').map(async (f) => { rec[`${f.name}__label`] = await resolveLabel(f.target, rec[f.name]); }));
     if (r.lines) rec.lines = [];
   }
   const writable = canRes(r, 'write');
@@ -815,7 +834,10 @@ async function recordScreen(r, id) {
       const v = l[f.name];
       return v == null || v === '' || (f.default && String(v) === String(defaultValue(f)));
     });
-    return { ...rec, lines: rec.lines.filter((l) => !untouched(l)) };
+    const lines = rec.lines.filter((l) => !untouched(l));
+    // A payment left blank is what is being applied, which is usually the whole story.
+    const fromLines = r.fields.some((f) => f.name === 'amount') && (rec.amount === '' || rec.amount == null) && lines.length ? lines.reduce((sum, l) => sum + Number(l.amount || 0), 0) : null;
+    return { ...rec, lines, ...(fromLines ? { amount: fromLines.toFixed(2) } : {}) };
   };
   const save = async () => {
     if (isNew) {
@@ -832,7 +854,7 @@ async function recordScreen(r, id) {
   };
 
   // Actions: one primary slot, one save slot, then the rest. Slots hold their place across states.
-  const avail = isNew ? [] : r.actions.filter((a) => (!a.when.length || a.when.includes(rec.status)) && canAct(r, a));
+  const avail = isNew ? [] : r.actions.filter((a) => (!a.when.length || a.when.includes(rec.status)) && canAct(r, a) && actionFits(a, rec));
   const primary = avail.find((a) => a.primary);
   const others = avail.filter((a) => a !== primary);
   const act = (a) => guard(async () => {
@@ -1663,7 +1685,7 @@ function accessPanel(rec) {
   const fieldRows = h('div', { class: 'access-fields' });
   const fieldsOf = (x) => {
     if (!x) { fieldRows.replaceChildren(); return; }
-    fieldRows.replaceChildren(h('table', { class: 'access' }, h('tbody', {}, x.fields.map((f) => pick('field', `${x.name}.${f.name}`, f.label, [['', 'As the screen says'], ['view', 'Read only'], ['none', 'Hidden']])))));
+    fieldRows.replaceChildren(h('table', { class: 'access' }, h('tbody', {}, [...x.fields, ...(x.lines ? x.lines.fields.map((l) => ({ ...l, label: `${l.label} (on lines)` })) : [])].map((f) => pick('field', `${x.name}.${f.name}`, f.label, [['', 'As the screen says'], ['view', 'Read only'], ['none', 'Hidden']])))));
   };
   const screensForFields = state.meta.resources.filter((x) => x.nav && x.module !== 'admin');
   const fieldScreen = h('select', { 'aria-label': 'Screen for field rules', onchange: (e) => fieldsOf(screensForFields.find((x) => x.name === e.target.value)) }, h('option', { value: '' }, 'Choose a screen'), screensForFields.map((x) => h('option', { value: x.name }, x.title)));
@@ -2065,6 +2087,7 @@ function loadSession() {
       (meta.resources || []).forEach((r) => {
         const rule = (f) => (meta.field_rules || {})[`${r.name}.${f.name}`];
         r.fields = r.fields.filter((f) => rule(f) !== 'none').map((f) => (rule(f) === 'view' ? { ...f, readonly: true, required: false } : f));
+        if (r.lines) r.lines.fields = r.lines.fields.filter((f) => rule(f) !== 'none').map((f) => (rule(f) === 'view' ? { ...f, readonly: true, required: false } : f));
       });
       state.me = me;
       state.meta = meta;

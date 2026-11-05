@@ -70,13 +70,13 @@ A request either commits entirely or leaves no trace.
 Permissions are `module.read`, `module.write` and `module.post`, with `module.*` and `*` as wildcards. Read sees,
 write edits drafts and master data, post does anything that affects the books.
 
-Roles can also carry `field:<screen>.<field>=none|view`. Hidden fields are taken out of records, lists, files and pickers in `crud.rs`, and filtering, sorting or searching on them is ignored so the value can't be worked out. Read-only fields are dropped from what is written. Screen datasets in the report builder follow the same rule, and refuse a saved report that uses a closed field. Only head fields take a rule: saving a document replaces its lines, so a line field the role could not see would be wiped.
+Roles can also carry `field:<screen>.<field>=none|view`. Hidden fields are taken out of records, lists, files and pickers in `crud.rs`, and filtering, sorting or searching on them is ignored so the value can't be worked out. Read-only fields are dropped from what is written. Screen datasets in the report builder follow the same rule, and refuse a saved report that uses a closed field. Line fields take a rule too. A saved line keeps whatever is not sent, so a line field the role cannot see is left as it was.
 
 Reports shared with a role are limited by a row policy in the database (`shared_by_role`), so every route gets the same answer. Those who can write reports see them all, and what any report shows still depends on what its reader may read.
 
 ## Branch limits
 
-A row in `branch_access` limits a person to branches. A restrictive row policy on invoices, sales orders, purchase orders and contracts enforces it, and documents with no branch stay visible. The ledger is closed to these people in `ctx.rs`, because it covers the whole company, except an income statement cut to their branch. A question that really is about the whole company, such as a customer's credit limit, sets `app.all_branches` for just that query.
+A row in `branch_access` limits a person to branches. A restrictive row policy on invoices, sales orders, purchase orders and contracts enforces it, and documents with no branch stay visible. Warehouses, bank accounts and projects can have a branch too, and shipments, receipts, payments, cash entries and time follow theirs. The ledger is closed to these people in `ctx.rs`, because it covers the whole company, except an income statement cut to their branch. A question that really is about the whole company, such as a customer's credit limit, sets `app.all_branches` for just that query.
 
 ## Service contracts
 
@@ -85,6 +85,10 @@ A row in `branch_access` limits a person to branches. A restrictive row policy o
 ## Hiding areas
 
 `tenants.hidden_modules` only affects what the menus and home screen show, in `shownScreens` in `web/app.js`. Rights, the API and records are untouched. A screen that a visible area requires stays in the menu, so hiding Payables leaves Vendors while Purchasing is in use.
+
+## Opening balances
+
+Everything comes across through ordinary documents, each against the `opening_balances` account, on the date chosen. Open items keep their own reference and due date, carry no tax, and are marked `opening` so they stay off tax returns and out of automatic sending. The account comes to nothing when everything agrees.
 
 ## The till
 

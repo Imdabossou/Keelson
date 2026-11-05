@@ -113,6 +113,10 @@ impl Ctx {
         if self.ledger_closed(module) {
             return false;
         }
+        // These add up every bank account, including ones this person cannot see.
+        if !self.branches.is_empty() && matches!(name, "cash_forecast" | "bank_reconciliation") {
+            return false;
+        }
         match self.screen_right("report", name) {
             Some("none") => false,
             Some(_) if module != "admin" && self.party_id.is_none() => true,

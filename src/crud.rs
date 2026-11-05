@@ -193,6 +193,15 @@ pub fn redact(ctx: &Ctx, r: &Res, row: &mut Value) {
             o.remove(f.name);
             o.remove(&format!("{}__label", f.name));
         }
+        // Lines take a rule of their own, named for the screen and the line's field.
+        if let (Some(l), Some(Value::Array(lines))) = (&r.lines, o.get_mut("lines")) {
+            for f in l.fields.iter().filter(|f| ctx.field_hidden(r.name, f.name)) {
+                for line in lines.iter_mut().filter_map(Value::as_object_mut) {
+                    line.remove(f.name);
+                    line.remove(&format!("{}__label", f.name));
+                }
+            }
+        }
     }
 }
 
@@ -219,6 +228,14 @@ fn drop_closed_fields(ctx: &Ctx, r: &Res, body: &mut Map<String, Value>) {
     for f in &r.fields {
         if ctx.field_right(r.name, f.name).is_some() {
             body.remove(f.name);
+        }
+    }
+    // An existing line keeps what is not sent. A new line gets the usual value, as it would from the item.
+    if let (Some(l), Some(Value::Array(lines))) = (&r.lines, body.get_mut("lines")) {
+        for f in l.fields.iter().filter(|f| ctx.field_right(r.name, f.name).is_some()) {
+            for line in lines.iter_mut().filter_map(Value::as_object_mut) {
+                line.remove(f.name);
+            }
         }
     }
 }
@@ -650,16 +667,16 @@ fn body_map(v: Value) -> Result<Map<String, Value>> {
 pub async fn create_record(c: &mut PgConnection, ctx: &Ctx, r: &Res, mut body: Map<String, Value>) -> Result<Uuid> {
     drop_closed_fields(ctx, r, &mut body);
     check_branch(ctx, r, &mut body, true)?;
+    // With just the one warehouse there is nothing to ask. Otherwise it stays blank until someone chooses.
+    if r.fields.iter().any(|f| f.name == "warehouse_id" && !f.readonly) && body.get("warehouse_id").is_none_or(|v| v.is_null() || v == "") {
+        let only: Vec<Uuid> = sqlx::query_scalar("select id from warehouses limit 2").fetch_all(&mut *c).await?;
+        if let [one] = only.as_slice() {
+            body.insert("warehouse_id".into(), json!(one));
+        }
+    }
     let explicit_currency = body.get("currency").is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
     let mut obj = clean(&r.fields, &body, true)?;
     apply_defaults(r, ctx, &mut obj);
-    // With just the one warehouse there is nothing to ask. Otherwise it stays blank until someone chooses.
-    if r.fields.iter().any(|f| f.name == "warehouse_id" && !f.readonly) && obj.get("warehouse_id").is_none_or(Value::is_null) {
-        let only: Vec<Uuid> = sqlx::query_scalar("select id from warehouses limit 2").fetch_all(&mut *c).await?;
-        if let [one] = only.as_slice() {
-            obj.insert("warehouse_id".into(), json!(one));
-        }
-    }
     party_currency(c, ctx, r, &mut obj, explicit_currency).await?;
     let mut extra: Vec<(&str, Value)> = r.fixed.iter().map(|(k, v)| (*k, parse_fixed(v))).collect();
     if let Some((key, prefix)) = r.number {
