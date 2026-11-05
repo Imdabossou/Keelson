@@ -174,7 +174,7 @@ async fn screens_only_return_columns_someone_decided_they_should() {
         ("cash_txns", &["journal_id"]),
         ("stock_docs", &["journal_id"]),
         ("stock_counts", &["journal_id"]),
-        ("workflow_states", &["line_no"]),
+        ("workflow_states", &["line_no", "x", "y"]),
         ("workflow_transitions", &[]),
         ("pension_letters", &["created_at"]),
         ("shop_fulfilments", &["whole", "lines"]),

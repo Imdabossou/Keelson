@@ -189,7 +189,7 @@ pub async fn stock(ctx: Ctx, State(st): State<AppState>, Query(q): Query<HashMap
     let wh = q.get("warehouse").cloned();
     let rows: Vec<Value> = sqlx::query_scalar(
         "select jsonb_build_object('sku', i.sku, 'on_hand', h.qty, 'available', greatest(h.qty - coalesce(d.qty, 0), 0)) from items i
-         cross join lateral (select coalesce(sum(b.qty),0) as qty from stock_balances b join warehouses w on w.id = b.warehouse_id where b.item_id = i.id and ($1::text is null or w.code = $1)) h
+         cross join lateral (select coalesce(sum(b.qty),0) as qty from stock_balances b join warehouses w on w.id = b.warehouse_id where b.item_id = i.id and w.subcontractor_id is null and ($1::text is null or w.code = $1)) h
          left join lateral (select sum((l.qty - l.shipped_qty) * l.uom_factor) as qty from sales_order_lines l join sales_orders o on o.id = l.order_id where l.item_id = i.id and o.status = 'open' and not l.drop_ship) d on true
          where i.type = 'stock' and i.active order by i.sku",
     )

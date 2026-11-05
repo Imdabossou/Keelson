@@ -16,7 +16,7 @@ fn temp(text: &[u8], ext: &str) -> String {
     path.to_string_lossy().to_string()
 }
 
-fn assert_schema_valid(xml: &[u8], schema: &str) {
+pub(crate) fn assert_schema_valid(xml: &[u8], schema: &str) {
     let path = temp(xml, "xml");
     let out = Command::new("xmllint").args(["--noout", "--schema", &hmrc(schema), &path]).output().expect("xmllint is installed");
     assert!(out.status.success(), "not valid against {schema}:\n{}\n{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(xml));

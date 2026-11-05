@@ -361,6 +361,7 @@ pub async fn dispatch(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action
         }
         ("assets", "dispose") => dispose_asset(c, ctx, id, p).await?,
         ("production_orders", "schedule") => schedule_production(c, id, p).await?,
+        ("production_orders", "send_materials") => return Ok(go("transfer_orders", send_materials(c, ctx, id).await?)),
         ("production_orders", "plan_components") => {
             explode_production(c, id).await?;
         }
@@ -425,6 +426,7 @@ pub async fn dispatch_collection(c: &mut PgConnection, ctx: &Ctx, res: &str, act
         ("payroll_rates", "load_uk") => crate::payroll::load_uk_rates(c).await,
         ("pick_waves", "create") => operations::create_wave(c, p_uuid(p, "warehouse_id")?, p_date(p, "date")?).await,
         ("pension_letters", "enrol_due") => crate::payroll::enrol_due(c, p_date(p, "date")?).await,
+        ("production_orders", "schedule_plant") => schedule_plant(c, p_date(p, "start")?).await,
         ("requisitions", "replenish") => crate::depth::replenish(c, ctx).await,
         ("payment_runs", "propose") => crate::payruns::propose(c, p_uuid(p, "bank_account_id")?, p_date(p, "date")?, p_date(p, "through")?).await,
         ("dunning_letters", "run") => crate::documents::dunning_run(c, p_date(p, "date")?).await,
@@ -737,7 +739,7 @@ async fn create_quote(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<Uuid>
 
 async fn complete_production(c: &mut PgConnection, ctx: &Ctx, id: Uuid, good_param: Option<Decimal>) -> Result<()> {
     let m = sqlx::query(
-        "select m.number, m.status, m.qty, m.warehouse_id, m.date, m.output_lot, m.output_bin, b.item_id, b.output_qty, b.id as bom, i.type
+        "select m.number, m.status, m.qty, m.warehouse_id, m.component_warehouse_id, m.date, m.output_lot, m.output_bin, b.item_id, b.output_qty, b.id as bom, i.type
          from production_orders m join boms b on b.id = m.bom_id join items i on i.id = b.item_id where m.id = $1 for update of m",
     )
     .bind(id)
@@ -775,7 +777,9 @@ async fn complete_production(c: &mut PgConnection, ctx: &Ctx, id: Uuid, good_par
             return rule(format!("A component has no conversion for {}. Add it under Units of measure.", comp.get::<Option<String>, _>("uom").unwrap_or_default()));
         };
         let need = comp.get::<Decimal, _>("qty") * factor * qty / out_qty;
-        let value = stock::issue(c, ctx, item, wh, date, need, "production_orders", Some(id), &stock::Loc::default()).await?.value;
+        // A subcontractor's warehouse, when the work is done there: the components are still ours until they are used.
+        let from = m.get::<Option<Uuid>, _>("component_warehouse_id").unwrap_or(wh);
+        let value = stock::issue(c, ctx, item, from, date, need, "production_orders", Some(id), &stock::Loc::default()).await?.value;
         material += value;
         let inv = orders::item_gl(c, item, "inventory_account_id", "inventory").await?;
         lines.push(Line::new(wip, value).desc(number.clone()));
@@ -917,6 +921,12 @@ async fn clock_out(c: &mut PgConnection, id: Uuid, hours: Option<Decimal>, scrap
 }
 
 async fn schedule_production(c: &mut PgConnection, id: Uuid, p: &Value) -> Result<()> {
+    place_order(c, id, p_date(p, "start")?).await?;
+    Ok(())
+}
+
+/// Books one order's steps at the earliest free hours from a date, and says when it will end.
+async fn place_order(c: &mut PgConnection, id: Uuid, start: NaiveDate) -> Result<NaiveDate> {
     let m = sqlx::query("select status, bom_id, qty from production_orders where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
     if m.get::<String, _>("status") != "draft" {
         return rule("Only a draft production order can be scheduled.");
@@ -927,9 +937,9 @@ async fn schedule_production(c: &mut PgConnection, id: Uuid, p: &Value) -> Resul
     if ops.is_empty() {
         return rule("This bill of material has no routing to schedule. Add routing steps first.");
     }
-    let start = p_date(p, "start")?;
     let mut next = start;
     let mut last = start;
+    let mut began: Option<NaiveDate> = None;
     for o in &ops {
         let wc: Uuid = o.get("work_center_id");
         // Serialises scheduling per work center, so two orders cannot take the same free hour.
@@ -959,10 +969,108 @@ async fn schedule_production(c: &mut PgConnection, id: Uuid, p: &Value) -> Resul
         }
         sqlx::query("update production_operations set start_date = $2, end_date = $3 where id = $1").bind(o.get::<Uuid, _>("id")).bind(first).bind(end).execute(&mut *c).await?;
         last = last.max(end);
+        began = Some(began.map_or(first, |b: NaiveDate| b.min(first)));
         next = end;
     }
-    sqlx::query("update production_orders set start_date = $2, end_date = $3, version = version + 1 where id = $1").bind(id).bind(start).bind(last).execute(&mut *c).await?;
-    Ok(())
+    sqlx::query("update production_orders set start_date = $2, end_date = $3, version = version + 1 where id = $1").bind(id).bind(began.unwrap_or(start)).bind(last).execute(&mut *c).await?;
+    Ok(last)
+}
+
+/// Plans every open order together: most urgent first, and what an order depends on before the order itself.
+/// A greedy plan, not an optimal one, and the report shows what will still be late.
+pub async fn schedule_plant(c: &mut PgConnection, start: NaiveDate) -> Result<String> {
+    let orders = sqlx::query(
+        "select m.id, m.parent_id, m.priority, m.due_date, m.date, m.number from production_orders m where m.status = 'draft' for update",
+    )
+    .fetch_all(&mut *c)
+    .await?;
+    if orders.is_empty() {
+        return Ok("There are no open production orders.".to_string());
+    }
+    let routed: Vec<Uuid> = sqlx::query_scalar("select distinct m.id from production_orders m join routing_steps r on r.bom_id = m.bom_id where m.status = 'draft'").fetch_all(&mut *c).await?;
+    let parent_of: std::collections::HashMap<Uuid, Uuid> = orders.iter().filter_map(|o| Some((o.get::<Uuid, _>("id"), o.get::<Option<Uuid>, _>("parent_id")?))).collect();
+    let by_id: std::collections::HashMap<Uuid, &sqlx::postgres::PgRow> = orders.iter().map(|o| (o.get::<Uuid, _>("id"), o)).collect();
+    // A part for an urgent order is as urgent as the order it is for.
+    let urgency = |mut id: Uuid| -> (i32, NaiveDate, NaiveDate, String) {
+        let mine = by_id[&id];
+        let (mut priority, mut due): (i32, Option<NaiveDate>) = (mine.get("priority"), mine.get("due_date"));
+        let mut hops = 0;
+        while let Some(parent) = parent_of.get(&id).filter(|p| by_id.contains_key(*p) && hops < 50) {
+            let row = by_id[parent];
+            priority = priority.min(row.get("priority"));
+            due = match (due, row.get::<Option<NaiveDate>, _>("due_date")) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            id = *parent;
+            hops += 1;
+        }
+        (priority, due.unwrap_or(NaiveDate::MAX), mine.get("date"), mine.get("number"))
+    };
+    let mut queue: Vec<Uuid> = orders.iter().map(|o| o.get("id")).collect();
+    queue.sort_by_key(|id| urgency(*id));
+    // Every center's bookings for open orders are cleared first, so the plan is made from a clean slate.
+    sqlx::query("delete from work_center_load where operation_id in (select o.id from production_operations o join production_orders m on m.id = o.order_id where m.status = 'draft')").execute(&mut *c).await?;
+    let children: std::collections::HashMap<Uuid, Vec<Uuid>> = parent_of.iter().fold(Default::default(), |mut map: std::collections::HashMap<Uuid, Vec<Uuid>>, (child, parent)| {
+        map.entry(*parent).or_default().push(*child);
+        map
+    });
+    let mut ends: std::collections::HashMap<Uuid, NaiveDate> = Default::default();
+    let mut placed = 0;
+    // Depth first: an order's parts are placed before it, and it starts once they are done.
+    let mut stack: Vec<(Uuid, bool)> = queue.iter().rev().map(|id| (*id, false)).collect();
+    while let Some((id, ready)) = stack.pop() {
+        if ends.contains_key(&id) {
+            continue;
+        }
+        if !ready {
+            stack.push((id, true));
+            let mut kids = children.get(&id).cloned().unwrap_or_default();
+            kids.sort_by_key(|k| std::cmp::Reverse(urgency(*k)));
+            stack.extend(kids.into_iter().filter(|k| by_id.contains_key(k) && !ends.contains_key(k)).map(|k| (k, false)));
+            continue;
+        }
+        let from = children.get(&id).into_iter().flatten().filter_map(|k| ends.get(k)).copied().max().unwrap_or(start).max(start);
+        let end = if routed.contains(&id) {
+            placed += 1;
+            place_order(c, id, from).await?
+        } else {
+            from
+        };
+        ends.insert(id, end);
+    }
+    let late: i64 = sqlx::query_scalar("select count(*) from production_orders where status = 'draft' and end_date > due_date").fetch_one(&mut *c).await?;
+    Ok(format!("Scheduled {placed} orders. {late} will finish after their due date."))
+}
+
+/// Raises the transfer that takes what an order needs to the subcontractor doing the work, less what they already hold.
+async fn send_materials(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<Uuid> {
+    let m = sqlx::query("select status, number, bom_id, qty, warehouse_id, component_warehouse_id from production_orders where id = $1").bind(id).fetch_one(&mut *c).await?;
+    if m.get::<String, _>("status") != "draft" {
+        return rule("Only a draft production order can send materials.");
+    }
+    let to: Option<Uuid> = m.get("component_warehouse_id");
+    let Some(to) = to else { return rule("Choose the subcontractor's warehouse in Components come from first.") };
+    let (from, bom, qty): (Uuid, Uuid, Decimal) = (m.get("warehouse_id"), m.get("bom_id"), m.get("qty"));
+    if from == to {
+        return rule("The materials are already there.");
+    }
+    let lines = sqlx::query(
+        "select l.item_id, (l.qty * coalesce(ks_unit_factor(l.item_id, l.uom), 1) * $2 / b.output_qty) - coalesce((select s.qty from stock_balances s where s.item_id = l.item_id and s.warehouse_id = $3), 0) as short
+         from bom_lines l join boms b on b.id = l.bom_id where l.bom_id = $1 order by l.line_no",
+    )
+    .bind(bom)
+    .bind(qty)
+    .bind(to)
+    .fetch_all(&mut *c)
+    .await?;
+    let wanted: Vec<Value> = lines.iter().filter(|l| l.get::<Decimal, _>("short") > Decimal::ZERO).map(|l| json!({"item_id": l.get::<Uuid, _>("item_id"), "qty": l.get::<Decimal, _>("short").to_string()})).collect();
+    if wanted.is_empty() {
+        return rule("They already hold everything this order needs.");
+    }
+    let number: String = m.get("number");
+    let Value::Object(body) = json!({"from_warehouse_id": from, "to_warehouse_id": to, "date": chrono::Local::now().date_naive(), "notes": format!("Materials for {number}"), "lines": wanted}) else { unreachable!("built above") };
+    crud::create_record(c, ctx, meta::find("transfer_orders").expect("defined"), body).await
 }
 
 /// Multi-level planning: raises draft orders for any components with their own bill of material that are short.

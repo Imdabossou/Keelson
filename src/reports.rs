@@ -531,6 +531,15 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
                round(c.actual_cost / nullif((select count(*) from leads l where l.campaign_id = c.id), 0), 2) as per_lead
              from campaigns c order by c.start_date desc nulls last, c.code".into(),
         ),
+        "schedule_plan" => (
+            vec![col("number","Order","text"), col("sku","Makes","text"), col("priority","Priority","qty"), col("due_date","Due","date"), col("start_date","Starts","date"), col("end_date","Ends","date"), col("late_days","Days late","qty")],
+            "select m.number, i.sku, m.priority, m.due_date, m.start_date, m.end_date, case when m.end_date > m.due_date then m.end_date - m.due_date else 0 end as late_days
+             from production_orders m join boms b on b.id = m.bom_id join items i on i.id = b.item_id where m.status = 'draft' order by m.start_date nulls last, m.number".into(),
+        ),
+        "stock_at_subcontractors" => (
+            vec![col("warehouse","Held at","text"), col("vendor","Subcontractor","text"), col("sku","SKU","text"), col("name","Item","text"), col("qty","Quantity","qty"), col("value","Value","money")],
+            "select w.code as warehouse, v.name as vendor, i.sku, i.name, b.qty, b.value from stock_balances b join warehouses w on w.id = b.warehouse_id join business_accounts v on v.id = w.subcontractor_id join items i on i.id = b.item_id where b.qty <> 0 order by v.name, i.sku".into(),
+        ),
         "capacity_load" => (
             vec![col("date","Date","date"), col("work_center","Work center","text"), col("hours","Booked hours","qty"), col("capacity","Hours available","qty"), col("use_pct","Used %","qty")],
             "select l.date, w.code || ' ' || w.name as work_center, sum(l.hours) as hours, w.hours_per_day as capacity, round(sum(l.hours) * 100 / w.hours_per_day, 1) as use_pct
@@ -570,7 +579,7 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
         "p60" => {
             let start = p_date(q, "tax_year_start", year_start())?;
             (
-                vec![col("code","Code","text"), col("name","Employee","text"), col("national_insurance","NI number","text"), col("tax_code","Tax code","text"), col("taxable","Taxable pay","money"), col("tax","Income tax","money"), col("employee_ni","Employee NI","money"), col("employer_ni","Employer NI","money"), col("loans","Student loans","money"), col("statutory","Statutory pay","money")],
+                vec![col("code","Code","text"), col("name","Employee","text"), col("national_insurance","NI number","text"), col("tax_code","Tax code","text"), col("taxable","Taxable pay","money"), col("tax","Income tax","money"), col("levy","Apprenticeship Levy","money"), col("employee_ni","Employee NI","money"), col("employer_ni","Employer NI","money"), col("loans","Student loans","money"), col("statutory","Statutory pay","money")],
                 format!("select e.code, e.name, e.tax_reference as national_insurance, e.tax_code, sum(l.taxable_pay) as taxable, sum(l.statutory_pay) as statutory,
                      coalesce(sum((select sum(a.amount) from pay_run_amounts a join payroll_rates p on p.id = a.rate_id where a.line_id = l.id and p.code like 'PAYE%')),0) as tax,
                      coalesce(sum((select sum(a.amount) from pay_run_amounts a join payroll_rates p on p.id = a.rate_id where a.line_id = l.id and p.code like 'NI-EE%')),0) as employee_ni,
@@ -663,12 +672,13 @@ async fn p32(c: &mut PgConnection, q: &Q) -> Result<Value> {
         .fetch_one(&mut *c)
         .await?;
         let (tax, ee, er, loans): (Decimal, Decimal, Decimal, Decimal) = (row.get("tax"), row.get("ee"), row.get("er"), row.get("loans"));
+        let levy: Decimal = sqlx::query_scalar("select coalesce(sum(levy_amount), 0)::numeric from pay_runs where tax_year_start = $1 and status <> 'draft' and pay_date between $2 and $3").bind(start).bind(first).bind(end).fetch_one(&mut *c).await?;
         let used = allowance_left.min(er);
         allowance_left -= used;
         let reclaimed = crate::calc::round_dp(stat * pct, 2);
-        let due = tax + ee + er + loans - reclaimed - used;
+        let due = tax + ee + er + loans + levy - reclaimed - used;
         grand += due;
-        out.push(json!({"month": month, "due_by": format!("{}", crate::rti::month_end_for(start, month) + chrono::Duration::days(17)), "tax": n(tax), "employee_ni": n(ee), "employer_ni": n(er), "loans": n(loans), "reclaimed": n(reclaimed), "allowance": n(used), "due": n(due)}));
+        out.push(json!({"month": month, "due_by": format!("{}", crate::rti::month_end_for(start, month) + chrono::Duration::days(17)), "levy": n(levy), "tax": n(tax), "employee_ni": n(ee), "employer_ni": n(er), "loans": n(loans), "reclaimed": n(reclaimed), "allowance": n(used), "due": n(due)}));
     }
     out.push(json!({"due_by": "Total", "due": n(grand), "_style": "total"}));
     Ok(json!({"columns": [col("month","Tax month","qty"), col("due_by","Pay by, electronically","text"), col("tax","Income tax","money"), col("employee_ni","Employee NI","money"), col("employer_ni","Employer NI","money"), col("loans","Student loans","money"), col("reclaimed","Reclaimed","money"), col("allowance","Employment Allowance","money"), col("due","Due","money")], "rows": out}))

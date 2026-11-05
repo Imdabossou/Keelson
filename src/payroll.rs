@@ -332,6 +332,12 @@ pub async fn release(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
             lines.push(Line::new(cost, amount).desc(format!("{name} {number}")));
         }
     }
+    let levy = levy_for_run(c, id, date).await?;
+    if !levy.is_zero() {
+        lines.push(Line::new(gl::default_account(c, "apprenticeship_levy").await?, levy).desc(format!("Apprenticeship Levy {number}")));
+        lines.push(Line::new(accounts["liability"], -levy).desc(format!("Apprenticeship Levy {number}")));
+    }
+    sqlx::query("update pay_runs set levy_amount = $2 where id = $1").bind(id).bind(levy).execute(&mut *c).await?;
     let j = gl::post(c, ctx, Journal { date, description: format!("Payroll {number}"), source: "pay_runs", source_id: Some(id), lines }).await?;
     sqlx::query("update employees set pension_refund_due = false where pension_refund_due and id in (select employee_id from pay_run_lines where run_id = $1)").bind(id).execute(&mut *c).await?;
     sqlx::query("update pay_runs set status = 'released', journal_id = $2, version = version + 1 where id = $1").bind(id).bind(j).execute(&mut *c).await?;
@@ -463,12 +469,14 @@ pub struct EmployerSettings {
     pub employment_allowance: Option<bool>,
     pub rti_sender_id: Option<String>,
     pub rti_password: Option<String>,
+    pub levy_payer: Option<bool>,
+    pub levy_allowance: Option<Decimal>,
 }
 
 pub async fn get_settings(ctx: Ctx, axum::extract::State(st): axum::extract::State<crate::AppState>) -> Result<axum::Json<serde_json::Value>> {
     ctx.need("payroll.read")?;
     let mut tx = ctx.begin(&st).await?;
-    let v: serde_json::Value = sqlx::query_scalar("select jsonb_build_object('rti_sender_id', rti_sender_id, 'rti_password_set', rti_password_enc is not null, 'paye_reference', paye_reference, 'accounts_office_ref', accounts_office_ref, 'small_employer', small_employer, 'employment_allowance', employment_allowance) from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
+    let v: serde_json::Value = sqlx::query_scalar("select jsonb_build_object('levy_payer', levy_payer, 'levy_allowance', levy_allowance, 'rti_sender_id', rti_sender_id, 'rti_password_set', rti_password_enc is not null, 'paye_reference', paye_reference, 'accounts_office_ref', accounts_office_ref, 'small_employer', small_employer, 'employment_allowance', employment_allowance) from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
     tx.commit().await?;
     Ok(axum::Json(v))
 }
@@ -484,6 +492,15 @@ pub async fn put_settings(ctx: Ctx, axum::extract::State(st): axum::extract::Sta
         .bind(b.employment_allowance)
         .execute(&mut *tx)
         .await?;
+    if let Some(allowance) = b.levy_allowance {
+        if allowance < Decimal::ZERO || allowance > Decimal::from(15000) {
+            return rule("The allowance is up to 15,000, shared between connected companies.");
+        }
+        sqlx::query("update tenants set levy_allowance = $2 where id = $1").bind(ctx.tenant_id).bind(allowance).execute(&mut *tx).await?;
+    }
+    if let Some(levy) = b.levy_payer {
+        sqlx::query("update tenants set levy_payer = $2 where id = $1").bind(ctx.tenant_id).bind(levy).execute(&mut *tx).await?;
+    }
     if let Some(sender) = b.rti_sender_id {
         sqlx::query("update tenants set rti_sender_id = nullif(trim($2), '') where id = $1").bind(ctx.tenant_id).bind(sender).execute(&mut *tx).await?;
     }
@@ -525,19 +542,27 @@ pub fn average_weekly(pays: &[(NaiveDate, Decimal)], end: NaiveDate, periods: i3
     round_dp(yearly / Decimal::from(52), dp)
 }
 
-/// Fills in average earnings from pay already run, and says whether the tests are met. A person still decides; adoption and shared parental pay need checking by hand.
+/// Fills in average earnings from pay already run, and says whether the tests are met. A person still decides.
 pub async fn check_absence(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<String> {
-    let a = sqlx::query("select a.kind, a.employee_id, a.start_date, a.expected_date, e.start_date as employed_from from statutory_absences a join employees e on e.id = a.employee_id where a.id = $1 for update of a").bind(id).fetch_one(&mut *c).await?;
+    let a = sqlx::query("select a.kind, a.employee_id, a.start_date, a.expected_date, a.adoption, e.start_date as employed_from from statutory_absences a join employees e on e.id = a.employee_id where a.id = $1 for update of a").bind(id).fetch_one(&mut *c).await?;
     let kind: String = a.get("kind");
     let start: NaiveDate = a.get("start_date");
     let employed: Option<NaiveDate> = a.get("employed_from");
-    let (end, needs_service) = match kind.as_str() {
-        "smp" | "spp" => {
-            let Some(expected) = a.get::<Option<NaiveDate>, _>("expected_date") else { return rule("Enter the expected week of childbirth first.") };
-            (qualifying_week(expected).1, true)
-        }
-        "ssp" => (start - chrono::Duration::days(1), false),
-        _ => return rule("This one has its own rules, around the matching date or an earlier absence. Check it by hand with HMRC's calculator."),
+    let needs_date = |what: &str| -> Result<NaiveDate> {
+        a.get::<Option<NaiveDate>, _>("expected_date").ok_or_else(|| AppError::Rule(format!("Enter {what} first.")))
+    };
+    let adoption: bool = a.get("adoption");
+    let matching_week_end = |d: NaiveDate| sunday_of(d) + chrono::Duration::days(6);
+    let (end, needs_service) = match (kind.as_str(), adoption) {
+        ("smp" | "spp", false) => (qualifying_week(needs_date("the expected week of childbirth")?).1, true),
+        // The week the child was matched for adoption, as GOV.UK's adoption and shared parental guides set out.
+        ("sap" | "shpp" | "spp", true) => (matching_week_end(needs_date("the date they were matched with the child")?), true),
+        ("sap", false) => return rule("Adoption pay is for adoptions. Tick adoption on this record, or use another type."),
+        ("shpp", false) => (qualifying_week(needs_date("the expected week of childbirth")?).1, true),
+        // The week ending on the Saturday before the week of the death or stillbirth.
+        ("spbp", _) => (sunday_of(needs_date("the date of the death or stillbirth")?) - chrono::Duration::days(1), true),
+        ("ssp", _) => (start - chrono::Duration::days(1), false),
+        _ => return rule("Neonatal care pay is not checked here. GOV.UK's employer rules could not be found when this was built, so check it by hand."),
     };
     let rows = sqlx::query("select r.pay_date, r.periods_per_year, l.gross from pay_run_lines l join pay_runs r on r.id = l.run_id where l.employee_id = $1 and r.status <> 'draft' order by r.pay_date").bind(a.get::<Uuid, _>("employee_id")).fetch_all(&mut *c).await?;
     let periods = rows.last().map_or(12, |r| r.get::<i32, _>("periods_per_year"));
@@ -555,7 +580,12 @@ pub async fn check_absence(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<
             problems.push(format!("average earnings of {average} are below {lowest} a week"));
         }
     }
-    let note = if problems.is_empty() { format!("Passes the tests here. Average earnings {average}.") } else { format!("Not eligible as things stand: {}.", problems.join("; ")) };
+    let caveat = match kind.as_str() {
+        "shpp" => " Their partner has conditions too, which are for you to check.",
+        "sap" => " Overseas adoption and surrogacy have different rules: check those by hand.",
+        _ => "",
+    };
+    let note = if problems.is_empty() { format!("Passes the tests here. Average earnings {average}.{caveat}") } else { format!("Not eligible as things stand: {}.", problems.join("; ")) };
     sqlx::query("update statutory_absences set average_weekly_earnings = $2, eligibility = $3, version = version + 1 where id = $1").bind(id).bind(average).bind(&note).execute(&mut *c).await?;
     Ok(note)
 }
@@ -600,4 +630,39 @@ pub async fn opt_out(c: &mut PgConnection, id: Uuid, date: NaiveDate) -> Result<
     let in_time = e.get::<Option<NaiveDate>, _>("pension_enrolled_on").and_then(|d| d.checked_add_months(chrono::Months::new(1))).is_some_and(|l| date <= l);
     sqlx::query("update employees set pension_member = false, pension_opted_out_on = $2, pension_refund_due = $3 where id = $1").bind(id).bind(date).bind(in_time).execute(&mut *c).await?;
     Ok(if in_time { "Opted out in time. The next pay run refunds what was paid.".to_string() } else { "Stopped. What was paid stays in the pension.".to_string() })
+}
+
+// ---------- Apprenticeship Levy
+
+/// 0.5% of the pay bill so far this tax year, less the allowance for the months so far, as GOV.UK sets it out. Never below nothing.
+pub fn levy_due_ytd(pay_bill_ytd: Decimal, annual_allowance: Decimal, tax_month: i32, dp: u32) -> Decimal {
+    let levy = pay_bill_ytd * Decimal::new(5, 3);
+    let allowance = annual_allowance * Decimal::from(tax_month) / Decimal::from(12);
+    round_dp((levy - allowance).max(Decimal::ZERO), dp)
+}
+
+/// Pay subject to employer National Insurance, so letter X is left out. Under-16s are not on a letter here, and cannot be told apart yet.
+pub async fn pay_bill_to(c: &mut PgConnection, year: NaiveDate, date: NaiveDate) -> Result<Decimal> {
+    Ok(sqlx::query_scalar(
+        "select coalesce(sum(l.gross), 0)::numeric from pay_run_lines l join pay_runs r on r.id = l.run_id join employees e on e.id = l.employee_id
+         where r.tax_year_start = $1 and r.status <> 'draft' and r.pay_date <= $2 and e.ni_category <> 'X'",
+    )
+    .bind(year)
+    .bind(date)
+    .fetch_one(&mut *c)
+    .await?)
+}
+
+/// What this run adds to the year's levy. The run itself is still a draft here, so its own pay is added in.
+async fn levy_for_run(c: &mut PgConnection, id: Uuid, date: NaiveDate) -> Result<Decimal> {
+    let t = sqlx::query("select levy_payer, levy_allowance, ks_dp(base_currency) as dp from tenants where id = app_tenant()").fetch_one(&mut *c).await?;
+    if !t.get::<bool, _>("levy_payer") {
+        return Ok(Decimal::ZERO);
+    }
+    let year = crate::rti::tax_year_start(date);
+    let earlier = pay_bill_to(c, year, date).await?;
+    let this_run: Decimal = sqlx::query_scalar("select coalesce(sum(l.gross), 0)::numeric from pay_run_lines l join employees e on e.id = l.employee_id where l.run_id = $1 and e.ni_category <> 'X'").bind(id).fetch_one(&mut *c).await?;
+    let posted: Decimal = sqlx::query_scalar("select coalesce(sum(levy_amount), 0)::numeric from pay_runs where tax_year_start = $1 and status <> 'draft' and id <> $2").bind(year).bind(id).fetch_one(&mut *c).await?;
+    let due = levy_due_ytd(earlier + this_run, t.get("levy_allowance"), crate::rti::tax_month(date), t.get::<i32, _>("dp") as u32);
+    Ok(due - posted)
 }

@@ -1106,6 +1106,7 @@ fn all() -> Vec<Res> {
             long("address", "Address"),
             boolean("use_bins", "Uses bins").ls(),
             boolean("require_packing", "Check everything at packing"),
+            rf("subcontractor_id", "Held by subcontractor", "vendors"),
             text("default_bin", "Default bin"),
             boolean("active", "Active").def("true").ls(),
         ],
@@ -1925,6 +1926,9 @@ fn all() -> Vec<Res> {
             text("output_lot", "Finished goods lots or serials"),
             text("output_bin", "Finished goods bin"),
             date("date", "Date").req().def("today").ls(),
+            date("due_date", "Due").ls(),
+            int("priority", "Priority, 1 first").def("5").ls(),
+            rf("component_warehouse_id", "Components come from, if not above", "warehouses"),
             date("start_date", "Scheduled start").ro().ls(),
             date("end_date", "Scheduled end").ro().ls(),
             rf("parent_id", "For order", "production_orders").ro(),
@@ -1957,6 +1961,7 @@ fn all() -> Vec<Res> {
         }),
         actions: vec![
             act("bill_subcontract", "Bill outside work", &["completed"], "manufacturing.post"),
+            act("send_materials", "Send materials to subcontractor", &["draft"], "manufacturing.post"),
             act("schedule", "Schedule", &["draft"], "manufacturing.post").params(vec![date("start", "Earliest start").req().def("today")]),
             act("plan_components", "Plan components", &["draft"], "manufacturing.post"),
             act("complete", "Complete production", &["draft"], "manufacturing.post")
@@ -1965,6 +1970,7 @@ fn all() -> Vec<Res> {
                 .params(vec![qty("good_qty", "Good output, blank for all less logged scrap")]),
             act("cancel", "Cancel", &["draft"], "manufacturing.post").confirm("Cancel this production order?"),
         ],
+        collection_actions: vec![act("schedule_plant", "Schedule everything", &[], "manufacturing.post").confirm("Replan every open production order, most urgent first? Dates on open orders will change.").params(vec![date("start", "Earliest start").req().def("today")])],
         ..base("production_orders", "Production orders", "Production order", "manufacturing", "production_orders", "number", "date desc, number desc")
     }));
     v.push(master(
@@ -2012,6 +2018,7 @@ fn all() -> Vec<Res> {
             money("gross", "Gross pay").ro().ls(),
             money("deductions", "Deductions").ro().ls(),
             money("employer_cost", "Employer costs").ro().ls(),
+            money("levy_amount", "Apprenticeship Levy").ro(),
             money("net", "Net pay").ro().ls(),
             status(&["draft", "released", "paid"]),
         ],
@@ -2137,7 +2144,8 @@ fn all() -> Vec<Res> {
             date("end_date", "To").req().ls(),
             money("average_weekly_earnings", "Average weekly earnings").def("0").ls(),
             int("days_per_week", "Working days a week (sick pay)").def("5"),
-            date("expected_date", "Baby due (maternity and paternity pay)"),
+            date("expected_date", "Baby due, date matched, or date of death"),
+            boolean("adoption", "An adoption"),
             text("eligibility", "Check result").ro().ls(),
             text("notes", "Notes"),
         ],
@@ -2419,6 +2427,8 @@ pub static REPORTS: LazyLock<Vec<Report>> = LazyLock::new(|| {
         rep("pipeline", "Sales pipeline", "crm", vec![]),
         rep("mrp", "Material requirements", "manufacturing", vec![]),
         rep("capacity_load", "Work center load", "manufacturing", vec![]),
+        rep("schedule_plan", "Production schedule", "manufacturing", vec![]),
+        rep("stock_at_subcontractors", "Stock at subcontractors", "inventory", vec![]),
         rep("payslips", "Payslips", "payroll", vec![rf("run_id", "Pay run", "pay_runs").req()]),
         rep("payroll_summary", "Payroll year to date", "payroll", vec![date("tax_year_start", "Tax year starts").req()]),
         rep("p32", "Payments due to HMRC (P32)", "payroll", vec![date("tax_year_start", "Tax year starts").req()]),

@@ -1226,6 +1226,8 @@ function payrollPanel() {
       field({ name: 'accounts_office_ref', label: 'Accounts Office reference', kind: 'text' }, v, false),
       field({ name: 'small_employer', label: 'Small employer (reclaims 109%)', kind: 'bool' }, v, false),
       field({ name: 'employment_allowance', label: 'Claims Employment Allowance', kind: 'bool' }, v, false),
+      field({ name: 'levy_payer', label: 'Pays Apprenticeship Levy (pay bill over 3 million)', kind: 'bool' }, v, false),
+      field({ name: 'levy_allowance', label: 'Levy allowance, shared with connected companies', kind: 'money' }, v, false),
       h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('button', { onclick: guard(async () => { await api('PUT', '/payroll/settings', v); setMsg('Payroll settings saved.', 'ok'); }) }, 'Save payroll settings')),
       field({ name: 'date', label: 'Employer Payment Summary for the tax month of', kind: 'date' }, eps, false),
       h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('button', { onclick: () => { location.href = '/api/payroll/eps.xml' + qs(eps); } }, 'Download EPS file'))),

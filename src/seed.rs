@@ -69,6 +69,7 @@ const CHART: &[ChartLine] = &[
     ("5320", "Production overhead absorbed", "expense", "Cost of sales", None, &["overhead_absorbed"]),
     ("6000", "Wages and salaries", "expense", "Overheads", None, &["wages"]),
     ("6010", "Employer payroll costs", "expense", "Overheads", None, &["employer_costs"]),
+    ("6020", "Apprenticeship Levy", "expense", "Overheads", None, &["apprenticeship_levy"]),
     ("6100", "Rent", "expense", "Overheads", None, &[]),
     ("6200", "Utilities", "expense", "Overheads", None, &[]),
     ("6300", "Software and subscriptions", "expense", "Overheads", None, &[]),
