@@ -35,6 +35,93 @@ pub fn grni_portion(received_qty: Decimal, value: Decimal, billed_qty: Decimal, 
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tracking {
+    None,
+    Lot,
+    Serial,
+}
+
+impl Tracking {
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "lot" => Tracking::Lot,
+            "serial" => Tracking::Serial,
+            _ => Tracking::None,
+        }
+    }
+}
+
+/// Reads what someone typed on a stock line. Lots: `A` for the whole line, or `A:2, B:3`. Serials: `S1, S2, S3`.
+pub fn parse_allocations(spec: &str, qty: Decimal, tracking: Tracking) -> std::result::Result<Vec<(String, Decimal)>, String> {
+    let spec = spec.trim();
+    match tracking {
+        Tracking::None => {
+            if spec.is_empty() { Ok(vec![(String::new(), qty)]) } else { Err("this item does not track lots or serial numbers.".into()) }
+        }
+        Tracking::Serial => {
+            if qty.fract() != Decimal::ZERO {
+                return Err("serial numbered items move in whole units.".into());
+            }
+            let serials: Vec<String> = spec.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+            if Decimal::from(serials.len() as u64) != qty {
+                return Err(format!("{} serial numbers given for a quantity of {}.", serials.len(), qty.normalize()));
+            }
+            let mut seen = std::collections::HashSet::new();
+            for s in &serials {
+                if !seen.insert(s) {
+                    return Err(format!("serial number {s} is listed twice."));
+                }
+            }
+            Ok(serials.into_iter().map(|s| (s, Decimal::ONE)).collect())
+        }
+        Tracking::Lot => {
+            if spec.is_empty() {
+                return Err("enter a lot number.".into());
+            }
+            if !spec.contains(':') && !spec.contains(',') {
+                return Ok(vec![(spec.to_string(), qty)]);
+            }
+            let mut out: Vec<(String, Decimal)> = vec![];
+            for part in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let (lot, q) = part.split_once(':').ok_or_else(|| format!("write several lots as LOT:quantity. Could not read '{part}'."))?;
+                let q: Decimal = q.trim().parse().map_err(|_| format!("'{}' is not a quantity.", q.trim()))?;
+                if q <= Decimal::ZERO {
+                    return Err(format!("lot {} needs a quantity above zero.", lot.trim()));
+                }
+                out.push((lot.trim().to_string(), q));
+            }
+            let total: Decimal = out.iter().map(|x| x.1).sum();
+            if total != qty {
+                return Err(format!("the lots add up to {} but the line is for {}.", total.normalize(), qty.normalize()));
+            }
+            Ok(out)
+        }
+    }
+}
+
+/// Shares a cost across lines by weight. Rounding goes on the last line, so the shares always add up.
+pub fn allocate(total: Decimal, weights: &[Decimal], dp: u32) -> Vec<Decimal> {
+    let sum: Decimal = weights.iter().sum();
+    if sum.is_zero() {
+        return vec![Decimal::ZERO; weights.len()];
+    }
+    let mut left = total;
+    let last = weights.iter().rposition(|w| !w.is_zero());
+    weights
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            if w.is_zero() {
+                return Decimal::ZERO;
+            }
+            let share = if Some(i) == last { left } else { round_dp(total * *w / sum, dp) };
+            left -= share;
+            share
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DepMethod {
     StraightLine,
     ReducingBalance,
@@ -133,6 +220,28 @@ mod tests {
             acc += monthly_depreciation(DepMethod::ReducingBalance, cost, salvage, acc, 60, d("25"), 2);
         }
         assert_eq!(acc, d("100"));
+    }
+
+    #[test]
+    fn allocations_parse_or_explain() {
+        assert_eq!(parse_allocations("A", d("5"), Tracking::Lot).unwrap(), vec![("A".to_string(), d("5"))]);
+        assert_eq!(parse_allocations("A:2, B:3", d("5"), Tracking::Lot).unwrap().len(), 2);
+        assert!(parse_allocations("A:2, B:2", d("5"), Tracking::Lot).unwrap_err().contains("add up"));
+        assert!(parse_allocations("A:x", d("5"), Tracking::Lot).is_err());
+        assert!(parse_allocations("A:-1,B:6", d("5"), Tracking::Lot).is_err());
+        assert_eq!(parse_allocations("S1,S2", d("2"), Tracking::Serial).unwrap().len(), 2);
+        assert!(parse_allocations("S1", d("2"), Tracking::Serial).is_err());
+        assert!(parse_allocations("S1,S1", d("2"), Tracking::Serial).unwrap_err().contains("twice"));
+        assert!(parse_allocations("S1", d("1.5"), Tracking::Serial).unwrap_err().contains("whole"));
+        assert!(parse_allocations("X", d("1"), Tracking::None).is_err());
+    }
+
+    #[test]
+    fn allocation_shares_always_add_up() {
+        let s = allocate(d("100"), &[d("1"), d("1"), d("1")], 2);
+        assert_eq!(s, vec![d("33.33"), d("33.33"), d("33.34")]);
+        assert_eq!(allocate(d("10"), &[d("0"), d("5"), d("0")], 2), vec![d("0"), d("10"), d("0")]);
+        assert_eq!(allocate(d("10"), &[d("0")], 2), vec![d("0")]);
     }
 
     #[test]

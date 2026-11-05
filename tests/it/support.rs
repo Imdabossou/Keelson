@@ -193,4 +193,23 @@ pub async fn assert_books_balance(c: &mut Client) {
     let stock = c.report("stock_valuation", "").await;
     let value: Decimal = stock.iter().map(|r| num(&r["value"])).sum();
     assert_eq!(value, gl_balance("1200"), "stock valuation does not match the ledger");
+    // Every tracked or binned item: where the stock physically is must add up to how much there is.
+    let me = c.get("/api/me").await;
+    let tenant: Uuid = me["tenant"]["id"].as_str().unwrap().parse().unwrap();
+    let user: Uuid = me["id"].as_str().unwrap().parse().unwrap();
+    let pool = db::connect(&app_url(), 1).await.unwrap();
+    let mut tx = db::tenant_tx(&pool, tenant, user).await.unwrap();
+    let off: Option<String> = sqlx::query_scalar(
+        "select i.sku from stock_balances b join items i on i.id = b.item_id
+         where exists (select 1 from stock_locations l where l.item_id = b.item_id and l.warehouse_id = b.warehouse_id)
+           and b.qty <> (select sum(l.qty) from stock_locations l where l.item_id = b.item_id and l.warehouse_id = b.warehouse_id) limit 1",
+    )
+    .fetch_optional(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(off, None, "stock by location does not add up to the stock balance");
+    let neg: Option<String> = sqlx::query_scalar("select i.sku from stock_balances b join items i on i.id = b.item_id where (b.qty = 0) <> (b.value = 0) and abs(b.value) > 0.01 limit 1").fetch_optional(&mut *tx).await.unwrap();
+    assert_eq!(neg, None, "an empty location is holding value");
+    drop(tx);
+    pool.close().await;
 }

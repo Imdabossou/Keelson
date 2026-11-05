@@ -95,14 +95,14 @@ pub async fn release_invoice(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resul
         }
         if let Some(sl) = so_line {
             let allowed = sqlx::query(
-                "select sl.qty, sl.shipped_qty, i.type, coalesce((select sum(x.qty) from invoice_lines x join invoices v on v.id = x.invoice_id
+                "select sl.qty, sl.shipped_qty, sl.drop_ship, i.type, coalesce((select sum(x.qty) from invoice_lines x join invoices v on v.id = x.invoice_id
                     where x.so_line_id = sl.id and v.status = 'released' and v.doc_type = 'invoice'), 0) as done
                  from sales_order_lines sl join items i on i.id = sl.item_id where sl.id = $1 for update of sl",
             )
             .bind(sl)
             .fetch_one(&mut *c)
             .await?;
-            let limit: Decimal = if allowed.get::<String, _>("type") == "stock" { allowed.get("shipped_qty") } else { allowed.get("qty") };
+            let limit: Decimal = if allowed.get::<String, _>("type") == "stock" || allowed.get::<bool, _>("drop_ship") { allowed.get("shipped_qty") } else { allowed.get("qty") };
             if allowed.get::<Decimal, _>("done") + qty > limit {
                 return rule(format!("{desc}: invoicing {qty} is more than has been shipped and not yet invoiced."));
             }

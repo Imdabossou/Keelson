@@ -475,6 +475,28 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
             "select stage, count(*) as deals, sum(amount) as value, round(sum(amount * probability / 100.0), 2) as weighted from opportunities
              group by stage order by array_position(array['prospect','qualified','proposal','negotiation','won','lost'], stage)".into(),
         ),
+        "stock_by_location" => (
+            vec![col("sku","SKU","text"), col("name","Item","text"), col("warehouse","Warehouse","text"), col("bin","Bin","text"), col("lot","Lot or serial","text"), col("expires_on","Expires","date"), col("qty","Quantity","qty")],
+            "select i.sku, i.name, w.code as warehouse, l.bin, l.lot, l.expires_on, l.qty from stock_locations l join items i on i.id = l.item_id join warehouses w on w.id = l.warehouse_id where l.qty > 0 order by i.sku, w.code, l.bin, l.lot".into(),
+        ),
+        "expiring_stock" => {
+            let days: i32 = q.get("days").and_then(|s| s.parse().ok()).unwrap_or(90);
+            (
+                vec![col("expires_on","Expires","date"), col("sku","SKU","text"), col("name","Item","text"), col("warehouse","Warehouse","text"), col("bin","Bin","text"), col("lot","Lot","text"), col("qty","Quantity","qty")],
+                format!("select l.expires_on, i.sku, i.name, w.code as warehouse, l.bin, l.lot, l.qty from stock_locations l join items i on i.id = l.item_id join warehouses w on w.id = l.warehouse_id where l.qty > 0 and l.expires_on <= current_date + {days} order by l.expires_on"),
+            )
+        }
+        "lot_trace" => {
+            let lot = q.get("lot").cloned().unwrap_or_default().replace('\'', "''");
+            (
+                vec![col("date","Date","date"), col("sku","SKU","text"), col("name","Item","text"), col("warehouse","Warehouse","text"), col("bin","Bin","text"), col("lot","Lot or serial","text"), col("qty","Quantity","qty"), col("source","Document type","text"), col("number","Document","text")],
+                format!("select m.date, i.sku, i.name, w.code as warehouse, l.bin, l.lot, l.qty, m.source,
+                    coalesce((select number from shipments x where x.id = m.source_id), (select number from receipts x where x.id = m.source_id), (select number from stock_docs x where x.id = m.source_id),
+                             (select number from production_orders x where x.id = m.source_id), (select number from customer_returns x where x.id = m.source_id), (select number from vendor_returns x where x.id = m.source_id)) as number
+                   from stock_move_lots l join stock_moves m on m.id = l.move_id join items i on i.id = m.item_id join warehouses w on w.id = m.warehouse_id
+                   where l.lot = '{lot}' order by m.created_at"),
+            )
+        }
         "tax_detail" => (
             vec![col("date","Date","date"), col("number","Document","text"), col("party","Customer or vendor","text"), col("component","Tax","text"), col("net_base","Net","money"), col("tax_base","Tax","money"), col("return_no","On return","text")],
             format!("select l.date, i.number, b.name as party, coalesce(l.component, 'No tax') as component, l.net_base, l.tax_base, r.number as return_no

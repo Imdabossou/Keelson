@@ -32,6 +32,8 @@ const CHART: &[ChartLine] = &[
     ("1510", "Accumulated depreciation", "asset", "Fixed assets", None, &[]),
     ("2000", "Trade payables", "liability", "Payables", Some("ap"), &["ap"]),
     ("2010", "Goods received not invoiced", "liability", "Payables", Some("grni"), &["grni"]),
+    ("2020", "Landed costs clearing", "liability", "Payables", None, &["landed_clearing"]),
+    ("2030", "Vendor returns clearing", "liability", "Payables", None, &["returns_clearing"]),
     ("2100", "Output tax payable", "liability", "Tax", None, &["tax_output"]),
     ("2200", "Accrued wages", "liability", "Accruals", None, &["labor_accrual"]),
     ("2500", "Loans", "liability", "Long-term liabilities", None, &[]),

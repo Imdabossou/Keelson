@@ -350,6 +350,10 @@ fn order_lines(ar: bool) -> Lines {
         money("amount", "Amount").ro(),
         money("tax_amount", "Tax amount").ro(),
     ];
+    if ar {
+        fields.push(boolean("drop_ship", "Drop ship"));
+        fields.push(rf("vendor_id", "Drop ship vendor", "vendors"));
+    }
     fields.push(if ar { qty("shipped_qty", "Shipped").ro() } else { qty("received_qty", "Received").ro() });
     Lines { table: if ar { "sales_order_lines" } else { "purchase_order_lines" }, fk: "order_id", title: "Lines", fixed: false, fields }
 }
@@ -661,6 +665,9 @@ fn all() -> Vec<Res> {
             text("sku", "SKU").req().ls(),
             text("name", "Name").req().ls(),
             en("type", "Type", &["stock", "nonstock", "service"]).req().def("stock").ls(),
+            en("tracking", "Tracking", &["none", "lot", "serial"]).def("none"),
+            en("cost_method", "Costing", &["average", "standard"]).def("average"),
+            money("std_cost", "Standard cost").ro(),
             text("uom", "Unit").def("each"),
             money("sale_price", "Sale price").ls(),
             money("last_cost", "Last cost").ls(),
@@ -675,10 +682,25 @@ fn all() -> Vec<Res> {
             boolean("active", "Active").def("true").ls(),
         ],
     ));
+    if let Some(i) = v.last_mut() {
+        i.actions = vec![act("set_standard_cost", "Set standard cost", &[], "inventory.post").params(vec![money("cost", "New standard cost").req(), date("date", "Effective").req().def("today")])];
+    }
     v.push(master(
         base("warehouses", "Warehouses", "Warehouse", "inventory", "warehouses", "code || ' ' || name", "code"),
         &["code", "name"],
-        vec![text("code", "Code").req().ls(), text("name", "Name").req().ls(), long("address", "Address"), boolean("active", "Active").def("true").ls()],
+        vec![
+            text("code", "Code").req().ls(),
+            text("name", "Name").req().ls(),
+            long("address", "Address"),
+            boolean("use_bins", "Uses bins").ls(),
+            text("default_bin", "Default bin"),
+            boolean("active", "Active").def("true").ls(),
+        ],
+    ));
+    v.push(master(
+        base("bins", "Bins", "Bin", "inventory", "bins", "code", "code"),
+        &["code", "description"],
+        vec![rf("warehouse_id", "Warehouse", "warehouses").req().ls(), text("code", "Code").req().ls(), text("description", "Description").ls()],
     ));
     v.push(doc_status_rules(Res {
         search: vec!["number", "notes"],
@@ -702,6 +724,10 @@ fn all() -> Vec<Res> {
                 rf("item_id", "Item", "items").req().fill(&[("unit_cost", "last_cost")]),
                 qty("qty", "Quantity").req(),
                 dec("unit_cost", "Unit cost (receipts)"),
+                text("lots", "Lots or serials"),
+                text("bin", "Bin"),
+                text("to_bin", "To bin"),
+                date("expires_on", "Expires"),
             ],
         }),
         actions: vec![act("release", "Release", &["draft"], "inventory.post").primary()],
@@ -723,6 +749,80 @@ fn all() -> Vec<Res> {
         ],
         ..base("stock_moves", "Stock movements", "Stock movement", "inventory", "stock_moves", "source", "created_at desc")
     });
+    v.push(doc_status_rules(Res {
+        search: vec!["number", "description"],
+        number: Some(("landed_cost", "LC-")),
+        fields: vec![
+            text("number", "Number").ro().ls(),
+            rf("receipt_id", "Purchase receipt", "receipts").req().ls(),
+            date("date", "Date").req().def("today").ls(),
+            text("description", "Description").ls(),
+            money("amount", "Amount").req().ls(),
+            en("method", "Spread by", &["value", "quantity"]).def("value").ls(),
+            status(&["draft", "released"]),
+        ],
+        actions: vec![act("release", "Release", &["draft"], "inventory.post").primary()],
+        ..base("landed_costs", "Landed costs", "Landed cost", "inventory", "landed_costs", "number", "date desc, number desc")
+    }));
+    v.push(doc_status_rules(Res {
+        search: vec!["number", "reason"],
+        number: Some(("customer_return", "RMA-")),
+        fields: vec![
+            text("number", "Number").ro().ls(),
+            rf("party_id", "Customer", "customers").req().ls(),
+            rf("warehouse_id", "Return to", "warehouses").req().ls(),
+            date("date", "Date").req().def("today").ls(),
+            rf("currency", "Currency", "currencies").def("base"),
+            text("reason", "Reason").ls(),
+            status(&["draft", "released", "credited"]),
+        ],
+        lines: Some(Lines {
+            table: "customer_return_lines",
+            fk: "return_id",
+            title: "Lines",
+            fixed: false,
+            fields: vec![
+                rf("item_id", "Item", "items").req().fill(&[("unit_price", "sale_price"), ("tax_code_id", "tax_code_id")]),
+                qty("qty", "Quantity").req().def("1"),
+                dec("unit_price", "Credit price"),
+                rf("tax_code_id", "Tax", "tax_codes"),
+                boolean("restock", "Back to stock").def("true"),
+                dec("unit_cost", "Unit cost, blank for average"),
+                text("lots", "Lots or serials"),
+                text("bin", "Bin"),
+            ],
+        }),
+        actions: vec![act("release", "Release", &["draft"], "inventory.post").primary(), act("create_credit", "Create credit note", &["released"], "ar.post").primary()],
+        ..base("customer_returns", "Customer returns", "Customer return", "inventory", "customer_returns", "number", "date desc, number desc")
+    }));
+    v.push(doc_status_rules(Res {
+        search: vec!["number", "reason"],
+        number: Some(("vendor_return", "VRT-")),
+        fields: vec![
+            text("number", "Number").ro().ls(),
+            rf("party_id", "Vendor", "vendors").req().ls(),
+            rf("warehouse_id", "Return from", "warehouses").req().ls(),
+            date("date", "Date").req().def("today").ls(),
+            text("reason", "Reason").ls(),
+            status(&["draft", "released", "credited"]),
+        ],
+        lines: Some(Lines {
+            table: "vendor_return_lines",
+            fk: "return_id",
+            title: "Lines",
+            fixed: false,
+            fields: vec![
+                rf("item_id", "Item", "items").req().fill(&[("unit_price", "last_cost"), ("tax_code_id", "tax_code_id")]),
+                qty("qty", "Quantity").req().def("1"),
+                dec("unit_price", "Credit expected, base currency"),
+                rf("tax_code_id", "Tax", "tax_codes"),
+                text("lots", "Lots or serials"),
+                text("bin", "Bin"),
+            ],
+        }),
+        actions: vec![act("release", "Release", &["draft"], "inventory.post").primary(), act("create_credit", "Create credit note", &["released"], "ap.post").primary()],
+        ..base("vendor_returns", "Vendor returns", "Vendor return", "inventory", "vendor_returns", "number", "date desc, number desc")
+    }));
     // ---------- Sales
     v.push(doc_status_rules(Res {
         search: vec!["number", "reference"],
@@ -750,6 +850,7 @@ fn all() -> Vec<Res> {
             act("confirm", "Confirm order", &["draft"], "sales.post").primary(),
             act("create_shipment", "Create shipment", &["open"], "sales.post").primary(),
             act("create_invoice", "Create invoice", &["open"], "sales.post"),
+            act("create_drop_ship", "Create drop ship order", &["open"], "purchasing.post"),
             act("close", "Close order", &["open"], "sales.post").confirm("Close this order? Anything not shipped stays unshipped."),
             act("cancel", "Cancel order", &["draft", "open"], "sales.post").confirm("Cancel this order?"),
             act("duplicate", "Duplicate", &[], "sales.write"),
@@ -775,7 +876,7 @@ fn all() -> Vec<Res> {
             fk: "shipment_id",
             title: "Lines",
             fixed: true,
-            fields: vec![rf("item_id", "Item", "items").ro(), qty("qty", "Quantity").req(), money("value", "Cost").ro()],
+            fields: vec![rf("item_id", "Item", "items").ro(), qty("qty", "Quantity").req(), text("lots", "Lots or serials"), text("bin", "Bin"), money("value", "Cost").ro()],
         }),
         actions: vec![act("release", "Release", &["draft"], "inventory.post").primary()],
         // Sales raises the shipment; the warehouse confirms what actually left.
@@ -823,7 +924,7 @@ fn all() -> Vec<Res> {
             text("number", "Number").ro().ls(),
             rf("order_id", "Order", "purchase_orders").ro().ls(),
             rf("party_id", "Vendor", "vendors").ro().ls(),
-            rf("warehouse_id", "Warehouse", "warehouses").req().ls(),
+            rf("warehouse_id", "Warehouse", "warehouses").ls(),
             date("date", "Date").req().ls(),
             status(&["draft", "released"]),
         ],
@@ -832,7 +933,7 @@ fn all() -> Vec<Res> {
             fk: "receipt_id",
             title: "Lines",
             fixed: true,
-            fields: vec![rf("item_id", "Item", "items").ro(), qty("qty", "Quantity").req(), money("value", "Value").ro(), qty("billed_qty", "Billed").ro(), money("billed_value", "Billed value").ro()],
+            fields: vec![rf("item_id", "Item", "items").ro(), qty("qty", "Quantity").req(), text("lots", "Lots or serials"), text("bin", "Bin"), date("expires_on", "Expires"), money("value", "Value").ro(), qty("billed_qty", "Billed").ro(), money("billed_value", "Billed value").ro()],
         }),
         actions: vec![act("release", "Release", &["draft"], "inventory.post").primary()],
         // Purchasing raises the receipt; the warehouse confirms what actually arrived.
@@ -983,6 +1084,8 @@ fn all() -> Vec<Res> {
             rf("bom_id", "Bill of material", "boms").req().ls(),
             qty("qty", "Quantity to make").req().ls(),
             rf("warehouse_id", "Warehouse", "warehouses").req().ls(),
+            text("output_lot", "Finished goods lots or serials"),
+            text("output_bin", "Finished goods bin"),
             date("date", "Date").req().def("today").ls(),
             money("total_cost", "Total cost").ro().ls(),
             long("notes", "Notes"),
@@ -1136,6 +1239,9 @@ pub static REPORTS: LazyLock<Vec<Report>> = LazyLock::new(|| {
         rep("bank_reconciliation", "Bank reconciliation", "cash", vec![rf("bank_account_id", "Bank account", "bank_accounts").req(), date("as_of", "As of").req().def("today")]),
         rep("stock_valuation", "Stock valuation", "inventory", vec![]),
         rep("reorder", "Items to reorder", "inventory", vec![]),
+        rep("stock_by_location", "Stock by lot and bin", "inventory", vec![]),
+        rep("lot_trace", "Lot and serial trace", "inventory", vec![text("lot", "Lot or serial").req()]),
+        rep("expiring_stock", "Expiring stock", "inventory", vec![int("days", "Within days").def("90")]),
         rep("sales_by_customer", "Sales by customer", "sales", range()),
         rep("sales_by_item", "Sales by item", "sales", range()),
         rep("open_purchase_lines", "Open purchase lines", "purchasing", vec![]),

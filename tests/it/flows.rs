@@ -357,3 +357,251 @@ async fn demo_company_books_balance_after_a_full_year_of_trading() {
         c.get(&format!("/api/reports/{name}?{qs}")).await;
     }
 }
+
+#[tokio::test]
+async fn lots_are_required_traced_and_picked_soonest_expiry_first() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let item = w.c.make("items", json!({"sku":"LOT1","name":"Glue","type":"stock","tracking":"lot","sale_price":"5"})).await;
+    let off = w.c.lookup_id("accounts", "3000").await;
+    let bad = w.c.make("stock_docs", json!({"type":"receipt","warehouse_id":w.wh,"offset_account_id":off,"lines":[{"item_id":item,"qty":"5","unit_cost":"1"}]})).await;
+    let (s, v) = w.c.act_raw("stock_docs", &bad, "release", json!({})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(v["error"].as_str().unwrap().contains("lot"), "{v}");
+    w.c.call("DELETE", &format!("/api/r/stock_docs/{bad}"), None).await;
+    for (lot, exp) in [("LATE", "2099-01-01"), ("SOON", "2098-01-01")] {
+        let id = w.c.make("stock_docs", json!({"type":"receipt","warehouse_id":w.wh,"offset_account_id":off,"lines":[{"item_id":item,"qty":"5","unit_cost":"1","lots":lot,"expires_on":exp}]})).await;
+        w.c.act("stock_docs", &id, "release", json!({})).await;
+    }
+    // No lot named: takes the one that expires first, then moves to the next.
+    let so = w.c.make("sales_orders", json!({"party_id":w.customer,"warehouse_id":w.wh,"lines":[{"item_id":item,"qty":"7"}]})).await;
+    w.c.act("sales_orders", &so, "confirm", json!({})).await;
+    let sh = w.c.act("sales_orders", &so, "create_shipment", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    w.c.act("shipments", &sh, "release", json!({})).await;
+    let loc = w.c.report("stock_by_location", "").await;
+    assert_eq!(loc.len(), 1, "{loc:?}");
+    assert_eq!(loc[0]["lot"], "LATE");
+    assert_eq!(num(&loc[0]["qty"]), d("3"));
+    let trace = w.c.report("lot_trace", "lot=SOON").await;
+    assert_eq!(trace.len(), 2, "in and out: {trace:?}");
+    assert!(trace.iter().any(|r| r["source"] == "shipment" && r["number"].as_str().unwrap().starts_with("SHP-")));
+    // Naming a lot that is short is refused.
+    let id = w.c.make("stock_docs", json!({"type":"issue","warehouse_id":w.wh,"offset_account_id":off,"lines":[{"item_id":item,"qty":"1","lots":"SOON"}]})).await;
+    let (s, _) = w.c.act_raw("stock_docs", &id, "release", json!({})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(w.c.report("expiring_stock", "days=99999").await.len(), 1);
+    assert_books_balance(&mut w.c).await;
+}
+
+#[tokio::test]
+async fn serial_numbers_are_unique_and_whole() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let item = w.c.make("items", json!({"sku":"SER1","name":"Router","type":"stock","tracking":"serial"})).await;
+    let off = w.c.lookup_id("accounts", "3000").await;
+    let rc = |lots: &str| json!({"type":"receipt","warehouse_id":w.wh,"offset_account_id":off,"lines":[{"item_id":item,"qty":"2","unit_cost":"10","lots":lots}]});
+    let (a, b, cc) = (rc("S1"), rc("S1,S2"), rc("S2,S3"));
+    let id = w.c.make("stock_docs", a).await;
+    assert_eq!(w.c.act_raw("stock_docs", &id, "release", json!({})).await.0, StatusCode::UNPROCESSABLE_ENTITY, "two units need two serials");
+    let id = w.c.make("stock_docs", b).await;
+    w.c.act("stock_docs", &id, "release", json!({})).await;
+    let id = w.c.make("stock_docs", cc).await;
+    let (s, v) = w.c.act_raw("stock_docs", &id, "release", json!({})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "S2 is already in stock: {v}");
+    let out = w.c.make("stock_docs", json!({"type":"issue","warehouse_id":w.wh,"offset_account_id":off,"lines":[{"item_id":item,"qty":"1"}]})).await;
+    assert_eq!(w.c.act_raw("stock_docs", &out, "release", json!({})).await.0, StatusCode::UNPROCESSABLE_ENTITY, "must say which serial leaves");
+    let out = w.c.make("stock_docs", json!({"type":"issue","warehouse_id":w.wh,"offset_account_id":off,"lines":[{"item_id":item,"qty":"1","lots":"S1"}]})).await;
+    w.c.act("stock_docs", &out, "release", json!({})).await;
+    // Once gone, the serial can come back.
+    let back = w.c.make("stock_docs", json!({"type":"receipt","warehouse_id":w.wh,"offset_account_id":off,"lines":[{"item_id":item,"qty":"1","unit_cost":"10","lots":"S1"}]})).await;
+    w.c.act("stock_docs", &back, "release", json!({})).await;
+    assert_books_balance(&mut w.c).await;
+}
+
+#[tokio::test]
+async fn bins_are_enforced_and_transfers_keep_lots() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let off = w.c.lookup_id("accounts", "3000").await;
+    let binned = w.c.make("warehouses", json!({"code":"BIN","name":"Racked","use_bins":true})).await;
+    w.c.make("bins", json!({"warehouse_id":binned,"code":"A1"})).await;
+    w.c.make("bins", json!({"warehouse_id":binned,"code":"B2"})).await;
+    let item = w.c.make("items", json!({"sku":"L2","name":"Paint","type":"stock","tracking":"lot"})).await;
+    let doc = |bin: Option<&str>| json!({"type":"receipt","warehouse_id":binned,"offset_account_id":off,"lines":[{"item_id":item,"qty":"4","unit_cost":"3","lots":"LX","bin":bin}]});
+    let (nobin, wrong, good) = (doc(None), doc(Some("ZZ")), doc(Some("A1")));
+    let id = w.c.make("stock_docs", nobin).await;
+    assert_eq!(w.c.act_raw("stock_docs", &id, "release", json!({})).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    let id = w.c.make("stock_docs", wrong).await;
+    assert_eq!(w.c.act_raw("stock_docs", &id, "release", json!({})).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    let id = w.c.make("stock_docs", good).await;
+    w.c.act("stock_docs", &id, "release", json!({})).await;
+    // Bins cannot be switched off under stock.
+    let (s, _) = w.c.call("PUT", &format!("/api/r/warehouses/{binned}"), Some(json!({"use_bins":false}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    // Move within the warehouse system: from a binned to a plain warehouse, the lot comes too.
+    let t = w.c.make("stock_docs", json!({"type":"transfer","warehouse_id":binned,"to_warehouse_id":w.wh,"lines":[{"item_id":item,"qty":"1","bin":"A1"}]})).await;
+    w.c.act("stock_docs", &t, "release", json!({})).await;
+    let loc = w.c.report("stock_by_location", "").await;
+    assert!(loc.iter().any(|r| r["warehouse"] == "MAIN" && r["lot"] == "LX" && num(&r["qty"]) == d("1")), "{loc:?}");
+    assert!(loc.iter().any(|r| r["warehouse"] == "BIN" && r["bin"] == "A1" && num(&r["qty"]) == d("3")), "{loc:?}");
+    assert_books_balance(&mut w.c).await;
+}
+
+#[tokio::test]
+async fn standard_cost_carries_at_standard_and_reports_variance() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let item = w.c.make("items", json!({"sku":"STD1","name":"Bracket","type":"stock","cost_method":"standard"})).await;
+    w.c.act("items", &item, "set_standard_cost", json!({"cost":"10"})).await;
+    let po = w.c.make("purchase_orders", json!({"party_id":w.vendor,"warehouse_id":w.wh,"lines":[{"item_id":item,"qty":"4","unit_price":"12"}]})).await;
+    w.c.act("purchase_orders", &po, "approve", json!({})).await;
+    let rc = w.c.act("purchase_orders", &po, "create_receipt", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    w.c.act("receipts", &rc, "release", json!({})).await;
+    let pnl = "from=2000-01-01&to=2100-01-01";
+    let amount = |rows: &[serde_json::Value], code: &str| rows.iter().find(|r| r["code"] == code).map(|r| num(&r["amount"])).unwrap_or_default();
+    assert_eq!(num(&w.c.report("stock_valuation", "").await[0]["value"]), d("40"), "4 at standard 10, though paid 12");
+    assert_eq!(amount(&w.c.report("income_statement", pnl).await, "5100"), d("8"));
+    assert_books_balance(&mut w.c).await;
+    // A new standard revalues what is on hand.
+    w.c.act("items", &item, "set_standard_cost", json!({"cost":"11"})).await;
+    assert_eq!(num(&w.c.report("stock_valuation", "").await[0]["value"]), d("44"));
+    assert_eq!(amount(&w.c.report("income_statement", pnl).await, "5100"), d("4"));
+    assert_books_balance(&mut w.c).await;
+    // The method cannot change with stock on hand.
+    let (s, _) = w.c.call("PUT", &format!("/api/r/items/{item}"), Some(json!({"cost_method":"average"}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    let (s, _) = w.c.act_raw("items", &w.widget.clone(), "set_standard_cost", json!({"cost":"1"})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "average cost items have no standard");
+}
+
+#[tokio::test]
+async fn landed_cost_splits_between_stock_and_goods_already_sold() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let widget = w.widget.clone();
+    let po = w.c.make("purchase_orders", json!({"party_id":w.vendor,"warehouse_id":w.wh,"lines":[{"item_id":widget,"qty":"10","unit_price":"10"}]})).await;
+    w.c.act("purchase_orders", &po, "approve", json!({})).await;
+    let rc = w.c.act("purchase_orders", &po, "create_receipt", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    w.c.act("receipts", &rc, "release", json!({})).await;
+    // 4 of the 10 leave before the freight bill turns up.
+    let off = w.c.lookup_id("accounts", "5200").await;
+    let out = w.c.make("stock_docs", json!({"type":"issue","warehouse_id":w.wh,"offset_account_id":off,"lines":[{"item_id":widget,"qty":"4"}]})).await;
+    w.c.act("stock_docs", &out, "release", json!({})).await;
+    let clearing = w.c.lookup_id("accounts", "2020").await;
+    let freight = w.c.make("ap_bills", json!({"party_id":w.vendor,"lines":[{"description":"Freight","qty":"1","unit_price":"50","account_id":clearing}]})).await;
+    w.c.act("ap_bills", &freight, "release", json!({})).await;
+    let lc = w.c.make("landed_costs", json!({"receipt_id":rc,"amount":"50"})).await;
+    w.c.act("landed_costs", &lc, "release", json!({})).await;
+    let v = w.c.report("stock_valuation", "").await;
+    assert_eq!(num(&v[0]["value"]), d("90"), "6 left at 10, plus 6/10 of the 50");
+    let pnl = w.c.report("income_statement", "from=2000-01-01&to=2100-01-01").await;
+    assert_eq!(num(&pnl.iter().find(|r| r["code"] == "5000").unwrap()["amount"]), d("20"), "the sold 4/10 go to cost of sales");
+    let tb = w.c.report("trial_balance", "").await;
+    assert!(tb.iter().all(|r| r["code"] != "2020"), "clearing nets to nothing: {tb:?}");
+    assert_books_balance(&mut w.c).await;
+}
+
+#[tokio::test]
+async fn drop_shipment_skips_the_warehouse_and_flows_to_invoice() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let widget = w.widget.clone();
+    let so = w.c.make("sales_orders", json!({"party_id":w.customer,"lines":[{"item_id":widget,"qty":"3","drop_ship":true,"vendor_id":w.vendor}]})).await;
+    w.c.act("sales_orders", &so, "confirm", json!({})).await;
+    let (s, _) = w.c.act_raw("sales_orders", &so, "create_shipment", json!({})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "nothing ships from our warehouse");
+    let (s, _) = w.c.act_raw("sales_orders", &so, "create_invoice", json!({})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "not until the vendor delivers");
+    let po = w.c.act("sales_orders", &so, "create_drop_ship", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    let (s, _) = w.c.act_raw("sales_orders", &so, "create_drop_ship", json!({})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "only once");
+    let mut row = w.c.read("purchase_orders", &po).await;
+    row["lines"][0]["unit_price"] = json!("40");
+    w.c.call("PUT", &format!("/api/r/purchase_orders/{po}"), Some(row)).await;
+    w.c.act("purchase_orders", &po, "approve", json!({})).await;
+    let rc = w.c.act("purchase_orders", &po, "create_receipt", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    w.c.act("receipts", &rc, "release", json!({})).await;
+    assert!(w.c.report("stock_valuation", "").await.is_empty(), "stock never touched");
+    assert_eq!(num(&w.c.read("sales_orders", &so).await["lines"][0]["shipped_qty"]), d("3"));
+    let bill = w.c.act("purchase_orders", &po, "create_bill", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    w.c.act("ap_bills", &bill, "release", json!({})).await;
+    let inv = w.c.act("sales_orders", &so, "create_invoice", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    w.c.act("ar_invoices", &inv, "release", json!({})).await;
+    assert_eq!(w.c.read("sales_orders", &so).await["status"], "closed");
+    let pnl = w.c.report("income_statement", "from=2000-01-01&to=2100-01-01").await;
+    assert_eq!(num(&pnl.iter().find(|r| r["code"] == "5000").unwrap()["amount"]), d("120"));
+    assert_books_balance(&mut w.c).await;
+}
+
+#[tokio::test]
+async fn returns_from_customers_and_to_vendors() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let widget = w.widget.clone();
+    w.stock_in(&widget, "10", "40").await;
+    let pnl = "from=2000-01-01&to=2100-01-01";
+    let so = w.c.make("sales_orders", json!({"party_id":w.customer,"warehouse_id":w.wh,"lines":[{"item_id":widget,"qty":"5"}]})).await;
+    w.c.act("sales_orders", &so, "confirm", json!({})).await;
+    let sh = w.c.act("sales_orders", &so, "create_shipment", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    w.c.act("shipments", &sh, "release", json!({})).await;
+    let inv = w.c.act("sales_orders", &so, "create_invoice", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    w.c.act("ar_invoices", &inv, "release", json!({})).await;
+
+    // Two come back: one restocked, one scrapped.
+    let rma = w.c.make("customer_returns", json!({"party_id":w.customer,"warehouse_id":w.wh,"reason":"Wrong size","lines":[
+        {"item_id":widget,"qty":"1","unit_price":"100","unit_cost":"40"},{"item_id":widget,"qty":"1","unit_price":"100","restock":false}]})).await;
+    w.c.act("customer_returns", &rma, "release", json!({})).await;
+    assert_eq!(num(&w.c.report("stock_valuation", "").await[0]["qty"]), d("6"));
+    let cogs = |rows: Vec<serde_json::Value>| num(&rows.iter().find(|r| r["code"] == "5000").unwrap()["amount"]);
+    assert_eq!(cogs(w.c.report("income_statement", pnl).await), d("160"), "5 at 40 less 1 restocked");
+    assert_books_balance(&mut w.c).await;
+    let credit = w.c.act("customer_returns", &rma, "create_credit", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    assert_eq!(w.c.read("ar_invoices", &credit).await["doc_type"], "credit");
+    w.c.act("ar_invoices", &credit, "release", json!({})).await;
+    w.c.act("ar_invoices", &credit, "apply_credit", json!({"invoice_id":inv,"amount":"200"})).await;
+    let (s, _) = w.c.act_raw("customer_returns", &rma, "create_credit", json!({})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "credited once");
+    assert_books_balance(&mut w.c).await;
+
+    // Send 2 back to a vendor for a credit of 45 each, more than the 40 they cost us.
+    let vr = w.c.make("vendor_returns", json!({"party_id":w.vendor,"warehouse_id":w.wh,"lines":[{"item_id":widget,"qty":"2","unit_price":"45"}]})).await;
+    w.c.act("vendor_returns", &vr, "release", json!({})).await;
+    assert_eq!(num(&w.c.report("stock_valuation", "").await[0]["qty"]), d("4"));
+    let vc = w.c.act("vendor_returns", &vr, "create_credit", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    w.c.act("ap_bills", &vc, "release", json!({})).await;
+    let tb = w.c.report("trial_balance", "").await;
+    assert!(tb.iter().all(|r| r["code"] != "2030"), "clearing empties when the credit arrives: {tb:?}");
+    assert_books_balance(&mut w.c).await;
+}
+
+#[tokio::test]
+async fn a_backdated_receipt_corrects_the_cost_of_later_issues() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let widget = w.widget.clone();
+    let off = w.c.lookup_id("accounts", "3000").await;
+    let adj = w.c.lookup_id("accounts", "5200").await;
+    let today = chrono::Local::now().date_naive();
+    let d10 = today - chrono::Duration::days(10);
+    let d5 = today - chrono::Duration::days(5);
+    let d2 = today - chrono::Duration::days(2);
+    // 10 in at 10 on day -10; 5 out on day -2 at 10 each.
+    let a = w.c.make("stock_docs", json!({"type":"receipt","date":d10,"warehouse_id":w.wh,"offset_account_id":off,"lines":[{"item_id":widget,"qty":"10","unit_cost":"10"}]})).await;
+    w.c.act("stock_docs", &a, "release", json!({})).await;
+    let b = w.c.make("stock_docs", json!({"type":"issue","date":d2,"warehouse_id":w.wh,"offset_account_id":adj,"lines":[{"item_id":widget,"qty":"5"}]})).await;
+    w.c.act("stock_docs", &b, "release", json!({})).await;
+    assert_eq!(num(&w.c.report("stock_valuation", "").await[0]["value"]), d("50"));
+    // A late receipt dated day -5: 10 more at 20, so the average before the issue was really 15.
+    let late = w.c.make("stock_docs", json!({"type":"receipt","date":d5,"warehouse_id":w.wh,"offset_account_id":off,"lines":[{"item_id":widget,"qty":"10","unit_cost":"20"}]})).await;
+    w.c.act("stock_docs", &late, "release", json!({})).await;
+    let v = &w.c.report("stock_valuation", "").await[0];
+    assert_eq!(num(&v["qty"]), d("15"));
+    assert_eq!(num(&v["value"]), d("225"), "15 left at the true average of 15");
+    let pnl = w.c.report("income_statement", "from=2000-01-01&to=2100-01-01").await;
+    assert_eq!(num(&pnl.iter().find(|r| r["code"] == "5000").unwrap()["amount"]), d("25"), "5 issued cost 25 more than first thought");
+    assert_books_balance(&mut w.c).await;
+    // Another out-of-order entry on top of the correction still lands right.
+    let late2 = w.c.make("stock_docs", json!({"type":"receipt","date":d10,"warehouse_id":w.wh,"offset_account_id":off,"lines":[{"item_id":widget,"qty":"10","unit_cost":"10"}]})).await;
+    w.c.act("stock_docs", &late2, "release", json!({})).await;
+    assert_books_balance(&mut w.c).await;
+}

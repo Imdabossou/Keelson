@@ -49,6 +49,10 @@ async fn walk(seed: u64, steps: usize, require_coverage: bool) {
     let fg = c.make("items", json!({"sku":"FG","name":"Assembly","type":"stock","sale_price":"99"})).await;
     let bom = c.make("boms", json!({"code":"BM","item_id":fg,"output_qty":"3","lines":[{"item_id":items[0],"qty":"2"},{"item_id":items[1],"qty":"0.5"}]})).await;
     let (rent, adj) = (c.lookup_id("accounts", "6100").await, c.lookup_id("accounts", "5200").await);
+    let lotted = c.make("items", json!({"sku":"TL","name":"Lot item","type":"stock","tracking":"lot"})).await;
+    let serialled = c.make("items", json!({"sku":"TS","name":"Serial item","type":"stock","tracking":"serial"})).await;
+    let standard = c.make("items", json!({"sku":"TD","name":"Standard item","type":"stock","cost_method":"standard"})).await;
+    c.act("items", &standard, "set_standard_cost", json!({"cost":"12.34"})).await;
 
     let (mut sos, mut pos, mut ar, mut ap, mut credits_ar, mut pays_ar, mut pays_ap, mut journals) = (vec![], vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
     let mut released = 0;
@@ -56,7 +60,7 @@ async fn walk(seed: u64, steps: usize, require_coverage: bool) {
     let mut unapplied: Vec<(&str, String)> = vec![];
 
     for i in 0..steps {
-        let op = r.random_range(0..17);
+        let op = r.random_range(0..23);
         let item = items[r.random_range(0..items.len())].clone();
         let (q, p, rate) = (pick(&mut r, QTYS), pick(&mut r, PRICES), pick(&mut r, RATES));
         let foreign = r.random_bool(0.4);
@@ -212,6 +216,84 @@ async fn walk(seed: u64, steps: usize, require_coverage: bool) {
                     }
                 }
             }
+            17 => {
+                // A backdated receipt or issue, so later issues get recosted.
+                let when = chrono::Local::now().date_naive() - chrono::Duration::days(r.random_range(1..40));
+                let is_in = r.random_bool(0.6);
+                let lines = if is_in { json!([{"item_id":item,"qty":q,"unit_cost":p}]) } else { json!([{"item_id":item,"qty":q}]) };
+                let d = c.call("POST", "/api/r/stock_docs", Some(json!({"type": if is_in { "receipt" } else { "issue" },"date":when,"warehouse_id":wh,"offset_account_id":adj,"lines":lines}))).await;
+                if tally.ok("backdated stock", &d) {
+                    let id = d.1["id"].as_str().unwrap().to_string();
+                    tally.ok("release backdated", &c.act_raw("stock_docs", &id, "release", json!({})).await);
+                }
+            }
+            18 => {
+                // Tracked and standard cost items through receipts and issues.
+                let serial = format!("S{i}");
+                let lot = format!("L{}", i % 5);
+                match r.random_range(0..4) {
+                    0 => {
+                        let d = c.call("POST", "/api/r/stock_docs", Some(json!({"type":"receipt","warehouse_id":w.wh,"offset_account_id":adj,"lines":[{"item_id":lotted,"qty":q,"unit_cost":p,"lots":lot,"expires_on":"2099-01-01"}]}))).await;
+                        if tally.ok("lot in", &d) { let id = d.1["id"].as_str().unwrap().to_string(); tally.ok("release lot in", &c.act_raw("stock_docs", &id, "release", json!({})).await); }
+                    }
+                    1 => {
+                        let d = c.call("POST", "/api/r/stock_docs", Some(json!({"type": if r.random_bool(0.5) { "issue" } else { "transfer" },"warehouse_id":w.wh,"to_warehouse_id":wh2,"offset_account_id":adj,"lines":[{"item_id":lotted,"qty":q}]}))).await;
+                        if tally.ok("lot out", &d) { let id = d.1["id"].as_str().unwrap().to_string(); tally.ok("release lot out", &c.act_raw("stock_docs", &id, "release", json!({})).await); }
+                    }
+                    2 => {
+                        let d = c.call("POST", "/api/r/stock_docs", Some(json!({"type":"receipt","warehouse_id":w.wh,"offset_account_id":adj,"lines":[{"item_id":serialled,"qty":"1","unit_cost":p,"lots":serial}]}))).await;
+                        if tally.ok("serial in", &d) { let id = d.1["id"].as_str().unwrap().to_string(); tally.ok("release serial in", &c.act_raw("stock_docs", &id, "release", json!({})).await); }
+                    }
+                    _ => {
+                        let d = c.call("POST", "/api/r/stock_docs", Some(json!({"type":"receipt","warehouse_id":w.wh,"offset_account_id":adj,"lines":[{"item_id":standard,"qty":q,"unit_cost":p}]}))).await;
+                        if tally.ok("standard in", &d) { let id = d.1["id"].as_str().unwrap().to_string(); tally.ok("release standard in", &c.act_raw("stock_docs", &id, "release", json!({})).await); }
+                        if r.random_bool(0.3) { tally.ok("new standard", &c.act_raw("items", &standard, "set_standard_cost", json!({"cost":p})).await); }
+                    }
+                }
+            }
+            19 => {
+                // Landed cost on a released receipt.
+                let rows = c.get("/api/r/receipts?limit=100&filter.status=released").await;
+                let list: Vec<String> = rows["rows"].as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap().to_string()).collect();
+                let Some(rc) = pick_id(&mut r, &list) else { continue };
+                let d = c.call("POST", "/api/r/landed_costs", Some(json!({"receipt_id":rc,"amount":p,"method": if r.random_bool(0.5) { "value" } else { "quantity" }}))).await;
+                if tally.ok("landed", &d) { let id = d.1["id"].as_str().unwrap().to_string(); tally.ok("release landed", &c.act_raw("landed_costs", &id, "release", json!({})).await); }
+            }
+            20 => {
+                let d = c.call("POST", "/api/r/customer_returns", Some(json!({"party_id":w.customer,"warehouse_id":w.wh,"lines":[{"item_id":item,"qty":q,"unit_price":p,"restock":r.random_bool(0.7)}]}))).await;
+                if tally.ok("customer return", &d) {
+                    let id = d.1["id"].as_str().unwrap().to_string();
+                    if tally.ok("release customer return", &c.act_raw("customer_returns", &id, "release", json!({})).await) && r.random_bool(0.7) {
+                        let cr = c.act_raw("customer_returns", &id, "create_credit", json!({})).await;
+                        if tally.ok("return credit", &cr) { let cid = cr.1["redirect"]["id"].as_str().unwrap().to_string(); if tally.ok("release return credit", &c.act_raw("ar_invoices", &cid, "release", json!({})).await) { credits_ar.push(cid); } }
+                    }
+                }
+            }
+            21 => {
+                let d = c.call("POST", "/api/r/vendor_returns", Some(json!({"party_id":w.vendor,"warehouse_id":w.wh,"lines":[{"item_id":item,"qty":q,"unit_price":p}]}))).await;
+                if tally.ok("vendor return", &d) {
+                    let id = d.1["id"].as_str().unwrap().to_string();
+                    if tally.ok("release vendor return", &c.act_raw("vendor_returns", &id, "release", json!({})).await) && r.random_bool(0.7) {
+                        let cr = c.act_raw("vendor_returns", &id, "create_credit", json!({})).await;
+                        if tally.ok("vendor credit", &cr) { let cid = cr.1["redirect"]["id"].as_str().unwrap().to_string(); tally.ok("release vendor credit", &c.act_raw("ap_bills", &cid, "release", json!({})).await); }
+                    }
+                }
+            }
+            22 => {
+                // A drop shipment, through to the receipt.
+                let d = c.call("POST", "/api/r/sales_orders", Some(json!({"party_id":w.customer,"lines":[{"item_id":item,"qty":q,"drop_ship":true,"vendor_id":w.vendor}]}))).await;
+                if tally.ok("drop order", &d) {
+                    let id = d.1["id"].as_str().unwrap().to_string();
+                    c.act_raw("sales_orders", &id, "confirm", json!({})).await;
+                    let po = c.act_raw("sales_orders", &id, "create_drop_ship", json!({})).await;
+                    if tally.ok("drop po", &po) {
+                        let pid = po.1["redirect"]["id"].as_str().unwrap().to_string();
+                        c.act_raw("purchase_orders", &pid, "approve", json!({})).await;
+                        pos.push(pid);
+                        sos.push(id);
+                    }
+                }
+            }
             16 => {
                 let today = chrono::Local::now().date_naive();
                 let (s1, _) = c.call("GET", &format!("/api/r/exchange_rates?filter.currency=EUR&filter.rate_date={today}"), None).await;
@@ -253,7 +335,7 @@ async fn walk(seed: u64, steps: usize, require_coverage: bool) {
     if !require_coverage {
         return;
     }
-    for step in ["release receipt", "release bill", "release shipment", "release invoice", "release direct", "release direct bill", "release payment", "complete", "release stock move", "post", "apply payment", "void payment", "revalue"] {
+    for step in ["release receipt", "release bill", "release shipment", "release invoice", "release direct", "release direct bill", "release payment", "complete", "release stock move", "post", "apply payment", "void payment", "revalue", "release backdated", "release landed", "release customer return", "release vendor return", "drop po"] {
         assert!(tally.0.get(step).is_some_and(|x| x.0 > 0), "seed {seed}: '{step}' never succeeded, so this walk proves little: {:?}", tally.0);
     }
     assert!(released > steps as i32 / 8, "seed {seed}: too few steps did anything ({released}), so this walk proves little");

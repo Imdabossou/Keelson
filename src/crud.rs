@@ -241,7 +241,7 @@ fn apply_defaults(r: &Res, ctx: &Ctx, obj: &mut Map<String, Value>) {
             obj.insert(fld.name.to_string(), json!(chrono::Local::now().date_naive().to_string()));
         }
     }
-    if r.field("currency").is_some() && !obj.get("currency").is_some_and(|v| !v.is_null()) && r.recalc.is_some() {
+    if r.field("currency").is_some() && !obj.get("currency").is_some_and(|v| !v.is_null()) {
         obj.insert("currency".into(), json!(ctx.base_currency));
     }
 }
@@ -660,7 +660,7 @@ pub async fn export_all(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Val
                 out.insert(l.table.to_string(), Value::Array(rows));
             }
     }
-    for table in ["applications", "depreciation_entries", "stock_balances", "numbering", "notes", "fx_revaluation_lines", "invoice_tax_lines"] {
+    for table in ["applications", "depreciation_entries", "stock_balances", "numbering", "notes", "fx_revaluation_lines", "invoice_tax_lines", "stock_locations", "stock_move_lots"] {
         let rows: Vec<Value> = sqlx::query_scalar(AssertSqlSafe(format!("select to_jsonb(t) from {table} t"))).fetch_all(&mut *tx).await?;
         out.insert(table.to_string(), Value::Array(rows));
     }
