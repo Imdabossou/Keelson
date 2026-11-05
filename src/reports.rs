@@ -344,7 +344,7 @@ async fn tax_summary(c: &mut PgConnection, q: &Q) -> Result<Value> {
            coalesce(sum(l.net_base) filter (where l.side = 'ap'), 0)::numeric as purchases_net,
            coalesce(sum(l.tax_base) filter (where l.side = 'ap'), 0)::numeric as input_tax
          from invoice_tax_lines l left join tax_codes t on t.id = l.tax_code_id
-         where l.date between $1 and $2 group by t.code, t.name order by t.code nulls last",
+         where l.date between $1 and $2 and not l.held group by t.code, t.name order by t.code nulls last",
     )
     .bind(from)
     .bind(to)
@@ -714,7 +714,7 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
             vec![col("date","Date","date"), col("number","Document","text"), col("party","Customer or vendor","text"), col("component","Tax","text"), col("net_base","Net","money"), col("tax_base","Tax","money"), col("return_no","On return","text")],
             format!("select l.date, coalesce(i.number, x.number) as number, coalesce(b.name, 'Expense claim') as party, coalesce(l.component, 'No tax') as component, l.net_base, l.tax_base, r.number as return_no
              from invoice_tax_lines l left join invoices i on i.id = l.invoice_id left join business_accounts b on b.id = i.party_id left join expense_claims x on x.id = l.expense_claim_id left join tax_returns r on r.id = l.return_id
-             where l.date between '{from}' and '{to}' order by l.date, i.number"),
+             where l.date between '{from}' and '{to}' and not l.held order by l.date, i.number"),
         ),
         "asset_register" => (
             vec![col("code","Code","text"), col("name","Asset","text"), col("class","Class","text"), col("acquired_on","Acquired","date"), col("cost","Cost","money"), col("accumulated","Depreciation","money"), col("book_value","Book value","money"), col("status","Status","text")],

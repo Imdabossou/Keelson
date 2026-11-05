@@ -247,6 +247,12 @@ pub async fn assert_books_balance(c: &mut Client) {
     assert_eq!(levy, gl_balance("6020"), "the levy on the ledger does not match the pay runs");
     let road = sum(&mut tx, "select coalesce(sum(l.value), 0)::numeric from transfer_order_lines l join transfer_orders t on t.id = l.transfer_id where t.status = 'in_transit'").await;
     assert_eq!(road, gl_balance("1250"), "stock in transit does not match the transfers on the road");
+    // VAT on cash accounting: what is on one side is what has not yet moved on.
+    let waiting = |side: &str| format!("select coalesce(sum(tax_base) filter (where held and source_line is null), 0) - coalesce(sum(tax_base) filter (where source_line is not null), 0) from invoice_tax_lines where side = '{side}'");
+    let out_waiting = sum(&mut tx, &waiting("ar")).await;
+    assert_eq!(out_waiting, -gl_balance("2105"), "output VAT not yet due does not match its documents");
+    let in_waiting = sum(&mut tx, &waiting("ap")).await;
+    assert_eq!(in_waiting, gl_balance("1305"), "input VAT not yet reclaimable does not match its documents");
     let neg: Option<String> = sqlx::query_scalar("select i.sku from stock_balances b join items i on i.id = b.item_id where (b.qty = 0) <> (b.value = 0) and abs(b.value) > 0.01 limit 1").fetch_optional(&mut *tx).await.unwrap();
     assert_eq!(neg, None, "an empty location is holding value");
     drop(tx);

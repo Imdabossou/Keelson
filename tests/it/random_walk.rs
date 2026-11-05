@@ -35,10 +35,17 @@ impl Tally {
 }
 
 async fn walk(seed: u64, steps: usize, require_coverage: bool) {
+    walk_on(seed, steps, require_coverage, false).await
+}
+
+async fn walk_on(seed: u64, steps: usize, require_coverage: bool, cash_vat: bool) {
     let st = state().await;
     let mut w = world(&st).await;
     let mut r = StdRng::seed_from_u64(seed);
     let c = &mut w.c;
+    if cash_vat {
+        c.post("/api/admin/company", json!({"vat_scheme":"cash"})).await;
+    }
 
     let eur_gl = c.lookup_id("accounts", "1010").await;
     let eur_bank = c.make("bank_accounts", json!({"code":"BE","name":"Euro bank","account_id":eur_gl,"currency":"EUR"})).await;
@@ -681,6 +688,12 @@ async fn random_business_days_seed_3() {
 }
 
 /// A longer soak, run by hand: WALK_SEEDS=50 cargo test --test it soak -- --ignored
+/// The same business on VAT cash accounting, where every settlement moves VAT as well.
+#[tokio::test(flavor = "multi_thread")]
+async fn random_business_days_on_cash_accounting() {
+    walk_on(7, 1000, false, true).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "long running"]
 async fn soak() {

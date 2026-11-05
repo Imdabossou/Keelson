@@ -1440,7 +1440,7 @@ async fn calculate_return(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<(
     }
     let to: NaiveDate = r.get("to_date");
     sqlx::query("update invoice_tax_lines set return_id = null where return_id = $1").bind(id).execute(&mut *c).await?;
-    sqlx::query("update invoice_tax_lines set return_id = $1 where return_id is null and date <= $2").bind(id).bind(to).execute(&mut *c).await?;
+    sqlx::query("update invoice_tax_lines set return_id = $1 where return_id is null and date <= $2 and not held").bind(id).bind(to).execute(&mut *c).await?;
     let t = sqlx::query(
         "select coalesce(sum(l.tax_base) filter (where (l.side = 'ar' or l.reverse_charge) and not (l.side = 'ap' and coalesce(t.ni_eu_goods, false))), 0)::numeric as output,
                 coalesce(sum(l.tax_base) filter (where l.side = 'ap' and l.reverse_charge and coalesce(t.ni_eu_goods, false)), 0)::numeric as acquisitions,

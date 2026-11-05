@@ -651,3 +651,122 @@ async fn statements_go_to_everyone_with_a_balance_in_one_run() {
     assert_eq!(sent.iter().filter(|m| m.subject.contains("Statement")).count(), 1);
     assert_eq!(sent.last().unwrap().to, "a@example.com");
 }
+
+async fn vat_return(w: &mut World, from: &str, to: &str) -> Value {
+    let id = w.c.make("tax_returns", json!({"from_date":from,"to_date":to})).await;
+    w.c.act("tax_returns", &id, "calculate", json!({})).await;
+    w.c.get(&format!("/api/r/tax_returns/{id}")).await
+}
+
+async fn cash_world(st: &keelson::AppState) -> (World, Value) {
+    let mut w = world(st).await;
+    w.c.post("/api/admin/company", json!({"vat_scheme":"cash"})).await;
+    let std = w.c.get("/api/r/tax_codes?filter.code=STD").await["rows"][0]["id"].clone();
+    (w, std)
+}
+
+#[tokio::test]
+async fn on_cash_accounting_vat_falls_due_as_money_comes_in_and_undoing_takes_it_back() {
+    let st = state().await;
+    let (mut w, std) = cash_world(&st).await;
+    assert_eq!(w.c.call("POST", "/api/admin/company", Some(json!({"vat_scheme":"nonsense"}))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    // 100 plus 20 VAT, invoiced in March. Nothing is due yet.
+    let inv = w.c.make("ar_invoices", json!({"party_id":w.customer,"date":"2026-03-10","lines":[{"description":"Work","qty":"1","unit_price":"100","tax_code_id":std}]})).await;
+    w.c.act("ar_invoices", &inv, "release", json!({})).await;
+    let mar = vat_return(&mut w, "2026-03-01", "2026-03-31").await;
+    assert_eq!(num(&mar["box1"]), d("0"), "{mar}");
+    assert_eq!(num(&mar["box6"]), d("0"));
+    assert_eq!(gl(&mut w.c, "2105").await, d("-20"), "waiting");
+    assert_eq!(gl(&mut w.c, "2100").await, d("0"));
+    assert_books_balance(&mut w.c).await;
+    // Half the money in April: 10 VAT and 50 of sales for that return.
+    let pay = w.c.make("ar_payments", json!({"party_id":w.customer,"bank_account_id":w.bank,"date":"2026-04-05","amount":"60","lines":[{"invoice_id":inv,"amount":"60","discount":0}]})).await;
+    w.c.act("ar_payments", &pay, "release", json!({})).await;
+    assert_eq!(gl(&mut w.c, "2105").await, d("-10"));
+    assert_eq!(gl(&mut w.c, "2100").await, d("-10"));
+    assert_books_balance(&mut w.c).await;
+    // It bounces, in May: all back on hold, and the return shows the correction.
+    w.c.act("ar_payments", &pay, "undo", json!({"date":"2026-05-02"})).await;
+    assert_eq!(gl(&mut w.c, "2105").await, d("-20"));
+    assert_eq!(gl(&mut w.c, "2100").await, d("0"));
+    assert_books_balance(&mut w.c).await;
+    let apr = vat_return(&mut w, "2026-04-01", "2026-04-30").await;
+    assert_eq!(num(&apr["box1"]), d("10"), "{apr}");
+    assert_eq!(num(&apr["box6"]), d("50"));
+    let may = vat_return(&mut w, "2026-05-01", "2026-05-31").await;
+    assert_eq!(num(&may["box1"]), d("-10"), "{may}");
+    // All of it paid: all of it due, and exactly, however it was split.
+    let thirds = w.c.make("ar_payments", json!({"party_id":w.customer,"bank_account_id":w.bank,"date":"2026-06-01","amount":"40","lines":[{"invoice_id":inv,"amount":"40","discount":0}]})).await;
+    w.c.act("ar_payments", &thirds, "release", json!({})).await;
+    let rest = w.c.make("ar_payments", json!({"party_id":w.customer,"bank_account_id":w.bank,"date":"2026-06-02","amount":"80","lines":[{"invoice_id":inv,"amount":"80","discount":0}]})).await;
+    w.c.act("ar_payments", &rest, "release", json!({})).await;
+    assert_eq!(gl(&mut w.c, "2105").await, d("0"));
+    assert_eq!(gl(&mut w.c, "2100").await, d("-20"));
+    let jun = vat_return(&mut w, "2026-06-01", "2026-06-30").await;
+    assert_eq!(num(&jun["box1"]), d("20"));
+    assert_eq!(num(&jun["box6"]), d("100"));
+    assert_books_balance(&mut w.c).await;
+}
+
+#[tokio::test]
+async fn on_cash_accounting_purchases_reclaim_when_paid_and_written_off_vat_never_falls_due() {
+    let st = state().await;
+    let (mut w, std) = cash_world(&st).await;
+    let bill = w.c.make("ap_bills", json!({"party_id":w.vendor,"date":"2026-03-10","lines":[{"description":"Fees","qty":"1","unit_price":"200","tax_code_id":std}]})).await;
+    w.c.act("ap_bills", &bill, "release", json!({})).await;
+    assert_eq!(gl(&mut w.c, "1305").await, d("40"));
+    assert_eq!(gl(&mut w.c, "1300").await, d("0"));
+    let pay = w.c.make("ap_payments", json!({"party_id":w.vendor,"bank_account_id":w.bank,"date":"2026-03-20","amount":"120","lines":[{"invoice_id":bill,"amount":"120","discount":0}]})).await;
+    w.c.act("ap_payments", &pay, "release", json!({})).await;
+    assert_eq!(gl(&mut w.c, "1300").await, d("20"), "half paid, half reclaimable");
+    assert_eq!(gl(&mut w.c, "1305").await, d("20"));
+    let ret = vat_return(&mut w, "2026-03-01", "2026-03-31").await;
+    assert_eq!(num(&ret["box4"]), d("20"));
+    assert_eq!(num(&ret["box7"]), d("100"));
+    assert_books_balance(&mut w.c).await;
+    // A customer who never pays: 120 written off. No VAT is due, and the 20 comes off the cost of the bad debt.
+    let bad = w.c.make("ar_invoices", json!({"party_id":w.customer,"date":"2026-03-10","lines":[{"description":"X","qty":"1","unit_price":"100","tax_code_id":std}]})).await;
+    w.c.act("ar_invoices", &bad, "release", json!({})).await;
+    let account = w.c.lookup_id("accounts", "6900").await;
+    let general = gl(&mut w.c, "6900").await;
+    w.c.act("ar_invoices", &bad, "write_off", json!({"date":"2026-04-01","account_id":account})).await;
+    assert_eq!(gl(&mut w.c, "2105").await, d("0"));
+    assert_eq!(gl(&mut w.c, "2100").await, d("0"), "never due");
+    assert_eq!(gl(&mut w.c, "6900").await - general, d("100"), "the debt less the VAT");
+    assert_books_balance(&mut w.c).await;
+    let apr = vat_return(&mut w, "2026-04-01", "2026-04-30").await;
+    assert_eq!(num(&apr["box1"]), d("0"));
+    // A credit note set against an invoice settles both, and comes to nothing.
+    let inv = w.c.make("ar_invoices", json!({"party_id":w.customer,"date":"2026-05-01","lines":[{"description":"X","qty":"1","unit_price":"50","tax_code_id":std}]})).await;
+    w.c.act("ar_invoices", &inv, "release", json!({})).await;
+    let cr = w.c.make("ar_invoices", json!({"party_id":w.customer,"date":"2026-05-02","doc_type":"credit","lines":[{"description":"X","qty":"1","unit_price":"50","tax_code_id":std}]})).await;
+    w.c.act("ar_invoices", &cr, "release", json!({})).await;
+    w.c.act("ar_invoices", &cr, "apply_credit", json!({"invoice_id":inv,"amount":"60","date":"2026-05-03"})).await;
+    assert_eq!(gl(&mut w.c, "2105").await, d("0"));
+    assert_eq!(gl(&mut w.c, "2100").await, d("0"));
+    assert_books_balance(&mut w.c).await;
+    // Voiding something unpaid takes its waiting VAT with it.
+    let v = w.c.make("ar_invoices", json!({"party_id":w.customer,"date":"2026-05-10","lines":[{"description":"X","qty":"1","unit_price":"10","tax_code_id":std}]})).await;
+    w.c.act("ar_invoices", &v, "release", json!({})).await;
+    w.c.act("ar_invoices", &v, "void", json!({"date":"2026-05-11"})).await;
+    assert_eq!(gl(&mut w.c, "2105").await, d("0"));
+    assert_books_balance(&mut w.c).await;
+}
+
+#[tokio::test]
+async fn changing_scheme_leaves_what_was_already_released_alone() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let std = w.c.get("/api/r/tax_codes?filter.code=STD").await["rows"][0]["id"].clone();
+    let before = w.c.make("ar_invoices", json!({"party_id":w.customer,"date":"2026-03-01","lines":[{"description":"X","qty":"1","unit_price":"100","tax_code_id":std}]})).await;
+    w.c.act("ar_invoices", &before, "release", json!({})).await;
+    assert_eq!(gl(&mut w.c, "2100").await, d("-20"));
+    w.c.post("/api/admin/company", json!({"vat_scheme":"cash"})).await;
+    let pay = w.c.make("ar_payments", json!({"party_id":w.customer,"bank_account_id":w.bank,"date":"2026-03-05","amount":"120","lines":[{"invoice_id":before,"amount":"120","discount":0}]})).await;
+    w.c.act("ar_payments", &pay, "release", json!({})).await;
+    assert_eq!(gl(&mut w.c, "2100").await, d("-20"), "not counted twice");
+    let after = w.c.make("ar_invoices", json!({"party_id":w.customer,"date":"2026-03-06","lines":[{"description":"X","qty":"1","unit_price":"100","tax_code_id":std}]})).await;
+    w.c.act("ar_invoices", &after, "release", json!({})).await;
+    assert_eq!(gl(&mut w.c, "2105").await, d("-20"));
+    assert_books_balance(&mut w.c).await;
+}

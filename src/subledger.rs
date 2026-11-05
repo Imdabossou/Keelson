@@ -81,6 +81,7 @@ pub async fn release_retention(c: &mut PgConnection, ctx: &Ctx, id: Uuid, date: 
 
 async fn release_invoice_core(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
     let opening: bool = sqlx::query_scalar("select opening from invoices where id = $1").bind(id).fetch_one(&mut *c).await?;
+    let on_cash_scheme: bool = sqlx::query_scalar("select vat_scheme = 'cash' from tenants where id = app_tenant()").fetch_one(&mut *c).await?;
     let h: Inv = sqlx::query_as(INV).bind(id).fetch_one(&mut *c).await?;
     if h.status != "draft" {
         return rule("Only a draft document can be released.");
@@ -218,6 +219,7 @@ async fn release_invoice_core(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resu
                 }
                 left -= part_base;
             }
+            let mut real_account = None;
             let part_name: String = part.get("part_name");
             let own: Option<Uuid> = part.get(if ar { "sales_account" } else { "purchase_account" });
             if reverse {
@@ -240,10 +242,14 @@ async fn release_invoice_core(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resu
                     Some(a) => a,
                     None => gl::default_account(c, if ar { "tax_output" } else { "tax_input" }).await?,
                 };
-                lines.push(Line::new(acct, line_sign * part_base).desc(format!("{part_name}: {desc}")).project(project).branch(h.branch_id));
+                // On cash accounting it waits on one side until the money moves.
+                let posted = if on_cash_scheme { pending_vat_account(c, ar).await? } else { acct };
+                real_account = Some(acct);
+                lines.push(Line::new(posted, line_sign * part_base).desc(format!("{part_name}: {desc}")).project(project).branch(h.branch_id));
             }
             let (report_tax, is_rc) = if reverse && ar { (Decimal::ZERO, false) } else { (doc_sign * part_base, reverse) };
-            sqlx::query("insert into invoice_tax_lines (invoice_id, side, date, tax_code_id, component, net_base, tax_base, reverse_charge) values ($1,$2,$3,$4,$5,$6,$7,$8)")
+            // A reverse charge belongs to the return at once, on either scheme.
+            sqlx::query("insert into invoice_tax_lines (invoice_id, side, date, tax_code_id, component, net_base, tax_base, reverse_charge, held, account_id) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
                 .bind(id)
                 .bind(&h.side)
                 .bind(h.date)
@@ -252,12 +258,14 @@ async fn release_invoice_core(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resu
                 .bind(net_for_report)
                 .bind(report_tax)
                 .bind(is_rc)
+                .bind(on_cash_scheme && !reverse)
+                .bind(real_account)
                 .execute(&mut *c)
                 .await?;
             net_for_report = Decimal::ZERO;
         }
         if parts.is_empty() {
-            sqlx::query("insert into invoice_tax_lines (invoice_id, side, date, net_base) values ($1,$2,$3,$4)").bind(id).bind(&h.side).bind(h.date).bind(net_for_report).execute(&mut *c).await?;
+            sqlx::query("insert into invoice_tax_lines (invoice_id, side, date, net_base, held) values ($1,$2,$3,$4,$5)").bind(id).bind(&h.side).bind(h.date).bind(net_for_report).bind(on_cash_scheme).execute(&mut *c).await?;
         }
     }
     if total <= Decimal::ZERO {
@@ -337,8 +345,8 @@ pub async fn void_invoice(c: &mut PgConnection, ctx: &Ctx, id: Uuid, date: Naive
     }
     clear_revaluation(c, ctx, &h.side, h.doc_type == "credit", h.party_id, h.open_base, id, true, date).await?;
     sqlx::query(
-        "insert into invoice_tax_lines (invoice_id, side, date, tax_code_id, component, net_base, tax_base, reverse_charge)
-         select invoice_id, side, $2, tax_code_id, component, -net_base, -tax_base, reverse_charge from invoice_tax_lines where invoice_id = $1",
+        "insert into invoice_tax_lines (invoice_id, side, date, tax_code_id, component, net_base, tax_base, reverse_charge, held, account_id)
+         select invoice_id, side, $2, tax_code_id, component, -net_base, -tax_base, reverse_charge, held, account_id from invoice_tax_lines where invoice_id = $1",
     )
     .bind(id)
     .bind(date)
@@ -457,6 +465,103 @@ pub async fn refund_credit(c: &mut PgConnection, ctx: &Ctx, id: Uuid, bank: Uuid
     let journal = gl::post(c, ctx, Journal { date, description: format!("Refund of {}", h.number), source: "credit_refunds", source_id: Some(id), lines }).await?;
     sqlx::query("update invoices set open_balance = open_balance - $2, open_base = open_base - $2, version = version + 1 where id = $1").bind(id).bind(amount).execute(&mut *c).await?;
     sqlx::query("insert into credit_refunds (invoice_id, bank_account_id, date, amount, journal_id) values ($1,$2,$3,$4,$5)").bind(id).bind(bank).bind(date).bind(amount).bind(journal).execute(&mut *c).await?;
+    sync_cash_vat(c, ctx, id, date).await?;
+    Ok(())
+}
+
+async fn pending_vat_account(c: &mut PgConnection, ar: bool) -> Result<Uuid> {
+    if ar {
+        crate::treasury::account_for(c, "vat_pending_output", "2105", "Output VAT not yet due", "liability", "Tax").await
+    } else {
+        crate::treasury::account_for(c, "vat_pending_input", "1305", "Input VAT not yet reclaimable", "asset", "Other current assets").await
+    }
+}
+
+/// Brings a document's VAT in line with what has really been paid. Worked out from the totals each time, so paying,
+/// undoing and paying again can't drift: only the difference is booked, on the date it happened. VAT on an amount
+/// written off or discounted never becomes due, so it leaves the holding account for wherever the adjustment went.
+pub async fn sync_cash_vat(c: &mut PgConnection, ctx: &Ctx, invoice: Uuid, date: NaiveDate) -> Result<()> {
+    let held = sqlx::query("select id, tax_code_id, component, net_base, tax_base, account_id from invoice_tax_lines where invoice_id = $1 and held and source_line is null and kind = 'normal' and tax_base + net_base <> 0 order by date, id").bind(invoice).fetch_all(&mut *c).await?;
+    if held.is_empty() {
+        return Ok(());
+    }
+    let h = sqlx::query(
+        "select i.side, i.number, i.party_id, i.total, i.status,
+                coalesce((select sum(a.amount) from applications a where a.invoice_id = i.id or a.credit_id = i.id), 0) + coalesce((select sum(r.amount) from credit_refunds r where r.invoice_id = i.id), 0) as paid,
+                coalesce((select sum(a.amount) from invoice_adjustments a where a.invoice_id = i.id and a.kind <> 'retention'), 0) as lost
+         from invoices i where i.id = $1",
+    )
+    .bind(invoice)
+    .fetch_one(&mut *c)
+    .await?;
+    if h.get::<String, _>("status") != "released" {
+        return Ok(());
+    }
+    let side: String = h.get("side");
+    let ar = side == "ar";
+    let total: Decimal = h.get("total");
+    if total.is_zero() {
+        return Ok(());
+    }
+    let (paid, lost): (Decimal, Decimal) = (h.get("paid"), h.get("lost"));
+    let number: String = h.get("number");
+    let pending = pending_vat_account(c, ar).await?;
+    // Sales VAT is a credit when it falls due; purchase VAT is a debit.
+    let sign = if ar { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
+    let clear_to: Option<Uuid> = sqlx::query_scalar(
+        "select l.account_id from invoice_adjustments a join journal_lines l on l.journal_id = a.journal_id join accounts x on x.id = l.account_id
+         where a.invoice_id = $1 and a.kind <> 'retention' and x.control is null order by a.date desc limit 1",
+    )
+    .bind(invoice)
+    .fetch_optional(&mut *c)
+    .await?;
+    let mut lines = vec![];
+    for p in &held {
+        let line: Uuid = p.get("id");
+        let (net, tax): (Decimal, Decimal) = (p.get("net_base"), p.get("tax_base"));
+        let done = sqlx::query("select coalesce(sum(net_base) filter (where kind = 'recognised'), 0)::numeric as n, coalesce(sum(tax_base) filter (where kind = 'recognised'), 0)::numeric as t, coalesce(sum(tax_base) filter (where kind = 'cleared'), 0)::numeric as c from invoice_tax_lines where source_line = $1").bind(line).fetch_one(&mut *c).await?;
+        let share = |part: Decimal, of: Decimal| round_dp(part * of / total, ctx.base_dp);
+        let (d_net, d_tax) = (share(net, paid) - done.get::<Decimal, _>("n"), share(tax, paid) - done.get::<Decimal, _>("t"));
+        let d_lost = share(tax, lost) - done.get::<Decimal, _>("c");
+        if !d_net.is_zero() || !d_tax.is_zero() {
+            sqlx::query("insert into invoice_tax_lines (invoice_id, side, date, tax_code_id, component, net_base, tax_base, source_line, kind) values ($1,$2,$3,$4,$5,$6,$7,$8,'recognised')")
+                .bind(invoice)
+                .bind(&side)
+                .bind(date)
+                .bind(p.get::<Option<Uuid>, _>("tax_code_id"))
+                .bind(p.get::<Option<String>, _>("component"))
+                .bind(d_net)
+                .bind(d_tax)
+                .bind(line)
+                .execute(&mut *c)
+                .await?;
+            if !d_tax.is_zero()
+                && let Some(account) = p.get::<Option<Uuid>, _>("account_id")
+            {
+                lines.push(Line::new(account, sign * d_tax).desc(format!("VAT now due: {number}")));
+                lines.push(Line::new(pending, -sign * d_tax).desc(format!("VAT now due: {number}")));
+            }
+        }
+        if !d_lost.is_zero()
+            && let Some(account) = clear_to
+        {
+            sqlx::query("insert into invoice_tax_lines (invoice_id, side, date, tax_code_id, component, tax_base, source_line, kind, held) values ($1,$2,$3,$4,$5,$6,$7,'cleared',true)")
+                .bind(invoice)
+                .bind(&side)
+                .bind(date)
+                .bind(p.get::<Option<Uuid>, _>("tax_code_id"))
+                .bind(p.get::<Option<String>, _>("component"))
+                .bind(d_lost)
+                .bind(line)
+                .execute(&mut *c)
+                .await?;
+            lines.push(Line::new(account, sign * d_lost).desc(format!("VAT not due: {number}")));
+            lines.push(Line::new(pending, -sign * d_lost).desc(format!("VAT not due: {number}")));
+        }
+    }
+    if !lines.is_empty() {
+        gl::post(c, ctx, Journal { date, description: format!("Cash accounting VAT: {number}"), source: "cash_vat", source_id: Some(invoice), lines }).await?;
+    }
     Ok(())
 }
 
@@ -536,6 +641,7 @@ pub async fn adjust(c: &mut PgConnection, ctx: &Ctx, invoice: Uuid, kind: &str, 
     let j = gl::post(c, ctx, Journal { date, description: format!("{label}: {}", inv.number), source: "invoice_adjustments", source_id: Some(invoice), lines: vec![Line::new(control, control_amt).party(inv.party_id).desc(inv.number.clone()), Line::new(other, -control_amt).desc(format!("{label}: {}", inv.number))] }).await?;
     sqlx::query("insert into invoice_adjustments (invoice_id, kind, date, amount, base, journal_id, payment_id) values ($1,$2,$3,$4,$5,$6,$7)").bind(invoice).bind(kind).bind(date).bind(amount).bind(base).bind(j).bind(payment).execute(&mut *c).await?;
     sqlx::query("update invoices set open_balance = open_balance - $2, open_base = open_base - $3, version = version + 1 where id = $1").bind(invoice).bind(amount).bind(base).execute(&mut *c).await?;
+    sync_cash_vat(c, ctx, invoice, date).await?;
     Ok(())
 }
 
@@ -588,6 +694,17 @@ pub async fn undo_settlements(c: &mut PgConnection, ctx: &Ctx, on_payment: bool,
     }
     if apps.is_empty() && adjs.is_empty() {
         return rule("There is nothing to undo here.");
+    }
+    // Whatever these settlements had brought onto a VAT return comes back off it, on the date of the undoing.
+    let touched: Vec<Uuid> = if on_payment {
+        sqlx::query_scalar("select distinct invoice_id from applications where payment_id = $1").bind(id).fetch_all(&mut *c).await?
+    } else {
+        let mut ids: Vec<Uuid> = sqlx::query_scalar("select distinct invoice_id from applications where credit_id = $1 union select distinct credit_id from applications where invoice_id = $1 and credit_id is not null").bind(id).fetch_all(&mut *c).await?;
+        ids.push(id);
+        ids
+    };
+    for invoice in touched {
+        sync_cash_vat(c, ctx, invoice, date).await?;
     }
     Ok(format!("Undid {} settlement{}.", apps.len() + adjs.len(), if apps.len() + adjs.len() == 1 { "" } else { "s" }))
 }
@@ -710,6 +827,10 @@ pub async fn apply(c: &mut PgConnection, ctx: &Ctx, src: Source, invoice: Uuid, 
         sqlx::query("update payments set unapplied = unapplied - $2, unapplied_base = unapplied_base - $3, version = version + 1 where id = $1").bind(src_id).bind(amount).bind(base_source).execute(&mut *c).await?;
     } else {
         sqlx::query("update invoices set open_balance = open_balance - $2, open_base = open_base - $3, version = version + 1 where id = $1").bind(src_id).bind(amount).bind(base_source).execute(&mut *c).await?;
+    }
+    sync_cash_vat(c, ctx, invoice, date).await?;
+    if let Source::Credit(credit) = src {
+        sync_cash_vat(c, ctx, credit, date).await?;
     }
     Ok(())
 }

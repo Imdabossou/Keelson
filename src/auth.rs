@@ -475,6 +475,7 @@ pub struct CompanySettings {
     pub ownership_percent: Option<Decimal>,
     pub default_tax_code_id: Option<Uuid>,
     pub year_start_month: Option<i32>,
+    pub vat_scheme: Option<String>,
 }
 
 pub async fn company_settings(ctx: Ctx, State(state): State<AppState>, Json(b): Json<CompanySettings>) -> Result<Json<Value>> {
@@ -495,6 +496,14 @@ pub async fn company_settings(ctx: Ctx, State(state): State<AppState>, Json(b): 
             return rule("Choose one of this company's tax codes.");
         }
         sqlx::query("update tenants set default_tax_code_id = $2 where id = $1").bind(ctx.tenant_id).bind(code).execute(&mut *tx).await?;
+    }
+    if let Some(scheme) = &b.vat_scheme {
+        if !matches!(scheme.as_str(), "invoice" | "cash") {
+            return rule("Choose invoice or cash accounting.");
+        }
+        // Only documents released from now on follow it, so what is already on the books stays as it was.
+        sqlx::query("update tenants set vat_scheme = $2 where id = $1").bind(ctx.tenant_id).bind(scheme).execute(&mut *tx).await?;
+        crate::gl::audit(&mut tx, &ctx, "tenants", Some(ctx.tenant_id), "vat scheme", None, Some(&json!({"vat_scheme": scheme}))).await?;
     }
     if let Some(month) = b.year_start_month {
         if !(1..=12).contains(&month) {
