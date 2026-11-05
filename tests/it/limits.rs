@@ -406,10 +406,40 @@ async fn a_currency_left_to_default_is_the_companys_own() {
     let st = state().await;
     let mut w = world(&st).await;
     // The word "base" must never reach the browser's form or the database as a currency.
-    let meta = w.c.get("/api/meta").await;
-    let gl = w.c.lookup_id("accounts", "1010").await;
-    let bank = w.c.make("bank_accounts", json!({"code":"B2","name":"Second","account_id":gl,"currency":"GBP"})).await;
-    let _ = (meta, bank);
     let ret = w.c.make("customer_returns", json!({"party_id":w.customer,"warehouse_id":w.wh,"lines":[{"item_id":w.service,"qty":"1","unit_price":"1"}]})).await;
     assert_eq!(w.c.get(&format!("/api/r/customer_returns/{ret}")).await["currency"], "GBP");
+}
+
+#[tokio::test]
+async fn a_new_company_has_a_usual_tax_and_stock_orders_ask_for_a_warehouse_while_they_can() {
+    let st = state().await;
+    let mut c = company(&st, "GBP").await;
+    let meta = c.get("/api/meta").await;
+    let std = c.get("/api/r/tax_codes?filter.code=STD").await["rows"][0]["id"].clone();
+    assert_eq!(meta["default_tax_code"], std, "standard rate to begin with");
+    let zero = c.get("/api/r/tax_codes?filter.code=ZERO").await["rows"][0]["id"].clone();
+    c.post("/api/admin/company", json!({"default_tax_code_id":zero})).await;
+    assert_eq!(c.get("/api/meta").await["default_tax_code"], zero);
+    assert_eq!(c.call("POST", "/api/admin/company", Some(json!({"default_tax_code_id":uuid::Uuid::new_v4()}))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    // Nothing fills the tax in on the server: a form shows it, and whoever saves it chooses.
+    let item = c.make("items", json!({"sku":"X1","name":"X","type":"stock","sale_price":"10"})).await;
+    assert!(c.get(&format!("/api/r/items/{item}")).await["tax_code_id"].is_null());
+
+    let v = c.make("vendors", json!({"code":"V1","name":"V"})).await;
+    let cust = c.make("customers", json!({"code":"C1","name":"C"})).await;
+    // One warehouse: nothing to ask.
+    let po = c.make("purchase_orders", json!({"party_id":v,"lines":[{"item_id":item,"qty":"1","unit_price":"1"}]})).await;
+    assert!(!c.get(&format!("/api/r/purchase_orders/{po}")).await["warehouse_id"].is_null());
+    // Two: it has to be chosen, and it says so at approval, not at the door.
+    c.make("warehouses", json!({"code":"W2","name":"Second"})).await;
+    let po = c.make("purchase_orders", json!({"party_id":v,"lines":[{"item_id":item,"qty":"1","unit_price":"1"}]})).await;
+    let (s, m) = c.act_raw("purchase_orders", &po, "approve", json!({})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(m.to_string().contains("Deliver to"), "{m}");
+    let so = c.make("sales_orders", json!({"party_id":cust,"lines":[{"item_id":item,"qty":"1"}]})).await;
+    assert_eq!(c.act_raw("sales_orders", &so, "confirm", json!({})).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    // A service needs none.
+    let svc = c.make("items", json!({"sku":"S1","name":"S","type":"service","sale_price":"10"})).await;
+    let so = c.make("sales_orders", json!({"party_id":cust,"lines":[{"item_id":svc,"qty":"1"}]})).await;
+    c.act("sales_orders", &so, "confirm", json!({})).await;
 }

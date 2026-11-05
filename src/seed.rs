@@ -144,6 +144,7 @@ pub async fn create_tenant(c: &mut PgConnection, user: Uuid, name: &str, currenc
     for (code, nm, rate) in [("STD", "Standard rate", "20"), ("RED", "Reduced rate", "5"), ("ZERO", "Zero rate", "0")] {
         sqlx::query("insert into tax_codes (code, name, rate) values ($1,$2,$3::numeric)").bind(code).bind(nm).bind(rate).execute(&mut *c).await?;
     }
+    sqlx::query("update tenants set default_tax_code_id = (select id from tax_codes where code = 'STD') where id = app_tenant()").execute(&mut *c).await?;
     for (code, nm, days) in [("DUE", "Due on receipt", 0), ("NET14", "Net 14 days", 14), ("NET30", "Net 30 days", 30), ("NET60", "Net 60 days", 60)] {
         sqlx::query("insert into payment_terms (code, name, net_days) values ($1,$2,$3)").bind(code).bind(nm).bind(days).execute(&mut *c).await?;
     }

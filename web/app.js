@@ -98,6 +98,7 @@ function canAct(r, a) {
 
 function defaultValue(f) {
   if (f.default === 'today') return today();
+  if (f.default === 'company_tax') return (state.meta && state.meta.default_tax_code) || '';
   if (f.default === 'base') return (state.me && state.me.tenant && state.me.tenant.base_currency) || '';
   if (f.default === 'year_start') return new Date().getFullYear() + '-01-01';
   if (f.default === 'this_year') return String(new Date().getFullYear());
@@ -720,15 +721,21 @@ async function recordScreen(r, id) {
   const lockStatus = !!(r.edit_when.length);
   const dirty = () => { state.dirty = true; if (saveBtn) saveBtn.disabled = false; };
 
-  const onHeaderChange = () => dirty();
+  let syncLines = () => {};
+  const onHeaderChange = () => { dirty(); syncLines(); };
   const grid = h('div', { class: 'form-grid' });
   const pickerFor = (f) => (['ar_invoices', 'ap_bills'].includes(f.target) ? () => ({ open: 1, party: rec.party_id }) : undefined);
+  // The fields most people need, with the rest a click away. Anything that has a value stays in sight.
+  const extraGrid = h('div', { class: 'form-grid' });
+  const isSet = (v) => v != null && v !== '' && v !== false && Number(v) !== 0;
   r.fields.forEach((f) => {
     if (f.name === 'status' && lockStatus) return;
     if (isNew && f.readonly) return;
     if (['subtotal', 'tax_total', 'total'].includes(f.name)) return;
-    grid.append(field(f, rec, !editable || f.readonly, onHeaderChange, { pickerParams: pickerFor(f) }));
+    const target = f.more && !(f.name !== 'rate' && isSet(rec[f.name])) ? extraGrid : grid;
+    target.append(field(f, rec, !editable || f.readonly, onHeaderChange, { pickerParams: pickerFor(f) }));
   });
+  const moreDetails = extraGrid.children.length ? h('details', { class: 'more-details' }, h('summary', {}, 'More details'), extraGrid) : null;
 
   rec.custom ??= {};
   customFields(r).forEach((f) => grid.append(field(f, rec.custom, !editable, onHeaderChange)));
@@ -788,6 +795,11 @@ async function recordScreen(r, id) {
         h('thead', {}, h('tr', {}, cols.map((f) => h('th', { class: NUMERIC.has(f.kind) ? 'n' : '' }, f.label)), lineEditable ? h('th', {}) : null)),
         tbody)));
     if (isNew && canAdd) addLine();
+    // Lines that only mean something for one kind of record, such as a kit's contents.
+    if (L.show_when) {
+      syncLines = () => { linesPanel.hidden = rec[L.show_when[0]] !== L.show_when[1]; };
+      syncLines();
+    }
     state.dirty = false;
   }
 
@@ -850,7 +862,7 @@ async function recordScreen(r, id) {
 
   const headerTitle = isNew ? `New ${r.singular.toLowerCase()}` : (rec.number || rec.code || rec.sku || rec.name || rec.subject || r.singular);
   const parts = [
-    h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, grid)),
+    h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, grid, moreDetails)),
     linesPanel, totals,
   ];
   if (!isNew && r.name === 'workflows') parts.push(workflowDiagram(rec));
@@ -1861,6 +1873,7 @@ function portalInvitePanel() {
 
 function settingsScreen() {
   const t = state.me.tenant;
+  const usualTax = { default_tax_code_id: (state.meta && state.meta.default_tax_code) || null };
   const panels = [];
   const pw = { current: '', new: '' };
   panels.push(h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Your account')), h('div', { class: 'panel-body' },
@@ -1880,6 +1893,7 @@ function settingsScreen() {
       h('div', { class: 'field' }, h('label', {}, 'Plan'), h('div', { class: 'value' }, nice(t.plan))),
       t.plan === 'trial' && t.trial_ends_at ? h('div', { class: 'field' }, h('label', {}, 'Trial ends'), h('div', { class: 'value' }, fmtDate(t.trial_ends_at))) : null,
       h('div', { class: 'field' }, h('label', {}, 'Your role'), h('div', { class: 'value' }, t.role)),
+      can('admin.write') ? field({ name: 'default_tax_code_id', label: 'Usual tax for new items, customers and vendors', kind: 'ref', target: 'tax_codes' }, usualTax, false, guard(async () => { if (usualTax.default_tax_code_id) { await api('POST', '/admin/company', { default_tax_code_id: usualTax.default_tax_code_id }); await loadSession(); setMsg('Saved.', 'ok'); } })) : null,
       can('admin.write') ? h('div', { class: 'field check' }, h('input', { type: 'checkbox', id: 'req2fa', checked: !!t.require_2fa, onchange: guard(async (e) => {
         try { await api('POST', '/admin/company', { require_2fa: e.target.checked }); await loadSession(); setMsg('Saved.', 'ok'); } catch (err) { e.target.checked = !e.target.checked; throw err; }
       }) }), h('label', { for: 'req2fa' }, 'Require two-factor sign-in for everyone')) : null))));

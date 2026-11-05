@@ -8,6 +8,7 @@ use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use rust_embed::Embed;
+use sqlx::Row;
 use serde_json::{Value, json};
 
 #[derive(Embed)]
@@ -71,10 +72,13 @@ pub async fn meta(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>> {
     let custom: Vec<Value> = sqlx::query_scalar("select jsonb_build_object('resource', resource, 'name', name, 'label', label, 'kind', kind, 'options', options, 'required', required, 'show_in_list', show_in_list) from custom_fields where $1 order by name").bind(ctx.party_id.is_none()).fetch_all(&mut *tx).await?;
     let staged: Vec<String> = if ctx.party_id.is_none() { sqlx::query_scalar("select resource from workflows where active").fetch_all(&mut *tx).await? } else { vec![] };
     let saved: Vec<Value> = if ctx.can("reports.read") { sqlx::query_scalar("select jsonb_build_object('id', c.id, 'name', c.name) from custom_reports c order by c.name").fetch_all(&mut *tx).await? } else { vec![] };
-    let hidden_modules: Vec<String> = sqlx::query_scalar("select hidden_modules from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
+    let settings = sqlx::query("select hidden_modules, default_tax_code_id from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
+    let hidden_modules: Vec<String> = settings.get("hidden_modules");
+    let default_tax: Option<uuid::Uuid> = settings.get("default_tax_code_id");
     tx.commit().await?;
     Ok(Json(json!({
         "hidden_modules": hidden_modules,
+        "default_tax_code": default_tax,
         "currencies": currencies,
         "custom_fields": custom,
         "custom_reports": saved,

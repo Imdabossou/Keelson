@@ -473,6 +473,7 @@ pub struct CompanySettings {
     pub require_2fa: Option<bool>,
     pub hidden_modules: Option<Vec<String>>,
     pub ownership_percent: Option<Decimal>,
+    pub default_tax_code_id: Option<Uuid>,
 }
 
 pub async fn company_settings(ctx: Ctx, State(state): State<AppState>, Json(b): Json<CompanySettings>) -> Result<Json<Value>> {
@@ -485,6 +486,14 @@ pub async fn company_settings(ctx: Ctx, State(state): State<AppState>, Json(b): 
         }
         sqlx::query("update tenants set require_2fa = $2 where id = $1").bind(ctx.tenant_id).bind(v).execute(&mut *tx).await?;
         crate::gl::audit(&mut tx, &ctx, "tenants", Some(ctx.tenant_id), "require_2fa", None, Some(&json!({"require_2fa": v}))).await?;
+    }
+    if let Some(code) = b.default_tax_code_id {
+        // The foreign key would refuse another company's code too, but this says so plainly.
+        let ok: bool = sqlx::query_scalar("select exists(select 1 from tax_codes where id = $1)").bind(code).fetch_one(&mut *tx).await?;
+        if !ok {
+            return rule("Choose one of this company's tax codes.");
+        }
+        sqlx::query("update tenants set default_tax_code_id = $2 where id = $1").bind(ctx.tenant_id).bind(code).execute(&mut *tx).await?;
     }
     if let Some(owned) = b.ownership_percent {
         if owned <= Decimal::ZERO || owned > Decimal::ONE_HUNDRED {

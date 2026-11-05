@@ -22,12 +22,28 @@ pub async fn item_gl(c: &mut PgConnection, item: Uuid, col: &str, role: &str) ->
 
 // ---------- Sales
 
+/// Found out now, while the order can still be changed, rather than when the goods are at the door.
+/// Lines going straight from vendor to customer pass through no warehouse.
+async fn needs_a_warehouse(c: &mut PgConnection, lines: &str, direct: &str, head: &str, id: Uuid, label: &str) -> Result<()> {
+    let missing: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "select h.warehouse_id is null and exists(select 1 from {lines} l join items i on i.id = l.item_id where l.order_id = h.id and i.type in ('stock','kit') and not ({direct})) from {head} h where h.id = $1"
+    )))
+    .bind(id)
+    .fetch_one(&mut *c)
+    .await?;
+    if missing {
+        return rule(format!("Choose a {label} warehouse first: this order has stock on it."));
+    }
+    Ok(())
+}
+
 pub async fn confirm_sales(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
     let r = sqlx::query("select status, party_id, currency, date from sales_orders where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
     if r.get::<String, _>("status") != "draft" {
         return rule("Only a draft order can be confirmed.");
     }
     crud::recalc(c, meta::find("sales_orders").expect("defined"), id).await?;
+    needs_a_warehouse(c, "sales_order_lines", "l.drop_ship", "sales_orders", id, "Ship from").await?;
     let (n, total): (i64, Decimal) = sqlx::query_as("select count(*), coalesce(sum(amount + tax_amount), 0) from sales_order_lines where order_id = $1").bind(id).fetch_one(&mut *c).await?;
     if n == 0 {
         return rule("Add at least one line before confirming.");
@@ -260,6 +276,7 @@ pub async fn close_order(c: &mut PgConnection, table: &str, id: Uuid) -> Result<
 // ---------- Purchasing
 
 pub async fn approve_purchase(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
+    needs_a_warehouse(c, "purchase_order_lines", "l.so_line_id is not null", "purchase_orders", id, "Deliver to").await?;
     let r = sqlx::query("select status, currency, date, rate from purchase_orders where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
     if r.get::<String, _>("status") != "draft" {
         return rule("Only a draft order can be approved.");

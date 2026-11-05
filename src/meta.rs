@@ -14,6 +14,9 @@ pub struct Field {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub readonly: bool,
     pub list: bool,
+    /// Tucked under More details on the form, unless it has a value.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub more: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -26,7 +29,7 @@ pub struct Field {
 }
 
 fn f(name: &'static str, label: &'static str, kind: &'static str) -> Field {
-    Field { name, label, kind, required: false, readonly: false, list: false, options: vec![], target: None, fill: vec![], default: None }
+    Field { name, label, kind, required: false, readonly: false, list: false, more: false, options: vec![], target: None, fill: vec![], default: None }
 }
 impl Field {
     fn req(mut self) -> Self {
@@ -126,6 +129,9 @@ pub struct Lines {
     pub fields: Vec<Field>,
     /// Lines come from the source document: they can be edited or removed, but not added.
     pub fixed: bool,
+    /// Only shown while a field on the record has this value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_when: Option<(&'static str, &'static str)>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -234,6 +240,7 @@ fn invoice_lines_meta(ar: bool) -> Lines {
     Lines {
         table: "invoice_lines",
         fk: "invoice_id",
+        show_when: None,
         title: "Lines",
         fixed: false,
         fields: vec![
@@ -369,6 +376,7 @@ fn payment(side: &'static str) -> Res {
         lines: Some(Lines {
             table: "payment_lines",
             fk: "payment_id",
+            show_when: None,
             title: "Apply to",
             fixed: false,
             fields: vec![
@@ -419,7 +427,7 @@ fn order_lines(ar: bool) -> Lines {
         fields.push(rf("vendor_id", "Drop ship vendor", "vendors"));
     }
     fields.push(if ar { qty("shipped_qty", "Shipped").ro() } else { qty("received_qty", "Received").ro() });
-    Lines { table: if ar { "sales_order_lines" } else { "purchase_order_lines" }, fk: "order_id", title: "Lines", fixed: false, fields }
+    Lines { table: if ar { "sales_order_lines" } else { "purchase_order_lines" }, fk: "order_id", show_when: None, title: "Lines", fixed: false, fields }
 }
 
 // Built one module at a time, so the definitions read in menu order.
@@ -443,6 +451,7 @@ fn all() -> Vec<Res> {
         lines: Some(Lines {
             table: "journal_lines",
             fk: "journal_id",
+            show_when: None,
             title: "Lines",
             fixed: false,
             fields: vec![
@@ -548,6 +557,7 @@ fn all() -> Vec<Res> {
         t.lines = Some(Lines {
             table: "tax_components",
             fk: "tax_code_id",
+            show_when: None,
             title: "Components, for tax made of several parts",
             fixed: false,
             fields: vec![
@@ -621,6 +631,7 @@ fn all() -> Vec<Res> {
         lines: Some(Lines {
             table: "tax_zone_rules",
             fk: "zone_id",
+            show_when: None,
             title: "Tax rules",
             fixed: false,
             fields: vec![text("category", "Item category, blank for all"), rf("tax_code_id", "Tax code", "tax_codes").req()],
@@ -673,6 +684,7 @@ fn all() -> Vec<Res> {
         lines: Some(Lines {
             table: "mfg_estimate_lines",
             fk: "estimate_id",
+            show_when: None,
             title: "What goes in one",
             fixed: false,
             fields: vec![
@@ -704,6 +716,7 @@ fn all() -> Vec<Res> {
         lines: Some(Lines {
             table: "configurator_options",
             fk: "configurator_id",
+            show_when: None,
             title: "Choices",
             fixed: false,
             fields: vec![
@@ -794,6 +807,7 @@ fn all() -> Vec<Res> {
         lines: Some(Lines {
             table: "rfq_lines",
             fk: "rfq_id",
+            show_when: None,
             title: "What is wanted",
             fixed: false,
             fields: vec![rf("item_id", "Item", "items").req().fill(&[("description", "name")]), text("description", "Description"), qty("qty", "Quantity").req().def("1")],
@@ -825,6 +839,7 @@ fn all() -> Vec<Res> {
         lines: Some(Lines {
             table: "vendor_quote_lines",
             fk: "quote_id",
+            show_when: None,
             title: "Their prices",
             fixed: false,
             fields: vec![rf("item_id", "Item", "items").req(), text("description", "Description"), qty("qty", "Quantity").req(), dec("unit_price", "Unit price"), int("lead_days", "Lead time, days")],
@@ -908,6 +923,7 @@ fn all() -> Vec<Res> {
         lines: Some(Lines {
             table: "contract_lines",
             fk: "contract_id",
+            show_when: None,
             title: "Charges",
             fixed: false,
             fields: vec![
@@ -1009,6 +1025,7 @@ fn all() -> Vec<Res> {
         lines: Some(Lines {
             table: "expense_claim_lines",
             fk: "claim_id",
+            show_when: None,
             title: "Receipts",
             fixed: false,
             fields: vec![
@@ -1161,6 +1178,7 @@ fn all() -> Vec<Res> {
         lines: Some(Lines {
             table: "payment_run_lines",
             fk: "run_id",
+            show_when: None,
             title: "Bills to pay",
             fixed: true,
             fields: vec![rf("party_id", "Vendor", "vendors").ro(), rf("invoice_id", "Bill", "ap_bills").ro(), money("amount", "Pay").req(), money("discount", "Discount taken").ro()],
@@ -1253,6 +1271,7 @@ fn all() -> Vec<Res> {
         lines: Some(Lines {
             table: "allocation_lines",
             fk: "rule_id",
+            show_when: None,
             title: "Where it goes",
             fixed: false,
             fields: vec![rf("target_account_id", "To account", "accounts").req(), rf("cost_center_id", "Cost centre", "cost_centers"), rf("project_id", "Project", "projects"), dec("percent", "Share %").req()],
@@ -1299,6 +1318,7 @@ fn all() -> Vec<Res> {
         lines: Some(Lines {
             table: "import_mappings",
             fk: "scenario_id",
+            show_when: None,
             title: "Columns",
             fixed: false,
             fields: vec![text("field", "Our field").req(), text("source_column", "Their column"), text("constant", "Or always this value")],
@@ -1350,6 +1370,7 @@ fn all() -> Vec<Res> {
         lines: Some(Lines {
             table: "workflow_states",
             fk: "workflow_id",
+            show_when: None,
             title: "Stages, first one first",
             fixed: false,
             fields: vec![text("name", "Stage").req()],
@@ -1436,6 +1457,7 @@ fn all() -> Vec<Res> {
         lines: Some(Lines {
             table: "price_list_lines",
             fk: "list_id",
+            show_when: None,
             title: "Prices, per base unit",
             fixed: false,
             fields: vec![rf("item_id", "Item", "items").req(), qty("min_qty", "From quantity").def("0"), dec("price", "Price").req()],
@@ -1480,7 +1502,8 @@ fn all() -> Vec<Res> {
         i.lines = Some(Lines {
             table: "kit_components",
             fk: "kit_id",
-            title: "Kit contents, for items of type kit",
+            show_when: Some(("type", "kit")),
+            title: "Kit contents",
             fixed: false,
             fields: vec![rf("component_id", "Part", "items").req(), qty("qty", "Quantity in each kit").req()],
         });
@@ -1525,6 +1548,7 @@ fn all() -> Vec<Res> {
         lines: Some(Lines {
             table: "stock_count_lines",
             fk: "count_id",
+            show_when: None,
             title: "Count sheet",
             fixed: false,
             fields: vec![
@@ -1560,6 +1584,7 @@ fn all() -> Vec<Res> {
         lines: Some(Lines {
             table: "transfer_order_lines",
             fk: "transfer_id",
+            show_when: None,
             title: "Lines",
             fixed: false,
             fields: vec![
@@ -1593,6 +1618,7 @@ fn all() -> Vec<Res> {
         lines: Some(Lines {
             table: "engineering_change_lines",
             fk: "change_id",
+            show_when: None,
             title: "The new list of components",
             fixed: false,
             fields: vec![rf("item_id", "Component", "items").req(), qty("qty", "Quantity").req(), text("uom", "Unit")],
@@ -1656,6 +1682,7 @@ fn all() -> Vec<Res> {
         lines: Some(Lines {
             table: "stock_doc_lines",
             fk: "doc_id",
+            show_when: None,
             title: "Lines",
             fixed: false,
             fields: vec![
@@ -1718,6 +1745,7 @@ fn all() -> Vec<Res> {
         lines: Some(Lines {
             table: "customer_return_lines",
             fk: "return_id",
+            show_when: None,
             title: "Lines",
             fixed: false,
             fields: vec![
@@ -1749,6 +1777,7 @@ fn all() -> Vec<Res> {
         lines: Some(Lines {
             table: "vendor_return_lines",
             fk: "return_id",
+            show_when: None,
             title: "Lines",
             fixed: false,
             fields: vec![
@@ -1823,6 +1852,7 @@ fn all() -> Vec<Res> {
         lines: Some(Lines {
             table: "shipment_lines",
             fk: "shipment_id",
+            show_when: None,
             title: "Lines",
             fixed: true,
             fields: vec![rf("item_id", "Item", "items").ro(), qty("qty", "Quantity").req(), text("lots", "Lots or serials"), text("bin", "Bin"), money("value", "Cost").ro(), qty("packed_qty", "Packed").ro()],
@@ -1991,6 +2021,7 @@ fn all() -> Vec<Res> {
         lines: Some(Lines {
             table: "receipt_lines",
             fk: "receipt_id",
+            show_when: None,
             title: "Lines",
             fixed: true,
             fields: vec![rf("item_id", "Item", "items").ro(), qty("qty", "Quantity").req(), text("lots", "Lots or serials"), text("bin", "Bin"), date("expires_on", "Expires"), money("value", "Value").ro(), qty("billed_qty", "Billed").ro(), money("billed_value", "Billed value").ro()],
@@ -2017,6 +2048,7 @@ fn all() -> Vec<Res> {
         lines: Some(Lines {
             table: "requisition_lines",
             fk: "requisition_id",
+            show_when: None,
             title: "What is needed",
             fixed: false,
             fields: vec![
@@ -2061,6 +2093,7 @@ fn all() -> Vec<Res> {
             lines: Some(Lines {
                 table: "blanket_lines",
                 fk: "blanket_id",
+                show_when: None,
                 title: "What was agreed",
                 fixed: false,
                 fields: vec![
@@ -2216,6 +2249,7 @@ fn all() -> Vec<Res> {
         lines: Some(Lines {
             table: "campaign_members",
             fk: "campaign_id",
+            show_when: None,
             title: "Who it reached",
             fixed: false,
             fields: vec![rf("lead_id", "Lead", "leads"), rf("contact_id", "Contact", "contacts"), boolean("responded", "Responded"), f("emailed_at", "Emailed", "date").ro()],
@@ -2298,6 +2332,7 @@ fn all() -> Vec<Res> {
         lines: Some(Lines {
             table: "bom_lines",
             fk: "bom_id",
+            show_when: None,
             title: "Components",
             fixed: false,
             fields: vec![rf("item_id", "Component", "items").req(), qty("qty", "Quantity").req(), text("uom", "Unit")],
@@ -2334,6 +2369,7 @@ fn all() -> Vec<Res> {
         lines: Some(Lines {
             table: "production_operations",
             fk: "order_id",
+            show_when: None,
             title: "Operations",
             fixed: true,
             fields: vec![
@@ -2414,6 +2450,7 @@ fn all() -> Vec<Res> {
         lines: Some(Lines {
             table: "pay_run_lines",
             fk: "run_id",
+            show_when: None,
             title: "Employees",
             fixed: true,
             fields: vec![
@@ -2517,6 +2554,7 @@ fn all() -> Vec<Res> {
         lines: Some(Lines {
             table: "payroll_rate_bands",
             fk: "rate_id",
+            show_when: None,
             title: "Yearly bands",
             fixed: false,
             fields: vec![money("from_annual", "From").def("0"), money("to_annual", "To, blank for no limit"), dec("rate", "Rate %").req()],
@@ -2592,6 +2630,7 @@ fn all() -> Vec<Res> {
         lines: Some(Lines {
             table: "service_order_lines",
             fk: "order_id",
+            show_when: None,
             title: "Parts and labour",
             fixed: false,
             fields: vec![
@@ -2761,7 +2800,44 @@ fn all() -> Vec<Res> {
     v
 }
 
-pub static RESOURCES: LazyLock<Vec<Res>> = LazyLock::new(all);
+/// What most people never need to see on a form to get their work done.
+const MORE_DETAILS: &[(&str, &[&str])] = &[
+    ("ar_invoices", &["rate", "branch_id", "salesperson_id", "retainage_percent", "retained", "discount_date", "discount_amount"]),
+    ("ap_bills", &["rate", "branch_id", "retainage_percent", "retained", "discount_date", "discount_amount"]),
+    ("sales_orders", &["rate", "branch_id", "project_id", "salesperson_id"]),
+    ("purchase_orders", &["rate", "branch_id", "project_id"]),
+    ("items", &["variant_of", "attributes", "std_cost", "tax_category", "revenue_account_id", "expense_account_id", "cogs_account_id", "inventory_account_id", "last_counted_on"]),
+    ("customers", &["tax_zone_id", "salesperson_id", "price_list_id", "discount_percent", "latitude", "longitude"]),
+    ("vendors", &["tax_zone_id"]),
+];
+
+fn all_with_details() -> Vec<Res> {
+    let mut v = all();
+    for r in v.iter_mut() {
+        if let Some((_, names)) = MORE_DETAILS.iter().find(|(n, _)| *n == r.name) {
+            for f in r.fields.iter_mut().filter(|f| names.contains(&f.name)) {
+                f.more = true;
+            }
+        }
+        // A bill is not sold by anyone.
+        if r.name == "ap_bills" {
+            r.fields.retain(|f| f.name != "salesperson_id");
+            r.hidden.push("salesperson_id");
+        }
+        if matches!(r.name, "ar_invoices" | "ap_bills") {
+            r.hidden.push("opening");
+        }
+        // New records start with the company's usual tax.
+        if matches!(r.name, "items" | "customers" | "vendors") {
+            for f in r.fields.iter_mut().filter(|f| f.name == "tax_code_id") {
+                f.default = Some("company_tax");
+            }
+        }
+    }
+    v
+}
+
+pub static RESOURCES: LazyLock<Vec<Res>> = LazyLock::new(all_with_details);
 
 pub fn find(name: &str) -> Option<&'static Res> {
     RESOURCES.iter().find(|r| r.name == name)
