@@ -248,3 +248,79 @@ async fn hiding_an_area_tidies_the_menu_and_changes_nothing_else() {
     w.c.post("/api/admin/company", json!({"require_2fa":false})).await;
     assert_eq!(w.c.get("/api/meta").await["hidden_modules"], json!(["crm"]));
 }
+
+#[tokio::test]
+async fn lists_narrow_by_date_and_nonsense_dates_are_ignored() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    for date in ["2026-01-10", "2026-02-10", "2026-03-10"] {
+        w.c.make("ar_invoices", json!({"party_id":w.customer,"date":date,"lines":[{"description":"X","qty":"1","unit_price":"5"}]})).await;
+    }
+    let total = |v: serde_json::Value| v["total"].as_i64().unwrap();
+    assert_eq!(total(w.c.get("/api/r/ar_invoices?from.date=2026-02-01").await), 2);
+    assert_eq!(total(w.c.get("/api/r/ar_invoices?to.date=2026-02-10").await), 2, "the end date counts");
+    assert_eq!(total(w.c.get("/api/r/ar_invoices?from.date=2026-02-01&to.date=2026-02-28").await), 1);
+    assert_eq!(total(w.c.get("/api/r/ar_invoices?from.date=x'%20or%201=1--").await), 3, "ignored, not an error or a hole");
+    assert_eq!(total(w.c.get("/api/r/ar_invoices?from.nonsense=2026-01-01").await), 3);
+    assert_eq!(total(w.c.get("/api/r/ar_invoices?from.number=2026-01-01").await), 3, "only date columns");
+    let csv = w.c.get("/api/r/ar_invoices/export.csv?from.date=2026-03-01").await.to_string();
+    assert_eq!(csv.matches("INV-").count(), 1, "a file follows the filter: {csv}");
+}
+
+#[tokio::test]
+async fn a_record_shows_what_is_connected_to_it_within_what_you_may_see() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let so = w.c.make("sales_orders", json!({"party_id":w.customer,"lines":[{"item_id":w.service,"qty":"1","unit_price":"100"}]})).await;
+    w.c.act("sales_orders", &so, "confirm", json!({})).await;
+    let inv = w.c.act("sales_orders", &so, "create_invoice", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    w.c.act("ar_invoices", &inv, "release", json!({})).await;
+    let total = w.c.get(&format!("/api/r/ar_invoices/{inv}")).await["total"].clone();
+    let pay = w.c.make("ar_payments", json!({"party_id":w.customer,"bank_account_id":w.bank,"amount":total,"lines":[{"invoice_id":inv,"amount":total,"discount":0}]})).await;
+    w.c.act("ar_payments", &pay, "release", json!({})).await;
+    let group = |v: &serde_json::Value, res: &str| v["groups"].as_array().unwrap().iter().find(|g| g["res"] == res).cloned();
+    // Order to invoice, invoice to payment and back, and the customer sees all of it.
+    let r = w.c.get(&format!("/api/r/sales_orders/{so}/related")).await;
+    assert_eq!(group(&r, "ar_invoices").expect("the invoice")["rows"][0]["id"], json!(inv), "{r}");
+    let r = w.c.get(&format!("/api/r/ar_invoices/{inv}/related")).await;
+    assert_eq!(group(&r, "ar_payments").expect("the payment")["rows"][0]["id"], json!(pay), "{r}");
+    let r = w.c.get(&format!("/api/r/ar_payments/{pay}/related")).await;
+    assert_eq!(group(&r, "ar_invoices").expect("the invoice")["rows"][0]["id"], json!(inv));
+    let r = w.c.get(&format!("/api/r/customers/{}/related", w.customer)).await;
+    assert_eq!(group(&r, "sales_orders").expect("orders")["total"], json!(1), "{r}");
+    assert_eq!(group(&r, "ar_invoices").expect("invoices")["total"], json!(1));
+    // A role sees only the groups it could open, and another company's record is not there at all.
+    let mut t = with_role(&st, &mut w, "Sales only", vec!["sales.*"]).await;
+    let r = t.get(&format!("/api/r/sales_orders/{so}/related")).await;
+    assert!(group(&r, "ar_invoices").is_none(), "{r}");
+    assert_eq!(t.call("GET", &format!("/api/r/ar_invoices/{inv}/related"), None).await.0, StatusCode::FORBIDDEN);
+    let mut other = world(&st).await;
+    assert_eq!(other.c.call("GET", &format!("/api/r/sales_orders/{so}/related"), None).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn one_box_finds_records_but_only_those_you_may_see() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let found = |v: &serde_json::Value, res: &str| v["rows"].as_array().unwrap().iter().filter(|r| r["res"] == res).count();
+    w.c.make("customers", json!({"code":"ZZZ1","name":"Zebra Holdings","email":"hush@zebra.example"})).await;
+    let v = w.c.make("vendors", json!({"code":"ZZZ2","name":"Zebra Supplies"})).await;
+    let inv = w.c.make("ar_invoices", json!({"party_id":w.customer,"lines":[{"description":"X","qty":"1","unit_price":"5"}]})).await;
+    let number = w.c.get(&format!("/api/r/ar_invoices/{inv}")).await["number"].as_str().unwrap().to_string();
+    let r = w.c.get("/api/search?q=zebra").await;
+    assert_eq!(found(&r, "customers"), 1, "{r}");
+    assert_eq!(found(&r, "vendors"), 1, "and vendors are not mixed up with customers");
+    let r = w.c.get(&format!("/api/search?q={number}")).await;
+    assert_eq!(r["rows"][0]["id"], json!(inv), "{r}");
+    assert_eq!(w.c.get("/api/search?q=z").await["rows"], json!([]), "too short to mean anything");
+    assert_eq!(w.c.get("/api/search?q=%25%25").await["rows"], json!([]), "a wildcard is just text");
+    let _ = v;
+    // Rights, field rules, and other companies.
+    let mut t = with_role(&st, &mut w, "Sales finder", vec!["ar.read", "field:customers.email=none"]).await;
+    let r = t.get("/api/search?q=zebra").await;
+    assert_eq!(found(&r, "customers"), 1);
+    assert_eq!(found(&r, "vendors"), 0, "no payables right: {r}");
+    assert_eq!(t.get("/api/search?q=hush@zebra").await["rows"], json!([]), "a hidden field can't be searched");
+    let mut other = world(&st).await;
+    assert_eq!(other.c.get("/api/search?q=zebra").await["rows"], json!([]));
+}

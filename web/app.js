@@ -396,10 +396,17 @@ function shell(content, { title, tag, actions, back }) {
       const det = h('details', { open: !!term || isCur || saved === '1' });
       // Remembered from clicks only: opening a section because you navigated there should not stick.
       det.append(h('summary', { onclick: () => { try { localStorage.setItem(key, det.open ? '0' : '1'); } catch { /* private mode */ } } }, navTitle(mod.key, mod.title)));
-      rs.forEach((r) => det.append(h('a', { href: `#/r/${r.name}`, class: cur === `#/r/${r.name}` || cur.startsWith(`#/r/${r.name}/`) ? 'on' : '' }, r.title)));
+      // The day's work first, then the records and settings behind it.
+      const link = (r) => h('a', { href: `#/r/${r.name}`, class: cur === `#/r/${r.name}` || cur.startsWith(`#/r/${r.name}/`) ? 'on' : '' }, r.title);
+      const isWork = (r) => r.fields.some((x) => x.name === 'number');
+      const work = rs.filter(isWork);
+      const setup = rs.filter((r) => !isWork(r));
       if (mod.key === 'inventory' && !off.has('inventory') && can('inventory.read')) det.append(navLink('#/scan', 'Scan', cur));
       if (mod.key === 'sales' && !off.has('sales') && can('sales.post')) det.append(navLink('#/pos', 'Till', cur));
       if (mod.key === 'admin' && can('admin.read')) det.append(navLink('#/system', 'System monitor', cur));
+      work.forEach((r) => det.append(link(r)));
+      if (setup.length && work.length) det.append(h('div', { class: 'sub' }, 'Records and setup'));
+      setup.forEach((r) => det.append(link(r)));
       if (reps.length) det.append(h('div', { class: 'sub' }, 'Reports'));
       reps.forEach((r) => det.append(navLink(`#/report/${r.name}`, r.title, cur.split('?')[0])));
       nav.append(det);
@@ -412,7 +419,19 @@ function shell(content, { title, tag, actions, back }) {
       nav.append(det);
     }
   };
-  search.addEventListener('input', drawNav);
+  // Typing also finds records: an invoice number or a customer's name goes straight there.
+  let finding;
+  search.addEventListener('input', () => {
+    drawNav();
+    clearTimeout(finding);
+    const term = search.value.trim();
+    if (term.length < 2) return;
+    finding = setTimeout(guard(async () => {
+      const { rows } = await api('GET', '/search' + qs({ q: term }));
+      if (search.value.trim() !== term || !rows.length) return;
+      nav.append(h('div', { class: 'sub' }, 'Records'), ...rows.map((x) => h('a', { href: `#/r/${x.res}/${x.id}` }, `${x.label || ''}`, h('span', { class: 'nav-kind' }, ` ${x.title}`))));
+    }), 220);
+  });
   drawNav();
   const company = state.me.companies.length > 1
     ? h('select', { 'aria-label': 'Company', onchange: guard(async (e) => { await api('POST', '/auth/switch', { tenant_id: e.target.value }); await loadSession(); go('#/'); }) },
@@ -443,11 +462,25 @@ function shell(content, { title, tag, actions, back }) {
 // ---------- list screen
 function listScreen(r, query) {
   const params = { q: query.get('q') || '', sort: query.get('sort') || '', dir: query.get('dir') || '', offset: Number(query.get('offset') || 0) };
+  // Narrowing a list: by each choice it shows, and by date. Kept in the address, so a filtered list can be shared or come back to.
+  const choosers = r.fields.filter((f) => f.kind === 'enum' && f.options && f.options.length > 1 && f.list);
+  const dateField = r.fields.find((f) => f.kind === 'date' && f.list);
+  const filterKeys = [...choosers.map((f) => `filter.${f.name}`), ...r.fields.filter((f) => f.kind === 'ref').map((f) => `filter.${f.name}`), ...(dateField ? [`from.${dateField.name}`, `to.${dateField.name}`] : [])];
+  filterKeys.forEach((k) => { if (query.get(k)) params[k] = query.get(k); });
+  const filtersOnly = () => Object.fromEntries(filterKeys.filter((k) => params[k]).map((k) => [k, params[k]]));
+  const selected = new Set();
+  const bulkActions = r.actions.filter((a) => canAct(r, a) && !['email', 'pay_link', 'duplicate', 'make_recurring'].includes(a.name));
+  const canBulk = bulkActions.length > 0 && r.fields.some((f) => f.name === 'status');
   const limit = 50;
   const extras = customFields(r).filter((c) => c.list);
   const cols = [...r.fields.filter((f) => f.list), ...extras];
   const tbody = h('tbody');
-  const head = h('tr', {}, cols.map((f) => {
+  const bulkBar = h('div', { class: 'toolbar bulk-bar' });
+  const allBox = canBulk ? h('input', { type: 'checkbox', 'aria-label': 'Select all on this page', onchange: (e) => {
+    tbody.querySelectorAll('input.pick').forEach((box) => { box.checked = e.target.checked; if (e.target.checked) selected.add(box.value); else selected.delete(box.value); });
+    drawBulk();
+  } }) : null;
+  const head = h('tr', {}, canBulk ? h('th', { class: 'pick-col' }, allBox) : null, cols.map((f) => {
     const sorted = params.sort === f.name;
     if (f.custom) return h('th', { class: NUMERIC.has(f.kind) ? 'n' : '', scope: 'col' }, f.label);
     return h('th', { class: 'sort' + (NUMERIC.has(f.kind) ? ' n' : '') + (sorted ? ' sorted' + (params.dir === 'desc' ? '' : ' asc') : ''), scope: 'col',
@@ -456,16 +489,46 @@ function listScreen(r, query) {
   const info = h('span', {}, '');
   const prev = h('button', { class: 'mini', onclick: () => update({ offset: Math.max(0, params.offset - limit) }) }, 'Previous');
   const next = h('button', { class: 'mini', onclick: () => update({ offset: params.offset + limit }) }, 'Next');
-  const update = (o) => { Object.assign(params, o); history.replaceState(null, '', `#/r/${r.name}` + qs({ q: params.q, sort: params.sort, dir: params.dir, offset: params.offset || '' })); load(); };
+  const update = (o) => { Object.assign(params, o); selected.clear(); history.replaceState(null, '', `#/r/${r.name}` + qs({ q: params.q, sort: params.sort, dir: params.dir, offset: params.offset || '', ...filtersOnly() })); load(); };
+  let rowsNow = [];
+  const nameOfRow = (row) => row.number || row.code || row.sku || row.name || row.id;
+  // Each record is done on its own: one that is refused does not stop the rest, and says why.
+  const runBulk = (a) => guard(async () => {
+    const ids = [...selected];
+    const vals = {};
+    a.params.forEach((p) => { vals[p.name] = defaultValue(p); });
+    const go2 = await dialog(`${a.label}: ${ids.length} selected`, () => [a.confirm ? h('div', {}, a.confirm) : null, h('div', {}, `Runs on each one in turn. Any that are refused are listed afterwards.`), a.params.map((p) => field(p, vals, false))], a.label, async () => true);
+    if (!go2) return;
+    let done = 0;
+    const refused = [];
+    for (const id of ids) {
+      try { await api('POST', `/r/${r.name}/${id}/actions/${a.name}`, vals); done += 1; } catch (e) {
+        const row = rowsNow.find((x) => x.id === id);
+        refused.push(`${row ? nameOfRow(row) : id}: ${e.message}`);
+      }
+    }
+    selected.clear();
+    await load();
+    setMsg(refused.length ? `${done} done, ${refused.length} refused. ${refused.slice(0, 3).join(' ')}${refused.length > 3 ? ' And others.' : ''}` : `${done} done.`, refused.length ? 'error' : 'ok');
+  });
+  const drawBulk = () => {
+    const rows = rowsNow.filter((x) => selected.has(x.id));
+    const fit = bulkActions.filter((a) => rows.length && rows.some((x) => !a.when.length || a.when.includes(x.status)));
+    bulkBar.replaceChildren(h('span', { class: 'muted' }, selected.size ? `${selected.size} selected` : 'Select rows to act on several at once'), ...fit.map((a) => h('button', { class: 'mini', onclick: runBulk(a) }, a.label)));
+  };
   const load = guard(async () => {
-    const d = await api('GET', `/r/${r.name}` + qs({ q: params.q, sort: params.sort, dir: params.dir, limit, offset: params.offset }));
+    const d = await api('GET', `/r/${r.name}` + qs({ q: params.q, sort: params.sort, dir: params.dir, limit, offset: params.offset, ...filtersOnly() }));
+    rowsNow = d.rows;
+    if (allBox) allBox.checked = false;
     tbody.replaceChildren(...d.rows.map((row) => {
-      return h('tr', { class: 'link', tabindex: 0, onclick: () => go(`#/r/${r.name}/${row.id}`), onkeydown: (e) => { if (e.key === 'Enter') go(`#/r/${r.name}/${row.id}`); } },
-        cols.map((f) => h('td', { class: NUMERIC.has(f.kind) ? 'n' : '' }, f.name === 'status' || f.name === 'stage' ? statusTag(row[f.name]) : displayCell(f, f.custom ? (row.custom || {}) : row))));
+      return h('tr', { class: 'link', tabindex: 0, onclick: () => go(`#/r/${r.name}/${row.id}`), onkeydown: (e) => { if (e.key === 'Enter' && e.target.tagName !== 'INPUT') go(`#/r/${r.name}/${row.id}`); } },
+        canBulk ? h('td', { class: 'pick-col', onclick: (e) => e.stopPropagation() }, h('input', { type: 'checkbox', class: 'pick', value: row.id, 'aria-label': `Select ${nameOfRow(row)}`, checked: selected.has(row.id), onchange: (e) => { if (e.target.checked) selected.add(row.id); else selected.delete(row.id); drawBulk(); } })) : null,
+        cols.map((f) => h('td', { class: NUMERIC.has(f.kind) ? 'n' : '', 'data-label': f.label }, f.name === 'status' || f.name === 'stage' ? statusTag(row[f.name]) : displayCell(f, f.custom ? (row.custom || {}) : row))));
     }));
+    if (canBulk) drawBulk();
     if (!d.rows.length) {
-      tbody.append(h('tr', {}, h('td', { colspan: cols.length }, h('div', { class: 'empty' },
-        params.q ? `Nothing matches "${params.q}".` : (r.can_create && canRes(r, 'write') ? `No ${r.title.toLowerCase()} yet. Choose New to add the first one.` : `No ${r.title.toLowerCase()} yet.`)))));
+      tbody.append(h('tr', {}, h('td', { colspan: cols.length + (canBulk ? 1 : 0) }, h('div', { class: 'empty' },
+        params.q || Object.keys(filtersOnly()).length ? 'Nothing matches that.' : (r.can_create && canRes(r, 'write') ? `No ${r.title.toLowerCase()} yet. Choose New to add the first one.` : `No ${r.title.toLowerCase()} yet.`)))));
     }
     const end = params.offset + d.rows.length;
     info.textContent = d.total ? `${params.offset + 1}-${end} of ${d.total}` : '0';
@@ -484,11 +547,19 @@ function listScreen(r, query) {
     const d = await runAction(r, a);
     if (d) { setMsg(d.message || 'Done.', 'ok'); load(); }
   }) }, a.label));
-  const toolbar = h('div', { class: 'toolbar' }, search, h('div', { class: 'grow' }), collection,
+  const narrow = [
+    ...choosers.map((f) => h('select', { 'aria-label': `Filter by ${f.label}`, onchange: (e) => { params[`filter.${f.name}`] = e.target.value; update({ offset: 0 }); } },
+      h('option', { value: '' }, `Any ${f.label.toLowerCase()}`), f.options.map((o) => h('option', { value: o, selected: params[`filter.${f.name}`] === o }, nice(o))))),
+    dateField ? h('span', { class: 'muted' }, 'From') : null,
+    dateField ? h('input', { type: 'date', 'aria-label': `${dateField.label} from`, value: params[`from.${dateField.name}`] || '', onchange: (e) => { params[`from.${dateField.name}`] = e.target.value; update({ offset: 0 }); } }) : null,
+    dateField ? h('span', { class: 'muted' }, 'to') : null,
+    dateField ? h('input', { type: 'date', 'aria-label': `${dateField.label} to`, value: params[`to.${dateField.name}`] || '', onchange: (e) => { params[`to.${dateField.name}`] = e.target.value; update({ offset: 0 }); } }) : null,
+  ];
+  const toolbar = h('div', { class: 'toolbar' }, search, narrow, h('div', { class: 'grow' }), collection,
     r.importable && canRes(r, 'write') ? [importFile, h('button', { onclick: () => importFile.click(), title: 'Import from a CSV file with a heading row' }, 'Import')] : null,
-    h('a', { class: 'btn', href: `/api/r/${r.name}/export.csv` + qs({ q: params.q }) }, 'Export'));
+    h('button', { onclick: () => { location.href = `/api/r/${r.name}/export.csv` + qs({ q: params.q, ...filtersOnly() }); } }, 'Export'));
   const actions = [r.can_create && canRes(r, 'write') ? h('button', { class: 'primary', onclick: () => go(`#/r/${r.name}/new`) }, 'New') : null];
-  shell([toolbar, h('div', { class: 'panel' }, h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, head), tbody)), h('div', { class: 'pager' }, info, prev, next))], { title: r.title, actions });
+  shell([toolbar, canBulk ? bulkBar : null, h('div', { class: 'panel' }, h('div', { class: 'table-wrap' }, h('table', { class: 'cards' }, h('thead', {}, head), tbody)), h('div', { class: 'pager' }, info, prev, next))], { title: r.title, actions });
   load();
 }
 
@@ -664,7 +735,8 @@ async function recordScreen(r, id) {
   let linesPanel = null;
   if (r.lines) {
     const L = r.lines;
-    const cols = L.fields;
+    // A figure the system fills in only takes up a column once a line has one.
+    const cols = L.fields.filter((f) => !f.readonly || rec.lines.some((l) => l[f.name] != null));
     const lineEditable = editable;
     const tbody = h('tbody');
     const row = (line) => {
@@ -775,7 +847,7 @@ async function recordScreen(r, id) {
   ];
   if (!isNew && r.name === 'workflows') parts.push(workflowDiagram(rec));
   if (!isNew && r.name === 'roles') parts.push(accessPanel(rec));
-  if (!isNew) parts.push(activityPanel(r, id), h('div', { class: 'files-gap' }, filesPanel(r, id)));
+  if (!isNew) parts.push(relatedPanel(r, id), activityPanel(r, id), h('div', { class: 'files-gap' }, filesPanel(r, id)));
   if (!isNew && (state.meta.staged || []).includes(r.name)) parts.unshift(stagePanel(r, id));
   shell(parts, { title: headerTitle, tag: statusTag(rec.status || rec.stage), back: `#/r/${r.name}`, actions });
 }
@@ -787,6 +859,20 @@ async function resolveLabel(target, id) {
   const d = await api('GET', `/r/${target}/lookup`);
   d.rows.forEach((x) => { labelCache[target + ':' + x.id] = x.label; });
   return labelCache[key] || '';
+}
+
+// What else is connected to this record, one click away.
+function relatedPanel(r, id) {
+  const body = h('div', { class: 'panel-body related' });
+  const panel = h('div', { class: 'panel', hidden: true }, h('div', { class: 'panel-head' }, h('h2', {}, 'Connected')), body);
+  guard(async () => {
+    const { groups } = await api('GET', `/r/${r.name}/${id}/related`);
+    if (!groups.length) return;
+    body.replaceChildren(...groups.map((g) => h('div', { class: 'related-group' }, h('h3', {}, `${g.title} (${g.total})`),
+      g.rows.map((x) => h('a', { href: `#/r/${g.res}/${x.id}`, class: 'related-row' }, h('span', {}, x.label || ''), x.status ? statusTag(x.status) : null)))));
+    panel.hidden = false;
+  })();
+  return panel;
 }
 
 function filesPanel(r, id) {

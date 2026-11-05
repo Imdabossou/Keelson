@@ -49,6 +49,7 @@ pub mod rfq;
 pub mod factory;
 pub mod pos;
 pub mod routes;
+pub mod explore;
 pub mod web;
 pub mod webhooks;
 pub mod workflow;
@@ -174,6 +175,8 @@ pub fn router(state: AppState) -> Router {
         .route("/r/{res}/actions/{action}", post(actions::run_collection))
         .route("/r/{res}/{id}", get(crud::get).put(crud::update).merge(delete(crud::delete)))
         .route("/r/{res}/{id}/actions/{action}", post(actions::run))
+        .route("/search", get(explore::search))
+        .route("/r/{res}/{id}/related", get(explore::related))
         .route("/r/{res}/{id}/history", get(crud::history))
         .route("/r/{res}/{id}/notes", post(crud::add_note))
         .route("/r/{res}/{id}/attachments", get(files::list).post(files::upload))

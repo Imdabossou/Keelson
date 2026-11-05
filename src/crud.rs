@@ -201,6 +201,8 @@ fn drop_hidden_queries(ctx: &Ctx, r: &Res, q: &mut HashMap<String, String>) {
     let mut unsearched = vec![];
     for f in r.fields.iter().filter(|f| ctx.field_hidden(r.name, f.name)) {
         q.remove(&format!("filter.{}", f.name));
+        q.remove(&format!("from.{}", f.name));
+        q.remove(&format!("to.{}", f.name));
         if q.get("sort").is_some_and(|s| s == f.name) {
             q.remove("sort");
         }
@@ -257,6 +259,16 @@ fn build_where(r: &Res, q: &HashMap<String, String>) -> ListQuery {
                 binds.push(v.clone());
                 w.push_str(&format!(" and t.{}::text = ${}", fld.name, binds.len()));
             }
+        // Date ranges: the value is compared as a date, so it can only ever be one.
+        for (prefix, op) in [("from.", ">="), ("to.", "<=")] {
+            if let Some(col) = k.strip_prefix(prefix)
+                && let Some(fld) = r.column(col).filter(|f| f.kind == "date")
+                && chrono::NaiveDate::parse_from_str(v, "%Y-%m-%d").is_ok()
+            {
+                binds.push(v.clone());
+                w.push_str(&format!(" and t.{} {op} ${}::date", fld.name, binds.len()));
+            }
+        }
     }
     // Custom field filters bind both the name and the value, so neither can touch the query's text.
     if has_custom(r) {
