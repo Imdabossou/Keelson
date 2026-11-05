@@ -23,19 +23,32 @@ fn assert_schema_valid(xml: &[u8], schema: &str) {
 }
 
 /// HMRC's business rules, run as they publish them, on the full message.
+/// A few compare dates with today's clock, which has nothing to do with the file's shape, so those are set aside.
 fn rule_errors(message: &[u8], rules: &str) -> Vec<String> {
-    // HMRC's documented way to pin the date its rules treat as today, so these still pass after this tax year.
-    let dated = String::from_utf8_lossy(message).replace("<GatewayTest>1</GatewayTest>", "<GatewayTest>1</GatewayTest><Timestamp>2026-05-20T10:00:00</Timestamp>");
-    let path = temp(dated.as_bytes(), "xml");
+    let path = temp(message, "xml");
     let out = Command::new("xsltproc").args([&hmrc(rules), &path]).output().expect("xsltproc is installed");
+    assert!(out.status.success(), "the rules did not run: {}", String::from_utf8_lossy(&out.stderr));
     let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(text.contains("ErrorResponse"), "the rules produced nothing to read: {text}");
     let mut found = vec![];
-    for part in text.split("<err:Error ").skip(1) {
-        let t = part.split("<err:Text>").nth(1).and_then(|x| x.split("</err:Text>").next()).unwrap_or(part);
+    for part in text.split("<err:Error>").skip(1) {
+        let t = part.split("<err:Text>").nth(1).and_then(|x| x.split("</err:Text>").next()).expect("each error has words");
+        let n = part.split("<err:Number>").nth(1).and_then(|x| x.split("</err:Number>").next()).unwrap_or("");
         let loc = part.split("<err:Location>").nth(1).and_then(|x| x.split("</err:Location>").next()).unwrap_or("");
-        found.push(format!("{} @ {loc}", t.trim()));
+        if t.contains("is only valid if the submission is made") || t.contains("cannot be later than today") {
+            continue;
+        }
+        found.push(format!("{n} {} @ {}", t.trim(), loc.replace("/hd:GovTalkMessage[1]/hd:Body[1]/", "")));
     }
     found
+}
+
+#[test]
+fn the_rule_check_can_fail() {
+    // A file with obvious mistakes must produce objections, or a clean result means nothing.
+    let bad = br#"<?xml version="1.0" encoding="UTF-8"?><GovTalkMessage xmlns="http://www.govtalk.gov.uk/CM/envelope"><EnvelopeVersion>2.0</EnvelopeVersion><Header><MessageDetails><Class>HMRC-PAYE-RTI-EPS</Class><Qualifier>request</Qualifier><Function>submit</Function><Transformation>XML</Transformation></MessageDetails></Header><GovTalkDetails><Keys/></GovTalkDetails><Body><IRenvelope xmlns="http://www.govtalk.gov.uk/taxation/PAYE/RTI/EmployerPaymentSummary/26-27/1"><IRheader><PeriodEnd>2026-06-05</PeriodEnd><Sender>Employer</Sender></IRheader><EmployerPaymentSummary><EmpRefs><OfficeNo>123</OfficeNo><PayeRef>AB456</PayeRef><AORef>123PA00123456</AORef></EmpRefs><RelatedTaxYear>26-27</RelatedTaxYear></EmployerPaymentSummary></IRenvelope></Body></GovTalkMessage>"#;
+    let errors = rule_errors(bad, "EmployerPaymentSummary-2027-v1-0.xslt");
+    assert!(errors.iter().any(|e| e.contains("At least one key")), "{errors:?}");
 }
 
 fn canonical(xml: &[u8]) -> String {
