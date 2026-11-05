@@ -142,3 +142,15 @@ The scan screen queues scans in `localStorage` when the browser is offline. Each
 
 A warehouse with `subcontractor_id` is stock still on your books, at someone else's premises. Production orders can take components from it with `component_warehouse_id`. Shipments refuse it, and the stock feed to shops leaves it out.
 
+## Print queue
+
+Triggers on orders, shipments, waves and invoices queue jobs, so an order prints however it arrived: keyed, by EDI, from a shop or from the portal. The job is committed with the document, so a rolled back order prints nothing. Agents authenticate with their own hashed key through `app.lookup_hash`, and that key means nothing to the rest of the API. Jobs are claimed with `for update skip locked`.
+
+## Erasing from the audit trail
+
+`audit_log` stays append-only. The app role can only update its `before` and `after` columns, and a trigger allows that only when both become `{"erased": true}` and everything else is untouched. A test lists every column whose name suggests personal details, so a new one has to be considered.
+
+## Paying from timesheets
+
+Calculating a pay run reads unpaid time and holiday with row locks and changes nothing about them. Releasing recalculates and then stamps `pay_line_id`, so a recalculation can't double anything and two runs can't pay the same hours.
+

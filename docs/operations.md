@@ -92,3 +92,29 @@ Needs SMTP and `PUBLIC_ORIGIN`, because each message carries an unsubscribe link
 
 Each partner is set to `manual`, `https`, `as2` or `sftp`. SFTP refuses any server whose key fingerprint does not match the one saved: use Read the server's key, then check it with the partner by another route. Partner addresses get the same `ALLOW_PRIVATE_URLS` check as any other address a company chooses.
 
+## Print agents
+
+Automatic printing needs one agent on a PC that can reach the printers and Keelson. Add it under Print agents, which shows its key once, then add its printers under the name that PC knows them by, and rules under Automatic printing.
+
+```
+cargo build --release --bin keelson-print-agent
+KEELSON_URL=https://your.server KEELSON_PRINT_TOKEN=kpa_... ./keelson-print-agent
+```
+
+`PRINT_COMMAND` sets how a PDF is printed, with `{printer}`, `{copies}` and `{file}` filled in. The default on Linux and macOS is `lp -d {printer} -n {copies} {file}`. Windows has no default, so set one, such as SumatraPDF's `-print-to {printer} {file}`. No shell is involved. The agent refuses plain `http://` unless the server is on the same machine. Run it as a service so it restarts. Its key can only fetch jobs for its own printers, and replacing the key stops the old one straight away.
+
+A job tries up to five times and then shows as failed in the print queue, with the reason, where it can be sent again.
+
+## Company mailbox
+
+A company registers its own app with Microsoft or Google, then connects a mailbox under Settings by signing in to it. Set `PUBLIC_ORIGIN` and `ENCRYPTION_KEY` first, and give the provider the redirect address that Settings shows.
+
+- **Microsoft**: an app registration with the delegated `Mail.Send`, `User.Read` and `offline_access` permissions. Sign in as the mailbox itself, such as invoices@company.com.
+- **Google**: a web OAuth client with the `gmail.send`, `openid` and `email` scopes.
+
+Once connected, everything the company sends goes from that mailbox. Sign-in mail, such as password resets, still comes from the server. If the mailbox stops allowing access, sending fails with a message and Settings asks for it to be connected again. Mail never quietly falls back to another address.
+
+## Personal data requests
+
+Administrators find a person under Settings. Erasing is refused until the company's retention period has passed since the person's latest financial record. Six years is the default. Backups still hold old data until they age out, so keep backups no longer than your policy says.
+
