@@ -513,6 +513,22 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
                from items i where i.type = 'stock' and i.active) y) z
              where z.sales_demand + z.production_demand + z.on_order + z.in_production > 0 order by z.shortfall desc, z.sku".into(),
         ),
+        "contract_renewals" => (
+            vec![col("number","Contract","text"), col("customer","Customer","text"), col("end_date","Ends","date"), col("what","Then","text"), col("period_value","Charge per period","money"), col("currency","Currency","text")],
+            "select k.number, b.name as customer, k.end_date, case when k.auto_renew then 'Renews' else 'Ends' end as what,
+                    (select coalesce(sum(round(l.qty * l.unit_price, 2)), 0) from contract_lines l where l.contract_id = k.id) as period_value, k.currency
+             from contracts k join business_accounts b on b.id = k.party_id where k.status = 'active' and k.end_date is not null order by k.end_date, k.number".into(),
+        ),
+        // Fixed charges only, in each contract's own currency: usage is not promised, and currencies do not add up.
+        "recurring_revenue" => (
+            vec![col("number","Contract","text"), col("customer","Customer","text"), col("currency","Currency","text"), col("monthly","Each month","money"), col("yearly","Each year","money")],
+            "select k.number, b.name as customer, k.currency,
+                    round(v.period / case k.frequency when 'quarterly' then 3 when 'yearly' then 12 else 1 end, 2) as monthly,
+                    round(v.period * case k.frequency when 'quarterly' then 4 when 'yearly' then 1 else 12 end, 2) as yearly
+             from contracts k join business_accounts b on b.id = k.party_id
+             cross join lateral (select coalesce(sum(round(l.qty * l.unit_price, 2)), 0) as period from contract_lines l where l.contract_id = k.id) v
+             where k.status = 'active' order by b.name, k.number".into(),
+        ),
         "open_cases" => (
             vec![col("number","Case","text"), col("customer","Customer","text"), col("subject","Subject","text"), col("priority","Priority","text"), col("status","Status","text"), col("due_at","Due","date"), col("overdue","Late","text")],
             "select c.number, coalesce(b.name, '') as customer, c.subject, c.priority, c.status, c.due_at::date as due_at, case when c.due_at < now() then 'Late' else '' end as overdue

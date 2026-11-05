@@ -228,6 +228,14 @@ pub async fn dispatch(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action
         (_, "make_recurring") => return Ok(go("recurring_templates", crate::processes::make_recurring(c, ctx, r, id, p).await?)),
         ("approval_requests", "approve") => crate::processes::decide(c, ctx, id, true, p.get("comment").and_then(Value::as_str)).await?,
         ("approval_requests", "reject") => crate::processes::decide(c, ctx, id, false, p.get("comment").and_then(Value::as_str)).await?,
+        ("contracts", "activate") => crate::contracts::activate(c, id).await?,
+        ("contracts", "renew") => {
+            crate::contracts::renew(c, id).await?;
+        }
+        ("contracts", "cancel") => Box::pin(crate::contracts::cancel(c, ctx, id, p_date(p, "last_day")?, p.get("credit_unused").is_some_and(|v| v == true || v == "true"))).await?,
+        ("contracts", "bill_now") => {
+            Box::pin(crate::contracts::run_due(c, ctx, today(), Some(id))).await?;
+        }
         ("recurring_templates", "run_now") => {
             Box::pin(crate::processes::run_due(c, ctx, today(), Some(id))).await?;
         }
@@ -441,6 +449,7 @@ pub async fn dispatch_collection(c: &mut PgConnection, ctx: &Ctx, res: &str, act
         ("payment_runs", "propose") => crate::payruns::propose(c, p_uuid(p, "bank_account_id")?, p_date(p, "date")?, p_date(p, "through")?).await,
         ("dunning_letters", "run") => crate::documents::dunning_run(c, p_date(p, "date")?).await,
         ("recurring_templates", "run_due") => crate::processes::run_due(c, ctx, p_date(p, "through")?, None).await,
+        ("contracts", "run_due") => Box::pin(crate::contracts::run_due(c, ctx, p_date(p, "through")?, None)).await,
         ("deferrals", "recognize") => crate::processes::recognize(c, ctx, p_date(p, "through")?).await,
         ("commission_entries", "settle") => crate::processes::settle_commissions(c, ctx, p_date(p, "through")?, p_uuid(p, "bank_account_id")?, p_date(p, "date")?).await,
         _ => Err(AppError::NotFound),

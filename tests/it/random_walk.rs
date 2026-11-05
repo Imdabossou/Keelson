@@ -83,7 +83,7 @@ async fn walk(seed: u64, steps: usize, require_coverage: bool) {
     let mut unapplied: Vec<(&str, String)> = vec![];
 
     for i in 0..steps {
-        let op = r.random_range(0..41);
+        let op = r.random_range(0..42);
         let item = items[r.random_range(0..items.len())].clone();
         let (q, p, rate) = (pick(&mut r, QTYS), pick(&mut r, PRICES), pick(&mut r, RATES));
         let foreign = r.random_bool(0.4);
@@ -434,6 +434,24 @@ async fn walk(seed: u64, steps: usize, require_coverage: bool) {
                     tally.ok("release held", &c.act_raw(res, &id, "release_retention", json!({})).await);
                 }
             }
+            41 => {
+                // A service contract: bills, usage, and sometimes stopping part way, with or without a credit.
+                let spread = r.random_bool(0.4);
+                let frequency = ["monthly", "quarterly", "yearly"][r.random_range(0..3)];
+                let billing = if spread || r.random_bool(0.5) { "advance" } else { "arrears" };
+                let k = c.call("POST", "/api/r/contracts", Some(json!({"party_id":w.customer,"start_date":"2026-01-01","frequency":frequency,"billing":billing,"defer_revenue":spread,"auto_release":r.random_bool(0.8),"lines":[{"item_id":w.service,"qty":q,"unit_price":p,"usage_price":"0.33","included_usage":"2"}]}))).await;
+                if tally.ok("contract", &k) {
+                    let id = k.1["id"].as_str().unwrap().to_string();
+                    if tally.ok("start contract", &c.act_raw("contracts", &id, "activate", json!({})).await) {
+                        tally.ok("contract usage", &c.call("POST", "/api/r/contract_usage", Some(json!({"contract_id":id,"item_id":w.service,"qty":q,"date":"2026-01-15"}))).await);
+                        tally.ok("bill contract", &c.act_raw("contracts", &id, "bill_now", json!({})).await);
+                        if r.random_bool(0.5) {
+                            let credit = r.random_bool(0.7);
+                            tally.ok("cancel contract", &c.act_raw("contracts", &id, "cancel", json!({"last_day":"2026-02-14","credit_unused":credit})).await);
+                        }
+                    }
+                }
+            }
             40 => {
                 // A shop floor order: time logged, some scrapped, some done outside and billed.
                 let mo = c.call("POST", "/api/r/production_orders", Some(json!({"bom_id":bom,"qty":"3","warehouse_id":wh}))).await;
@@ -576,7 +594,12 @@ async fn walk(seed: u64, steps: usize, require_coverage: bool) {
                 }
             }
         }
-        if i % 25 == 24 {
+        
+        let every: usize = std::env::var("WALK_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(25);
+        if std::env::var("WALK_EVERY").is_ok() {
+            eprintln!("step {i} op {op}");
+        }
+        if i % every == every - 1 {
             assert_books_balance(c).await;
             assert_grni(c).await;
         }
@@ -587,7 +610,7 @@ async fn walk(seed: u64, steps: usize, require_coverage: bool) {
     if !require_coverage {
         return;
     }
-    for step in ["release receipt", "release bill", "release shipment", "release invoice", "release direct", "release direct bill", "release payment", "complete", "release stock move", "post", "apply payment", "void payment", "revalue", "release backdated", "release landed", "release customer return", "release vendor return", "drop po", "release pay run", "pay", "complete service", "release service invoice", "release deferred", "recognize", "release claim", "settle", "release fifo", "write off", "release early", "release run", "undo", "release count", "release kit invoice", "confirm call off", "receive transfer", "release held", "complete floor", "release outside bill"] {
+    for step in ["release receipt", "release bill", "release shipment", "release invoice", "release direct", "release direct bill", "release payment", "complete", "release stock move", "post", "bill contract", "apply payment", "void payment", "revalue", "release backdated", "release landed", "release customer return", "release vendor return", "drop po", "release pay run", "pay", "complete service", "release service invoice", "release deferred", "recognize", "release claim", "settle", "release fifo", "write off", "release early", "release run", "undo", "release count", "release kit invoice", "confirm call off", "receive transfer", "release held", "complete floor", "release outside bill"] {
         assert!(tally.0.get(step).is_some_and(|x| x.0 > 0), "seed {seed}: '{step}' never succeeded, so this walk proves little: {:?}", tally.0);
     }
     assert!(released > steps as i32 / 8, "seed {seed}: too few steps did anything ({released}), so this walk proves little");

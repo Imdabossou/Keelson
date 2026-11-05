@@ -18,6 +18,7 @@ use uuid::Uuid;
 /// Jobs that need nothing but a date, and are safe to leave running.
 pub const SCHEDULABLE: &[(&str, &str, &str)] = &[
     ("recurring_templates.run_due", "recurring_templates", "run_due"),
+    ("contracts.run_due", "contracts", "run_due"),
     ("deferrals.recognize", "deferrals", "recognize"),
     ("assets.depreciate", "assets", "depreciate"),
     ("fx_revaluations.run", "fx_revaluations", "run"),

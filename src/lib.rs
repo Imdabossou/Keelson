@@ -44,6 +44,7 @@ pub mod stock;
 pub mod system;
 pub mod subledger;
 pub mod totp;
+pub mod contracts;
 pub mod web;
 pub mod webhooks;
 pub mod workflow;

@@ -1,6 +1,7 @@
 use crate::support::*;
 use axum::http::StatusCode;
-use serde_json::json;
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
 
 async fn teammate(st: &keelson::AppState, c: &mut Client) -> Client {
     let role = c.get("/api/r/roles?limit=100").await["rows"].as_array().unwrap().iter().find(|r| r["name"] == "Administrator").unwrap()["id"].clone();
@@ -243,5 +244,51 @@ async fn returns_understand_units_kits_and_exact_cost() {
     let back = w.c.make("customer_returns", json!({"party_id":w.customer,"warehouse_id":wh,"lines":[{"item_id":f,"qty":"1"}]})).await;
     w.c.act("customer_returns", &back, "release", json!({})).await;
     assert_eq!(num(&w.c.read("customer_returns", &back).await["lines"][0]["value"]), d("10"));
+    assert_books_balance(&mut w.c).await;
+}
+
+async fn stock_on(w: &mut World, item: &str, kind: &str, date: &str, qty: &str, cost: Option<&str>) {
+    let adj = w.c.lookup_id("accounts", "5200").await;
+    let mut line = json!({"item_id":item,"qty":qty});
+    if let Some(p) = cost {
+        line["unit_cost"] = json!(p);
+    }
+    let id = w.c.make("stock_docs", json!({"type":kind,"date":date,"warehouse_id":w.wh,"offset_account_id":adj,"lines":[line]})).await;
+    w.c.act("stock_docs", &id, "release", json!({})).await;
+}
+
+async fn on_hand(w: &mut World, sku: &str) -> (Decimal, Decimal) {
+    let r = w.c.get("/api/reports/stock_valuation").await;
+    let row = r["rows"].as_array().unwrap().iter().find(|x| x["sku"] == sku).unwrap_or(&Value::Null).clone();
+    if row.is_null() { (d("0"), d("0")) } else { (num(&row["qty"]), num(&row["value"])) }
+}
+
+#[tokio::test]
+async fn a_second_backdated_receipt_does_not_count_the_first_ones_correction_twice() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let item = w.c.make("items", json!({"sku":"BK1","name":"Backdated","type":"stock"})).await;
+    stock_on(&mut w, &item, "receipt", "2026-06-10", "10", Some("10")).await;
+    stock_on(&mut w, &item, "issue", "2026-06-20", "5", None).await; // 50 out, at 10 each.
+    // Dated before that issue: 20 held at 300, so the issue should have cost 15 each, 75.
+    stock_on(&mut w, &item, "receipt", "2026-06-15", "10", Some("20")).await;
+    assert_eq!(on_hand(&mut w, "BK1").await, (d("15"), d("225")));
+    // Another before it, after the first: 25 held at 450, so 18 each, 90 out. That leaves 20 at 18.
+    stock_on(&mut w, &item, "receipt", "2026-06-18", "5", Some("30")).await;
+    assert_eq!(on_hand(&mut w, "BK1").await, (d("20"), d("360")));
+    assert_books_balance(&mut w.c).await;
+}
+
+#[tokio::test]
+async fn an_issue_dated_back_past_a_shortage_leaves_no_value_in_an_empty_location() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let item = w.c.make("items", json!({"sku":"BK2","name":"Short","type":"stock"})).await;
+    stock_on(&mut w, &item, "receipt", "2026-06-10", "10", Some("10")).await;
+    stock_on(&mut w, &item, "issue", "2026-06-20", "10", None).await;
+    stock_on(&mut w, &item, "receipt", "2026-06-25", "2", Some("50")).await;
+    // Dated before the issue of 10, which replayed is then 2 short. 200 came in, and all of it has now gone out.
+    stock_on(&mut w, &item, "issue", "2026-06-15", "2", None).await;
+    assert_eq!(on_hand(&mut w, "BK2").await, (d("0"), d("0")));
     assert_books_balance(&mut w.c).await;
 }

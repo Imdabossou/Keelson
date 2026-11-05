@@ -4,6 +4,7 @@ mod access;
 mod accounting;
 mod automation;
 mod builder;
+mod contracts;
 mod limits;
 mod depth;
 mod edi_transport;

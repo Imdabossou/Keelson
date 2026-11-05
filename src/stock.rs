@@ -298,7 +298,13 @@ async fn recost_if_backdated(c: &mut PgConnection, ctx: &Ctx, item: Uuid, wh: Uu
     if !later {
         return Ok(());
     }
-    let open = sqlx::query("select coalesce(sum(qty),0)::numeric as q, coalesce(sum(value),0)::numeric as v from stock_moves where item_id = $1 and warehouse_id = $2 and date < $3")
+    // A correction belongs to the movement it corrects, whatever date it was booked on. Counted by its own
+    // date, one made for a later issue would be in the opening value here and in that issue's cost below.
+    let open = sqlx::query(
+        "select coalesce(sum(m.qty),0)::numeric as q,
+                coalesce(sum(m.value + coalesce((select sum(a.value) from stock_moves a where a.adjusts_move_id = m.id), 0)),0)::numeric as v
+         from stock_moves m where m.item_id = $1 and m.warehouse_id = $2 and m.date < $3 and m.adjusts_move_id is null",
+    )
         .bind(item)
         .bind(wh)
         .bind(date)
@@ -316,28 +322,39 @@ async fn recost_if_backdated(c: &mut PgConnection, ctx: &Ctx, item: Uuid, wh: Uu
     .await?;
     let mut total = Decimal::ZERO;
     let mut corrections = vec![];
+    let mut last_issue = None;
     for m in &moves {
         let (qty, eff): (Decimal, Decimal) = (m.get("qty"), m.get("eff"));
         if qty >= Decimal::ZERO {
             q += qty;
             v += eff;
-            continue;
+        } else {
+            let out = -qty;
+            last_issue = Some(m.get::<Uuid, _>("id"));
+            if out > q {
+                // Stock was short at that point in the replay: leave its cost alone rather than invent one.
+                q -= out;
+                v += eff;
+            } else {
+                let correct = -issue_value(q, v, out, ctx.base_dp);
+                let delta = correct - eff;
+                if !delta.is_zero() {
+                    corrections.push((m.get::<Uuid, _>("id"), delta));
+                    total += delta;
+                }
+                q -= out;
+                v += correct;
+            }
         }
-        let out = -qty;
-        // Stock was short at that point in the replay: leave its cost alone rather than invent one.
-        if out > q {
-            q -= out;
-            v += eff;
-            continue;
+        // Coming back from short, a guessed cost can leave value with nothing to hold it. That belongs in the
+        // cost of what went out last, so everything received is expensed once and an empty location holds nothing.
+        if q.is_zero() && !v.is_zero()
+            && let Some(id) = last_issue
+        {
+            corrections.push((id, -v));
+            total -= v;
+            v = Decimal::ZERO;
         }
-        let correct = -issue_value(q, v, out, ctx.base_dp);
-        let delta = correct - eff;
-        if !delta.is_zero() {
-            corrections.push((m.get::<Uuid, _>("id"), delta));
-            total += delta;
-        }
-        q -= out;
-        v += correct;
     }
     if total.is_zero() && corrections.is_empty() {
         return Ok(());
