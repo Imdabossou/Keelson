@@ -135,13 +135,6 @@ fn limit(annual: Decimal, periods: i32) -> Decimal {
 }
 
 /// The IRenvelope for a released pay run, with its IRmark, or the list of what stops it being built.
-/// Tax month 1 runs from 6 April to 5 May.
-pub fn tax_month(date: NaiveDate) -> i32 {
-    use chrono::Datelike;
-    let shifted = date.month() as i32 - if date.day() >= 6 { 0 } else { 1 };
-    (shifted - 4).rem_euclid(12) + 1
-}
-
 async fn build_fps(c: &mut sqlx::PgConnection, tenant: Uuid, id: Uuid) -> Result<(String, String, String, String, String, String)> {
     let t = sqlx::query("select paye_reference, accounts_office_ref from tenants where id = $1").bind(tenant).fetch_one(&mut *c).await?;
     let (office, reference, ao) = employer_refs(&t)?;

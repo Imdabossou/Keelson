@@ -263,6 +263,19 @@ async function act(page, label, { dialog = false } = {}) {
   assert.notEqual(await page.locator('.big-figure').innerText(), priceBefore, 'the price follows the choice');
   console.log('configurator opens');
 
+  // An action that asks you to choose a record from a list, in its dialog.
+  const openRfq = await page.evaluate(async () => {
+    const send = (u, b) => fetch(u, { method: 'POST', headers: { 'content-type': 'application/json', 'x-requested-with': 'keelson' }, body: JSON.stringify(b) }).then((r) => r.json());
+    const item = (await fetch('/api/r/items?limit=1').then((r) => r.json())).rows[0].id;
+    return (await send('/api/r/rfqs', { description: 'Picker in a dialog', lines: [{ item_id: item, qty: '1' }] })).id;
+  });
+  await page.goto(BASE + `/#/r/rfqs/${openRfq}`);
+  await page.locator('.bar-actions button', { hasText: 'Ask a vendor' }).click();
+  await pick(page, page.locator('dialog[open] .field', { hasText: 'Vendor' }), 'V-OAK');
+  await page.locator('dialog[open] button.primary').click();
+  await page.waitForFunction(() => /#\/r\/vendor_quotes\//.test(location.hash));
+  console.log('choosing from a list in a dialog works');
+
   // Ticking areas off tidies the menu, but screens still needed stay, and it can all come back.
   await page.goto(BASE + '/#/settings');
   await page.waitForSelector('text=Areas in the menu');

@@ -609,3 +609,35 @@ async fn time_with_no_bill_rate_says_so_instead_of_billing_nothing() {
     let inv = w.c.act("projects", &p, "bill_time", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
     assert_eq!(num(&w.c.get(&format!("/api/r/ar_invoices/{inv}")).await["subtotal"]), d("150"), "3 hours at 50, the rate as it is now");
 }
+
+#[tokio::test]
+async fn the_warehouse_ships_and_receives_and_sales_does_not() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let adj = w.c.lookup_id("accounts", "5200").await;
+    let d = w.c.make("stock_docs", json!({"type":"receipt","warehouse_id":w.wh,"offset_account_id":adj,"lines":[{"item_id":w.widget,"qty":"5","unit_cost":"2"}]})).await;
+    w.c.act("stock_docs", &d, "release", json!({})).await;
+    let so = w.c.make("sales_orders", json!({"party_id":w.customer,"warehouse_id":w.wh,"lines":[{"item_id":w.widget,"qty":"1"}]})).await;
+    w.c.act("sales_orders", &so, "confirm", json!({})).await;
+    let v = w.c.make("vendors", json!({"code":"VW","name":"V"})).await;
+    let po = w.c.make("purchase_orders", json!({"party_id":v,"warehouse_id":w.wh,"lines":[{"item_id":w.widget,"qty":"1","unit_price":"2"}]})).await;
+    w.c.act("purchase_orders", &po, "approve", json!({})).await;
+    let roles = w.c.get("/api/r/roles?limit=100").await;
+    let role = |n: &str| roles["rows"].as_array().unwrap().iter().find(|r| r["name"] == n).unwrap()["id"].clone();
+    let join = |id: serde_json::Value| json!({"email":format!("{}@t.example", uuid::Uuid::new_v4()),"role_id":id});
+    let inv = w.c.post("/api/admin/invites", join(role("Sales"))).await;
+    let mut sales = anon(&st);
+    sales.post("/api/auth/accept-invite", json!({"token":inv["token"],"name":"S","password":"correct-horse-battery"})).await;
+    let inv = w.c.post("/api/admin/invites", join(role("Warehouse"))).await;
+    let mut shed = anon(&st);
+    shed.post("/api/auth/accept-invite", json!({"token":inv["token"],"name":"W","password":"correct-horse-battery"})).await;
+    assert_eq!(sales.act_raw("sales_orders", &so, "create_shipment", json!({})).await.0, StatusCode::FORBIDDEN);
+    let sh = shed.act("sales_orders", &so, "create_shipment", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    shed.act("shipments", &sh, "release", json!({})).await;
+    let rc = shed.act("purchase_orders", &po, "create_receipt", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    shed.act("receipts", &rc, "release", json!({})).await;
+    // Sales can add a customer, as they often meet them first, but can't change the books.
+    assert_eq!(sales.call("POST", "/api/r/customers", Some(json!({"code":"NEW","name":"New one"}))).await.0, StatusCode::OK);
+    assert_eq!(sales.call("POST", "/api/r/ar_invoices", Some(json!({"party_id":w.customer}))).await.0, StatusCode::FORBIDDEN);
+    assert_books_balance(&mut w.c).await;
+}

@@ -194,7 +194,8 @@ function refPicker(f, value, label, onChange, opts = {}) {
     if (below) list.style.top = r.bottom + 2 + 'px'; else list.style.bottom = window.innerHeight - r.top + 2 + 'px';
     if (!rows.length) list.append(h('div', { class: 'picker-empty' }, 'Nothing matches.'));
     rows.forEach((row, i) => list.append(h('button', { type: 'button', role: 'option', class: i === 0 ? 'on' : '', onmousedown: (e) => { e.preventDefault(); choose(row); } }, row.label)));
-    document.body.append(list);
+    // A dialog sits above everything else on the page, so a list opened from one has to live inside it.
+    (input.closest('dialog') || document.body).append(list);
     state.picker = list;
     mine = list;
   };

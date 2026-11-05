@@ -139,7 +139,7 @@ async fn roles_limit_what_each_user_can_do() {
     w.stock_in(&widget, "5", "10").await;
     let so = sales.make("sales_orders", json!({"party_id":w.customer,"warehouse_id":w.wh,"lines":[{"item_id":widget,"qty":"1"}]})).await;
     sales.act("sales_orders", &so, "confirm", json!({})).await;
-    let sh = sales.act("sales_orders", &so, "create_shipment", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    let sh = w.c.act("sales_orders", &so, "create_shipment", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
     let (s, _) = sales.act_raw("shipments", &sh, "release", json!({})).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
     let mut warehouse = invite_user(&st, &mut w.c, "Warehouse").await;

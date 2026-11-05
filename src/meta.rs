@@ -1826,7 +1826,7 @@ fn all() -> Vec<Res> {
         links: vec![Link { label: "PDF", path: "/api/pdf/sales_orders/{id}", when: vec!["draft", "open", "closed"] }],
         actions: vec![
             act("confirm", "Confirm order", &["draft"], "sales.post").primary(),
-            act("create_shipment", "Create shipment", &["open"], "sales.post").primary(),
+            act("create_shipment", "Create shipment", &["open"], "inventory.post").primary(),
             act("create_invoice", "Create invoice", &["open"], "sales.post"),
             act("create_drop_ship", "Create drop ship order", &["open"], "purchasing.post"),
             act("close", "Close order", &["open"], "sales.post").confirm("Close this order? Anything not shipped stays unshipped."),
@@ -2002,7 +2002,7 @@ fn all() -> Vec<Res> {
         links: vec![Link { label: "PDF", path: "/api/pdf/purchase_orders/{id}", when: vec!["draft", "open", "closed"] }],
         actions: vec![
             act("approve", "Approve order", &["draft"], "purchasing.post").primary(),
-            act("create_receipt", "Create receipt", &["open"], "purchasing.post").primary(),
+            act("create_receipt", "Create receipt", &["open"], "inventory.post").primary(),
             act("create_bill", "Create bill", &["open"], "purchasing.post"),
             act("close", "Close order", &["open"], "purchasing.post").confirm("Close this order? Anything not received stays unreceived."),
             act("cancel", "Cancel order", &["draft", "open"], "purchasing.post").confirm("Cancel this order?"),
