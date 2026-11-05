@@ -365,7 +365,7 @@ pub async fn customer_statement(c: &mut PgConnection, q: &Q) -> Result<Value> {
            from invoices where side='ar' and status='released' and party_id=$1
            union all select date, number, 'Payment', -round(amount*rate, app_base_dp()) from payments where side='ar' and status='released' and party_id=$1
            union all select a.date, i.number, 'Exchange difference', a.fx_diff from applications a join invoices i on i.id = a.invoice_id where a.side='ar' and i.party_id=$1 and a.fx_diff <> 0
-           union all select a.date, i.number, case a.kind when 'discount' then 'Settlement discount' else 'Written off' end, -a.base from invoice_adjustments a join invoices i on i.id = a.invoice_id where i.side='ar' and i.party_id=$1
+           union all select a.date, i.number, case a.kind when 'discount' then 'Settlement discount' when 'retention' then 'Retention held' else 'Written off' end, -a.base from invoice_adjustments a join invoices i on i.id = a.invoice_id where i.side='ar' and i.party_id=$1
            union all select f.date, i.number, 'Revaluation', case when i.doc_type='credit' then -f.adjustment else f.adjustment end from fx_revaluation_lines f join invoices i on i.id = f.invoice_id where i.side='ar' and i.party_id=$1
            union all select f.date, p.number, 'Revaluation', -f.adjustment from fx_revaluation_lines f join payments p on p.id = f.payment_id where p.side='ar' and p.party_id=$1
          ) x where date <= $3 order by date, number",
@@ -507,7 +507,7 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
                  coalesce((select sum(b.qty) from stock_balances b where b.item_id = i.id), 0) as on_hand,
                  coalesce((select sum((l.qty - l.shipped_qty) * l.uom_factor) from sales_order_lines l join sales_orders o on o.id = l.order_id where l.item_id = i.id and o.status = 'open' and not l.drop_ship), 0)
                  + coalesce((select sum((l.qty - l.shipped_qty) * l.uom_factor * k.qty) from sales_order_lines l join sales_orders o on o.id = l.order_id join kit_components k on k.kit_id = l.item_id where k.component_id = i.id and o.status = 'open' and not l.drop_ship), 0) as sales_demand,
-                 coalesce((select sum(bl.qty * p.qty / bm.output_qty) from production_orders p join boms bm on bm.id = p.bom_id join bom_lines bl on bl.bom_id = bm.id where bl.item_id = i.id and p.status = 'draft'), 0) as production_demand,
+                 coalesce((select sum(bl.qty * coalesce(ks_unit_factor(bl.item_id, bl.uom), 1) * p.qty / bm.output_qty) from production_orders p join boms bm on bm.id = p.bom_id join bom_lines bl on bl.bom_id = bm.id where bl.item_id = i.id and p.status = 'draft'), 0) as production_demand,
                  coalesce((select sum((l.qty - l.received_qty) * l.uom_factor) from purchase_order_lines l join purchase_orders o on o.id = l.order_id where l.item_id = i.id and o.status = 'open' and l.so_line_id is null), 0) as on_order,
                  coalesce((select sum(p.qty) from production_orders p join boms bm on bm.id = p.bom_id where bm.item_id = i.id and p.status = 'draft'), 0) as in_production
                from items i where i.type = 'stock' and i.active) y) z

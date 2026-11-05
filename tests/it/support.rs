@@ -220,6 +220,13 @@ pub async fn assert_books_balance(c: &mut Client) {
     assert_eq!(accrued, -gl_balance("2240"), "commissions owed do not match the entries");
     let claims = sum(&mut tx, "select coalesce(sum(total), 0)::numeric from expense_claims where status = 'released'").await;
     assert_eq!(claims, -gl_balance("2230"), "expenses owed do not match released claims");
+    let held = |side: &str| format!("select coalesce(sum(a.base), 0)::numeric from invoice_adjustments a join invoices i on i.id = a.invoice_id where a.kind = 'retention' and i.side = '{side}'");
+    let retained_ar = sum(&mut tx, &held("ar")).await;
+    assert_eq!(retained_ar, gl_balance("1150"), "retentions receivable do not match what is held");
+    let retained_ap = sum(&mut tx, &held("ap")).await;
+    assert_eq!(retained_ap, -gl_balance("2215"), "retentions payable do not match what is held");
+    let accrued_out = sum(&mut tx, "select (select coalesce(sum(subcontract_amount), 0) from production_operations) - (select coalesce(sum(l.amount), 0) from invoice_lines l join invoices i on i.id = l.invoice_id where i.status = 'released' and l.account_id = (select id from accounts where code = '2228'))").await;
+    assert_eq!(accrued_out, -gl_balance("2228"), "outside work owed does not match what was done and billed");
     let road = sum(&mut tx, "select coalesce(sum(l.value), 0)::numeric from transfer_order_lines l join transfer_orders t on t.id = l.transfer_id where t.status = 'in_transit'").await;
     assert_eq!(road, gl_balance("1250"), "stock in transit does not match the transfers on the road");
     let neg: Option<String> = sqlx::query_scalar("select i.sku from stock_balances b join items i on i.id = b.item_id where (b.qty = 0) <> (b.value = 0) and abs(b.value) > 0.01 limit 1").fetch_optional(&mut *tx).await.unwrap();

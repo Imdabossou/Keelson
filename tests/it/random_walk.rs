@@ -58,9 +58,12 @@ async fn walk(seed: u64, steps: usize, require_coverage: bool) {
     c.make("payroll_employees", json!({"code":"P2","name":"Payee two","annual_salary":"61000.33","tax_code":"K100"})).await;
     let wc = c.make("work_centers", json!({"code":"WC","name":"Bench","labor_rate":"17.77","overhead_rate":"3.33"})).await;
     c.make("routing_steps", json!({"bom_id":bom,"work_center_id":wc,"setup_hours":"0.5","run_hours_per_unit":"0.37"})).await;
+    c.make("routing_steps", json!({"bom_id":bom,"seq":20,"work_center_id":wc,"vendor_id":w.vendor,"unit_cost":"1.333"})).await;
+    let floor_center = wc.clone();
     let mut payroll_period = 1;
     let mut received: Vec<String> = vec![];
     let mut road: Vec<String> = vec![];
+    let mut held: Vec<(&str, String)> = vec![];
     let kit = c.make("items", json!({"sku":"WKIT","name":"Walk kit","type":"kit","sale_price":"75","lines":[{"component_id":w.widget,"qty":"1"}]})).await;
     let blanket_s = c.make("blanket_sales", json!({"party_id":w.customer,"lines":[{"item_id":w.service,"qty":"100000","unit_price":"12.34"}]})).await;
     c.act("blanket_sales", &blanket_s, "activate", json!({})).await;
@@ -80,7 +83,7 @@ async fn walk(seed: u64, steps: usize, require_coverage: bool) {
     let mut unapplied: Vec<(&str, String)> = vec![];
 
     for i in 0..steps {
-        let op = r.random_range(0..39);
+        let op = r.random_range(0..41);
         let item = items[r.random_range(0..items.len())].clone();
         let (q, p, rate) = (pick(&mut r, QTYS), pick(&mut r, PRICES), pick(&mut r, RATES));
         let foreign = r.random_bool(0.4);
@@ -416,6 +419,40 @@ async fn walk(seed: u64, steps: usize, require_coverage: bool) {
                     tally.ok("undo one", &c.act_raw("ar_payments", &x, "undo", json!({"invoice_id":inv})).await);
                 }
             }
+            39 => {
+                // A held share on either side, in any currency, paid around and released later.
+                let (res, party, bank_cur) = if r.random_bool(0.5) { ("ar_invoices", if foreign { &eur_cust } else { &w.customer }, foreign) } else { ("ap_bills", if foreign { &eur_vend } else { &w.vendor }, foreign) };
+                let d2 = c.call("POST", &format!("/api/r/{res}"), Some(json!({"party_id":party,"retainage_percent":"7.5","rate": if bank_cur { Some(rate) } else { None },"lines":[{"description":"staged","qty":q,"unit_price":p}]}))).await;
+                if tally.ok("retention doc", &d2) {
+                    let id = d2.1["id"].as_str().unwrap().to_string();
+                    if tally.ok("release retention doc", &c.act_raw(res, &id, "release", json!({})).await) {
+                        held.push((res, id));
+                    }
+                }
+                if !held.is_empty() && r.random_bool(0.5) {
+                    let (res, id) = held.swap_remove(r.random_range(0..held.len()));
+                    tally.ok("release held", &c.act_raw(res, &id, "release_retention", json!({})).await);
+                }
+            }
+            40 => {
+                // A shop floor order: time logged, some scrapped, some done outside and billed.
+                let mo = c.call("POST", "/api/r/production_orders", Some(json!({"bom_id":bom,"qty":"3","warehouse_id":wh}))).await;
+                if tally.ok("floor order", &mo) {
+                    let id = mo.1["id"].as_str().unwrap().to_string();
+                    let log = c.call("POST", "/api/r/shop_floor_logs", Some(json!({"order_id":id,"work_center_id":floor_center}))).await;
+                    if tally.ok("clock on", &log) {
+                        let l = log.1["id"].as_str().unwrap().to_string();
+                        tally.ok("clock off", &c.act_raw("shop_floor_logs", &l, "clock_out", json!({"hours":"1.25","scrap_qty": if r.random_bool(0.5) { "1" } else { "0" }})).await);
+                    }
+                    if tally.ok("complete floor", &c.act_raw("production_orders", &id, "complete", json!({})).await) {
+                        let b = c.act_raw("production_orders", &id, "bill_subcontract", json!({})).await;
+                        if tally.ok("bill outside", &b) {
+                            let bill = b.1["redirect"]["id"].as_str().unwrap().to_string();
+                            tally.ok("release outside bill", &c.act_raw("ap_bills", &bill, "release", json!({})).await);
+                        }
+                    }
+                }
+            }
             33 => {
                 // Undo whatever was settled, and sometimes pay it again later.
                 if r.random_bool(0.5) {
@@ -550,7 +587,7 @@ async fn walk(seed: u64, steps: usize, require_coverage: bool) {
     if !require_coverage {
         return;
     }
-    for step in ["release receipt", "release bill", "release shipment", "release invoice", "release direct", "release direct bill", "release payment", "complete", "release stock move", "post", "apply payment", "void payment", "revalue", "release backdated", "release landed", "release customer return", "release vendor return", "drop po", "release pay run", "pay", "complete service", "release service invoice", "release deferred", "recognize", "release claim", "settle", "release fifo", "write off", "release early", "release run", "undo", "release count", "release kit invoice", "confirm call off", "receive transfer"] {
+    for step in ["release receipt", "release bill", "release shipment", "release invoice", "release direct", "release direct bill", "release payment", "complete", "release stock move", "post", "apply payment", "void payment", "revalue", "release backdated", "release landed", "release customer return", "release vendor return", "drop po", "release pay run", "pay", "complete service", "release service invoice", "release deferred", "recognize", "release claim", "settle", "release fifo", "write off", "release early", "release run", "undo", "release count", "release kit invoice", "confirm call off", "receive transfer", "release held", "complete floor", "release outside bill"] {
         assert!(tally.0.get(step).is_some_and(|x| x.0 > 0), "seed {seed}: '{step}' never succeeded, so this walk proves little: {:?}", tally.0);
     }
     assert!(released > steps as i32 / 8, "seed {seed}: too few steps did anything ({released}), so this walk proves little");
@@ -582,17 +619,17 @@ async fn assert_grni(c: &mut Client) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn random_business_days_seed_1() {
-    walk(1, 900, true).await;
+    walk(1, 1400, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn random_business_days_seed_2() {
-    walk(2, 900, true).await;
+    walk(2, 1400, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn random_business_days_seed_3() {
-    walk(20261104, 900, true).await;
+    walk(20261104, 1400, true).await;
 }
 
 /// A longer soak, run by hand: WALK_SEEDS=50 cargo test --test it soak -- --ignored

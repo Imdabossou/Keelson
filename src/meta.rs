@@ -274,6 +274,9 @@ fn invoice(side: &'static str) -> Res {
     let undo = act("undo", "Undo settlements", &["released"], if ar { "ar.post" } else { "ap.post" })
         .confirm("Take back the payments, credits and write-offs on this document? It reopens, and the money goes back on account.")
         .params(vec![rf("payment_id", "Only this payment, blank for all", if ar { "ar_payments" } else { "ap_payments" }), date("date", "Date").req().def("today")]);
+    let release_held = act("release_retention", "Release retention", &["released"], if ar { "ar.post" } else { "ap.post" })
+        .confirm("Bring the retention back into what is owed?")
+        .params(vec![date("date", "Date").req().def("today"), date("due_date", "Now due")]);
     let write_off = act("write_off", "Write off", &["released"], if ar { "ar.post" } else { "ap.post" })
         .confirm("Write this off? It stops being owed, and the ledger records why.")
         .params(vec![money("amount", "Amount, blank for all that is open"), date("date", "Date").req().def("today"), rf("account_id", "Account, blank for the usual one", "accounts")]);
@@ -299,6 +302,8 @@ fn invoice(side: &'static str) -> Res {
         money("tax_total", "Tax").ro(),
         money("total", "Total").ro().ls(),
         money("open_balance", "Open balance").ro().ls(),
+        dec("retainage_percent", "Retention %"),
+        money("retained", "Retention held").ro(),
         date("discount_date", "Settlement discount until").ro(),
         money("discount_amount", "Settlement discount").ro(),
         status(&["draft", "released", "void"]),
@@ -316,11 +321,12 @@ fn invoice(side: &'static str) -> Res {
             vec![Link { label: "PDF", path: "/api/pdf/ap_bills/{id}", when: vec!["draft", "released", "void"] }]
         },
         actions: if ar {
-            vec![release, act("email", "Email", &["released"], "ar.post").params(vec![text("to", "Send to")]), act("pay_link", "Card payment link", &["released"], "ar.post"), apply, write_off, undo, void, duplicate, repeat]
+            vec![release, act("email", "Email", &["released"], "ar.post").params(vec![text("to", "Send to")]), act("pay_link", "Card payment link", &["released"], "ar.post"), apply, write_off, undo, release_held, void, duplicate, repeat]
         } else {
-            vec![release, apply, write_off, undo, void, duplicate, repeat]
+            vec![release, apply, write_off, undo, release_held, void, duplicate, repeat]
         },
         printable: true,
+        computed: vec![("retained", "(select coalesce(sum(a.amount), 0) from invoice_adjustments a where a.invoice_id = t.id and a.kind = 'retention')")],
         ..base(name, title, singular, module, "invoices", "number", "date desc, number desc")
     })
 }
@@ -1132,6 +1138,24 @@ fn all() -> Vec<Res> {
         ..base("transfer_orders", "Transfers in transit", "Transfer", "inventory", "transfer_orders", "number", "date desc, number desc")
     });
     v.push(Res {
+        search: vec!["notes"],
+        edit_when: vec!["open"],
+        delete_when: vec!["open"],
+        fields: vec![
+            rf("order_id", "Production order", "production_orders").req().ls(),
+            rf("work_center_id", "Work center", "work_centers").req().ls(),
+            rf("employee_id", "Who", "employees").ls(),
+            f("started_at", "Started", "date").ro().ls(),
+            f("hours", "Hours", "qty").ro().ls(),
+            qty("scrap_qty", "Scrap").ro().ls(),
+            long("notes", "Notes"),
+            status(&["open", "closed"]),
+        ],
+        hidden: vec!["ended_at"],
+        actions: vec![act("clock_out", "Clock off", &["open"], "manufacturing.post").primary().params(vec![f("hours", "Hours, blank to work it out", "qty"), qty("scrap_qty", "Scrapped")])],
+        ..base("shop_floor_logs", "Shop floor", "Shop floor entry", "manufacturing", "shop_floor_logs", "started_at::text", "started_at desc")
+    });
+    v.push(Res {
         search: vec!["number"],
         can_create: false,
         can_edit: false,
@@ -1762,7 +1786,7 @@ fn all() -> Vec<Res> {
             fk: "bom_id",
             title: "Components",
             fixed: false,
-            fields: vec![rf("item_id", "Component", "items").req(), qty("qty", "Quantity").req()],
+            fields: vec![rf("item_id", "Component", "items").req(), qty("qty", "Quantity").req(), text("uom", "Unit")],
         }),
         ..base("boms", "Bills of material", "Bill of material", "manufacturing", "boms", "code", "code")
     });
@@ -1785,6 +1809,9 @@ fn all() -> Vec<Res> {
             money("overhead_cost", "Overhead cost").ro(),
             money("total_cost", "Total cost").ro().ls(),
             long("notes", "Notes"),
+            qty("good_qty", "Good output").ro(),
+            qty("scrap_qty", "Scrap").ro(),
+            money("subcontract_cost", "Outside cost").ro(),
             status(&["draft", "completed", "cancelled"]),
         ],
         lines: Some(Lines {
@@ -1799,14 +1826,19 @@ fn all() -> Vec<Res> {
                 f("actual_hours", "Actual hours", "qty"),
                 date("start_date", "Start").ro(),
                 date("end_date", "End").ro(),
+                rf("vendor_id", "Outside vendor", "vendors").ro(),
+                money("subcontract_amount", "Outside cost").ro(),
+                rf("subcontract_bill_id", "Bill", "ap_bills").ro(),
             ],
         }),
         actions: vec![
+            act("bill_subcontract", "Bill outside work", &["completed"], "manufacturing.post"),
             act("schedule", "Schedule", &["draft"], "manufacturing.post").params(vec![date("start", "Earliest start").req().def("today")]),
             act("plan_components", "Plan components", &["draft"], "manufacturing.post"),
             act("complete", "Complete production", &["draft"], "manufacturing.post")
                 .primary()
-                .confirm("Consume the components and add the finished goods to stock?"),
+                .confirm("Consume the components and add the finished goods to stock?")
+                .params(vec![qty("good_qty", "Good output, blank for all less logged scrap")]),
             act("cancel", "Cancel", &["draft"], "manufacturing.post").confirm("Cancel this production order?"),
         ],
         ..base("production_orders", "Production orders", "Production order", "manufacturing", "production_orders", "number", "date desc, number desc")
@@ -1820,6 +1852,7 @@ fn all() -> Vec<Res> {
             money("labor_rate", "Labour per hour").ls(),
             money("overhead_rate", "Overhead per hour").ls(),
             f("hours_per_day", "Hours per day", "qty").def("8").ls(),
+            text("group_code", "Group, for centers that can stand in for each other").ls(),
         ],
     ));
     v.push(master(
@@ -1832,6 +1865,8 @@ fn all() -> Vec<Res> {
             text("description", "Operation").ls(),
             f("setup_hours", "Setup hours", "qty").ls(),
             f("run_hours_per_unit", "Hours per unit", "qty").ls(),
+            rf("vendor_id", "Done outside by", "vendors").ls(),
+            money("unit_cost", "Outside cost per unit").ls(),
         ],
     ));
     // ---------- Payroll
