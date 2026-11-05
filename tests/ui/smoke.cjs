@@ -264,6 +264,36 @@ async function act(page, label, { dialog = false } = {}) {
   await page.waitForSelector('svg.flow text.flow-name');
   assert.strictEqual(await page.locator('svg.flow text.flow-name').count(), 3, 'the stages are drawn');
   assert.strictEqual(await page.locator('svg.flow path.flow-line').count(), 3, 'the moves are drawn');
+  // Drag a stage somewhere else, and find it there after a reload.
+  const node = page.locator('.flow-node[data-stage="Done"] rect');
+  await node.scrollIntoViewIfNeeded();
+  const nodeStart = await node.boundingBox();
+  await page.mouse.move(nodeStart.x + 40, nodeStart.y + 20);
+  await page.mouse.down();
+  await page.mouse.move(nodeStart.x + 40, nodeStart.y + 120, { steps: 5 });
+  await page.mouse.up();
+  await page.waitForTimeout(300);
+  await page.reload();
+  await page.waitForSelector('.flow-node[data-stage="Done"]');
+  const moved = await page.locator('.flow-node[data-stage="Done"] rect').boundingBox();
+  assert.ok(moved.y - nodeStart.y > 40 || moved.y > nodeStart.y, `stayed where it was put: ${nodeStart.y} to ${moved.y}`);
+  // Draw a move by dragging from one stage's dot to another stage.
+  const dot = await page.locator('.flow-node[data-stage="New"] circle').boundingBox();
+  const goal = await page.locator('.flow-node[data-stage="Done"] rect').boundingBox();
+  await page.mouse.move(dot.x + dot.width / 2, dot.y + dot.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(goal.x + goal.width / 2, goal.y + goal.height / 2, { steps: 8 });
+  await page.mouse.up();
+  await page.waitForSelector('dialog[open]');
+  await page.locator('dialog[open] input').fill('Skip ahead');
+  await page.locator('dialog[open] button[type=submit]').click();
+  await page.waitForSelector('.flow-label:text("Skip ahead")');
+  assert.strictEqual(await page.locator('svg.flow path.flow-line').count(), 4, 'the drawn move exists');
+  // Click a move to take it away again.
+  await page.locator('.flow-label:text("Skip ahead")').click();
+  await page.waitForSelector('dialog[open]');
+  await page.locator('dialog[open] button[type=submit]').click();
+  await page.waitForFunction(() => document.querySelectorAll('svg.flow path.flow-line').length === 3);
   await page.reload();
   const leadId = await page.evaluate(async () => (await fetch('/api/r/leads?limit=1').then((r) => r.json())).rows[0].id);
   await page.goto(BASE + `/#/r/leads/${leadId}`);

@@ -244,3 +244,13 @@ dialog::backdrop { background: rgba(0,0,0,.45); }
 .flow-label { fill: var(--muted); font-size: 11px; }
 .scan-video { display: block; width: 100%; max-width: 420px; margin-top: 10px; border-radius: 6px; }
 .scan-waiting { min-height: 1.4em; margin: 8px 0 0; }
+.flow.canvas { max-height: none; touch-action: none; user-select: none; }
+.flow-node { cursor: grab; outline: none; }
+.flow-node:focus-visible .flow-box { stroke-width: 3; }
+.flow-dot { fill: var(--surface); stroke: var(--ink); stroke-width: 1.6; cursor: crosshair; }
+.flow-dot:hover { fill: var(--ink); }
+.flow-move { cursor: pointer; outline: none; }
+.flow-hit { stroke: transparent; stroke-width: 12; }
+.flow-move:hover .flow-line, .flow-move:focus-visible .flow-line { stroke-width: 2.4; color: var(--ink); }
+.flow-label { paint-order: stroke; stroke: var(--surface); stroke-width: 4px; }
+.flow-rubber { stroke: currentColor; stroke-width: 1.4; stroke-dasharray: 4 3; }

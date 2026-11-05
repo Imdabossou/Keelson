@@ -207,3 +207,23 @@ async fn adoption_shared_parental_and_bereavement_checks_use_their_own_weeks() {
     let a = w.c.make("statutory_absences", json!({"employee_id":long,"kind":"spbp","start_date":"2026-11-01","end_date":"2026-12-01"})).await;
     assert_eq!(w.c.act_raw("statutory_absences", &a, "check", json!({})).await.0, StatusCode::UNPROCESSABLE_ENTITY);
 }
+
+// The part takes two days on its own bench. The finished item's bench is free, and it must still wait for the part.
+#[tokio::test]
+async fn an_order_waits_for_its_parts_even_with_a_free_bench() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let (_, part_bench) = bench(&mut w).await;
+    let widget = w.widget.clone();
+    let free_bench = w.c.make("work_centers", json!({"code":"B2","name":"Free","hours_per_day":"8"})).await;
+    let sub = w.c.make("items", json!({"sku":"SUB","name":"Sub","type":"stock"})).await;
+    let sub_bom = w.c.make("boms", json!({"code":"SB","item_id":sub,"lines":[{"item_id":widget,"qty":"1"}]})).await;
+    w.c.make("routing_steps", json!({"bom_id":sub_bom,"work_center_id":part_bench,"description":"Sub","run_hours_per_unit":"16"})).await;
+    let top = w.c.make("items", json!({"sku":"TOP","name":"Top","type":"stock"})).await;
+    let top_bom = w.c.make("boms", json!({"code":"TB","item_id":top,"lines":[{"item_id":sub,"qty":"1"}]})).await;
+    w.c.make("routing_steps", json!({"bom_id":top_bom,"work_center_id":free_bench,"description":"Top","run_hours_per_unit":"8"})).await;
+    let parent = w.c.make("production_orders", json!({"bom_id":top_bom,"qty":"1","warehouse_id":w.wh})).await;
+    w.c.act("production_orders", &parent, "plan_components", json!({})).await;
+    w.c.post("/api/r/production_orders/actions/schedule_plant", json!({"start":MON})).await;
+    assert_eq!(w.c.read("production_orders", &parent).await["start_date"], "2030-01-08", "the part ends on Tuesday");
+}

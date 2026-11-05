@@ -227,6 +227,8 @@ pub async fn assert_books_balance(c: &mut Client) {
     assert_eq!(retained_ap, -gl_balance("2215"), "retentions payable do not match what is held");
     let accrued_out = sum(&mut tx, "select (select coalesce(sum(subcontract_amount), 0) from production_operations) - (select coalesce(sum(l.amount), 0) from invoice_lines l join invoices i on i.id = l.invoice_id where i.status = 'released' and l.account_id = (select id from accounts where code = '2228'))").await;
     assert_eq!(accrued_out, -gl_balance("2228"), "outside work owed does not match what was done and billed");
+    let levy = sum(&mut tx, "select coalesce(sum(levy_amount), 0)::numeric from pay_runs where status <> 'draft'").await;
+    assert_eq!(levy, gl_balance("6020"), "the levy on the ledger does not match the pay runs");
     let road = sum(&mut tx, "select coalesce(sum(l.value), 0)::numeric from transfer_order_lines l join transfer_orders t on t.id = l.transfer_id where t.status = 'in_transit'").await;
     assert_eq!(road, gl_balance("1250"), "stock in transit does not match the transfers on the road");
     let neg: Option<String> = sqlx::query_scalar("select i.sku from stock_balances b join items i on i.id = b.item_id where (b.qty = 0) <> (b.value = 0) and abs(b.value) > 0.01 limit 1").fetch_optional(&mut *tx).await.unwrap();

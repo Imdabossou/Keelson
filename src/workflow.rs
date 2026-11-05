@@ -117,3 +117,25 @@ pub async fn advance(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Pat
     }
     Ok(Json(json!({"stage": to})))
 }
+
+#[derive(Deserialize)]
+pub struct Place {
+    pub id: Uuid,
+    pub x: i32,
+    pub y: i32,
+}
+
+/// Where the stages sit on the canvas. Only this workflow's own stages can move, and only within the canvas.
+pub async fn save_layout(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>, Json(places): Json<Vec<Place>>) -> Result<Json<Value>> {
+    ctx.need("admin.write")?;
+    if places.len() > 200 {
+        return rule("That is more stages than one workflow can hold.");
+    }
+    let mut tx = ctx.begin(&st).await?;
+    for p in &places {
+        sqlx::query("update workflow_states set x = $3, y = $4 where id = $1 and workflow_id = $2").bind(p.id).bind(id).bind(p.x.clamp(0, 5000)).bind(p.y.clamp(0, 5000)).execute(&mut *tx).await?;
+    }
+    gl::audit(&mut tx, &ctx, "workflows", Some(id), "layout", None, None).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"ok": true})))
+}

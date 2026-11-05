@@ -458,50 +458,128 @@ function stagePanel(r, id) {
   return h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, row));
 }
 
-// Draws the stages left to right with their moves as arrows: forward moves above the boxes, moves back below.
+// The canvas: drag a stage to place it, and drag from a stage's dot to another stage to draw a move. Clicking a move offers to remove it.
+// Everything here can also be done without a mouse, through the stages above and the Workflow moves screen.
 function workflowDiagram(rec) {
   const box = h('div', { class: 'panel-body' }, 'Loading');
   const NS = 'http://www.w3.org/2000/svg';
-  const el = (tag, attrs, text) => { const e = document.createElementNS(NS, tag); Object.entries(attrs).forEach(([k, v]) => e.setAttribute(k, v)); if (text != null) e.textContent = text; return e; };
-  guard(async () => {
-    const stages = rec.lines || [];
+  const el = (tag, attrs, text) => { const e = document.createElementNS(NS, tag); Object.entries(attrs || {}).forEach(([k, v]) => e.setAttribute(k, v)); if (text != null) e.textContent = text; return e; };
+  const W = 150, H = 44;
+  const load = guard(async () => {
+    const row = await api('GET', `/r/workflows/${rec.id}`);
+    const stages = (row.lines || []).filter((s) => s.id);
     const moves = (await api('GET', `/r/workflow_transitions?filter.workflow_id=${rec.id}&limit=200`)).rows;
-    if (!stages.length) { box.replaceChildren('Add stages above, and the drawing appears here.'); return; }
-    const W = 150, GAP = 60, H = 44, TOP = 90;
-    const width = stages.length * (W + GAP) - GAP + 20;
-    const svg = el('svg', { viewBox: `0 0 ${width} 240`, class: 'flow', role: 'img', 'aria-label': `${rec.name} workflow` });
-    const defs = el('defs', {});
+    if (!stages.length) { box.replaceChildren('Add stages above, save, and they appear here to arrange.'); return; }
+    // Stages nobody has placed line up left to right.
+    const place = new Map(stages.map((s, i) => [s.id, { x: s.x ?? 30 + i * 270, y: s.y ?? 120 }]));
+    const height = () => Math.max(300, ...[...place.values()].map((p) => p.y + H + 60));
+    const width = () => Math.max(900, ...[...place.values()].map((p) => p.x + W + 40));
+    const svg = el('svg', { class: 'flow canvas', role: 'group', 'aria-label': `${rec.name} workflow` });
+    const defs = el('defs');
     const marker = el('marker', { id: 'flow-head', viewBox: '0 0 8 8', refX: '7', refY: '4', markerWidth: '7', markerHeight: '7', orient: 'auto' });
     marker.append(el('path', { d: 'M0 0L8 4L0 8Z', fill: 'currentColor' }));
     defs.append(marker);
-    svg.append(defs);
-    const x = new Map(stages.map((s, i) => [s.id, 10 + i * (W + GAP)]));
-    const used = new Map();
-    let top = TOP - 6, bottom = TOP + H + 6;
-    moves.forEach((m) => {
-      const a = x.get(m.from_state), b = x.get(m.to_state);
-      if (a == null || b == null) return;
-      const forward = b > a;
-      const near = Math.abs(b - a) === W + GAP;
-      const key = `${Math.min(a, b)}-${Math.max(a, b)}-${forward}`;
-      const n = used.get(key) || 0; used.set(key, n + 1);
-      const y = forward ? TOP : TOP + H;
-      const bend = (near ? 26 : 50) + n * 16;
-      const sx = forward ? a + W : a, ex = forward ? b : b + W;
-      const cy = forward ? y - bend : y + bend;
-      const path = near && forward && n === 0 ? `M${sx} ${y + H / 2}L${ex} ${y + H / 2}` : `M${a + W / 2} ${y}C${a + W / 2} ${cy} ${b + W / 2} ${cy} ${b + W / 2} ${y}`;
-      svg.append(el('path', { d: path, fill: 'none', stroke: 'currentColor', 'stroke-width': '1.4', 'marker-end': 'url(#flow-head)', class: 'flow-line' }));
-      const lx = (a + b + W) / 2, ly = near && forward && n === 0 ? y + H / 2 - 7 : (forward ? y - bend * 0.75 - 6 : y + bend * 0.75 + 14);
-      top = Math.min(top, ly - 14); bottom = Math.max(bottom, ly + 6);
-      svg.append(el('text', { x: lx, y: ly, 'text-anchor': 'middle', class: 'flow-label' }, m.label));
-    });
-    svg.setAttribute('viewBox', `0 ${top} ${width} ${bottom - top}`);
+    const lines = el('g'), nodes = el('g'), rubber = el('path', { class: 'flow-rubber', fill: 'none', 'marker-end': 'url(#flow-head)', visibility: 'hidden' });
+    svg.append(defs, lines, nodes, rubber);
+    const toSvg = (e) => { const m = svg.getScreenCTM().inverse(); return new DOMPoint(e.clientX, e.clientY).matrixTransform(m); };
+    const edge = (from, to) => {
+      // Leaves each box on the side that faces the other.
+      const a = { x: from.x + W / 2, y: from.y + H / 2 }, b = { x: to.x + W / 2, y: to.y + H / 2 };
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const clip = (c, sx, sy) => { const t = Math.min(sx ? W / 2 / Math.abs(sx) : 1e9, sy ? H / 2 / Math.abs(sy) : 1e9); return { x: c.x + sx * t, y: c.y + sy * t }; };
+      return [clip(a, dx, dy), clip(b, -dx, -dy)];
+    };
+    const drawLines = () => {
+      svg.setAttribute('viewBox', `0 0 ${width()} ${height()}`);
+      lines.replaceChildren();
+      const seen = new Map();
+      moves.forEach((m) => {
+        const a = place.get(m.from_state), b = place.get(m.to_state);
+        if (!a || !b) return;
+        const [s, e] = edge(a, b);
+        // Moves between the same two stages bow apart, so both can be read and clicked.
+        const key = [m.from_state, m.to_state].sort().join('-');
+        const n = seen.get(key) || 0; seen.set(key, n + 1);
+        const mx = (s.x + e.x) / 2, my = (s.y + e.y) / 2;
+        const len = Math.hypot(e.x - s.x, e.y - s.y) || 1;
+        // A move that passes other stages arcs well clear of them.
+        const bow = 22 + n * 24 + (len > W + 200 ? 90 : 0);
+        const cx = mx - ((e.y - s.y) / len) * bow, cy = my + ((e.x - s.x) / len) * bow;
+        const lx = (s.x + 2 * cx + e.x) / 4, ly = (s.y + 2 * cy + e.y) / 4;
+        const g = el('g', { class: 'flow-move', tabindex: '0', role: 'button', 'aria-label': `Remove the move ${m.label}` });
+        const remove = guard(async () => {
+          const ok = await dialog('Remove this move?', () => [h('div', {}, `${m.label} will no longer be offered.`)], 'Remove', async () => { await api('DELETE', `/r/workflow_transitions/${m.id}`); return true; });
+          if (ok) load();
+        });
+        g.addEventListener('click', remove);
+        g.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); remove(); } });
+        g.append(el('path', { d: `M${s.x} ${s.y}Q${cx} ${cy} ${e.x} ${e.y}`, fill: 'none', class: 'flow-hit' }));
+        g.append(el('path', { d: `M${s.x} ${s.y}Q${cx} ${cy} ${e.x} ${e.y}`, fill: 'none', stroke: 'currentColor', 'stroke-width': '1.4', 'marker-end': 'url(#flow-head)', class: 'flow-line' }));
+        const label = el('text', { x: lx, y: ly + 4, 'text-anchor': 'middle', class: 'flow-label' }, m.label);
+        g.append(label);
+        lines.append(g);
+      });
+    };
+    const save = guard(async () => { await api('PUT', `/workflow-layout/${rec.id}`, [...place].map(([id, p]) => ({ id, x: Math.round(p.x), y: Math.round(p.y) }))); });
+    const nodeOf = new Map();
+    const position = (id) => { const p = place.get(id); nodeOf.get(id).setAttribute('transform', `translate(${p.x} ${p.y})`); };
     stages.forEach((s) => {
-      svg.append(el('rect', { x: x.get(s.id), y: TOP, width: W, height: H, rx: 6, class: 'flow-box' }));
-      svg.append(el('text', { x: x.get(s.id) + W / 2, y: TOP + H / 2 + 5, 'text-anchor': 'middle', class: 'flow-name' }, s.name));
+      const g = el('g', { class: 'flow-node', 'data-stage': s.name, tabindex: '0', role: 'img', 'aria-label': s.name });
+      g.append(el('rect', { width: W, height: H, rx: 6, class: 'flow-box' }));
+      g.append(el('text', { x: W / 2, y: H / 2 + 5, 'text-anchor': 'middle', class: 'flow-name' }, s.name));
+      const dot = el('circle', { cx: W, cy: H / 2, r: 7, class: 'flow-dot', 'aria-hidden': 'true' });
+      g.append(dot);
+      nodes.append(g);
+      nodeOf.set(s.id, g);
+      position(s.id);
+      // Dragging the box moves it.
+      g.addEventListener('pointerdown', (e) => {
+        if (e.target === dot) return;
+        e.preventDefault();
+        const start = toSvg(e), from = { ...place.get(s.id) };
+        const move = (ev) => { const p = toSvg(ev); place.set(s.id, { x: Math.max(0, from.x + p.x - start.x), y: Math.max(0, from.y + p.y - start.y) }); position(s.id); drawLines(); };
+        const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); const p = place.get(s.id); if (p.x !== from.x || p.y !== from.y) save(); };
+        window.addEventListener('pointermove', move);
+        window.addEventListener('pointerup', up);
+      });
+      // Arrow keys move it too.
+      g.addEventListener('keydown', (e) => {
+        const step = { ArrowLeft: [-10, 0], ArrowRight: [10, 0], ArrowUp: [0, -10], ArrowDown: [0, 10] }[e.key];
+        if (!step) return;
+        e.preventDefault();
+        const p = place.get(s.id);
+        place.set(s.id, { x: Math.max(0, p.x + step[0]), y: Math.max(0, p.y + step[1]) });
+        position(s.id); drawLines(); save();
+      });
+      // Dragging the dot draws a new move.
+      dot.addEventListener('pointerdown', (e) => {
+        e.preventDefault(); e.stopPropagation();
+        const here = place.get(s.id);
+        const sx = here.x + W, sy = here.y + H / 2;
+        rubber.setAttribute('visibility', 'visible');
+        const move = (ev) => { const p = toSvg(ev); rubber.setAttribute('d', `M${sx} ${sy}L${p.x} ${p.y}`); };
+        const up = guard(async (ev) => {
+          window.removeEventListener('pointermove', move);
+          window.removeEventListener('pointerup', up);
+          rubber.setAttribute('visibility', 'hidden');
+          const p = toSvg(ev);
+          const target = stages.find((t) => { const q = place.get(t.id); return t.id !== s.id && p.x >= q.x && p.x <= q.x + W && p.y >= q.y && p.y <= q.y + H; });
+          if (!target) return;
+          const v = { label: `To ${target.name}` };
+          const made = await dialog(`${s.name} to ${target.name}`, () => [field({ name: 'label', label: 'Button says', kind: 'text' }, v, false)], 'Add move', async () => {
+            await api('POST', '/r/workflow_transitions', { workflow_id: rec.id, from_state: s.id, to_state: target.id, label: v.label });
+            return true;
+          });
+          if (made) load();
+        });
+        window.addEventListener('pointermove', move);
+        window.addEventListener('pointerup', up);
+      });
     });
-    box.replaceChildren(h('div', { class: 'table-wrap' }, svg), h('p', { class: 'muted' }, h('a', { href: '#/r/workflow_transitions/new' }, 'Add a move')));
-  })();
+    drawLines();
+    box.replaceChildren(h('div', { class: 'table-wrap' }, svg), h('p', { class: 'muted flow-help' }, 'Drag a stage to place it, or use the arrow keys. Drag from its dot to another stage to add a move. Click a move to remove it.'));
+  });
+  load();
   return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'The flow')), box);
 }
 

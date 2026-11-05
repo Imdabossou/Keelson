@@ -110,3 +110,11 @@ Stages live beside documents, in `workflow_positions`, and never touch a documen
 
 The scan screen queues scans in `localStorage` when the browser is offline. Each has an id, recorded in `scan_receipts` in the same transaction as the scan, so a resend after a lost answer counts once.
 
+## Plant scheduling
+
+`actions::schedule_plant` clears the bookings of open orders and places them again, most urgent first, depth first so an order's parts go before it, inheriting its urgency. Each step takes the earliest finish among its work center and any in the same group.
+
+## Subcontractors
+
+A warehouse with `subcontractor_id` is stock still on your books, at someone else's premises. Production orders can take components from it with `component_warehouse_id`. Shipments refuse it, and the stock feed to shops leaves it out.
+
