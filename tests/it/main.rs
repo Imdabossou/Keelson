@@ -2,6 +2,7 @@
 //! Needs TEST_DATABASE_URL (unprivileged role) and TEST_DATABASE_ADMIN_URL (owner role); see README.
 mod access;
 mod accounting;
+mod analysis;
 mod automation;
 mod builder;
 mod contracts;

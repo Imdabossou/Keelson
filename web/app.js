@@ -1814,6 +1814,28 @@ async function groupScreen() {
 }
 
 // ---------- customer portal
+async function portalOrderPanel() {
+  const { items, sites } = await api('GET', '/portal/catalogue');
+  if (!items.length) return null;
+  const wanted = new Map();
+  const order = { reference: '', ship_to_id: sites.length ? sites[0].id : null };
+  const review = h('div', {});
+  const body = () => ({ lines: [...wanted].filter(([, q]) => Number(q) > 0).map(([item_id, qty]) => ({ item_id, qty: String(qty) })), reference: order.reference, ship_to_id: order.ship_to_id });
+  const check = guard(async () => {
+    const p = await api('POST', '/portal/orders/preview', body());
+    review.replaceChildren(h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Item'), h('th', { class: 'num' }, 'Quantity'), h('th', { class: 'num' }, 'Price'), h('th', { class: 'num' }, 'Amount'))),
+      h('tbody', {}, p.lines.map((l) => h('tr', {}, h('td', {}, l.item), h('td', { class: 'num' }, String(Number(l.qty))), h('td', { class: 'num' }, money(l.unit_price)), h('td', { class: 'num' }, money(l.amount))))))),
+      h('p', {}, `Net ${money(p.subtotal)}, VAT ${money(p.tax_total)}, total ${money(p.total)} ${p.currency}`),
+      h('button', { class: 'primary', onclick: guard(async () => { const r = await api('POST', '/portal/orders', body()); setMsg(`Order ${r.number} received.`, 'ok'); await render(); }) }, 'Place order'));
+  });
+  return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Place an order')), h('div', { class: 'panel-body' },
+    h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Code'), h('th', {}, 'Item'), h('th', {}, 'In stock'), h('th', { class: 'num' }, 'Quantity'))),
+      h('tbody', {}, items.map((i) => h('tr', {}, h('td', {}, i.sku), h('td', {}, i.name), h('td', {}, i.in_stock ? 'Yes' : 'On order'), h('td', { class: 'num' }, h('input', { type: 'number', min: 0, step: 'any', 'aria-label': `Quantity of ${i.name}`, class: 'qty-input', oninput: (e) => { wanted.set(i.id, e.target.value); review.replaceChildren(); } }))))))),
+    h('div', { class: 'form-grid' }, field({ name: 'reference', label: 'Your order number', kind: 'text' }, order, false),
+      sites.length ? h('div', { class: 'field' }, h('label', {}, 'Deliver to'), h('select', { 'aria-label': 'Deliver to', onchange: (e) => { order.ship_to_id = e.target.value; } }, sites.map((x) => h('option', { value: x.id }, x.name)))) : null),
+    h('p', {}, h('button', { onclick: check }, 'Check prices')), review));
+}
+
 async function portalScreen() {
   const d = await api('GET', '/portal/summary');
   const invTable = h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Invoices')),
@@ -1838,7 +1860,8 @@ async function portalScreen() {
     field({ name: 'description', label: 'Report a problem', kind: 'longtext' }, req, false),
     h('p', {}, h('button', { onclick: guard(async () => { const r = await api('POST', '/portal/service-requests', req); setMsg(`Request ${r.number} sent.`, 'ok'); }) }, 'Send request')),
     h('div', { class: 'log' }, d.service.map((s) => h('div', {}, `${s.number}: ${s.description || ''}`, h('div', { class: 'when' }, `${nice(s.status)}, ${fmtDate(s.date)}`))))));
-  portalShell([h('div', { class: 'tiles' }, h('div', { class: 'tile' }, h('div', { class: 'k' }, 'Your balance'), h('div', { class: 'v' }, money(d.balance)))), invTable, h('div', { class: 'two' }, orders, service), sent, help, library], `${d.customer}, with ${d.company}`);
+  const shop = await portalOrderPanel();
+  portalShell([h('div', { class: 'tiles' }, h('div', { class: 'tile' }, h('div', { class: 'k' }, 'Your balance'), h('div', { class: 'v' }, money(d.balance)))), shop, invTable, h('div', { class: 'two' }, orders, service), sent, help, library], `${d.customer}, with ${d.company}`);
 }
 
 async function portalInvoice(id) {
@@ -2060,6 +2083,7 @@ function settingsScreen() {
         try { await api('POST', '/admin/company', { working_days: list }); await loadSession(); setMsg('Saved.'); } catch (err) { e.target.checked = !e.target.checked; throw err; }
       }) }), ' ' + name)))) : null,
       can('admin.write') ? h('div', { class: 'field' }, h('label', {}, 'Keep financial records for this many years'), h('input', { type: 'number', min: 1, max: 50, 'aria-label': 'Keep financial records for this many years', value: state.meta.retention_years, onchange: guard(async (e) => { await api('POST', '/admin/company', { retention_years: Number(e.target.value) }); await loadSession(); setMsg('Saved.', 'ok'); }) })) : null,
+      can('admin.write') ? h('div', { class: 'field check' }, h('input', { type: 'checkbox', id: 'portalauto', checked: !!state.meta.portal_auto_confirm, onchange: guard(async (e) => { await api('POST', '/admin/company', { portal_auto_confirm: e.target.checked }); await loadSession(); setMsg('Saved.', 'ok'); }) }), h('label', { for: 'portalauto' }, 'Confirm customers\u2019 online orders automatically')) : null,
       can('admin.write') ? h('div', { class: 'field check' }, h('input', { type: 'checkbox', id: 'tsapprove', checked: !!state.meta.timesheet_approval, onchange: guard(async (e) => { await api('POST', '/admin/company', { timesheet_approval: e.target.checked }); await loadSession(); setMsg('Saved.'); }) }), h('label', { for: 'tsapprove' }, 'Time has to be approved before it counts')) : null,
       can('admin.write') ? field({ name: 'default_tax_code_id', label: 'Usual tax for new items, customers and vendors', kind: 'ref', target: 'tax_codes' }, usualTax, false, guard(async () => { if (usualTax.default_tax_code_id) { await api('POST', '/admin/company', { default_tax_code_id: usualTax.default_tax_code_id }); await loadSession(); setMsg('Saved.', 'ok'); } })) : null,
       can('admin.write') ? h('div', { class: 'field check' }, h('input', { type: 'checkbox', id: 'req2fa', checked: !!t.require_2fa, onchange: guard(async (e) => {

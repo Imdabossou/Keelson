@@ -10,6 +10,8 @@ use axum::extract::{Path, State};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sqlx::{Connection, PgConnection};
+use std::time::Duration;
 use uuid::Uuid;
 
 fn party(ctx: &Ctx) -> Result<Uuid> {
@@ -162,4 +164,114 @@ pub async fn articles(ctx: Ctx, State(st): State<AppState>, axum::extract::Query
     let rows: Vec<Value> = sqlx::query_scalar("select jsonb_build_object('id', id, 'title', title, 'category', category, 'body', body) from kb_articles where published and for_customers and (title ilike $1 or body ilike $1) order by category nulls last, title limit 100").bind(pattern).fetch_all(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(json!({"rows": rows})))
+}
+
+/// What this customer can order. Costs and stock figures stay in-house: only whether it's in stock.
+pub async fn catalogue(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>> {
+    party(&ctx)?;
+    let mut tx = ctx.begin(&st).await?;
+    let rows: Vec<Value> = sqlx::query_scalar(
+        "select jsonb_build_object('id', i.id, 'sku', i.sku, 'name', i.name, 'uom', i.uom,
+                'in_stock', i.type <> 'stock' or coalesce((select sum(b.qty) from stock_balances b where b.item_id = i.id), 0) > coalesce((select sum(r.reserved) from stock_reservations r where r.item_id = i.id), 0))
+         from items i where i.active and i.portal_visible order by i.name limit 1000",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let sites: Vec<Value> = sqlx::query_scalar("select jsonb_build_object('id', id, 'name', name, 'address', address) from customer_sites where party_id = $1 and active order by is_default desc, name").bind(party(&ctx)?).fetch_all(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"items": rows, "sites": sites})))
+}
+
+#[derive(Deserialize)]
+pub struct PortalLine {
+    pub item_id: Uuid,
+    pub qty: Decimal,
+}
+
+#[derive(Deserialize)]
+pub struct PortalOrder {
+    pub lines: Vec<PortalLine>,
+    pub reference: Option<String>,
+    pub ship_to_id: Option<Uuid>,
+}
+
+/// Prices are always the server's, worked out exactly as for an order keyed in-house. What the customer's browser says isn't asked.
+async fn make_portal_order(c: &mut PgConnection, ctx: &Ctx, customer: Uuid, b: &PortalOrder) -> Result<Uuid> {
+    if b.lines.is_empty() {
+        return rule("Add something to the order first.");
+    }
+    if b.lines.len() > 200 {
+        return rule("That's too many lines for one order.");
+    }
+    let mut lines = vec![];
+    for l in &b.lines {
+        if l.qty <= Decimal::ZERO || l.qty > Decimal::from(1_000_000) {
+            return rule("Enter a quantity above zero.");
+        }
+        let offered: bool = sqlx::query_scalar("select exists(select 1 from items where id = $1 and active and portal_visible)").bind(l.item_id).fetch_one(&mut *c).await?;
+        if !offered {
+            return rule("One of these items can't be ordered online.");
+        }
+        lines.push(json!({"item_id": l.item_id, "qty": l.qty.to_string()}));
+    }
+    if let Some(site) = b.ship_to_id {
+        let mine: bool = sqlx::query_scalar("select exists(select 1 from customer_sites where id = $1 and party_id = $2 and active)").bind(site).bind(customer).fetch_one(&mut *c).await?;
+        if !mine {
+            return rule("Choose one of your delivery addresses.");
+        }
+    }
+    let warehouses: Vec<Uuid> = sqlx::query_scalar("select id from warehouses limit 2").fetch_all(&mut *c).await?;
+    let warehouse = if warehouses.len() == 1 { Some(warehouses[0]) } else { None };
+    let Value::Object(body) = json!({"party_id": customer, "reference": b.reference.as_deref().map(str::trim).filter(|r| !r.is_empty()), "ship_to_id": b.ship_to_id, "warehouse_id": warehouse, "notes": "Ordered online", "lines": lines}) else {
+        return rule("That order could not be read.");
+    };
+    crate::crud::create_record(c, ctx, crate::crud::res("sales_orders")?, body).await
+}
+
+async fn priced(c: &mut PgConnection, id: Uuid) -> Result<Value> {
+    Ok(sqlx::query_scalar(
+        "select jsonb_build_object('number', o.number, 'currency', o.currency, 'subtotal', o.subtotal, 'tax_total', o.tax_total, 'total', o.total, 'status', o.status,
+                'lines', (select jsonb_agg(jsonb_build_object('item', i.name, 'sku', i.sku, 'qty', l.qty, 'unit_price', l.unit_price, 'amount', l.amount) order by l.line_no) from sales_order_lines l join items i on i.id = l.item_id where l.order_id = o.id))
+         from sales_orders o where o.id = $1",
+    )
+    .bind(id)
+    .fetch_one(&mut *c)
+    .await?)
+}
+
+/// The prices the order would have, without placing it.
+pub async fn preview(ctx: Ctx, State(st): State<AppState>, Json(b): Json<PortalOrder>) -> Result<Json<Value>> {
+    let customer = party(&ctx)?;
+    let mut tx = ctx.begin(&st).await?;
+    let id = make_portal_order(&mut tx, &ctx, customer, &b).await?;
+    let mut out = priced(&mut tx, id).await?;
+    out["number"] = Value::Null;
+    tx.rollback().await?;
+    Ok(Json(out))
+}
+
+pub async fn place_order(ctx: Ctx, State(st): State<AppState>, Json(b): Json<PortalOrder>) -> Result<Json<Value>> {
+    let customer = party(&ctx)?;
+    if ctx.read_only {
+        return Err(AppError::Forbidden("This company is not accepting requests online at the moment.".into()));
+    }
+    st.limiter.hit(&format!("portal-order:{customer}"), 30, Duration::from_secs(3600))?;
+    let mut tx = ctx.begin(&st).await?;
+    let id = make_portal_order(&mut tx, &ctx, customer, &b).await?;
+    let row = crate::crud::read_row(&mut tx, crate::crud::res("sales_orders")?, id).await?;
+    crate::webhooks::emit(&mut tx, "sales_orders", "create", id, &row).await?;
+    // Goes straight through if the company says so, nobody has to sign it off, and nothing stops it. If something does, staff see it as a draft.
+    let auto: bool = sqlx::query_scalar("select portal_auto_confirm and not exists(select 1 from approval_rules where resource = 'sales_orders' and active) from tenants where id = app_tenant()").fetch_one(&mut *tx).await?;
+    if auto {
+        let mut sp = Connection::begin(&mut *tx).await?;
+        match crate::orders::confirm_sales(&mut sp, &ctx, id).await {
+            Ok(()) => sp.commit().await?,
+            Err(AppError::Rule(_)) => sp.rollback().await?,
+            Err(e) => return Err(e),
+        }
+    }
+    let out = priced(&mut tx, id).await?;
+    gl::audit(&mut tx, &ctx, "sales_orders", Some(id), "portal order", None, None).await?;
+    tx.commit().await?;
+    Ok(Json(out))
 }

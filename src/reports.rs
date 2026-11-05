@@ -536,6 +536,88 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
     let from = p_date(q, "from", year_start())?;
     let to = p_date(q, "to", today())?;
     let (cols, sql): (Vec<Value>, String) = match name {
+        // Added up from what happened, so a movement backdated later is counted on the day it says.
+        "stock_on_date" => {
+            let on = p_date(q, "as_of", today())?;
+            (
+                vec![col("sku","SKU","text"), col("name","Item","text"), col("warehouse","Warehouse","text"), col("qty","Quantity","qty"), col("value","Value","money")],
+                format!("select i.sku, i.name, w.code as warehouse, sum(m.qty) as qty, sum(m.value) as value
+                   from stock_moves m join items i on i.id = m.item_id join warehouses w on w.id = m.warehouse_id
+                   where m.date <= '{on}' group by i.sku, i.name, w.code having sum(m.qty) <> 0 or sum(m.value) <> 0 order by i.sku, w.code"),
+            )
+        }
+        // By the cost of what went out to be sold or used. Moving it between warehouses or correcting a count isn't use.
+        "abc_analysis" => {
+            let (from, to) = (p_date(q, "from", year_start())?, p_date(q, "to", today())?);
+            (
+                vec![col("class","Class","text"), col("sku","SKU","text"), col("name","Item","text"), col("used","Cost of use","money"), col("share","Share %","qty"), col("running","Running %","qty")],
+                format!("with used as (
+                     select m.item_id, sum(-m.value) as used from stock_moves m where m.qty < 0 and m.source in ('shipment','production_orders','service_orders') and m.date between '{from}' and '{to}' group by m.item_id having sum(-m.value) > 0),
+                   ranked as (select u.*, sum(u.used) over () as total, coalesce(sum(u.used) over (order by u.used desc, u.item_id rows between unbounded preceding and 1 preceding), 0) as before from used u)
+                   select case when r.before / r.total < 0.80 then 'A' when r.before / r.total < 0.95 then 'B' else 'C' end as class,
+                          i.sku, i.name, r.used, round(100 * r.used / r.total, 2) as share, round(100 * (r.before + r.used) / r.total, 2) as running
+                   from ranked r join items i on i.id = r.item_id order by r.used desc, i.sku"),
+            )
+        }
+        "stock_turnover" => {
+            let (from, to) = (p_date(q, "from", year_start())?, p_date(q, "to", today())?);
+            let days = (to - from).num_days() + 1;
+            (
+                vec![col("sku","SKU","text"), col("name","Item","text"), col("opening","Opening value","money"), col("closing","Closing value","money"), col("used","Cost of use","money"), col("turns","Turns","qty"), col("days_cover","Days held","qty")],
+                format!("with x as (
+                     select m.item_id,
+                            coalesce(sum(m.value) filter (where m.date < '{from}'), 0) as opening,
+                            coalesce(sum(m.value) filter (where m.date <= '{to}'), 0) as closing,
+                            coalesce(sum(-m.value) filter (where m.qty < 0 and m.source in ('shipment','production_orders','service_orders') and m.date between '{from}' and '{to}'), 0) as used
+                     from stock_moves m group by m.item_id)
+                   select i.sku, i.name, x.opening, x.closing, x.used,
+                          case when x.opening + x.closing > 0 then round(x.used / ((x.opening + x.closing) / 2), 2) end as turns,
+                          case when x.used > 0 then round(((x.opening + x.closing) / 2) / x.used * {days}, 0) end as days_cover
+                   from x join items i on i.id = x.item_id where x.opening <> 0 or x.closing <> 0 or x.used <> 0 order by turns nulls first, i.sku"),
+            )
+        }
+        "dead_stock" => {
+            let days: i64 = q.get("days").and_then(|d| d.parse().ok()).filter(|d| (0..=36500).contains(d)).unwrap_or(180);
+            let since = today() - chrono::Duration::days(days);
+            (
+                vec![col("sku","SKU","text"), col("name","Item","text"), col("warehouse","Warehouse","text"), col("qty","Quantity","qty"), col("value","Value","money"), col("last_out","Last went out","date")],
+                format!("select i.sku, i.name, w.code as warehouse, b.qty, b.value, l.last_out
+                   from stock_balances b join items i on i.id = b.item_id join warehouses w on w.id = b.warehouse_id
+                   left join lateral (select max(m.date) as last_out from stock_moves m where m.item_id = b.item_id and m.warehouse_id = b.warehouse_id and m.qty < 0) l on true
+                   where b.qty > 0 and (l.last_out is null or l.last_out < '{since}')
+                     and not exists (select 1 from stock_moves m where m.item_id = b.item_id and m.warehouse_id = b.warehouse_id and m.qty > 0 and m.date >= '{since}' and l.last_out is null)
+                   order by b.value desc, i.sku"),
+            )
+        }
+        "margin_by_item" => {
+            let (from, to) = (p_date(q, "from", year_start())?, p_date(q, "to", today())?);
+            (
+                vec![col("sku","SKU","text"), col("name","Item","text"), col("net","Net sales","money"), col("cost","Cost of sales","money"), col("margin","Margin","money"), col("margin_percent","Margin %","qty")],
+                format!("with sold as (
+                     select l.item_id, sum((case when i.doc_type='credit' then -1 else 1 end) * round(l.amount * i.rate, app_base_dp())) as net
+                     from invoices i join invoice_lines l on l.invoice_id = i.id where i.side='ar' and i.status='released' and l.item_id is not null and i.date between '{from}' and '{to}' group by l.item_id),
+                   cost as (select m.item_id, sum(-m.value) as cost from stock_moves m where m.source in ('shipment','customer_returns') and m.date between '{from}' and '{to}' group by m.item_id)
+                   select t.sku, t.name, coalesce(s.net, 0) as net, coalesce(c.cost, 0) as cost, coalesce(s.net, 0) - coalesce(c.cost, 0) as margin,
+                          case when coalesce(s.net, 0) <> 0 then round(100 * (coalesce(s.net, 0) - coalesce(c.cost, 0)) / s.net, 1) end as margin_percent
+                   from sold s full join cost c on c.item_id = s.item_id join items t on t.id = coalesce(s.item_id, c.item_id) order by margin desc, t.sku"),
+            )
+        }
+        "sales_by_salesperson" => {
+            let (from, to) = (p_date(q, "from", year_start())?, p_date(q, "to", today())?);
+            (
+                vec![col("name","Salesperson","text"), col("invoices","Invoices","qty"), col("net","Net sales","money")],
+                format!("select coalesce(e.name, 'Nobody') as name, count(*) as invoices, sum((case when i.doc_type='credit' then -1 else 1 end) * round((i.total - i.tax_total) * i.rate, app_base_dp())) as net
+                   from invoices i left join employees e on e.id = i.salesperson_id where i.side='ar' and i.status='released' and i.date between '{from}' and '{to}' group by e.name order by net desc"),
+            )
+        }
+        "purchases_by_vendor" => {
+            let (from, to) = (p_date(q, "from", year_start())?, p_date(q, "to", today())?);
+            (
+                vec![col("code","Code","text"), col("name","Vendor","text"), col("bills","Bills","qty"), col("net","Net purchases","money")],
+                format!("select b.code, b.name, count(*) as bills, sum((case when i.doc_type='credit' then -1 else 1 end) * round((i.total - i.tax_total) * i.rate, app_base_dp())) as net
+                   from invoices i join business_accounts b on b.id = i.party_id where i.side='ap' and i.status='released' and i.date between '{from}' and '{to}' group by b.code, b.name order by net desc"),
+            )
+        }
         "stock_valuation" => (
             vec![col("sku","SKU","text"), col("name","Item","text"), col("warehouse","Warehouse","text"), col("qty","Quantity","qty"), col("avg_cost","Average cost","money"), col("value","Value","money")],
             "select i.sku, i.name, w.code as warehouse, b.qty, case when b.qty > 0 then round(b.value / b.qty, 4) else 0 end as avg_cost, b.value
