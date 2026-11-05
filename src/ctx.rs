@@ -19,6 +19,10 @@ pub struct Ctx {
     pub perms: Vec<String>,
     /// Trial finished: everything stays readable and exportable, but nothing can change.
     pub read_only: bool,
+    /// Set for a customer portal sign-in: the one customer this person may see.
+    pub party_id: Option<Uuid>,
+    /// Set when this session came through single sign-on, which is trusted about this company alone.
+    pub sso_locked: bool,
 }
 
 impl Ctx {
@@ -83,13 +87,25 @@ pub struct SessionUser {
     pub email: String,
     pub active_tenant: Option<Uuid>,
     pub token_hash: String,
+    /// The one company a single sign-on session is locked to.
+    pub sso_tenant: Option<Uuid>,
+}
+
+impl SessionUser {
+    /// Refuses account-wide changes from a session vouched for by one company's identity provider.
+    pub fn need_full_session(&self) -> Result<()> {
+        if self.sso_tenant.is_some() {
+            return Err(AppError::Forbidden("This is managed by your company's single sign-on.".into()));
+        }
+        Ok(())
+    }
 }
 
 pub async fn session_user(state: &AppState, headers: &HeaderMap) -> Result<SessionUser> {
     let token = session_token(headers).ok_or(AppError::Unauthorized)?;
     let hash = auth::sha256_hex(&token);
     let row = sqlx::query(
-        "select s.user_id, s.active_tenant_id, u.name, u.email from sessions s join users u on u.id = s.user_id
+        "select s.user_id, s.active_tenant_id, s.sso_tenant_id, u.name, u.email from sessions s join users u on u.id = s.user_id
          where s.token_hash = $1 and s.expires_at > now() and not u.disabled",
     )
     .bind(&hash)
@@ -100,16 +116,21 @@ pub async fn session_user(state: &AppState, headers: &HeaderMap) -> Result<Sessi
         user_id: row.get("user_id"),
         name: row.get("name"),
         email: row.get("email"),
-        active_tenant: row.get("active_tenant_id"),
+        active_tenant: row.get::<Option<Uuid>, _>("sso_tenant_id").or(row.get("active_tenant_id")),
+        sso_tenant: row.get("sso_tenant_id"),
         token_hash: hash,
     })
 }
 
 pub async fn load(state: &AppState, user_id: Uuid, name: String, tenant_id: Uuid) -> Result<Ctx> {
+    load_with(state, user_id, name, tenant_id, false).await
+}
+
+async fn load_with(state: &AppState, user_id: Uuid, name: String, tenant_id: Uuid, sso: bool) -> Result<Ctx> {
     let mut tx = db::tenant_tx(&state.pool, tenant_id, user_id).await?;
     let row = sqlx::query(
         "select r.perms, t.base_currency, t.status, t.plan_code, t.trial_ends_at < now() as trial_over, ks_dp(t.base_currency) as dp, t.require_2fa,
-                (select u.totp_enabled from users u where u.id = m.user_id) as has_2fa
+                (select u.totp_enabled from users u where u.id = m.user_id) as has_2fa, m.party_id, t.subscription_status
          from memberships m join roles r on r.id = m.role_id join tenants t on t.id = m.tenant_id
          where m.user_id = $1 and m.active",
     )
@@ -121,7 +142,8 @@ pub async fn load(state: &AppState, user_id: Uuid, name: String, tenant_id: Uuid
     if row.get::<String, _>("status") != "active" {
         return Err(AppError::Forbidden("This company is suspended.".into()));
     }
-    if row.get::<bool, _>("require_2fa") && !row.get::<bool, _>("has_2fa") {
+    // A single sign-on session has met the identity provider's own rules instead.
+    if !sso && row.get::<bool, _>("require_2fa") && !row.get::<bool, _>("has_2fa") {
         return Err(AppError::Forbidden("This company requires two-factor sign-in. Turn it on under Settings to continue.".into()));
     }
     let plan: String = row.get("plan_code");
@@ -132,7 +154,10 @@ pub async fn load(state: &AppState, user_id: Uuid, name: String, tenant_id: Uuid
         base_currency: row.get("base_currency"),
         base_dp: row.get::<i32, _>("dp") as u32,
         perms: row.get("perms"),
-        read_only: plan == "trial" && row.get::<Option<bool>, _>("trial_over").unwrap_or(false),
+        read_only: (plan == "trial" && row.get::<Option<bool>, _>("trial_over").unwrap_or(false) && row.get::<Option<String>, _>("subscription_status").is_none())
+            || matches!(row.get::<Option<String>, _>("subscription_status").as_deref(), Some("canceled" | "unpaid")),
+        party_id: row.get("party_id"),
+        sso_locked: sso,
     })
 }
 
@@ -170,6 +195,6 @@ impl FromRequestParts<AppState> for Ctx {
         check_origin(state, &parts.method, &parts.headers)?;
         let su = session_user(state, &parts.headers).await?;
         let tenant = su.active_tenant.ok_or_else(|| AppError::Forbidden("Choose a company first.".into()))?;
-        load(state, su.user_id, su.name, tenant).await
+        load_with(state, su.user_id, su.name, tenant, su.sso_tenant.is_some()).await
     }
 }

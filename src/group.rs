@@ -28,8 +28,29 @@ fn date_of(q: &HashMap<String, String>, k: &str, d: NaiveDate) -> Result<NaiveDa
     }
 }
 
+/// A single sign-on session is vouched for by one company alone, so it can never reach across to others.
+fn need_group(ctx: &Ctx) -> Result<()> {
+    if ctx.sso_locked {
+        return Err(AppError::Forbidden("Group features need a full sign-in, not single sign-on.".into()));
+    }
+    Ok(())
+}
+
+/// Another company's accounts, for choosing where an intercompany amount lands.
+pub async fn accounts(ctx: Ctx, State(st): State<AppState>, Query(q): Query<HashMap<String, String>>) -> Result<Json<Value>> {
+    need_group(&ctx)?;
+    let id = q.get("company").and_then(|s| Uuid::parse_str(s).ok()).ok_or_else(|| AppError::BadRequest("Choose a company.".into()))?;
+    let other = ctx::load(&st, ctx.user_id, ctx.user_name.clone(), id).await.map_err(|_| AppError::Forbidden("You do not have access to that company.".into()))?;
+    other.need("gl.read")?;
+    let mut tx = other.begin(&st).await?;
+    let rows: Vec<Value> = sqlx::query_scalar("select jsonb_build_object('id', id, 'label', code || ' ' || name) from accounts where active and control is null order by code").fetch_all(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"rows": rows})))
+}
+
 /// The companies this person could include in a group report.
 pub async fn companies(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>> {
+    need_group(&ctx)?;
     let mut tx = db::user_tx(&st.pool, Some(ctx.user_id)).await?;
     let ids: Vec<(Uuid, String)> = sqlx::query_as("select t.id, t.name from memberships m join tenants t on t.id = m.tenant_id where m.user_id = $1 and m.active order by t.name").bind(ctx.user_id).fetch_all(&mut *tx).await?;
     tx.commit().await?;
@@ -59,6 +80,7 @@ async fn rate_to(c: &mut sqlx::PgConnection, from: &str, parent_ccy: &str, date:
 /// Income statement or balance sheet for several companies side by side, translated into the current company's
 /// currency, with intercompany accounts eliminated. Balance sheets show the translation difference that closing rates cause.
 pub async fn report(ctx: Ctx, State(st): State<AppState>, Query(q): Query<HashMap<String, String>>) -> Result<Json<Value>> {
+    need_group(&ctx)?;
     ctx.need("gl.read")?;
     let kind = q.get("report").map(String::as_str).unwrap_or("balance_sheet");
     if !matches!(kind, "balance_sheet" | "income_statement") {
@@ -203,6 +225,7 @@ pub struct Intercompany {
 
 /// One company pays for another. Both sides post in a single transaction, so neither can exist without the other.
 pub async fn post_intercompany(ctx: Ctx, State(st): State<AppState>, Json(b): Json<Intercompany>) -> Result<Json<Value>> {
+    need_group(&ctx)?;
     ctx.need("gl.post")?;
     if b.to_company == ctx.tenant_id {
         return rule("Choose a different company.");

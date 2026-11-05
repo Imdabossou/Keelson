@@ -17,6 +17,7 @@ pub const ROLE_TEMPLATES: &[(&str, &[&str])] = &[
     ("Projects", &["projects.*", "ar.read"]),
     ("Payroll", &["payroll.*", "projects.read"]),
     ("Service", &["service.*", "inventory.read", "ar.read"]),
+    ("Customer portal", &["portal.read"]),
     ("Viewer", &["gl.read", "ar.read", "ap.read", "cash.read", "inventory.read", "sales.read", "purchasing.read", "projects.read", "crm.read", "manufacturing.read", "assets.read", "service.read"]),
 ];
 

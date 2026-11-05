@@ -1,0 +1,419 @@
+//! Single sign-on, billing, the portal and tax filing, against small stand-ins for the outside services.
+use crate::support::*;
+use axum::Router;
+use axum::http::{Request, StatusCode, header};
+use axum::routing::{get, post};
+use base64::Engine;
+use hmac::{Hmac, Mac};
+use serde_json::{Value, json};
+use sha2::Sha256;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use tower::ServiceExt;
+
+async fn serve(app: Router) -> String {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+fn with_cfg(st: &keelson::AppState, f: impl FnOnce(&mut keelson::config::Config)) -> keelson::AppState {
+    let mut s = st.clone();
+    let mut cfg = (*s.cfg).clone();
+    cfg.public_origin = Some("https://erp.test".into());
+    f(&mut cfg);
+    s.cfg = Arc::new(cfg);
+    s
+}
+
+// ---------- a stand-in identity provider
+
+#[derive(Clone, Default)]
+struct Idp {
+    issuer: Arc<Mutex<String>>,
+    claims: Arc<Mutex<Value>>,
+    last_nonce: Arc<Mutex<String>>,
+}
+
+fn id_token(claims: &Value) -> String {
+    format!("h.{}.s", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string()))
+}
+
+async fn idp() -> (String, Idp) {
+    let state = Idp::default();
+    let app = Router::new()
+        .route("/.well-known/openid-configuration", get(|axum::extract::State(s): axum::extract::State<Idp>| async move {
+            let i = s.issuer.lock().unwrap().clone();
+            axum::Json(json!({"issuer": i, "authorization_endpoint": format!("{i}/authorize"), "token_endpoint": format!("{i}/token")}))
+        }))
+        .route("/token", post(|axum::extract::State(s): axum::extract::State<Idp>, body: String| async move {
+            assert!(body.contains("code_verifier="), "PKCE must be used");
+            assert!(body.contains("client_secret=topsecret"), "the stored secret decrypts: {body}");
+            let mut claims = s.claims.lock().unwrap().clone();
+            if claims["nonce"].is_null() {
+                claims["nonce"] = json!(s.last_nonce.lock().unwrap().clone());
+            }
+            axum::Json(json!({"id_token": id_token(&claims), "access_token": "x"}))
+        }))
+        .with_state(state.clone());
+    let url = serve(app).await;
+    *state.issuer.lock().unwrap() = url.clone();
+    (url, state)
+}
+
+/// Walks the browser through start and callback. Returns the redirect target and the session cookie, if any.
+async fn sso_login(st: &keelson::AppState, company: &str, idp: &Idp, tamper_cookie: bool) -> (String, Option<String>) {
+    let app = keelson::router(st.clone());
+    let res = app.clone().oneshot(Request::builder().uri(format!("/api/auth/sso/{company}/start")).header(header::HOST, "erp.test").body(axum::body::Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(res.status(), StatusCode::SEE_OTHER, "start redirects");
+    let loc = reqwest::Url::parse(res.headers()[header::LOCATION].to_str().unwrap()).unwrap();
+    let q: HashMap<String, String> = loc.query_pairs().into_owned().collect();
+    assert_eq!(q["code_challenge_method"], "S256");
+    assert_eq!(q["redirect_uri"], "https://erp.test/api/auth/sso/callback");
+    *idp.last_nonce.lock().unwrap() = q["nonce"].clone();
+    let cookie = res.headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
+    let cookie = if tamper_cookie { "ks_sso=wrong".to_string() } else { cookie };
+    let res = app.oneshot(Request::builder().uri(format!("/api/auth/sso/callback?code=abc&state={}", q["state"])).header(header::HOST, "erp.test").header(header::COOKIE, cookie).body(axum::body::Body::empty()).unwrap()).await.unwrap();
+    let target = res.headers()[header::LOCATION].to_str().unwrap().to_string();
+    let session = res.headers().get_all(header::SET_COOKIE).iter().map(|v| v.to_str().unwrap().to_string()).find(|c| c.starts_with("ks_session=")).map(|c| c.split(';').next().unwrap().to_string());
+    (target, session)
+}
+
+#[tokio::test]
+async fn sso_links_members_provisions_new_people_and_never_takes_over_accounts() {
+    let st = with_cfg(&state().await, |c| c.allow_private_urls = true);
+    let (issuer, provider) = idp().await;
+    let mut admin = company(&st, "GBP").await;
+    let me = admin.get("/api/me").await;
+    let tenant = me["tenant"]["id"].as_str().unwrap().to_string();
+    let viewer = admin.get("/api/r/roles?limit=100").await["rows"].as_array().unwrap().iter().find(|r| r["name"] == "Viewer").unwrap()["id"].clone();
+
+    // Not set up yet: nothing there.
+    let (s, _) = anon(&st).call("GET", &format!("/api/auth/sso/{tenant}/start"), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    admin.call("PUT", "/api/admin/sso", Some(json!({"issuer":issuer,"client_id":"app","client_secret":"topsecret","default_role_id":viewer,"auto_provision":false}))).await;
+    let got = admin.get("/api/admin/sso").await;
+    assert_eq!(got["config"]["issuer"], issuer.as_str());
+    assert!(got["config"].get("client_secret_enc").is_none(), "the secret is never returned");
+
+    let exp = chrono::Utc::now().timestamp() + 300;
+    let claims = |sub: &str, email: &str| json!({"iss":issuer,"aud":"app","exp":exp,"sub":sub,"email":email,"email_verified":true,"name":"Pat"});
+
+    // A stranger is refused while automatic adding is off.
+    let new_email = format!("{}@corp.example", uuid::Uuid::new_v4());
+    *provider.claims.lock().unwrap() = claims("u1", &new_email);
+    let (target, cookie) = sso_login(&st, &tenant, &provider, false).await;
+    assert_eq!(target, "/#/sso-error/not-invited");
+    assert!(cookie.is_none());
+
+    admin.call("PUT", "/api/admin/sso", Some(json!({"issuer":issuer,"client_id":"app","default_role_id":viewer,"auto_provision":true}))).await;
+    let (target, cookie) = sso_login(&st, &tenant, &provider, false).await;
+    assert_eq!(target, "/#/");
+    let mut sso = anon(&st);
+    sso.cookie = cookie;
+    assert_eq!(sso.get("/api/me").await["sso"], true);
+    sso.get("/api/r/customers").await;
+
+    // Login CSRF: the browser that finishes must be the one that started.
+    let (target, cookie) = sso_login(&st, &tenant, &provider, true).await;
+    assert_eq!(target, "/#/sso-error/failed");
+    assert!(cookie.is_none());
+
+    // Wrong nonce and wrong audience are refused.
+    let mut bad = claims("u1", &new_email);
+    bad["nonce"] = json!("forged");
+    *provider.claims.lock().unwrap() = bad;
+    assert!(sso_login(&st, &tenant, &provider, false).await.1.is_none());
+    let mut bad = claims("u1", &new_email);
+    bad["aud"] = json!("someone-else");
+    *provider.claims.lock().unwrap() = bad;
+    assert!(sso_login(&st, &tenant, &provider, false).await.1.is_none());
+
+    // THE takeover attempt: a company's identity provider claims the email of someone in another company.
+    let mut victim = company(&st, "GBP").await;
+    let victim_email = victim.get("/api/me").await["email"].as_str().unwrap().to_string();
+    *provider.claims.lock().unwrap() = claims("attacker", &victim_email);
+    let (target, cookie) = sso_login(&st, &tenant, &provider, false).await;
+    assert_eq!(target, "/#/sso-error/not-invited", "asserting an email proves nothing about an account elsewhere");
+    assert!(cookie.is_none());
+
+    // Someone in two companies, signing in through one's provider, stays locked inside that one.
+    let mut both = company(&st, "GBP").await;
+    let both_email = both.get("/api/me").await["email"].as_str().unwrap().to_string();
+    let other_tenant = both.get("/api/me").await["tenant"]["id"].as_str().unwrap().to_string();
+    both.make("branches", json!({"code":"PRIVATE","name":"Their other company"})).await;
+    let inv = admin.post("/api/admin/invites", json!({"email":both_email,"role_id":viewer})).await;
+    both.post("/api/auth/accept-invite", json!({"token":inv["token"],"password":"correct-horse-battery"})).await;
+    *provider.claims.lock().unwrap() = claims("both-sub", &both_email);
+    let (_, cookie) = sso_login(&st, &tenant, &provider, false).await;
+    let mut locked = anon(&st);
+    locked.cookie = cookie;
+    let meinfo = locked.get("/api/me").await;
+    assert_eq!(meinfo["companies"].as_array().unwrap().len(), 1, "cannot even see the other company");
+    assert_eq!(meinfo["tenant"]["id"], tenant.as_str());
+    for (path, body) in [
+        ("/api/auth/switch", json!({"tenant_id":other_tenant})),
+        ("/api/auth/password", json!({"current":"correct-horse-battery","new":"attacker-chosen-pass"})),
+        ("/api/auth/2fa/setup", json!({})),
+        ("/api/auth/company", json!({"company":"New"})),
+    ] {
+        let (s, _) = locked.call("POST", path, Some(body)).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{path} must be refused for a single sign-on session");
+    }
+    let (s, _) = locked.call("GET", &format!("/api/group/report?companies={other_tenant}"), None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    // Their ordinary password still works, untouched.
+    let mut pw = anon(&st);
+    pw.post("/api/auth/login", json!({"email":both_email,"password":"correct-horse-battery"})).await;
+}
+
+#[tokio::test]
+async fn sso_refuses_addresses_on_private_networks() {
+    let st = with_cfg(&state().await, |c| c.allow_private_urls = false);
+    let mut admin = company(&st, "GBP").await;
+    for issuer in ["http://169.254.169.254/latest", "https://127.0.0.1:5432", "https://10.0.0.5", "http://example.com"] {
+        let (s, v) = admin.call("PUT", "/api/admin/sso", Some(json!({"issuer":issuer,"client_id":"a","client_secret":"b"}))).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{issuer}: {v}");
+    }
+}
+
+// ---------- a stand-in Stripe
+
+fn signed(secret: &str, body: &str) -> String {
+    let ts = chrono::Utc::now().timestamp();
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(format!("{ts}.{body}").as_bytes());
+    format!("t={ts},v1={}", hex::encode(mac.finalize().into_bytes()))
+}
+
+async fn webhook(st: &keelson::AppState, secret: &str, body: &Value) -> StatusCode {
+    let text = body.to_string();
+    let req = Request::builder().method("POST").uri("/api/billing/webhook").header("stripe-signature", signed(secret, &text)).header(header::HOST, "erp.test").body(axum::body::Body::from(text)).unwrap();
+    keelson::router(st.clone()).oneshot(req).await.unwrap().status()
+}
+
+#[tokio::test]
+async fn stripe_checkout_and_webhooks_drive_the_plan() {
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let s2 = seen.clone();
+    let stripe = serve(Router::new()
+        .route("/v1/checkout/sessions", post(move |headers: axum::http::HeaderMap, body: String| { let s = s2.clone(); async move {
+            assert!(headers["authorization"].to_str().unwrap().starts_with("Basic "));
+            s.lock().unwrap().push(body);
+            axum::Json(json!({"url":"https://pay.example/session"}))
+        }}))
+        .route("/v1/billing_portal/sessions", post(|| async { axum::Json(json!({"url":"https://pay.example/portal"})) }))).await;
+    let st = with_cfg(&state().await, |c| {
+        c.stripe_secret_key = Some("sk_test".into());
+        c.stripe_webhook_secret = Some("whsec_x".into());
+        c.stripe_api_base = Some(stripe.clone());
+        c.stripe_price_team = Some("price_team".into());
+        c.stripe_price_business = Some("price_biz".into());
+    });
+    let mut c = company(&st, "GBP").await;
+    let tenant = c.get("/api/me").await["tenant"]["id"].as_str().unwrap().to_string();
+    // Stripe event ids are remembered for good, so each run needs its own.
+    let eid = |n: u32| format!("evt_{tenant}_{n}");
+    let b = c.get("/api/billing").await;
+    assert_eq!(b["enabled"], true);
+    assert_eq!(b["plan"], "trial");
+
+    let (s, _) = c.call("POST", "/api/billing/portal", Some(json!({}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "nothing to manage yet");
+    let (s, _) = c.call("POST", "/api/billing/checkout", Some(json!({"plan":"trial"}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    let url = c.post("/api/billing/checkout", json!({"plan":"team"})).await;
+    assert_eq!(url["url"], "https://pay.example/session");
+    let form = seen.lock().unwrap()[0].clone();
+    assert!(form.contains("price_team") && form.contains(&tenant), "{form}");
+
+    // A forged event changes nothing, whatever it says.
+    let evt = json!({"id":eid(1),"type":"checkout.session.completed","data":{"object":{"client_reference_id":tenant,"customer":"cus_1","subscription":"sub_1","metadata":{"plan":"team"}}}});
+    assert_eq!(webhook(&st, "wrong_secret", &evt).await, StatusCode::BAD_REQUEST);
+    assert_eq!(c.get("/api/billing").await["plan"], "trial");
+
+    assert_eq!(webhook(&st, "whsec_x", &evt).await, StatusCode::OK);
+    let b = c.get("/api/billing").await;
+    assert_eq!(b["plan"], "team");
+    assert_eq!(b["subscription_status"], "active");
+    assert_eq!(c.post("/api/billing/portal", json!({})).await["url"], "https://pay.example/portal");
+
+    // Moving plan in Stripe's portal follows through. Replays do nothing.
+    let up = json!({"id":eid(2),"type":"customer.subscription.updated","data":{"object":{"id":"sub_1","status":"active","metadata":{"tenant_id":tenant},"items":{"data":[{"price":{"id":"price_biz"}}]}}}});
+    assert_eq!(webhook(&st, "whsec_x", &up).await, StatusCode::OK);
+    assert_eq!(c.get("/api/billing").await["plan"], "business");
+    assert_eq!(webhook(&st, "whsec_x", &evt).await, StatusCode::OK);
+    assert_eq!(c.get("/api/billing").await["plan"], "business", "an old event replayed does not undo a newer one");
+
+    // Cancelled: read-only, data still there, and they can still come back and pay.
+    c.make("branches", json!({"code":"B","name":"Before"})).await;
+    let gone = json!({"id":eid(3),"type":"customer.subscription.deleted","data":{"object":{"id":"sub_1","status":"canceled","metadata":{"tenant_id":tenant}}}});
+    assert_eq!(webhook(&st, "whsec_x", &gone).await, StatusCode::OK);
+    let (s, _) = c.call("POST", "/api/r/branches", Some(json!({"code":"C","name":"After"}))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!(c.get("/api/r/branches").await["total"], 1);
+    c.post("/api/billing/checkout", json!({"plan":"team"})).await;
+
+    // An event for an unknown or absent company is acknowledged and ignored.
+    let none = json!({"id":eid(4),"type":"checkout.session.completed","data":{"object":{}}});
+    assert_eq!(webhook(&st, "whsec_x", &none).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn billing_is_refused_cleanly_when_not_set_up() {
+    let st = state().await;
+    let mut c = company(&st, "GBP").await;
+    assert_eq!(c.get("/api/billing").await["enabled"], false);
+    let (s, _) = c.call("POST", "/api/billing/checkout", Some(json!({"plan":"team"}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    let req = Request::builder().method("POST").uri("/api/billing/webhook").header(header::HOST, "erp.test").body(axum::body::Body::from("{}")).unwrap();
+    assert_eq!(keelson::router(st.clone()).oneshot(req).await.unwrap().status(), StatusCode::NOT_FOUND);
+}
+
+// ---------- the customer portal
+
+#[tokio::test]
+async fn portal_shows_a_customer_only_their_own_records() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let other = w.c.make("customers", json!({"code":"C2","name":"Other customer"})).await;
+    let mine = w.c.make("ar_invoices", json!({"party_id":w.customer,"lines":[{"description":"Mine","qty":"1","unit_price":"100"}]})).await;
+    w.c.act("ar_invoices", &mine, "release", json!({})).await;
+    let theirs = w.c.make("ar_invoices", json!({"party_id":other,"lines":[{"description":"Theirs","qty":"1","unit_price":"999"}]})).await;
+    w.c.act("ar_invoices", &theirs, "release", json!({})).await;
+    let draft = w.c.make("ar_invoices", json!({"party_id":w.customer,"lines":[{"description":"Draft","qty":"1","unit_price":"5"}]})).await;
+
+    let inv = w.c.post("/api/admin/portal-invite", json!({"customer_id":w.customer,"email":"buyer@customer.example"})).await;
+    let mut p = anon(&st);
+    p.post("/api/auth/accept-invite", json!({"token":inv["token"],"name":"Buyer","password":"correct-horse-battery"})).await;
+    assert_eq!(p.get("/api/me").await["portal"], true);
+
+    let sum = p.get("/api/portal/summary").await;
+    assert_eq!(sum["customer"], "Customer One");
+    assert_eq!(sum["invoices"].as_array().unwrap().len(), 1, "only released, only theirs");
+    assert_eq!(num(&sum["balance"]), d("100"));
+    assert_eq!(p.get(&format!("/api/portal/invoices/{mine}")).await["lines"][0]["description"], "Mine");
+    for id in [&theirs, &draft] {
+        let (s, _) = p.call("GET", &format!("/api/portal/invoices/{id}"), None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+    }
+
+    // None of the staff system is reachable: every screen, picker, report and admin route is refused.
+    for r in keelson::meta::RESOURCES.iter() {
+        let (s, _) = p.call("GET", &format!("/api/r/{}", r.name), None).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "list {}", r.name);
+        let (s, _) = p.call("GET", &format!("/api/r/{}/lookup", r.name), None).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "lookup {}", r.name);
+        let (s, _) = p.call("GET", &format!("/api/r/{}/export.csv", r.name), None).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "export {}", r.name);
+    }
+    for r in keelson::meta::REPORTS.iter() {
+        let (s, _) = p.call("GET", &format!("/api/reports/{}", r.name), None).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "report {}", r.name);
+    }
+    for path in ["/api/admin/export", "/api/billing", "/api/hmrc", "/api/admin/sso", "/api/group/report?companies=x"] {
+        let (s, _) = p.call("GET", path, None).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{path}");
+    }
+    let meta = p.get("/api/meta").await;
+    assert!(meta["resources"].as_array().unwrap().is_empty());
+    let dash = p.get("/api/dashboard").await;
+    assert!(dash["tiles"].as_array().unwrap().is_empty());
+
+    let req = p.post("/api/portal/service-requests", json!({"description":"Broken hinge"})).await;
+    let list = w.c.get("/api/r/service_orders").await;
+    assert_eq!(list["rows"][0]["number"], req["number"]);
+    assert_eq!(list["rows"][0]["party_id"], w.customer.as_str());
+    assert_eq!(list["rows"][0]["status"], "draft");
+
+    // Staff accounts have no customer, so they get no portal view by accident. And a customer from elsewhere cannot be invited.
+    let (s, _) = w.c.call("GET", "/api/portal/summary", None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let mut stranger = world(&st).await;
+    let (s, _) = stranger.c.call("POST", "/api/admin/portal-invite", Some(json!({"customer_id":w.customer,"email":"x@y.example"}))).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+// ---------- a stand-in HMRC
+
+#[tokio::test]
+async fn vat_return_is_filed_with_hmrc_once() {
+    type Filing = (Value, HashMap<String, String>);
+    let filed: Arc<Mutex<Vec<Filing>>> = Arc::default();
+    let refuse = Arc::new(Mutex::new(false));
+    let (f2, r2) = (filed.clone(), refuse.clone());
+    let hmrc = serve(Router::new()
+        .route("/oauth/token", post(|body: String| async move {
+            assert!(body.contains("client_secret=hmrc-secret"));
+            axum::Json(json!({"access_token": if body.contains("refresh_token=") { "fresh" } else { "first" }, "refresh_token":"r1", "expires_in": if body.contains("grant_type=refresh_token") { 3600 } else { 0 }}))
+        }))
+        .route("/organisations/vat/{vrn}/obligations", get(|| async { axum::Json(json!({"obligations":[{"periodKey":"26A1","status":"O"}]})) }))
+        .route("/organisations/vat/{vrn}/returns", post(move |axum::extract::Path(vrn): axum::extract::Path<String>, headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| { let (f, r) = (f2.clone(), r2.clone()); async move {
+            assert_eq!(vrn, "123456789");
+            if *r.lock().unwrap() {
+                return (StatusCode::FORBIDDEN, axum::Json(json!({"code":"DUPLICATE_SUBMISSION","message":"Already submitted"})));
+            }
+            let h: HashMap<String, String> = headers.iter().map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string())).collect();
+            f.lock().unwrap().push((body, h));
+            (StatusCode::CREATED, axum::Json(json!({"formBundleNumber":"FB-1234"})))
+        }}))).await;
+    let st = with_cfg(&state().await, |c| {
+        c.hmrc_client_id = Some("hmrc-id".into());
+        c.hmrc_client_secret = Some("hmrc-secret".into());
+        c.hmrc_api_base = Some(hmrc.clone());
+    });
+    let mut w = world(&st).await;
+    let today = chrono::Local::now().date_naive();
+    let inv = w.c.make("ar_invoices", json!({"party_id":w.customer,"lines":[{"description":"S","qty":"1","unit_price":"1000.50","tax_code_id":w.std}]})).await;
+    w.c.act("ar_invoices", &inv, "release", json!({})).await;
+    let ret = w.c.make("tax_returns", json!({"from_date":today,"to_date":today,"period_key":"26A1"})).await;
+    let (s, v) = w.c.act_raw("tax_returns", &ret, "file", json!({})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "not connected yet: {v}");
+
+    let (s, _) = w.c.call("POST", "/api/hmrc/settings", Some(json!({"vrn":"12345"}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    w.c.post("/api/hmrc/settings", json!({"vrn":"GB 123 4567 89"})).await;
+    let url = w.c.post("/api/hmrc/connect", json!({})).await["url"].as_str().unwrap().to_string();
+    let q: HashMap<String, String> = reqwest::Url::parse(&url).unwrap().query_pairs().into_owned().collect();
+    assert!(q["scope"].contains("write:vat"));
+
+    // Someone else cannot complete the connection with this person's state.
+    let mut other = company(&st, "GBP").await;
+    let (s, _) = other.call("GET", &format!("/api/hmrc/callback?code=c&state={}", q["state"]), None).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    let (s, v) = w.c.call("GET", &format!("/api/hmrc/callback?code=c&state={}", q["state"]), None).await;
+    assert_eq!(s, StatusCode::SEE_OTHER, "{v}");
+    assert_eq!(w.c.get("/api/hmrc").await["connected"], true);
+
+    // The first token expired at once, so this also proves refreshing.
+    assert_eq!(w.c.get("/api/hmrc/obligations").await["obligations"][0]["periodKey"], "26A1");
+
+    let (s, v) = w.c.act_raw("tax_returns", &ret, "file", json!({})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "must be final first: {v}");
+    w.c.act("tax_returns", &ret, "finalise", json!({})).await;
+    *refuse.lock().unwrap() = true;
+    let (s, v) = w.c.act_raw("tax_returns", &ret, "file", json!({})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(v["error"].as_str().unwrap().contains("Already submitted"), "HMRC's reason is shown: {v}");
+    assert_eq!(w.c.read("tax_returns", &ret).await["status"], "final", "a refusal changes nothing");
+    *refuse.lock().unwrap() = false;
+
+    let done = w.c.act("tax_returns", &ret, "file", json!({})).await;
+    assert_eq!(done["record"]["status"], "filed");
+    assert_eq!(done["record"]["filing_reference"], "FB-1234");
+    let sent = filed.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    let (body, headers) = &sent[0];
+    assert_eq!(body["periodKey"], "26A1");
+    assert_eq!(num(&body["vatDueSales"]), d("200.10"));
+    assert_eq!(num(&body["netVatDue"]), d("200.10"));
+    assert_eq!(body["totalValueSalesExVAT"].to_string(), "1001", "whole pounds, as HMRC requires");
+    assert_eq!(body["finalised"], true);
+    assert_eq!(headers["accept"], "application/vnd.hmrc.1.0+json");
+    assert_eq!(headers["gov-client-connection-method"], "WEB_APP_VIA_SERVER");
+    assert_eq!(headers["authorization"], "Bearer fresh");
+    let (s, _) = w.c.act_raw("tax_returns", &ret, "file", json!({})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "filed once");
+    assert_eq!(filed.lock().unwrap().len(), 1);
+}

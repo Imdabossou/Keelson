@@ -744,17 +744,114 @@ async function groupScreen() {
     return h('span', {}, h('input', { type: 'checkbox', id, checked: true, onchange: (e) => { if (e.target.checked) chosen.add(c.id); else chosen.delete(c.id); } }), ' ', h('label', { for: id }, `${c.name} (${c.base_currency})`));
   })));
   const ic = { to_company: '', date: today(), description: '', amount: '', from_account: null, to_account: null, rate: '' };
+  const theirAccount = h('select', { 'aria-label': 'Their account', onchange: (e) => { ic.to_account = e.target.value || null; } });
   const others = list.rows.filter((r) => r.can_post && state.me.tenant && r.id !== state.me.tenant.id);
   const icPanel = others.length && can('gl.post') ? h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Record an intercompany payment')), h('div', { class: 'panel-body' }, h('div', { class: 'form-grid' },
-    h('div', { class: 'field' }, h('label', {}, 'On behalf of'), h('select', { onchange: (e) => { ic.to_company = e.target.value; } }, h('option', { value: '' }, ''), others.map((o) => h('option', { value: o.id }, o.name)))),
+    h('div', { class: 'field' }, h('label', {}, 'On behalf of'), h('select', { onchange: guard(async (e) => {
+      ic.to_company = e.target.value; ic.to_account = null;
+      const d = e.target.value ? await api('GET', '/group/accounts' + qs({ company: e.target.value })) : { rows: [] };
+      theirAccount.replaceChildren(h('option', { value: '' }, ''), ...d.rows.map((a) => h('option', { value: a.id }, a.label)));
+    }) }, h('option', { value: '' }, ''), others.map((o) => h('option', { value: o.id }, o.name)))),
     field({ name: 'date', label: 'Date', kind: 'date' }, ic, false), field({ name: 'description', label: 'Description', kind: 'text' }, ic, false), field({ name: 'amount', label: 'Amount', kind: 'money' }, ic, false),
     field({ name: 'from_account', label: 'Paid from, this company', kind: 'ref', target: 'accounts' }, ic, false),
-    h('div', { class: 'field' }, h('label', {}, 'Charged to, their account id'), h('input', { type: 'text', 'aria-label': 'Their account', oninput: (e) => { ic.to_account = e.target.value; } })),
+    h('div', { class: 'field' }, h('label', {}, 'Charged to, in their books'), theirAccount),
     field({ name: 'rate', label: 'Their currency per one of ours', kind: 'decimal' }, ic, false),
     h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('button', { onclick: guard(async () => { await api('POST', '/group/intercompany', { ...ic, rate: ic.rate || null }); setMsg('Posted in both companies.', 'ok'); run(); }) }, 'Post in both'))))) : null;
   shell([h('form', { class: 'params', onsubmit: (e) => { e.preventDefault(); run(); } }, reportField,
     field({ name: 'from', label: 'From (income statement)', kind: 'date' }, vals, false), field({ name: 'to', label: 'To', kind: 'date' }, vals, false), picks, h('button', { class: 'primary', type: 'submit' }, 'Run')), holder, icPanel], { title: 'Group reports' });
   run();
+}
+
+// ---------- customer portal
+async function portalScreen() {
+  const d = await api('GET', '/portal/summary');
+  const invTable = h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Invoices')),
+    d.invoices.length ? h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Number'), h('th', {}, 'Date'), h('th', {}, 'Due'), h('th', { class: 'n' }, 'Total'), h('th', { class: 'n' }, 'Still to pay'))),
+      h('tbody', {}, d.invoices.map((i) => h('tr', { class: 'link', tabindex: 0, onclick: () => go(`#/portal/invoice/${i.id}`) }, h('td', {}, i.number), h('td', {}, fmtDate(i.date)), h('td', {}, fmtDate(i.due_date)), h('td', { class: 'n' }, `${money(i.total, i.currency)} ${i.currency}`), h('td', { class: 'n' }, money(i.open_balance, i.currency)))))))
+      : h('div', { class: 'empty' }, 'No invoices yet.'));
+  const orders = h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Orders')),
+    d.orders.length ? h('div', { class: 'table-wrap' }, h('table', {}, h('tbody', {}, d.orders.map((o) => h('tr', {}, h('td', {}, o.number), h('td', {}, fmtDate(o.date)), h('td', {}, statusTag(o.status)), h('td', { class: 'n' }, `${money(o.total, o.currency)} ${o.currency}`)))))) : h('div', { class: 'empty' }, 'No orders yet.'));
+  const req = { description: '' };
+  const service = h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Service')), h('div', { class: 'panel-body' },
+    field({ name: 'description', label: 'Report a problem', kind: 'longtext' }, req, false),
+    h('p', {}, h('button', { onclick: guard(async () => { const r = await api('POST', '/portal/service-requests', req); setMsg(`Request ${r.number} sent.`, 'ok'); }) }, 'Send request')),
+    h('div', { class: 'log' }, d.service.map((s) => h('div', {}, `${s.number}: ${s.description || ''}`, h('div', { class: 'when' }, `${nice(s.status)}, ${fmtDate(s.date)}`))))));
+  portalShell([h('div', { class: 'tiles' }, h('div', { class: 'tile' }, h('div', { class: 'k' }, 'Your balance'), h('div', { class: 'v' }, money(d.balance)))), invTable, h('div', { class: 'two' }, orders, service)], `${d.customer}, with ${d.company}`);
+}
+
+async function portalInvoice(id) {
+  const r = await api('GET', `/portal/invoices/${id}`);
+  const cur = r.currency;
+  portalShell(h('div', { class: 'paper' }, h('div', { class: 'big' }, `${r.doc_type === 'credit' ? 'Credit note' : 'Invoice'} ${r.number}`),
+    h('p', { class: 'muted' }, `Date ${fmtDate(r.date)}`, r.due_date ? `, due ${fmtDate(r.due_date)}` : ''),
+    h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Description'), h('th', { class: 'n' }, 'Quantity'), h('th', { class: 'n' }, 'Tax'), h('th', { class: 'n' }, 'Amount'))),
+      h('tbody', {}, r.lines.map((l) => h('tr', {}, h('td', {}, l.description || ''), h('td', { class: 'n' }, qty(l.qty)), h('td', { class: 'n' }, money(l.tax_amount, cur)), h('td', { class: 'n' }, money(l.amount, cur)))))),
+    h('div', { class: 'totals' }, h('div', { class: 'grand' }, h('span', {}, `Total ${cur}`), h('span', {}, money(r.total, cur))), h('div', {}, h('span', {}, 'Still to pay'), h('span', {}, money(r.open_balance, cur))))), r.number, '#/');
+}
+
+function portalShell(content, title, back) {
+  $app.replaceChildren(h('main', { class: 'main' }, h('div', { class: 'bar' }, h('div', { class: 'bar-row' }, back ? h('a', { class: 'btn', href: back }, 'Back') : h('span', { class: 'wordmark' }, 'Keelson'),
+    h('div', { class: 'bar-title' }, h('h1', {}, title)), h('div', { class: 'bar-actions' }, h('button', { onclick: guard(async () => { await api('POST', '/auth/logout', {}); state.me = null; go('#/login'); }) }, 'Sign out'))),
+    h('div', { id: 'msg', class: 'msg', role: 'status' })), h('div', { class: 'content' }, content)));
+}
+
+// ---------- settings panels for connected services
+function billingPanel() {
+  const body = h('div', { class: 'panel-body' }, 'Loading');
+  guard(async () => {
+    const b = await api('GET', '/billing');
+    const open = (path, data) => guard(async () => { const r = await api('POST', path, data); location.href = r.url; });
+    body.replaceChildren(
+      h('p', {}, `Plan: ${nice(b.plan)}`, b.subscription_status ? `, subscription ${nice(b.subscription_status)}` : ''),
+      b.enabled ? h('div', { class: 'toolbar' },
+        b.plans.filter((p) => p.code !== 'trial').map((p) => h('button', { onclick: open('/billing/checkout', { plan: p.code }) }, `${p.name}: up to ${p.max_users} users, ${(p.monthly_price_cents / 100).toFixed(2)} a month`)),
+        b.has_customer ? h('button', { onclick: open('/billing/portal', {}) }, 'Manage payment and invoices') : null) : h('p', { class: 'when' }, 'Online billing is not set up on this server.'));
+  })();
+  return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Plan and billing')), body);
+}
+
+function ssoPanel() {
+  const body = h('div', { class: 'panel-body' }, 'Loading');
+  guard(async () => {
+    const d = await api('GET', '/admin/sso');
+    const c = d.config || {};
+    const v = { issuer: c.issuer || '', client_id: c.client_id || '', client_secret: '', default_role_id: c.default_role_id || null, auto_provision: !!c.auto_provision, enabled: c.enabled !== false };
+    body.replaceChildren(
+      h('p', {}, 'Give your identity provider this redirect address:'), h('div', { class: 'secret' }, d.callback_url),
+      h('p', {}, 'Your people sign in from:'), h('div', { class: 'secret' }, d.login_url), h('p', {}),
+      h('div', { class: 'form-grid' },
+        field({ name: 'issuer', label: 'Issuer address', kind: 'text' }, v, false), field({ name: 'client_id', label: 'Client ID', kind: 'text' }, v, false),
+        field({ name: 'client_secret', label: c.issuer ? 'Client secret, blank to keep' : 'Client secret', kind: 'text' }, v, false),
+        field({ name: 'default_role_id', label: 'Role for new people', kind: 'ref', target: 'roles' }, v, false),
+        field({ name: 'auto_provision', label: 'Add new people automatically', kind: 'bool' }, v, false), field({ name: 'enabled', label: 'On', kind: 'bool' }, v, false),
+        h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('button', { onclick: guard(async () => { await api('PUT', '/admin/sso', v); setMsg('Single sign-on saved.', 'ok'); }) }, 'Save single sign-on'))));
+  })();
+  return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Single sign-on')), body);
+}
+
+function hmrcPanel() {
+  const body = h('div', { class: 'panel-body' }, 'Loading');
+  guard(async () => {
+    const d = await api('GET', '/hmrc');
+    const v = { vrn: d.vrn || '' };
+    if (!d.enabled) { body.replaceChildren(h('p', { class: 'when' }, 'Filing with HMRC is not set up on this server. Returns can still be worked out and exported.')); return; }
+    body.replaceChildren(h('div', { class: 'form-grid' }, field({ name: 'vrn', label: 'VAT registration number', kind: 'text' }, v, false),
+      h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('button', { onclick: guard(async () => { await api('POST', '/hmrc/settings', v); setMsg('VAT number saved.', 'ok'); }) }, 'Save VAT number')),
+      h('div', { class: 'field' }, h('label', {}, d.connected ? 'Connected to HMRC' : 'Not connected'), h('button', { onclick: guard(async () => { const r = await api('POST', '/hmrc/connect', {}); location.href = r.url; }) }, d.connected ? 'Reconnect to HMRC' : 'Connect to HMRC'))));
+  })();
+  return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Tax filing')), body);
+}
+
+function portalInvitePanel() {
+  const v = { customer_id: null, email: '' };
+  const link = h('div', { class: 'secret', hidden: true });
+  return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Invite a customer to the portal')), h('div', { class: 'panel-body' }, h('div', { class: 'form-grid' },
+    field({ name: 'customer_id', label: 'Customer', kind: 'ref', target: 'customers' }, v, false), field({ name: 'email', label: 'Their email', kind: 'text' }, v, false),
+    h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('button', { onclick: guard(async () => {
+      const d = await api('POST', '/admin/portal-invite', v);
+      link.textContent = location.origin + d.path; link.hidden = false;
+      setMsg(d.emailed ? 'Invitation emailed.' : 'Invitation created. Send them this link.', 'ok');
+    }) }, 'Create invitation link'))), h('p', {}, link)));
 }
 
 function settingsScreen() {
@@ -770,7 +867,7 @@ function settingsScreen() {
       h('div', { class: 'field' }, h('label', {}, ' '), h('button', { onclick: guard(async () => { await api('POST', '/auth/password', pw); setMsg('Password changed. Other devices are signed out.', 'ok'); }) }, 'Change password')))
   )));
   panels[0].querySelectorAll('input[aria-label$="password"]').forEach((i) => { i.type = 'password'; i.autocomplete = 'off'; });
-  panels.push(twoFactorPanel());
+  if (!state.me.sso) panels.push(twoFactorPanel());
   if (t) {
     panels.push(h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Company')), h('div', { class: 'panel-body' }, h('div', { class: 'form-grid' },
       h('div', { class: 'field' }, h('label', {}, 'Name'), h('div', { class: 'value' }, t.name)),
@@ -787,6 +884,9 @@ function settingsScreen() {
     field({ name: 'company', label: 'Company name', kind: 'text' }, newCo, false),
     field({ name: 'base_currency', label: 'Base currency', kind: 'ref', target: 'currencies' }, { ...newCo, base_currency__label: 'GBP' }, false, (f, v) => { newCo.base_currency = v; }),
     h('div', { class: 'field' }, h('label', {}, ' '), h('button', { onclick: guard(async () => { await api('POST', '/auth/company', newCo); await loadSession(); go('#/'); }) }, 'Create company'))))));
+  if (can('admin.read') && t) panels.push(billingPanel());
+  if (can('gl.read') && t) panels.push(hmrcPanel());
+  if (can('admin.write')) panels.push(ssoPanel(), portalInvitePanel());
   if (can('admin.write')) {
     const inv = { email: '', role_id: null };
     const linkBox = h('div', { class: 'secret', hidden: true });
@@ -921,6 +1021,11 @@ async function render() {
     if (seg[0] === 'invite') return inviteScreen(seg[1]);
     if (seg[0] === 'reset') return resetScreen(seg[1]);
     if (seg[0] === 'verify') return verifyScreen(seg[1]);
+    if (seg[0] === 'sso-error') {
+      const why = seg[1] === 'not-invited' ? 'You have not been given access to this company yet. Ask its administrator to invite you.' : 'Single sign-on did not finish. Try again, or ask your administrator to check the setup.';
+      $app.replaceChildren(h('div', { class: 'auth' }, h('div', { class: 'auth-box' }, h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, h('h1', {}, 'Could not sign you in'), h('p', {}, why), h('a', { href: '#/login' }, 'Back to sign in'))))));
+      return;
+    }
     if (seg[0] === 'forgot' && !state.me) return forgotScreen();
     if (seg[0] === 'signup' && !state.me) return signupScreen();
     if (!state.me) {
@@ -932,6 +1037,10 @@ async function render() {
     if (seg[0] === 'login' || seg[0] === 'signup') { location.hash = '#/'; return; }
     if (token !== renderToken) return;
     if (!state.me.tenant) return settingsScreen();
+    if (state.me.portal) {
+      if (seg[0] === 'portal' && seg[1] === 'invoice') return await portalInvoice(seg[2]);
+      return await portalScreen();
+    }
     if (!seg.length) return await dashboard();
     if (seg[0] === 'settings') return settingsScreen();
     if (seg[0] === 'group') return await groupScreen();

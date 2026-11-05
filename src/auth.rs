@@ -103,6 +103,58 @@ fn client_ip(state: &AppState, headers: &HeaderMap) -> String {
     "direct".into()
 }
 
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+pub fn session_cookie(state: &AppState, token: &str) -> HeaderValue {
+    set_cookie(state, token, SESSION_DAYS as i64 * 86400)
+}
+
+/// A session locked to one company: what single sign-on hands out.
+pub async fn start_sso_session(state: &AppState, user: Uuid, company: Uuid) -> Result<String> {
+    let token = new_token();
+    sqlx::query("insert into sessions (token_hash, user_id, active_tenant_id, sso_tenant_id, expires_at) values ($1,$2,$3,$3, now() + make_interval(days => $4))")
+        .bind(sha256_hex(&token))
+        .bind(user)
+        .bind(company)
+        .bind(SESSION_DAYS)
+        .execute(&state.pool)
+        .await?;
+    Ok(token)
+}
+
+/// Invites someone to see one customer's records in the portal. Portal people do not count towards staff users.
+pub async fn create_portal_invite(ctx: &Ctx, state: &AppState, customer: Uuid, email: &str) -> Result<Value> {
+    let email = email.trim().to_lowercase();
+    if !valid_email(&email) {
+        return rule("Enter a valid email address.");
+    }
+    let mut tx = ctx.begin(state).await?;
+    let is_customer: Option<bool> = sqlx::query_scalar("select is_customer from business_accounts where id = $1").bind(customer).fetch_optional(&mut *tx).await?;
+    if is_customer != Some(true) {
+        return Err(AppError::NotFound);
+    }
+    let role: Uuid = sqlx::query_scalar("select id from roles where name = 'Customer portal'").fetch_one(&mut *tx).await?;
+    let token = new_token();
+    sqlx::query("insert into invites (email, role_id, token_hash, expires_at, party_id) values ($1,$2,$3, now() + interval '7 days',$4)")
+        .bind(&email)
+        .bind(role)
+        .bind(sha256_hex(&token))
+        .bind(customer)
+        .execute(&mut *tx)
+        .await?;
+    crate::gl::audit(&mut tx, ctx, "invites", None, "portal invite", None, Some(&json!({"email": email}))).await?;
+    tx.commit().await?;
+    let path = format!("/#/invite/{token}");
+    let mut emailed = false;
+    if let Some(origin) = state.cfg.public_origin.as_ref().filter(|_| state.mailer.enabled()) {
+        let body = format!("You have been invited to see your account online. Use this link within 7 days:\n\n{origin}{path}");
+        emailed = state.mailer.send(&email, "See your account online", body).await.is_ok();
+    }
+    Ok(json!({"token": token, "path": path, "emailed": emailed}))
+}
+
 fn set_cookie(state: &AppState, value: &str, max_age: i64) -> HeaderValue {
     let secure = if state.cfg.secure_cookies { "; Secure" } else { "" };
     HeaderValue::from_str(&format!("{COOKIE}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}")).expect("cookie is ascii")
@@ -315,6 +367,7 @@ pub async fn totp_verify(State(state): State<AppState>, headers: HeaderMap, Json
 pub async fn totp_setup(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>> {
     ctx::check_origin(&state, &axum::http::Method::POST, &headers)?;
     let su = ctx::session_user(&state, &headers).await?;
+    su.need_full_session()?;
     let enabled: bool = sqlx::query_scalar("select totp_enabled from users where id = $1").bind(su.user_id).fetch_one(&state.pool).await?;
     if enabled {
         return rule("Two-factor sign-in is already on. Turn it off first to set up a new device.");
@@ -336,6 +389,7 @@ pub struct CodeBody {
 pub async fn totp_enable(State(state): State<AppState>, headers: HeaderMap, Json(b): Json<CodeBody>) -> Result<Json<Value>> {
     ctx::check_origin(&state, &axum::http::Method::POST, &headers)?;
     let su = ctx::session_user(&state, &headers).await?;
+    su.need_full_session()?;
     state.limiter.hit(&format!("2fa:{}", su.user_id), 10, Duration::from_secs(300))?;
     let mut tx = state.pool.begin().await?;
     if !check_second_factor(&state, &mut tx, su.user_id, &b.code).await? {
@@ -364,6 +418,7 @@ pub struct Disable2fa {
 pub async fn totp_disable(State(state): State<AppState>, headers: HeaderMap, Json(b): Json<Disable2fa>) -> Result<Json<Value>> {
     ctx::check_origin(&state, &axum::http::Method::POST, &headers)?;
     let su = ctx::session_user(&state, &headers).await?;
+    su.need_full_session()?;
     state.limiter.hit(&format!("2fa:{}", su.user_id), 10, Duration::from_secs(300))?;
     let hash: String = sqlx::query_scalar("select password_hash from users where id = $1").bind(su.user_id).fetch_one(&state.pool).await?;
     if !verify_password(b.password, hash).await {
@@ -414,18 +469,19 @@ pub async fn me(State(state): State<AppState>, headers: HeaderMap) -> Result<Jso
     let mut tx = db::user_tx(&state.pool, Some(su.user_id)).await?;
     let companies: Value = sqlx::query_scalar(
         "select coalesce(jsonb_agg(jsonb_build_object('id', t.id, 'name', t.name) order by t.name), '[]'::jsonb)
-         from memberships m join tenants t on t.id = m.tenant_id where m.user_id = $1 and m.active",
+         from memberships m join tenants t on t.id = m.tenant_id where m.user_id = $1 and m.active and ($2::uuid is null or t.id = $2)",
     )
     .bind(su.user_id)
+    .bind(su.sso_tenant)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
     let two_factor: bool = sqlx::query_scalar("select totp_enabled from users where id = $1").bind(su.user_id).fetch_one(&state.pool).await?;
-    let mut out = json!({"id": su.user_id, "name": su.name, "email": su.email, "companies": companies, "tenant": null, "perms": [], "two_factor": two_factor});
+    let mut out = json!({"id": su.user_id, "name": su.name, "email": su.email, "companies": companies, "tenant": null, "perms": [], "two_factor": two_factor, "sso": su.sso_tenant.is_some()});
     if let Some(t) = su.active_tenant {
         let mut tx = db::tenant_tx(&state.pool, t, su.user_id).await?;
         let row = sqlx::query(
-            "select t.name, t.base_currency, ks_dp(t.base_currency) as dp, t.plan_code, t.trial_ends_at, t.require_2fa, r.perms, r.name as role
+            "select t.name, t.base_currency, ks_dp(t.base_currency) as dp, t.plan_code, t.trial_ends_at, t.require_2fa, r.perms, r.name as role, m.party_id
              from tenants t join memberships m on m.tenant_id = t.id join roles r on r.id = m.role_id
              where t.id = $1 and m.user_id = $2 and m.active",
         )
@@ -441,6 +497,7 @@ pub async fn me(State(state): State<AppState>, headers: HeaderMap) -> Result<Jso
                 "trial_ends_at": r.get::<Option<chrono::DateTime<chrono::Utc>>,_>("trial_ends_at"),
             });
             out["perms"] = json!(r.get::<Vec<String>, _>("perms"));
+            out["portal"] = json!(r.get::<Option<Uuid>, _>("party_id").is_some());
         }
     }
     Ok(Json(out))
@@ -454,6 +511,7 @@ pub struct Switch {
 pub async fn switch(State(state): State<AppState>, headers: HeaderMap, Json(b): Json<Switch>) -> Result<Json<Value>> {
     ctx::check_origin(&state, &axum::http::Method::POST, &headers)?;
     let su = ctx::session_user(&state, &headers).await?;
+    su.need_full_session()?;
     let mut tx = db::user_tx(&state.pool, Some(su.user_id)).await?;
     let ok: Option<i32> = sqlx::query_scalar("select 1 from memberships where user_id = $1 and tenant_id = $2 and active")
         .bind(su.user_id)
@@ -477,6 +535,7 @@ pub struct NewCompany {
 pub async fn new_company(State(state): State<AppState>, headers: HeaderMap, Json(b): Json<NewCompany>) -> Result<Json<Value>> {
     ctx::check_origin(&state, &axum::http::Method::POST, &headers)?;
     let su = ctx::session_user(&state, &headers).await?;
+    su.need_full_session()?;
     if b.company.trim().is_empty() {
         return rule("Enter a company name.");
     }
@@ -496,6 +555,7 @@ pub struct ChangePassword {
 pub async fn change_password(State(state): State<AppState>, headers: HeaderMap, Json(b): Json<ChangePassword>) -> Result<Json<Value>> {
     ctx::check_origin(&state, &axum::http::Method::POST, &headers)?;
     let su = ctx::session_user(&state, &headers).await?;
+    su.need_full_session()?;
     state.limiter.hit(&format!("pw:{}", su.user_id), 10, Duration::from_secs(300))?;
     check_password_rules(&b.new)?;
     let hash: String = sqlx::query_scalar("select password_hash from users where id = $1").bind(su.user_id).fetch_one(&state.pool).await?;
@@ -523,7 +583,7 @@ pub async fn create_invite(ctx: Ctx, State(state): State<AppState>, Json(b): Jso
     }
     let mut tx = ctx.begin(&state).await?;
     let (used, max): (i64, i32) = sqlx::query_as(
-        "select (select count(*) from memberships where active) + (select count(*) from invites where accepted_at is null and expires_at > now()),
+        "select (select count(*) from memberships where active and party_id is null) + (select count(*) from invites where accepted_at is null and expires_at > now() and party_id is null),
                 p.max_users from tenants t join plans p on p.code = t.plan_code where t.id = $1",
     )
     .bind(ctx.tenant_id)
@@ -566,7 +626,7 @@ pub async fn accept_invite(State(state): State<AppState>, headers: HeaderMap, Js
     let hash = sha256_hex(&b.token);
     let mut tx = state.pool.begin().await?;
     sqlx::query("select set_config('app.lookup_hash', $1, true)").bind(&hash).execute(&mut *tx).await?;
-    let inv = sqlx::query("select tenant_id, id, email, role_id from invites where token_hash = $1 and accepted_at is null and expires_at > now()")
+    let inv = sqlx::query("select tenant_id, id, email, role_id, party_id from invites where token_hash = $1 and accepted_at is null and expires_at > now()")
         .bind(&hash)
         .fetch_optional(&mut *tx)
         .await?
@@ -595,9 +655,10 @@ pub async fn accept_invite(State(state): State<AppState>, headers: HeaderMap, Js
                 .await?
         }
     };
-    sqlx::query("insert into memberships (user_id, role_id) values ($1,$2) on conflict (tenant_id, user_id) do update set active = true, role_id = excluded.role_id")
+    sqlx::query("insert into memberships (user_id, role_id, party_id) values ($1,$2,$3) on conflict (tenant_id, user_id) do update set active = true, role_id = excluded.role_id, party_id = excluded.party_id")
         .bind(user)
         .bind(inv.get::<Uuid, _>("role_id"))
+        .bind(inv.get::<Option<Uuid>, _>("party_id"))
         .execute(&mut *tx)
         .await?;
     sqlx::query("update invites set accepted_at = now() where id = $1").bind(inv.get::<Uuid, _>("id")).execute(&mut *tx).await?;
@@ -620,7 +681,8 @@ pub async fn forgot(State(state): State<AppState>, headers: HeaderMap, Json(b): 
     let reply = Json(json!({"ok": true, "email_enabled": state.mailer.enabled()}));
     // The link must use the configured address: a Host header is attacker-controlled.
     let Some(origin) = state.cfg.public_origin.clone().filter(|_| state.mailer.enabled()) else { return Ok(reply) };
-    let user: Option<Uuid> = sqlx::query_scalar("select id from users where lower(email) = $1 and not disabled").bind(&email).fetch_optional(&state.pool).await?;
+    let user: Option<Uuid> = sqlx::query_scalar("select id from users where lower(email) = $1 and not disabled and password_hash <> '!sso-only'").bind(&email).fetch_optional(&state.pool).await?;
+    // Someone who only signs in through their company's provider has no password to reset, or leavers could keep access.
     if let Some(user) = user {
         let token = new_token();
         sqlx::query("insert into password_resets (token_hash, user_id, expires_at) values ($1,$2, now() + interval '1 hour')")

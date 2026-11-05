@@ -144,6 +144,59 @@ async function act(page, label, { dialog = false } = {}) {
   assert.strictEqual(await page.evaluate(() => document.documentElement.dataset.theme), 'light');
   await page.selectOption('select[aria-label=Appearance]', 'system');
 
+  // Group reports need two companies, so add one, look, and go back.
+  await page.evaluate(() => fetch('/api/auth/company', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ company: 'Second Co', base_currency: 'GBP' }) }));
+  await page.reload();
+  await page.waitForSelector('.tiles, .panel');
+  await page.goto(BASE + '/#/group');
+  await page.waitForSelector('.report table');
+  assert.match(await page.locator('.report').innerText(), /Total assets/);
+  const firstCo = await page.evaluate(() => fetch('/api/me').then((r) => r.json()).then((m) => m.companies.find((c) => c.name !== 'Second Co').id));
+  await page.evaluate((id) => fetch('/api/auth/switch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ tenant_id: id }) }), firstCo);
+  await page.reload();
+  await page.waitForTimeout(400);
+  console.log('group report drawn');
+
+  // Settings shows the connected-service panels without script errors.
+  await page.goto(BASE + '/#/settings');
+  await page.waitForSelector('text=Plan and billing');
+  await page.waitForSelector('text=Two-factor sign-in');
+  await page.waitForSelector('text=Single sign-on');
+  await page.waitForTimeout(400);
+
+  // A payroll run through the screens.
+  await page.goto(BASE + '/#/r/pay_runs');
+  await page.waitForSelector('tbody tr.link');
+  await page.locator('tbody tr.link').first().click();
+  await page.waitForSelector('table.lines');
+  assert.match(await page.locator('table.lines').innerText(), /Employee/);
+  console.log('pay run opened');
+
+  // The customer portal, in its own browser session.
+  const portalLink = await page.evaluate(async () => {
+    const customers = await fetch('/api/r/customers?limit=1').then((r) => r.json());
+    const r = await fetch('/api/admin/portal-invite', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ customer_id: customers.rows[0].id, email: 'buyer' + Date.now() + '@customer.example' }) });
+    return (await r.json()).path;
+  });
+  const portalCtx = await browser.newContext({ viewport: { width: 1200, height: 800 } });
+  const portal = await portalCtx.newPage();
+  portal.on('pageerror', (e) => errors.push('portal page error: ' + e.message));
+  await portal.goto(BASE + portalLink);
+  await portal.locator('input[type=text]').first().fill('Buyer');
+  await portal.locator('input[type=password]').first().fill('correct-horse-battery');
+  await portal.click('button[type=submit]');
+  await portal.waitForSelector('text=Your balance');
+  assert.strictEqual(await portal.locator('.side').count(), 0, 'no staff menu in the portal');
+  const invoiceRow = portal.locator('tbody tr.link').first();
+  if (await invoiceRow.count()) {
+    await invoiceRow.click();
+    await portal.waitForSelector('.paper');
+    await portal.goBack();
+    await portal.waitForSelector('text=Your balance');
+  }
+  await portalCtx.close();
+  console.log('portal works');
+
   // Print view.
   await page.goto(invoiceUrl.replace('#/r/', '#/print/'));
   await page.waitForSelector('.paper');

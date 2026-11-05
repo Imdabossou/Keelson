@@ -538,6 +538,7 @@ fn all() -> Vec<Res> {
         actions: vec![
             act("calculate", "Calculate", &["draft"], "gl.post").primary(),
             act("finalise", "Finalise", &["draft"], "gl.post").confirm("Lock this return? Its figures can no longer change."),
+            act("file", "File with HMRC", &["final"], "gl.post").primary().confirm("Send this return to HMRC? This is a legal declaration and cannot be undone."),
         ],
         ..base("tax_returns", "Tax returns", "Tax return", "gl", "tax_returns", "number", "to_date desc")
     });

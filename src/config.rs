@@ -14,6 +14,20 @@ pub struct Config {
     pub smtp_url: Option<String>,
     pub mail_from: Option<String>,
     pub encryption_key: Option<String>,
+    /// Lets customer-configured addresses reach private networks. For tests and closed deployments only.
+    pub allow_private_urls: bool,
+    pub stripe_secret_key: Option<String>,
+    pub stripe_webhook_secret: Option<String>,
+    pub stripe_api_base: Option<String>,
+    pub stripe_price_team: Option<String>,
+    pub stripe_price_business: Option<String>,
+    pub hmrc_client_id: Option<String>,
+    pub hmrc_client_secret: Option<String>,
+    pub hmrc_api_base: Option<String>,
+}
+
+fn opt(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|s| !s.is_empty())
 }
 
 fn flag(name: &str, default: bool) -> bool {
@@ -33,7 +47,16 @@ impl Config {
             db_connections: std::env::var("DB_CONNECTIONS").ok().and_then(|s| s.parse().ok()).unwrap_or(20),
             smtp_url: std::env::var("SMTP_URL").ok().filter(|s| !s.is_empty()),
             mail_from: std::env::var("MAIL_FROM").ok().filter(|s| !s.is_empty()),
-            encryption_key: std::env::var("ENCRYPTION_KEY").ok().filter(|s| !s.is_empty()),
+            encryption_key: opt("ENCRYPTION_KEY"),
+            allow_private_urls: flag("ALLOW_PRIVATE_URLS", false),
+            stripe_secret_key: opt("STRIPE_SECRET_KEY"),
+            stripe_webhook_secret: opt("STRIPE_WEBHOOK_SECRET"),
+            stripe_api_base: opt("STRIPE_API_BASE"),
+            stripe_price_team: opt("STRIPE_PRICE_TEAM"),
+            stripe_price_business: opt("STRIPE_PRICE_BUSINESS"),
+            hmrc_client_id: opt("HMRC_CLIENT_ID"),
+            hmrc_client_secret: opt("HMRC_CLIENT_SECRET"),
+            hmrc_api_base: opt("HMRC_API_BASE"),
         })
     }
 }

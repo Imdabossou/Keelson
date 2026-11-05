@@ -1,6 +1,7 @@
 //! Keelson: a multi-tenant cloud ERP.
 pub mod actions;
 pub mod auth;
+pub mod billing;
 pub mod calc;
 pub mod config;
 pub mod crud;
@@ -10,15 +11,19 @@ pub mod demo;
 pub mod error;
 pub mod files;
 pub mod group;
+pub mod hmrc;
 pub mod gl;
 pub mod mail;
 pub mod meta;
+pub mod net;
 pub mod openapi;
 pub mod orders;
 pub mod payroll;
+pub mod portal;
 pub mod reports;
 pub mod secrets;
 pub mod seed;
+pub mod sso;
 pub mod stock;
 pub mod subledger;
 pub mod totp;
@@ -54,6 +59,23 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/2fa/disable", post(auth::totp_disable))
         .route("/auth/2fa/verify", post(auth::totp_verify))
         .route("/admin/company", post(auth::company_settings))
+        .route("/admin/sso", get(sso::get_settings).put(sso::put_settings))
+        .route("/admin/portal-invite", post(portal::invite))
+        .route("/auth/sso/{company}/start", get(sso::start))
+        .route("/auth/sso/callback", get(sso::callback))
+        .route("/billing", get(billing::status))
+        .route("/billing/checkout", post(billing::checkout))
+        .route("/billing/portal", post(billing::portal))
+        .route("/billing/webhook", post(billing::webhook))
+        .route("/portal/summary", get(portal::summary))
+        .route("/portal/invoices/{id}", get(portal::invoice))
+        .route("/portal/service-requests", post(portal::service_request))
+        .route("/hmrc", get(hmrc::status))
+        .route("/hmrc/settings", post(hmrc::settings))
+        .route("/hmrc/connect", post(hmrc::connect))
+        .route("/hmrc/callback", get(hmrc::callback))
+        .route("/hmrc/obligations", get(hmrc::obligations))
+        .route("/group/accounts", get(group::accounts))
         .route("/group/companies", get(group::companies))
         .route("/group/report", get(group::report))
         .route("/group/intercompany", post(group::post_intercompany))

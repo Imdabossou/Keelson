@@ -76,6 +76,9 @@ pub async fn run(ctx: Ctx, State(st): State<AppState>, Path((name, id, action)):
     if action == "email" {
         return email_invoice(&ctx, &st, r, id, &params).await;
     }
+    if action == "file" {
+        return crate::hmrc::file_return(&ctx, &st, id).await;
+    }
     let mut tx = ctx.begin(&st).await?;
     let before = crud::read_row(&mut tx, r, id).await?;
     // The row read above honours the resource's fixed filter, so a bill's id can't act through the invoice screen.

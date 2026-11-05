@@ -142,7 +142,7 @@ pub async fn lookup(ctx: Ctx, State(st): State<AppState>, Path(name): Path<Strin
     // role that can read something; documents and administration records need their own module's read.
     let shared = r.number.is_none() && r.module != "admin";
     if shared {
-        if !ctx.perms.iter().any(|p| p == "*" || p.ends_with(".read") || p.ends_with(".*")) {
+        if !ctx.perms.iter().any(|p| p == "*" || (p != "portal.read" && (p.ends_with(".read") || p.ends_with(".*")))) {
             return Err(AppError::Forbidden("Your role does not allow this.".into()));
         }
     } else {
