@@ -957,6 +957,12 @@ pub async fn build(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
         "lot_trace" => lot_trace(c, q).await,
         "rfq_comparison" => rfq_comparison(c, q).await,
         "cis_return" => cis_return(c, q).await,
+        "bom_costs" => crate::planning::bom_costs(c).await,
+        "where_used" => crate::planning::where_used(c, p_uuid(q, "item_id")?).await,
+        "master_schedule" => {
+            let months = q.get("months").and_then(|m| m.parse().ok()).filter(|m| (1..=36).contains(m)).unwrap_or(6);
+            crate::planning::master_schedule(c, p_date(q, "from", today())?, months).await
+        }
         "possible_duplicates" => {
             let rows: Vec<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("select to_jsonb(x) from ({}) x", crate::tidy::DUPLICATES_SQL))).fetch_all(&mut *c).await?;
             Ok(json!({"columns": [col("kind","What","text"), col("matched_on","Why","text"), col("match","Looks like","text"), col("records","Records","qty")], "rows": rows}))

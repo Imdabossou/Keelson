@@ -36,6 +36,7 @@ pub mod openapi;
 pub mod operations;
 pub mod orders;
 pub mod payroll;
+pub mod planning;
 pub mod payruns;
 pub mod pdf;
 pub mod pay;

@@ -427,6 +427,7 @@ pub async fn dispatch(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action
         ("project_submittals", "reject") => crate::jobs::decide_submittal(c, id, "rejected", p).await?,
         ("project_submittals", "resubmit") => crate::jobs::resubmit(c, id).await?,
         ("projects", "new_from_template") => return Ok(go("projects", crate::jobs::from_template(c, ctx, id, p).await?)),
+        ("disassemblies", "release") => crate::planning::release_disassembly(c, ctx, id).await?,
         ("holiday_requests", "approve") => crate::people::approve_holiday(c, ctx, id).await?,
         ("holiday_requests", "decline") => crate::people::decline_holiday(c, ctx, id).await?,
         ("holiday_requests", "cancel") => crate::people::cancel_holiday(c, id).await?,
@@ -543,6 +544,10 @@ pub async fn dispatch_collection(c: &mut PgConnection, ctx: &Ctx, res: &str, act
         ("payroll_rates", "load_uk") => crate::payroll::load_uk_rates(c).await,
         ("print_agents", "add") => crate::printing::add_agent(c, p.get("name").and_then(Value::as_str).unwrap_or("")).await,
         ("print_agents", "new_key") => crate::printing::new_key(c, p_uuid(p, "agent_id")?).await,
+        ("production_orders", "plan_from_schedule") => {
+            let months = p.get("months").and_then(|v| v.as_str().map(str::to_string).or_else(|| Some(v.to_string()))).and_then(|s| s.parse().ok()).filter(|m| (1..=36).contains(m)).unwrap_or(6);
+            crate::planning::plan_production(c, ctx, p_date(p, "from")?, months, p_uuid(p, "warehouse_id")?).await
+        }
         ("non_working_days", "load_bank_holidays") => crate::people::load_bank_holidays(c, p.get("region").and_then(Value::as_str).unwrap_or("")).await,
         ("pick_waves", "create") => operations::create_wave(c, p_uuid(p, "warehouse_id")?, p_date(p, "date")?).await,
         ("pension_letters", "enrol_due") => crate::payroll::enrol_due(c, p_date(p, "date")?).await,
@@ -1131,13 +1136,17 @@ async fn place_order(c: &mut PgConnection, id: Uuid, start: NaiveDate) -> Result
             sqlx::query("select 1 from work_centers where id = $1 for update").bind(center).execute(&mut *c).await?;
             let rows = sqlx::query("select date, sum(hours) as h from work_center_load where work_center_id = $1 and date >= $2 group by date").bind(center).bind(next).fetch_all(&mut *c).await?;
             let booked: std::collections::HashMap<NaiveDate, Decimal> = rows.iter().map(|r| (r.get("date"), r.get("h"))).collect();
-            let placed = crate::calc::schedule_hours(next, o.get("planned_hours"), g.get("hours_per_day"), &|d| booked.get(&d).copied().unwrap_or_default());
+            let capacity = crate::planning::Capacity::load(c, center, g.get("hours_per_day"), next).await?;
+            let placed = crate::calc::schedule_hours(next, o.get("planned_hours"), &|d| capacity.on(d), &|d| booked.get(&d).copied().unwrap_or_default());
+            if placed.iter().map(|p| p.1).sum::<Decimal>() < o.get::<Decimal, _>("planned_hours") {
+                continue;
+            }
             let end = placed.last().map_or(next, |p| p.0);
             if best.as_ref().is_none_or(|b| end < b.0) {
                 best = Some((end, center, placed));
             }
         }
-        let Some((_, wc, placed)) = best else { return rule("That work center no longer exists.") };
+        let Some((_, wc, placed)) = best else { return rule("This work center has no working hours to schedule into. Check its shifts and the company's working days.") };
         sqlx::query("update production_operations set work_center_id = $2 where id = $1").bind(o.get::<Uuid, _>("id")).bind(wc).execute(&mut *c).await?;
         let (first, end) = match (placed.first(), placed.last()) {
             (Some(a), Some(b)) => (a.0, b.0),

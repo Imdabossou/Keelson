@@ -174,21 +174,18 @@ pub fn noncumulative_tax(gross: Decimal, annual_allowance: Decimal, bands: &[Ban
 
 /// Fits an operation's hours into a work center's free capacity, working days only, starting from a date.
 /// `booked` says what is already booked on a day. Returns the hours placed on each day.
-pub fn schedule_hours(start: chrono::NaiveDate, hours: Decimal, per_day: Decimal, booked: &dyn Fn(chrono::NaiveDate) -> Decimal) -> Vec<(chrono::NaiveDate, Decimal)> {
-    use chrono::Datelike;
+pub fn schedule_hours(start: chrono::NaiveDate, hours: Decimal, capacity: &dyn Fn(chrono::NaiveDate) -> Decimal, booked: &dyn Fn(chrono::NaiveDate) -> Decimal) -> Vec<(chrono::NaiveDate, Decimal)> {
     let mut left = hours;
     let mut day = start;
     let mut out = vec![];
     let mut guard = 0;
     while left > Decimal::ZERO && guard < 5000 {
         guard += 1;
-        if !matches!(day.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun) {
-            let free = per_day - booked(day);
-            if free > Decimal::ZERO {
-                let take = free.min(left);
-                out.push((day, take));
-                left -= take;
-            }
+        let free = capacity(day) - booked(day);
+        if free > Decimal::ZERO {
+            let take = free.min(left);
+            out.push((day, take));
+            left -= take;
         }
         day = day.succ_opt().expect("valid date");
     }
@@ -466,9 +463,13 @@ mod tests {
         let friday = chrono::NaiveDate::from_ymd_opt(2026, 11, 6).unwrap();
         let next_monday = chrono::NaiveDate::from_ymd_opt(2026, 11, 9).unwrap();
         let free = |_| d("0");
-        assert_eq!(schedule_hours(friday, d("12"), d("8"), &free), vec![(friday, d("8")), (next_monday, d("4"))]);
+        let week = |x: chrono::NaiveDate| {
+            use chrono::Datelike;
+            if matches!(x.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun) { d("0") } else { d("8") }
+        };
+        assert_eq!(schedule_hours(friday, d("12"), &week, &free), vec![(friday, d("8")), (next_monday, d("4"))]);
         let busy = move |x| if x == monday { d("6") } else { d("0") };
-        assert_eq!(schedule_hours(monday, d("4"), d("8"), &busy), vec![(monday, d("2")), (monday.succ_opt().unwrap(), d("2"))]);
+        assert_eq!(schedule_hours(monday, d("4"), &week, &busy), vec![(monday, d("2")), (monday.succ_opt().unwrap(), d("2"))]);
     }
 
     #[test]

@@ -20,6 +20,7 @@ mod making;
 mod operations;
 mod people;
 mod planning;
+mod plan_ahead;
 mod platform;
 mod printing;
 mod privacy;

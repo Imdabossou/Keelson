@@ -2301,6 +2301,40 @@ fn all() -> Vec<Res> {
         ];
     }
     v.push(Res {
+        fields: vec![
+            rf("item_id", "Item", "items").req().ls(),
+            date("month", "First day of the month").req().ls(),
+            qty("qty", "Expected to sell").req().ls(),
+        ],
+        ..base("demand_forecasts", "Forecasts", "Forecast", "manufacturing", "demand_forecasts", "month::text", "month, item_id")
+    });
+    v.push(Res {
+        fields: vec![
+            rf("work_center_id", "Work center", "work_centers").req().ls(),
+            text("name", "Shift").req().ls(),
+            int("weekday", "Day, 1 for Monday to 7 for Sunday").req().ls(),
+            f("hours", "Hours", "qty").req().ls(),
+        ],
+        ..base("work_center_shifts", "Shifts", "Shift", "manufacturing", "work_center_shifts", "name", "work_center_id, weekday")
+    });
+    v.push(doc_status_rules(Res {
+        search: vec!["number", "notes"],
+        hidden: vec!["journal_id"],
+        number: Some(("disassembly", "DIS-")),
+        fields: vec![
+            text("number", "Number").ro().ls(),
+            rf("bom_id", "Bill of material", "boms").req().ls(),
+            rf("warehouse_id", "Warehouse", "warehouses").req().ls(),
+            date("date", "Date").req().def("today").ls(),
+            qty("qty", "How many to take apart").req().ls(),
+            text("notes", "Why"),
+            money("value", "Value moved").ro().ls(),
+            status(&["draft", "released"]),
+        ],
+        actions: vec![act("release", "Take apart", &["draft"], "manufacturing.post").primary().confirm("Take these apart? The parts go back into stock.")],
+        ..base("disassemblies", "Taking apart", "Taking apart", "manufacturing", "disassemblies", "number", "date desc, number desc")
+    }));
+    v.push(Res {
         search: vec!["code", "name"],
         fields: vec![text("code", "Code").req().ls(), text("name", "Name").req().ls(), boolean("active", "Active").def("true").ls()],
         ..base("cost_codes", "Cost codes", "Cost code", "projects", "cost_codes", "code || ' ' || name", "code")
@@ -2790,7 +2824,7 @@ fn all() -> Vec<Res> {
                 .params(vec![qty("good_qty", "Good output, blank for all less logged scrap")]),
             act("cancel", "Cancel", &["draft"], "manufacturing.post").confirm("Cancel this production order?"),
         ],
-        collection_actions: vec![act("schedule_plant", "Schedule everything", &[], "manufacturing.post").confirm("Replan every open production order, most urgent first? Dates on open orders will change.").params(vec![date("start", "Earliest start").req().def("today")])],
+        collection_actions: vec![act("plan_from_schedule", "Plan from the master schedule", &[], "manufacturing.post").params(vec![date("from", "From").req().def("today"), int("months", "Months").def("6"), rf("warehouse_id", "Make at", "warehouses").req()]), act("schedule_plant", "Schedule everything", &[], "manufacturing.post").confirm("Replan every open production order, most urgent first? Dates on open orders will change.").params(vec![date("start", "Earliest start").req().def("today")])],
         ..base("production_orders", "Production orders", "Production order", "manufacturing", "production_orders", "number", "date desc, number desc")
     }));
     v.push(master(
@@ -3337,6 +3371,9 @@ pub static REPORTS: LazyLock<Vec<Report>> = LazyLock::new(|| {
         rep("sales_by_item", "Sales by item", "sales", range()),
         rep("open_purchase_lines", "Open purchase lines", "purchasing", vec![]),
         rep("project_profitability", "Project profitability", "projects", vec![]),
+        rep("bom_costs", "Cost to make", "manufacturing", vec![]),
+        rep("where_used", "Where used", "manufacturing", vec![rf("item_id", "Item", "items").req()]),
+        rep("master_schedule", "Master schedule", "manufacturing", vec![date("from", "From").req().def("today"), int("months", "Months").def("6")]),
         rep("job_cost", "Job cost", "projects", vec![rf("project_id", "Project", "projects").req()]),
         rep("pipeline", "Sales pipeline", "crm", vec![]),
         rep("mrp", "Material requirements", "manufacturing", vec![]),

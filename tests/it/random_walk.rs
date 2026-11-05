@@ -99,7 +99,7 @@ async fn walk_on(seed: u64, steps: usize, require_coverage: bool, cash_vat: bool
     let mut unapplied: Vec<(&str, String)> = vec![];
 
     for i in 0..steps {
-        let op = r.random_range(0..45);
+        let op = r.random_range(0..46);
         let item = items[r.random_range(0..items.len())].clone();
         let (q, p, rate) = (pick(&mut r, QTYS), pick(&mut r, PRICES), pick(&mut r, RATES));
         let foreign = r.random_bool(0.4);
@@ -448,6 +448,13 @@ async fn walk_on(seed: u64, steps: usize, require_coverage: bool, cash_vat: bool
                 if !held.is_empty() && r.random_bool(0.5) {
                     let (res, id) = held.swap_remove(r.random_range(0..held.len()));
                     tally.ok("release held", &c.act_raw(res, &id, "release_retention", json!({})).await);
+                }
+            }
+            45 => {
+                // Taking finished goods apart, when there are any. Value moves to the parts and stays in stock.
+                let d = c.call("POST", "/api/r/disassemblies", Some(json!({"bom_id":bom,"warehouse_id":w.wh,"date":"2026-05-10","qty":"1"}))).await;
+                if tally.ok("disassembly", &d) {
+                    tally.ok("release disassembly", &c.act_raw("disassemblies", d.1["id"].as_str().unwrap(), "release", json!({})).await);
                 }
             }
             43 => {
