@@ -706,14 +706,16 @@ async fn report_designer_builds_grouped_reports_within_a_roles_rights() {
     let def = json!({"dataset":"sales_invoices","columns":[{"key":"customer"},{"key":"net_base","agg":"sum"},{"key":"number","agg":"count"}],"sort":"net_base","descending":true});
     let out = w.c.post("/api/designer/run", def.clone()).await;
     let rows = out["rows"].as_array().unwrap();
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 3, "two customers and a total");
+    assert_eq!(rows[2]["c0"], "Total");
+    assert_eq!(num(&rows[2]["c1"]), d("180"));
     assert_eq!(rows[0]["c0"], "Customer One");
     assert_eq!(num(&rows[0]["c1"]), d("150"));
     assert_eq!(rows[0]["c2"], 2);
     assert_eq!(out["columns"][1]["label"], "Total net, base currency");
 
     let filtered = w.c.post("/api/designer/run", json!({"dataset":"sales_invoices","columns":[{"key":"number"},{"key":"net_base"}],"filters":[{"key":"net_base","op":"gt","value":"40"},{"key":"customer","op":"contains","value":"one"}]})).await;
-    assert_eq!(filtered["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(filtered["rows"].as_array().unwrap().len(), 3, "the 100, the 50 and their total");
     // Bad values are refused plainly, and an attempt at SQL is just a value that matches nothing.
     let (s, _) = w.c.call("POST", "/api/designer/run", Some(json!({"dataset":"sales_invoices","columns":[{"key":"number"}],"filters":[{"key":"net_base","op":"gt","value":"not a number"}]}))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
@@ -722,7 +724,7 @@ async fn report_designer_builds_grouped_reports_within_a_roles_rights() {
 
     // Saved and rerun. Only one company's data ever appears.
     let id = w.c.make("custom_reports", json!({"name":"By customer","dataset":"sales_invoices","definition":def})).await;
-    assert_eq!(w.c.get(&format!("/api/designer/{id}/run")).await["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(w.c.get(&format!("/api/designer/{id}/run")).await["rows"].as_array().unwrap().len(), 3);
     let csv = w.c.get(&format!("/api/designer/{id}/export.csv")).await;
     assert!(csv.as_str().unwrap().contains("Customer One"), "{csv}");
     assert!(w.c.get("/api/meta").await["custom_reports"].as_array().unwrap().iter().any(|r| r["name"] == "By customer"));

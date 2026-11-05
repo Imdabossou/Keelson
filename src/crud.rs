@@ -141,7 +141,7 @@ fn ref_labels(fields: &[Field], alias: &str) -> String {
         .join(", ")
 }
 
-fn target_sql(target: &str) -> Option<(String, &'static str, &'static str)> {
+pub fn target_sql(target: &str) -> Option<(String, &'static str, &'static str)> {
     if target == "users_public" {
         return Some(("r.name || ' <' || r.email || '>'".into(), "users", "id"));
     }
@@ -161,7 +161,7 @@ fn qualify(label: &str) -> String {
         .join(" || ")
 }
 
-fn fixed_where(r: &Res, alias: &str) -> String {
+pub fn fixed_where(r: &Res, alias: &str) -> String {
     r.fixed.iter().map(|(c, v)| format!(" and {alias}.{c}::text = '{v}'")).collect()
 }
 

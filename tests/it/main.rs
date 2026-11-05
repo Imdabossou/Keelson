@@ -3,6 +3,7 @@
 mod access;
 mod accounting;
 mod automation;
+mod builder;
 mod depth;
 mod edi_transport;
 mod external;

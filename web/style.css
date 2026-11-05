@@ -258,3 +258,17 @@ dialog::backdrop { background: rgba(0,0,0,.45); }
 .access-group > summary { cursor: pointer; font-weight: 600; padding: 6px 2px; list-style: none; }
 .access td { padding: 3px 8px 3px 26px; }
 .access td:last-child { width: 200px; }
+.builder-head { font-size: 13px; margin: 16px 0 6px; }
+.ask { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; color: var(--muted); }
+.big-figure { font-size: 32px; font-weight: 700; line-height: 1.2; }
+.chart-line { stroke: var(--ink); stroke-width: 2; }
+.chart-dot { fill: var(--ink); stroke: var(--surface); stroke-width: 2; }
+tr.total td { font-weight: 700; border-top: 1px solid var(--line-strong); }
+details.design > summary { cursor: pointer; padding: 8px 0; font-weight: 600; }
+.col-picks { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 2px 20px; }
+.col-pick { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 38px; border-bottom: 1px solid var(--line); }
+.col-name { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.col-name input { flex: none; width: 16px; height: 16px; margin: 0; }
+.col-name label { margin: 0; font-size: 14px; color: var(--ink); }
+.col-pick select { width: 120px; flex: none; }
+.sr-submit { position: absolute; width: 1px; height: 1px; padding: 0; border: 0; overflow: hidden; clip-path: inset(50%); }

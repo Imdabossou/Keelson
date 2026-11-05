@@ -1,15 +1,17 @@
 //! The report designer. People choose from approved datasets and columns; they never write SQL. Every identifier
 //! in the query comes from the table below, every value is bound, and running a report needs read access to its module.
 use crate::AppState;
-use crate::crud::{csv_response, csv_safe, trim_number};
 use crate::ctx::Ctx;
 use crate::error::{AppError, Result, rule};
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::response::Response;
+use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{AssertSqlSafe, PgConnection};
+use sqlx::{AssertSqlSafe, PgConnection, Row};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::OnceLock;
 use uuid::Uuid;
 
 struct Col(&'static str, &'static str, &'static str, &'static str);
@@ -130,16 +132,74 @@ const DATASETS: &[Dataset] = &[
     },
 ];
 
+/// Every screen can be reported on as it stands: its declared fields only, so nothing hidden or secret can be chosen.
+/// Built once from the same definitions as the screens, so a new screen is reportable without more work.
+fn screen_datasets() -> &'static [Dataset] {
+    static BUILT: OnceLock<Vec<Dataset>> = OnceLock::new();
+    BUILT.get_or_init(|| {
+        crate::meta::RESOURCES
+            .iter()
+            .filter(|r| !matches!(r.module, "admin" | "reports") && r.nav)
+            .map(|r| {
+                let leak = |x: String| -> &'static str { Box::leak(x.into_boxed_str()) };
+                let cols: Vec<Col> = r
+                    .fields
+                    .iter()
+                    .filter(|f| !matches!(f.kind, "json" | "tags") && !f.name.ends_with("_enc"))
+                    .map(|f| {
+                        let kind = match f.kind {
+                            "money" => "money",
+                            "qty" | "decimal" | "int" => "qty",
+                            "date" => "date",
+                            _ => "text",
+                        };
+                        let expr = if let Some(c) = r.computed.iter().find(|c| c.0 == f.name) {
+                            c.1.to_string()
+                        } else if let Some((label, table, key)) = f.target.and_then(crate::crud::target_sql) {
+                            format!("(select {label} from {table} r where r.{key} = t.{})", f.name)
+                        } else {
+                            format!("t.{}", f.name)
+                        };
+                        Col(f.name, f.label, kind, leak(expr))
+                    })
+                    .collect();
+                Dataset {
+                    key: leak(format!("screen:{}", r.name)),
+                    title: r.title,
+                    module: r.module,
+                    from: leak(format!("{} t where true{}", r.table, crate::crud::fixed_where(r, "t"))),
+                    cols: Box::leak(cols.into_boxed_slice()),
+                }
+            })
+            .collect()
+    })
+}
+
+fn all_datasets() -> impl Iterator<Item = &'static Dataset> {
+    DATASETS.iter().chain(screen_datasets().iter())
+}
+
 fn dataset(key: &str) -> Result<&'static Dataset> {
-    DATASETS.iter().find(|d| d.key == key).ok_or_else(|| AppError::Rule("That dataset does not exist.".into()))
+    all_datasets().find(|d| d.key == key).ok_or_else(|| AppError::Rule("That dataset does not exist.".into()))
+}
+
+/// The screen a dataset was built from, whose own rights also apply.
+fn screen_of(d: &Dataset) -> Option<&'static crate::meta::Res> {
+    d.key.strip_prefix("screen:").and_then(crate::meta::find)
+}
+
+fn may_use(ctx: &Ctx, d: &Dataset) -> bool {
+    match screen_of(d) {
+        Some(r) => ctx.can_res(r, "read"),
+        None => ctx.can(&format!("{}.read", d.module)),
+    }
 }
 
 /// The datasets this person may build on.
 pub async fn datasets(ctx: Ctx) -> Json<Value> {
-    let rows: Vec<Value> = DATASETS
-        .iter()
-        .filter(|d| ctx.can(&format!("{}.read", d.module)))
-        .map(|d| json!({"key": d.key, "title": d.title, "columns": d.cols.iter().map(|c| json!({"key": c.0, "label": c.1, "kind": c.2})).collect::<Vec<_>>()}))
+    let rows: Vec<Value> = all_datasets()
+        .filter(|d| may_use(&ctx, d))
+        .map(|d| json!({"key": d.key, "title": d.title, "screen": screen_of(d).is_some(), "columns": d.cols.iter().map(|c| json!({"key": c.0, "label": c.1, "kind": c.2})).collect::<Vec<_>>()}))
         .collect();
     Json(json!({"rows": rows}))
 }
@@ -155,7 +215,28 @@ pub struct ColumnChoice {
 pub struct Filter {
     pub key: String,
     pub op: String,
+    #[serde(default)]
     pub value: String,
+    /// Asked of whoever runs the report. Left blank, the filter is not applied.
+    #[serde(default)]
+    pub ask: bool,
+}
+
+#[derive(Deserialize, Clone)]
+pub struct Chart {
+    pub kind: String,
+    pub x: String,
+    pub y: String,
+}
+
+/// Rows by one column, columns by another, with one figure where they meet.
+#[derive(Deserialize, Clone)]
+pub struct Pivot {
+    pub row: String,
+    pub column: String,
+    pub value: String,
+    #[serde(default)]
+    pub agg: Option<String>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -170,17 +251,76 @@ pub struct Definition {
     pub descending: bool,
     #[serde(default)]
     pub limit: Option<i64>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub group_by: Vec<String>,
+    #[serde(default)]
+    pub chart: Option<Chart>,
+    #[serde(default)]
+    pub pivot: Option<Pivot>,
 }
 
 fn find_col(d: &'static Dataset, key: &str) -> Result<&'static Col> {
     d.cols.iter().find(|c| c.0 == key).ok_or_else(|| AppError::Rule(format!("{} has no column '{key}'.", d.title)))
 }
 
+fn filters_sql(def: &Definition, d: &'static Dataset) -> Result<(Vec<String>, String)> {
+    let mut binds = vec![];
+    let mut wheres = String::new();
+    for f in &def.filters {
+        let c = find_col(d, &f.key)?;
+        if f.ask && f.value.trim().is_empty() {
+            continue;
+        }
+        binds.push(f.value.clone());
+        let n = binds.len();
+        let cast = match c.2 {
+            "date" => "::date",
+            "money" | "qty" => "::numeric",
+            _ => "::text",
+        };
+        let cond = match f.op.as_str() {
+            "eq" => format!("{}{cast} = ${n}{cast}", c.3),
+            "ne" => format!("{}{cast} is distinct from ${n}{cast}", c.3),
+            "gt" => format!("{}{cast} > ${n}{cast}", c.3),
+            "ge" => format!("{}{cast} >= ${n}{cast}", c.3),
+            "lt" => format!("{}{cast} < ${n}{cast}", c.3),
+            "le" => format!("{}{cast} <= ${n}{cast}", c.3),
+            "contains" => {
+                *binds.last_mut().expect("just pushed") = format!("%{}%", f.value.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+                format!("{}::text ilike ${n}", c.3)
+            }
+            _ => return rule("That filter does not exist."),
+        };
+        wheres.push_str(&format!(" and {cond}"));
+    }
+    Ok((binds, wheres))
+}
+
+fn compile_pivot(def: &Definition, d: &'static Dataset) -> Result<(String, Vec<String>, Vec<Value>, &'static str)> {
+    let p = def.pivot.as_ref().expect("checked by the caller");
+    let (row, col, val) = (find_col(d, &p.row)?, find_col(d, &p.column)?, find_col(d, &p.value)?);
+    let fun = match p.agg.as_deref().unwrap_or("sum") {
+        "sum" if val.2 != "text" => "sum",
+        "avg" if val.2 != "text" => "avg",
+        "count" | "sum" | "avg" => "count",
+        _ => return rule("A pivot can total, average or count."),
+    };
+    let (binds, wheres) = filters_sql(def, d)?;
+    let sql = format!("select to_jsonb(x) from (select {} as r, {} as k, {fun}({}) as v from {}{wheres} group by 1, 2 order by 1 nulls last, 2 nulls last limit 5000) x", row.3, col.3, val.3, d.from);
+    let cols = vec![json!({"key": "r", "label": row.1, "kind": row.2})];
+    Ok((sql, binds, cols, d.module))
+}
+
 /// Turns a definition into SQL using only known text. Returns the query, its bound values and its columns.
 pub fn compile(def: &Definition) -> Result<(String, Vec<String>, Vec<Value>, &'static str)> {
     let d = dataset(&def.dataset)?;
-    if def.columns.is_empty() {
+    if def.columns.is_empty() && def.pivot.is_none() {
         return rule("Choose at least one column.");
+    }
+    if def.pivot.is_some() {
+        return compile_pivot(def, d);
     }
     let mut select = vec![];
     let mut group = vec![];
@@ -209,35 +349,19 @@ pub fn compile(def: &Definition) -> Result<(String, Vec<String>, Vec<Value>, &'s
             }
         }
     }
-    let mut binds = vec![];
-    let mut wheres = String::new();
-    for f in &def.filters {
-        let c = find_col(d, &f.key)?;
-        binds.push(f.value.clone());
-        let n = binds.len();
-        let cast = match c.2 {
-            "date" => "::date",
-            "money" | "qty" => "::numeric",
-            _ => "::text",
-        };
-        let cond = match f.op.as_str() {
-            "eq" => format!("{}{cast} = ${n}{cast}", c.3),
-            "ne" => format!("{}{cast} is distinct from ${n}{cast}", c.3),
-            "gt" => format!("{}{cast} > ${n}{cast}", c.3),
-            "ge" => format!("{}{cast} >= ${n}{cast}", c.3),
-            "lt" => format!("{}{cast} < ${n}{cast}", c.3),
-            "le" => format!("{}{cast} <= ${n}{cast}", c.3),
-            "contains" => {
-                *binds.last_mut().expect("just pushed") = format!("%{}%", f.value.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
-                format!("{}::text ilike ${n}", c.3)
-            }
-            _ => return rule("That filter does not exist."),
-        };
-        wheres.push_str(&format!(" and {cond}"));
+    let (binds, wheres) = filters_sql(def, d)?;
+    // A plain list of a screen's records knows which record each row is, so a click can open it.
+    if !any_agg && screen_of(d).is_some() {
+        select.push("t.id as _id".to_string());
     }
     let mut sql = format!("select to_jsonb(x) from (select {} from {}{wheres}", select.join(", "), d.from);
     if any_agg && !group.is_empty() {
         sql.push_str(&format!(" group by {}", group.join(", ")));
+    }
+    let mut leading: Vec<String> = vec![];
+    for g in &def.group_by {
+        let i = def.columns.iter().position(|c| c.key == *g && c.agg.is_none()).ok_or_else(|| AppError::Rule("Group by one of the report's columns that is shown as itself.".into()))?;
+        leading.push(format!("{}", i + 1));
     }
     let order = match &def.sort {
         Some(k) => {
@@ -247,19 +371,159 @@ pub fn compile(def: &Definition) -> Result<(String, Vec<String>, Vec<Value>, &'s
         None => "1".to_string(),
     };
     let limit = def.limit.unwrap_or(5000).clamp(1, 20000);
+    let order = if leading.is_empty() { order } else { format!("{}, {order}", leading.join(", ")) };
     sql.push_str(&format!(" order by {order} nulls last limit {limit}) x"));
     Ok((sql, binds, cols, d.module))
 }
 
+fn dec(v: &Value) -> Decimal {
+    match v {
+        Value::Number(n) => n.to_string().parse().unwrap_or_default(),
+        Value::String(s) => s.parse().unwrap_or_default(),
+        _ => Decimal::ZERO,
+    }
+}
+
+/// Adds a subtotal under each group and a total at the end, for the columns where adding up means something.
+fn with_subtotals(def: &Definition, rows: Vec<Value>, cols: &[Value]) -> Vec<Value> {
+    let summable: Vec<&str> = cols
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| matches!(c["kind"].as_str(), Some("money" | "qty")) && matches!(def.columns.get(*i).and_then(|x| x.agg.as_deref()), None | Some("sum" | "count")))
+        .filter_map(|(_, c)| c["key"].as_str())
+        .collect();
+    // A total under a single row says the same thing twice.
+    if summable.is_empty() || (rows.len() < 2 && def.group_by.is_empty()) {
+        return rows;
+    }
+    let group_keys: Vec<String> = def.group_by.iter().filter_map(|g| def.columns.iter().position(|c| c.key == *g)).map(|i| format!("c{i}")).collect();
+    let first = cols.first().and_then(|c| c["key"].as_str()).unwrap_or("c0").to_string();
+    let total_row = |label: String, sums: &BTreeMap<&str, Decimal>| {
+        let mut r = serde_json::Map::new();
+        r.insert(first.clone(), json!(label));
+        for (k, v) in sums {
+            r.insert((*k).to_string(), json!(v.to_string()));
+        }
+        r.insert("_style".to_string(), json!("total"));
+        Value::Object(r)
+    };
+    let mut out = Vec::with_capacity(rows.len() + 8);
+    let mut grand: BTreeMap<&str, Decimal> = BTreeMap::new();
+    let mut part: BTreeMap<&str, Decimal> = BTreeMap::new();
+    let mut current: Option<String> = None;
+    for row in rows {
+        let key = group_keys.iter().map(|k| crate::automation::fill(&format!("{{{{{k}}}}}"), &row)).collect::<Vec<_>>().join(" / ");
+        if !group_keys.is_empty() && current.as_ref().is_some_and(|c| *c != key) {
+            out.push(total_row(format!("Total {}", current.clone().unwrap_or_default()), &part));
+            part.clear();
+        }
+        current = Some(key);
+        for k in &summable {
+            let v = dec(&row[*k]);
+            *grand.entry(k).or_default() += v;
+            *part.entry(k).or_default() += v;
+        }
+        out.push(row);
+    }
+    if !group_keys.is_empty() && current.is_some() {
+        out.push(total_row(format!("Total {}", current.unwrap_or_default()), &part));
+    }
+    if !out.is_empty() {
+        out.push(total_row("Total".to_string(), &grand));
+    }
+    out
+}
+
+/// Turns the flat answers into a grid, with a total for each row and column.
+fn to_pivot(row_col: &Value, rows: Vec<Value>) -> Result<(Vec<Value>, Vec<Value>)> {
+    let mut heads: Vec<String> = vec![];
+    for r in &rows {
+        let k = crate::automation::fill("{{k}}", r);
+        if !heads.contains(&k) {
+            heads.push(k);
+        }
+    }
+    heads.sort();
+    if heads.len() > 40 {
+        return rule("That makes more than 40 columns. Choose something with fewer values, or add a filter.");
+    }
+    let mut cols = vec![row_col.clone()];
+    cols.extend(heads.iter().enumerate().map(|(i, h)| json!({"key": format!("p{i}"), "label": if h.is_empty() { "(blank)" } else { h.as_str() }, "kind": "qty"})));
+    cols.push(json!({"key": "total", "label": "Total", "kind": "qty"}));
+    let mut order: Vec<String> = vec![];
+    let mut grid: HashMap<String, HashMap<usize, Decimal>> = HashMap::new();
+    for r in &rows {
+        let name = crate::automation::fill("{{r}}", r);
+        let k = crate::automation::fill("{{k}}", r);
+        let at = heads.iter().position(|h| *h == k).unwrap_or(0);
+        if !grid.contains_key(&name) {
+            order.push(name.clone());
+        }
+        *grid.entry(name).or_default().entry(at).or_default() += dec(&r["v"]);
+    }
+    let mut totals: HashMap<usize, Decimal> = HashMap::new();
+    let mut out = vec![];
+    for name in order {
+        let cells = &grid[&name];
+        let mut row = serde_json::Map::new();
+        row.insert("r".to_string(), json!(name));
+        let mut sum = Decimal::ZERO;
+        for (at, v) in cells {
+            row.insert(format!("p{at}"), json!(v.to_string()));
+            sum += *v;
+            *totals.entry(*at).or_default() += *v;
+        }
+        row.insert("total".to_string(), json!(sum.to_string()));
+        out.push(Value::Object(row));
+    }
+    let mut last = serde_json::Map::new();
+    last.insert("r".to_string(), json!("Total"));
+    for (at, v) in &totals {
+        last.insert(format!("p{at}"), json!(v.to_string()));
+    }
+    last.insert("total".to_string(), json!(totals.values().copied().sum::<Decimal>().to_string()));
+    last.insert("_style".to_string(), json!("total"));
+    if !out.is_empty() {
+        out.push(Value::Object(last));
+    }
+    Ok((cols, out))
+}
+
 async fn execute(c: &mut PgConnection, ctx: &Ctx, def: &Definition) -> Result<Value> {
     let (sql, binds, cols, module) = compile(def)?;
-    ctx.need(&format!("{module}.read"))?;
+    let d = dataset(&def.dataset)?;
+    if !may_use(ctx, d) {
+        ctx.need(&format!("{module}.read"))?;
+        return Err(AppError::Forbidden("Your role does not allow that data.".into()));
+    }
     let mut q = sqlx::query_scalar::<_, Value>(AssertSqlSafe(sql));
     for b in &binds {
         q = q.bind(b);
     }
     let rows = q.fetch_all(&mut *c).await?;
-    Ok(json!({"columns": cols, "rows": rows}))
+    let (cols, rows) = if def.pivot.is_some() {
+        to_pivot(&cols[0], rows)?
+    } else {
+        let totals = with_subtotals(def, rows, &cols);
+        (cols, totals)
+    };
+    let chart = def.chart.as_ref().filter(|_| def.pivot.is_none()).and_then(|ch| {
+        let at = |k: &str| def.columns.iter().position(|x| x.key == k).map(|i| format!("c{i}"));
+        Some(json!({"kind": ch.kind, "x": at(&ch.x)?, "y": at(&ch.y)?}))
+    });
+    Ok(json!({"columns": cols, "rows": rows, "title": def.title, "chart": chart, "link": screen_of(d).filter(|_| !def.columns.iter().any(|x| x.agg.is_some()) && def.pivot.is_none()).map(|r| r.name)}))
+}
+
+/// Fills the questions a report asks with the answers given. Answers are always bound, never written into the query.
+fn with_answers(mut def: Definition, q: &HashMap<String, String>) -> Definition {
+    for (i, f) in def.filters.iter_mut().enumerate() {
+        if f.ask
+            && let Some(a) = q.get(&format!("f{i}"))
+        {
+            f.value = a.clone();
+        }
+    }
+    def
 }
 
 pub async fn run_adhoc(ctx: Ctx, State(st): State<AppState>, Json(def): Json<Definition>) -> Result<Json<Value>> {
@@ -269,51 +533,82 @@ pub async fn run_adhoc(ctx: Ctx, State(st): State<AppState>, Json(def): Json<Def
     Ok(Json(out))
 }
 
-async fn saved(c: &mut PgConnection, id: Uuid) -> Result<Definition> {
-    let v: Value = sqlx::query_scalar("select definition from custom_reports where id = $1").bind(id).fetch_one(&mut *c).await?;
-    serde_json::from_value(v).map_err(|_| AppError::Rule("This report's definition cannot be read. Open and save it again.".into()))
+/// A report shared with one role is for that role, and administrators.
+async fn visible(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<(Value, String)> {
+    let r = sqlx::query("select definition, name, role_id from custom_reports where id = $1").bind(id).fetch_optional(&mut *c).await?.ok_or(AppError::NotFound)?;
+    if let Some(role) = r.get::<Option<Uuid>, _>("role_id") {
+        let mine: Option<Uuid> = sqlx::query_scalar("select role_id from memberships where user_id = $1").bind(ctx.user_id).fetch_optional(&mut *c).await?;
+        if mine != Some(role) && !ctx.perms.iter().any(|p| p == "*") {
+            return Err(AppError::Forbidden("This report is shared with another role.".into()));
+        }
+    }
+    Ok((r.get("definition"), r.get("name")))
 }
+
+async fn saved(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<(Definition, String)> {
+    let (v, name) = visible(c, ctx, id).await?;
+    let def = serde_json::from_value(v).map_err(|_| AppError::Rule("This report's definition cannot be read. Open and save it again.".into()))?;
+    Ok((def, name))
+}
+
 
 /// A saved report's rows, for schedules and exports.
 pub async fn run_definition(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<Value> {
-    let def = saved(c, id).await?;
+    let (def, _) = saved(c, ctx, id).await?;
     execute(c, ctx, &def).await
 }
 
-pub async fn run_saved(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>) -> Result<Json<Value>> {
+pub async fn run_saved(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>, Query(q): Query<HashMap<String, String>>) -> Result<Json<Value>> {
     let mut tx = ctx.begin(&st).await?;
-    let def = saved(&mut tx, id).await?;
-    let out = execute(&mut tx, &ctx, &def).await?;
+    let (def, _) = saved(&mut tx, &ctx, id).await?;
+    let out = execute(&mut tx, &ctx, &with_answers(def, &q)).await?;
     tx.commit().await?;
     Ok(Json(out))
 }
 
-pub async fn export_saved(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>) -> Result<Response> {
-    let mut tx = ctx.begin(&st).await?;
-    let def = saved(&mut tx, id).await?;
-    let out = execute(&mut tx, &ctx, &def).await?;
+async fn saved_table(ctx: &Ctx, st: &AppState, id: Uuid, q: &HashMap<String, String>) -> Result<(crate::scenarios::Table, String, Value)> {
+    let mut tx = ctx.begin(st).await?;
+    let (def, name) = saved(&mut tx, ctx, id).await?;
+    let out = execute(&mut tx, ctx, &with_answers(def, q)).await?;
     tx.commit().await?;
-    let cols = out["columns"].as_array().cloned().unwrap_or_default();
-    let mut w = csv::Writer::from_writer(vec![]);
-    w.write_record(cols.iter().map(|c| c["label"].as_str().unwrap_or(""))).map_err(anyhow::Error::from)?;
-    for r in out["rows"].as_array().cloned().unwrap_or_default() {
-        w.write_record(cols.iter().map(|c| match &r[c["key"].as_str().unwrap_or("")] {
-            Value::Null => String::new(),
-            Value::String(s) => csv_safe(s),
-            Value::Number(n) => trim_number(&n.to_string()),
-            o => o.to_string(),
-        }))
-        .map_err(anyhow::Error::from)?;
-    }
-    Ok(csv_response("report", w.into_inner().map_err(|e| anyhow::anyhow!("csv: {e}"))?))
+    let table = crate::scenarios::Table {
+        columns: out["columns"].as_array().into_iter().flatten().map(|c| (c["key"].as_str().unwrap_or("").to_string(), c["label"].as_str().unwrap_or("").to_string(), c["kind"].as_str().unwrap_or("text").to_string())).collect(),
+        rows: out["rows"].as_array().cloned().unwrap_or_default(),
+    };
+    Ok((table, name, out))
+}
+
+fn attachment(name: &str, ext: &str, media: &str, bytes: Vec<u8>) -> Response {
+    let clean: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
+    axum::response::IntoResponse::into_response(([(axum::http::header::CONTENT_TYPE, media.to_string()), (axum::http::header::CONTENT_DISPOSITION, format!("attachment; filename=\"{}.{ext}\"", clean.trim_matches('-')))], bytes))
+}
+
+pub async fn export_saved(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>, Query(q): Query<HashMap<String, String>>) -> Result<Response> {
+    let (table, name, _) = saved_table(&ctx, &st, id, &q).await?;
+    Ok(attachment(&name, "csv", "text/csv; charset=utf-8", crate::scenarios::to_csv(&table)?))
+}
+
+pub async fn export_saved_xlsx(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>, Query(q): Query<HashMap<String, String>>) -> Result<Response> {
+    let (table, name, _) = saved_table(&ctx, &st, id, &q).await?;
+    Ok(attachment(&name, "xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", crate::scenarios::to_xlsx(&table)?))
+}
+
+pub async fn export_saved_pdf(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>, Query(q): Query<HashMap<String, String>>) -> Result<Response> {
+    let (table, name, out) = saved_table(&ctx, &st, id, &q).await?;
+    let title = out["title"].as_str().filter(|t| !t.trim().is_empty()).unwrap_or(&name).to_string();
+    let mut tx = ctx.begin(&st).await?;
+    let bytes = crate::documents::report_pdf(&mut tx, ctx.tenant_id, &title, &table).await?;
+    tx.commit().await?;
+    Ok(attachment(&name, "pdf", "application/pdf", bytes))
 }
 
 /// Checked on saving, so a broken report shows at once and only people who can see a dataset can save over it.
 pub fn validate_saved(ctx: &Ctx, body: &serde_json::Map<String, Value>) -> Result<()> {
     let Some(def) = body.get("definition") else { return Ok(()) };
     let def: Definition = serde_json::from_value(def.clone()).map_err(|_| AppError::Rule("That report definition cannot be read.".into()))?;
-    let (_, _, _, module) = compile(&def)?;
-    ctx.need(&format!("{module}.read"))
+    compile(&def)?;
+    let d = dataset(&def.dataset)?;
+    if may_use(ctx, d) { Ok(()) } else { Err(AppError::Forbidden("Your role does not allow that data.".into())) }
 }
 
 #[cfg(test)]

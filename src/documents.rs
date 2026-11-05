@@ -79,8 +79,8 @@ struct Sheet {
     number: String,
 }
 
-struct Col {
-    label: &'static str,
+struct Col<'a> {
+    label: &'a str,
     x: f32,
     width: f32,
     right: bool,
@@ -382,6 +382,27 @@ async fn pension_letter_pdf(c: &mut PgConnection, tenant: Uuid, id: Uuid) -> Res
     };
     s.paragraph(Some("Your workplace pension"), &body);
     Ok((format!("pension-{reference}.pdf"), s.done()))
+}
+
+/// Any report as a printed page, in the company's letterhead. Columns share the width, and text wraps inside its own.
+pub async fn report_pdf(c: &mut PgConnection, tenant: Uuid, title: &str, t: &crate::scenarios::Table) -> Result<Vec<u8>> {
+    let brand = branding(c, tenant).await?;
+    let today = chrono::Local::now().date_naive();
+    let mut s = Sheet::new(brand, title, &fmt_date(today));
+    let width = (RIGHT - LEFT) / t.columns.len().max(1) as f32;
+    let cols: Vec<Col> = t.columns.iter().enumerate().map(|(i, c)| Col { label: &c.1, x: LEFT + i as f32 * width, width: width - 6.0, right: matches!(c.2.as_str(), "money" | "qty") }).collect();
+    s.table_head(&cols);
+    for r in &t.rows {
+        let cells: Vec<String> = t.columns.iter().map(|c| match (&r[&c.0], c.2.as_str()) {
+            (serde_json::Value::Null, _) => String::new(),
+            (serde_json::Value::String(v), "money") => v.parse::<Decimal>().map(|d| format!("{:.2}", d.round_dp(2))).unwrap_or_else(|_| v.clone()),
+            (serde_json::Value::String(v), _) => v.clone(),
+            (v, "money") => v.to_string().parse::<Decimal>().map(|d| format!("{:.2}", d.round_dp(2))).unwrap_or_default(),
+            (v, _) => v.to_string(),
+        }).collect();
+        s.row(&cols, &cells, r.get("_style").is_some());
+    }
+    Ok(s.done())
 }
 
 /// One walk round the shelves: everything the wave's shipments need, added together and in bin order.

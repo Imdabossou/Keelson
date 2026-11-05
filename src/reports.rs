@@ -744,6 +744,22 @@ pub async fn run(ctx: Ctx, State(st): State<AppState>, Path(name): Path<String>,
     Ok(Json(out))
 }
 
+pub async fn export_pdf(ctx: Ctx, State(st): State<AppState>, Path(name): Path<String>, Query(q): Query<Q>) -> Result<Response> {
+    let m = report_meta(&name)?;
+    if !ctx.can_report(m.name, m.module) {
+        return Err(AppError::Forbidden("Your role does not allow this report.".into()));
+    }
+    let mut tx = ctx.begin(&st).await?;
+    let out = build(&mut tx, &name, &q).await?;
+    let table = crate::scenarios::Table {
+        columns: out["columns"].as_array().into_iter().flatten().map(|c| (c["key"].as_str().unwrap_or("").to_string(), c["label"].as_str().unwrap_or("").to_string(), c["kind"].as_str().unwrap_or("text").to_string())).collect(),
+        rows: out["rows"].as_array().cloned().unwrap_or_default(),
+    };
+    let bytes = crate::documents::report_pdf(&mut tx, ctx.tenant_id, m.title, &table).await?;
+    tx.commit().await?;
+    Ok(axum::response::IntoResponse::into_response(([(axum::http::header::CONTENT_TYPE, "application/pdf".to_string()), (axum::http::header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}.pdf\""))], bytes)))
+}
+
 pub async fn export_xlsx(ctx: Ctx, State(st): State<AppState>, Path(name): Path<String>, Query(q): Query<Q>) -> Result<Response> {
     let m = report_meta(&name)?;
     if !ctx.can_report(m.name, m.module) {
@@ -845,24 +861,51 @@ pub async fn dashboard(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Valu
     if ctx.can("crm.read") {
         activities = sqlx::query_scalar("select jsonb_build_object('id', id, 'subject', subject, 'type', type, 'due', due_date) from activities where not done order by due_date nulls last limit 6").fetch_all(&mut *tx).await?;
     }
-    let layout: Option<Value> = sqlx::query_scalar("select widgets from dashboard_layouts where user_id = $1").bind(ctx.user_id).fetch_optional(&mut *tx).await?;
+    let layout: Option<Value> = sqlx::query_scalar(
+        "select coalesce((select widgets from dashboard_layouts where user_id = $1), (select l.widgets from role_layouts l join memberships m on m.role_id = l.role_id where m.user_id = $1))",
+    )
+    .bind(ctx.user_id)
+    .fetch_one(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(Json(json!({"tiles": tiles, "chart": chart, "overdue": overdue, "activities": activities, "layout": layout})))
 }
 
-/// Each person arranges their own home screen. Only known panels and saved reports are kept.
-pub async fn save_layout(ctx: Ctx, State(st): State<AppState>, Json(widgets): Json<Vec<String>>) -> Result<Json<Value>> {
+fn check_widgets(widgets: &[String]) -> Result<()> {
     if widgets.len() > 30 {
         return crate::error::rule("That is more panels than a home screen can hold.");
     }
-    for w in &widgets {
+    for w in widgets {
         let known = matches!(w.as_str(), "tiles" | "chart" | "overdue" | "activities") || w.strip_prefix("report:").is_some_and(|id| Uuid::parse_str(id).is_ok());
         if !known {
             return crate::error::rule(format!("{w} is not a panel."));
         }
     }
+    Ok(())
+}
+
+/// Each person arranges their own home screen. Only known panels and saved reports are kept.
+pub async fn save_layout(ctx: Ctx, State(st): State<AppState>, Json(widgets): Json<Vec<String>>) -> Result<Json<Value>> {
+    check_widgets(&widgets)?;
     let mut tx = ctx.begin(&st).await?;
     sqlx::query("insert into dashboard_layouts (user_id, widgets) values ($1,$2) on conflict (tenant_id, user_id) do update set widgets = $2").bind(ctx.user_id).bind(json!(widgets)).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(json!({"layout": widgets})))
+}
+
+#[derive(serde::Deserialize)]
+pub struct RoleLayout {
+    pub role_id: Uuid,
+    pub widgets: Vec<String>,
+}
+
+/// What everyone in a role sees until they arrange their own.
+pub async fn save_role_layout(ctx: Ctx, State(st): State<AppState>, Json(b): Json<RoleLayout>) -> Result<Json<Value>> {
+    ctx.need("admin.write")?;
+    check_widgets(&b.widgets)?;
+    let mut tx = ctx.begin(&st).await?;
+    sqlx::query("insert into role_layouts (role_id, widgets) values ($1,$2) on conflict (tenant_id, role_id) do update set widgets = $2").bind(b.role_id).bind(json!(b.widgets)).execute(&mut *tx).await?;
+    crate::gl::audit(&mut tx, &ctx, "roles", Some(b.role_id), "home screen", None, None).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"ok": true})))
 }

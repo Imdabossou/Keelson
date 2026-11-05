@@ -840,7 +840,9 @@ function reportScreen(name, query) {
   const canRunNow = rep.params.every((p) => !p.required || vals[p.name]);
   shell([form, holder], { title: rep.title, actions: [
     h('button', { onclick: () => window.print() }, 'Print'),
-    h('button', { onclick: () => { location.href = `/api/reports/${name}/export.csv` + qs(vals); } }, 'Export'),
+    h('button', { onclick: () => { location.href = `/api/reports/${name}/export.pdf` + qs(vals); } }, 'PDF'),
+    h('button', { onclick: () => { location.href = `/api/reports/${name}/export.xlsx` + qs(vals); } }, 'Excel'),
+    h('button', { onclick: () => { location.href = `/api/reports/${name}/export.csv` + qs(vals); } }, 'CSV'),
   ] });
   if (canRunNow) run();
 }
@@ -938,8 +940,15 @@ async function dashboard() {
     const body = h('div', { class: 'panel-body' }, 'Loading');
     guard(async () => {
       const out = await api('GET', `/designer/${id}/run`);
-      const rows = (out.rows || []).slice(0, 10);
-      body.replaceChildren(rows.length ? h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, out.columns.map((c) => h('th', {}, c.label)))), h('tbody', {}, rows.map((r) => h('tr', {}, out.columns.map((c) => h('td', {}, String(r[c.key] ?? '')))))))) : h('div', { class: 'empty' }, 'No rows.'));
+      // One figure shows as a number, a report with a chart as its chart, and anything else as its first rows.
+      const real = out.rows.filter((r) => !r._style);
+      if (real.length === 1 && out.columns.length === 1) {
+        body.replaceChildren(h('div', { class: 'big-figure' }, asFigure(out.columns[0], real[0][out.columns[0].key])), h('div', { class: 'muted' }, out.columns[0].label));
+      } else if (out.chart && real.length) {
+        body.replaceChildren(reportChart(out.rows, out.chart, out.columns, nameOf(k)));
+      } else {
+        body.replaceChildren(...reportResults(out, 10));
+      }
     })();
     return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, nameOf(k))), body);
   };
@@ -966,6 +975,11 @@ async function dashboard() {
     adder.addEventListener('change', () => { if (adder.value) { keys.push(adder.value); draw(); } });
     draw();
     shell(h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, listBox, h('p', {}, adder))), { title: 'Arrange your home screen', actions: [
+      can('admin.write') ? h('button', { onclick: guard(async () => {
+        const pick = { role_id: null };
+        const ok = await dialog('Make this the home screen for a role', () => [field({ name: 'role_id', label: 'Role', kind: 'ref', target: 'roles' }, pick, false), h('p', { class: 'muted' }, 'Everyone in that role sees this until they arrange their own.')], 'Set', async () => { await api('PUT', '/dashboard/role-layout', { role_id: pick.role_id, widgets: keys }); return true; });
+        if (ok) setMsg('Saved for that role.', 'ok');
+      }) }, 'Set for a role') : null,
       h('button', { onclick: () => render() }, 'Cancel'),
       h('button', { class: 'primary', onclick: guard(async () => { await api('PUT', '/dashboard/layout', keys); render(); }) }, 'Save'),
     ] });
@@ -1046,6 +1060,59 @@ function twoFactorPanel() {
 }
 
 // ---------- report designer
+// One series, so no legend: the title names it. Bars for comparing, a line for change over time. The table underneath is the same figures in words.
+function reportChart(rows, ch, columns, title) {
+  const NS = 'http://www.w3.org/2000/svg';
+  const el = (tag, attrs, text) => { const e = document.createElementNS(NS, tag); Object.entries(attrs).forEach(([k, v]) => e.setAttribute(k, v)); if (text != null) e.textContent = text; return e; };
+  const data = rows.filter((r) => !r._style).map((r) => ({ x: String(r[ch.x] ?? ''), y: Number(r[ch.y]) || 0 })).slice(0, 60);
+  const yCol = columns.find((c) => c.key === ch.y) || {};
+  const w = 760, ht = 240, left = 64, bottom = 34, top = 10;
+  // Round steps, so the gridlines read as 10k, 20k, 30k rather than whatever a quarter of the largest happens to be.
+  const rawHi = Math.max(0, ...data.map((d) => d.y)), rawLo = Math.min(0, ...data.map((d) => d.y));
+  const rough = (rawHi - rawLo || 1) / 4, mag = 10 ** Math.floor(Math.log10(rough));
+  const step = [1, 2, 2.5, 5, 10].map((m) => m * mag).find((m) => m >= rough);
+  const minV = Math.floor(rawLo / step) * step, maxV = Math.ceil(rawHi / step) * step || step;
+  const span = maxV - minV;
+  const yOf = (v) => top + (ht - top - bottom) * (1 - (v - minV) / span);
+  const svg = el('svg', { viewBox: `0 0 ${w} ${ht}`, role: 'img', 'aria-label': `${title || 'Chart'}: ${columns.find((c) => c.key === ch.y)?.label || ''} by ${columns.find((c) => c.key === ch.x)?.label || ''}` });
+  for (let v = minV; v <= maxV + step / 2; v += step) {
+    svg.append(el('line', { x1: left, x2: w - 6, y1: yOf(v), y2: yOf(v), class: 'grid-line' }), el('text', { x: left - 8, y: yOf(v) + 4, 'text-anchor': 'end', class: 'axis' }, v >= 1000 || v <= -1000 ? `${(v / 1000).toFixed(v % 1000 ? 1 : 0)}k` : String(Math.round(v * 100) / 100)));
+  }
+  const band = (w - left - 6) / Math.max(1, data.length);
+  const every = Math.ceil(data.length / 12);
+  const fit = Math.max(4, Math.floor((band * every) / 6.5));
+  const tip = (d) => `${d.x}: ${yCol.kind === 'money' ? money(d.y) : qty(d.y)}`;
+  if (ch.kind === 'line') {
+    const pts = data.map((d, i) => `${left + band * (i + 0.5)} ${yOf(d.y)}`);
+    if (pts.length) svg.append(el('path', { d: `M${pts.join('L')}`, fill: 'none', class: 'chart-line' }));
+    data.forEach((d, i) => { const c = el('circle', { cx: left + band * (i + 0.5), cy: yOf(d.y), r: 4, class: 'chart-dot' }); c.append(el('title', {}, tip(d))); svg.append(c); });
+  } else {
+    data.forEach((d, i) => {
+      const bw = Math.min(40, band * 0.62), x = left + band * (i + 0.5) - bw / 2;
+      // Rounded at the data end, square on the baseline.
+      const base = yOf(0), tip2 = yOf(d.y), dir = d.y >= 0 ? 1 : -1, r = Math.min(4, Math.abs(base - tip2), bw / 2);
+      const b = el('path', { d: `M${x} ${base}V${tip2 + dir * r}Q${x} ${tip2} ${x + r} ${tip2}H${x + bw - r}Q${x + bw} ${tip2} ${x + bw} ${tip2 + dir * r}V${base}Z`, class: 'bar-rev' });
+      b.append(el('title', {}, tip(d)));
+      svg.append(b);
+    });
+  }
+  data.forEach((d, i) => { if (i % every === 0) svg.append(el('text', { x: left + band * (i + 0.5), y: ht - 12, 'text-anchor': 'middle', class: 'axis' }, d.x.length > fit ? `${d.x.slice(0, fit - 1)}…` : d.x)); });
+  return h('div', { class: 'chart chart-wrap' }, svg);
+}
+
+const asFigure = (c, v) => (v == null ? '' : c.kind === 'money' ? money(v) : c.kind === 'qty' ? qty(v) : c.kind === 'date' ? fmtDate(v) : String(v));
+
+// A report's results: its chart if it has one, then its rows, each opening its record where it can.
+function reportResults(out, limit) {
+  const num = (k) => (k === 'money' || k === 'qty' ? 'n' : '');
+  const rows = limit ? out.rows.slice(0, limit) : out.rows;
+  const table = h('div', { class: 'table-wrap' }, h('table', {},
+    h('thead', {}, h('tr', {}, out.columns.map((c) => h('th', { class: num(c.kind), scope: 'col' }, c.label)))),
+    h('tbody', {}, rows.length ? rows.map((row) => h('tr', { class: [row._style === 'total' ? 'total' : '', out.link && row._id ? 'link' : ''].join(' ').trim(), tabindex: out.link && row._id ? 0 : null, onclick: out.link && row._id ? () => go(`#/r/${out.link}/${row._id}`) : null, onkeydown: out.link && row._id ? (e) => { if (e.key === 'Enter') go(`#/r/${out.link}/${row._id}`); } : null },
+      out.columns.map((c) => h('td', { class: num(c.kind) }, asFigure(c, row[c.key]))))) : h('tr', {}, h('td', { colspan: out.columns.length }, 'No rows.')))));
+  return out.chart && out.rows.length ? [reportChart(out.rows, out.chart, out.columns, out.title), table] : [table];
+}
+
 async function designerScreen(id) {
   const started = renderToken;
   const { rows: sets } = await api('GET', '/designer/datasets');
@@ -1054,7 +1121,7 @@ async function designerScreen(id) {
   const writable = can('reports.write');
   if (!sets.length) return notFound();
   const d = saved ? saved.definition : { dataset: sets[0].key, columns: [], filters: [] };
-  const v = { name: saved ? saved.name : '' };
+  const v = { name: saved ? saved.name : '', role_id: saved ? saved.role_id : null };
   const holder = h('div', {}, h('div', { class: 'empty' }, 'Choose columns, then run the report.'));
   const builder = h('div', { class: 'panel-body' });
   const OPS = [['eq', 'is'], ['ne', 'is not'], ['contains', 'contains'], ['gt', 'above'], ['ge', 'from'], ['lt', 'below'], ['le', 'up to']];
@@ -1065,48 +1132,72 @@ async function designerScreen(id) {
     const colRows = set.columns.map((c) => {
       const chosen = d.columns.find((x) => x.key === c.key);
       const id2 = 'dc' + (++uid);
-      return h('tr', {}, h('td', {}, h('input', { type: 'checkbox', id: id2, checked: !!chosen, onchange: (e) => {
+      return h('div', { class: 'col-pick' }, h('span', { class: 'col-name' }, h('input', { type: 'checkbox', id: id2, checked: !!chosen, onchange: (e) => {
         if (e.target.checked) d.columns.push({ key: c.key }); else d.columns = d.columns.filter((x) => x.key !== c.key);
         draw();
-      } }), ' ', h('label', { for: id2 }, c.label)),
-      h('td', {}, chosen ? h('select', { 'aria-label': `How to show ${c.label}`, onchange: (e) => { chosen.agg = e.target.value || null; } },
-        AGGS.filter(([a]) => c.kind !== 'text' || a === '' || a === 'count').map(([a, t]) => h('option', { value: a, selected: (chosen.agg || '') === a }, t))) : null));
+      } }), h('label', { for: id2 }, c.label)),
+      chosen ? h('select', { 'aria-label': `How to show ${c.label}`, onchange: (e) => { chosen.agg = e.target.value || null; } },
+        AGGS.filter(([a]) => c.kind !== 'text' || a === '' || a === 'count').map(([a, t]) => h('option', { value: a, selected: (chosen.agg || '') === a }, t))) : null);
     });
+    const pivotPick = (part, none) => h('select', { 'aria-label': `Pivot ${part}`, onchange: (e) => {
+      if (part === 'row' && !e.target.value) { d.pivot = null; draw(); return; }
+      const figure = set.columns.find((c) => c.kind !== 'text') || set.columns[0];
+      d.pivot = { row: set.columns[0].key, column: set.columns[0].key, value: figure.key, agg: figure.kind === 'text' ? 'count' : 'sum', ...(d.pivot || {}), [part]: e.target.value };
+      draw();
+    } }, none ? h('option', { value: '' }, none) : null, set.columns.filter((c) => part !== 'value' || c.kind !== 'text').map((c) => h('option', { value: c.key, selected: d.pivot && d.pivot[part] === c.key }, c.label)));
     const filterRows = (d.filters || []).map((f, i) => h('div', { class: 'toolbar' },
       h('select', { 'aria-label': 'Filter column', onchange: (e) => { f.key = e.target.value; } }, set.columns.map((c) => h('option', { value: c.key, selected: c.key === f.key }, c.label))),
       h('select', { 'aria-label': 'Filter test', onchange: (e) => { f.op = e.target.value; } }, OPS.map(([o, t]) => h('option', { value: o, selected: o === f.op }, t))),
       h('input', { type: 'text', 'aria-label': 'Filter value', value: f.value || '', oninput: (e) => { f.value = e.target.value; } }),
+      h('label', { class: 'ask' }, h('input', { type: 'checkbox', checked: !!f.ask, onchange: (e) => { f.ask = e.target.checked; } }), ' Ask when run'),
       h('button', { class: 'mini', type: 'button', onclick: () => { d.filters.splice(i, 1); draw(); } }, 'Remove')));
     builder.replaceChildren(
       h('div', { class: 'form-grid' },
-        h('div', { class: 'field' }, h('label', {}, 'Data'), h('select', { 'aria-label': 'Data', onchange: (e) => { d.dataset = e.target.value; d.columns = []; d.filters = []; d.sort = null; draw(); } }, sets.map((x) => h('option', { value: x.key, selected: x.key === d.dataset }, x.title)))),
+        h('div', { class: 'field' }, h('label', {}, 'Data'), h('select', { 'aria-label': 'Data', onchange: (e) => { d.dataset = e.target.value; d.columns = []; d.filters = []; d.sort = null; draw(); } }, [['Reports', sets.filter((x) => !x.screen)], ['Screens', sets.filter((x) => x.screen)]].filter(([, l]) => l.length).map(([label, l]) => h('optgroup', { label }, l.map((x) => h('option', { value: x.key, selected: x.key === d.dataset }, x.title)))))),
         h('div', { class: 'field' }, h('label', {}, 'Sort by'), h('select', { 'aria-label': 'Sort by', onchange: (e) => { d.sort = e.target.value || null; } }, h('option', { value: '' }, 'First column'), d.columns.map((c) => h('option', { value: c.key, selected: c.key === d.sort }, set.columns.find((x) => x.key === c.key).label)))),
         field({ name: 'descending', label: 'Largest or latest first', kind: 'bool' }, d, false)),
-      h('table', { class: 'lines' }, h('thead', {}, h('tr', {}, h('th', {}, 'Columns'), h('th', {}, 'Show as'))), h('tbody', {}, colRows)),
+      h('h3', { class: 'builder-head' }, 'Columns'),
+      h('div', { class: 'col-picks' }, colRows),
       h('p', {}, h('button', { class: 'mini', type: 'button', onclick: () => { (d.filters ||= []).push({ key: set.columns[0].key, op: 'eq', value: '' }); draw(); } }, 'Add filter')),
-      filterRows);
+      ...filterRows,
+      h('h3', { class: 'builder-head' }, 'Layout'),
+      h('div', { class: 'form-grid' },
+        h('div', { class: 'field' }, h('label', {}, 'Title on the page'), h('input', { type: 'text', 'aria-label': 'Title on the page', value: d.title || '', oninput: (e) => { d.title = e.target.value; } })),
+        h('div', { class: 'field' }, h('label', {}, 'Group with subtotals by'), h('select', { 'aria-label': 'Group by', onchange: (e) => { d.group_by = e.target.value ? [e.target.value] : []; } }, h('option', { value: '' }, 'No groups'), d.columns.filter((x) => !x.agg).map((x) => h('option', { value: x.key, selected: (d.group_by || [])[0] === x.key }, set.columns.find((c) => c.key === x.key)?.label || x.key)))),
+        h('div', { class: 'field' }, h('label', {}, 'Chart'), h('select', { 'aria-label': 'Chart kind', onchange: (e) => { d.chart = e.target.value ? { ...(d.chart || {}), kind: e.target.value, x: (d.chart && d.chart.x) || (d.columns[0] && d.columns[0].key) || '', y: (d.chart && d.chart.y) || (d.columns[1] && d.columns[1].key) || '' } : null; draw(); } }, [['', 'No chart'], ['bar', 'Bars'], ['line', 'Line']].map(([k, t]) => h('option', { value: k, selected: ((d.chart && d.chart.kind) || '') === k }, t)))),
+        d.chart ? h('div', { class: 'field' }, h('label', {}, 'Along the bottom'), h('select', { 'aria-label': 'Chart along the bottom', onchange: (e) => { d.chart.x = e.target.value; } }, d.columns.map((x) => h('option', { value: x.key, selected: d.chart.x === x.key }, set.columns.find((c) => c.key === x.key)?.label || x.key)))) : null,
+        d.chart ? h('div', { class: 'field' }, h('label', {}, 'Height of each'), h('select', { 'aria-label': 'Chart height', onchange: (e) => { d.chart.y = e.target.value; } }, d.columns.map((x) => h('option', { value: x.key, selected: d.chart.y === x.key }, set.columns.find((c) => c.key === x.key)?.label || x.key)))) : null),
+      can('admin.read') ? h('div', { class: 'form-grid' }, field({ name: 'role_id', label: 'Only for this role', kind: 'ref', target: 'roles' }, v, !writable)) : null,
+      h('h3', { class: 'builder-head' }, 'Pivot, in place of the columns above'),
+      h('div', { class: 'form-grid' },
+        h('div', { class: 'field' }, h('label', {}, 'Rows'), pivotPick('row', 'No pivot')),
+        d.pivot ? h('div', { class: 'field' }, h('label', {}, 'Across'), pivotPick('column')) : null,
+        d.pivot ? h('div', { class: 'field' }, h('label', {}, 'Figure'), pivotPick('value')) : null));
   };
   draw();
-  const show = (out) => {
-    const kind = (k) => (k === 'money' || k === 'qty' ? 'n' : '');
-    const fmt = (c, v2) => (v2 == null ? '' : c.kind === 'money' ? money(v2) : c.kind === 'qty' ? qty(v2) : c.kind === 'date' ? fmtDate(v2) : String(v2));
-    holder.replaceChildren(h('div', { class: 'panel report' }, h('div', { class: 'table-wrap' }, h('table', {},
-      h('thead', {}, h('tr', {}, out.columns.map((c) => h('th', { class: kind(c.kind), scope: 'col' }, c.label)))),
-      h('tbody', {}, out.rows.length ? out.rows.map((row) => h('tr', {}, out.columns.map((c) => h('td', { class: kind(c.kind) }, fmt(c, row[c.key]))))) : h('tr', {}, h('td', { colspan: out.columns.length }, h('div', { class: 'empty' }, 'Nothing matches.'))))))));
-  };
+  const show = (out) => { holder.replaceChildren(h('div', { class: 'panel report' }, reportResults(out))); };
+  const answers = () => Object.fromEntries((d.filters || []).map((f, i) => [`f${i}`, f.value || '']).filter(([, v], i) => (d.filters[i].ask ? v : false)));
   const run = guard(async () => show(await api('POST', '/designer/run', d)));
   const save = guard(async () => {
-    const body = { name: v.name, dataset: d.dataset, definition: d };
+    const body = { name: v.name, dataset: d.dataset, definition: d, role_id: v.role_id || null };
     if (saved) { await api('PUT', `/r/custom_reports/${id}`, body); await loadSession(); setMsg('Report saved.', 'ok'); }
     else { const r = await api('POST', '/r/custom_reports', body); await loadSession(); location.hash = `#/designer/${r.id}`; }
   });
   const actions = [
-    saved ? h('a', { class: 'btn', href: `/api/designer/${id}/export.csv` }, 'Export') : null,
+    saved ? h('button', { onclick: () => { location.href = `/api/designer/${id}/export.pdf` + qs(answers()); } }, 'PDF') : null,
+    saved ? h('button', { onclick: () => { location.href = `/api/designer/${id}/export.xlsx` + qs(answers()); } }, 'Excel') : null,
+    saved ? h('button', { onclick: () => { location.href = `/api/designer/${id}/export.csv` + qs(answers()); } }, 'CSV') : null,
     saved && writable ? h('button', { class: 'danger', onclick: guard(async () => { await api('DELETE', `/r/custom_reports/${id}`); await loadSession(); go('#/designer/new'); }) }, 'Delete') : null,
     writable ? h('button', { onclick: save }, 'Save') : null,
     h('button', { class: 'primary', onclick: run }, 'Run'),
   ];
-  shell([h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, field({ name: 'name', label: 'Report name', kind: 'text' }, v, !writable)), builder), h('div', { class: 'files-gap' }, holder)], { title: saved ? saved.name : 'New report', actions });
+  // A saved report opens as a report: its questions and its results, with the design folded away.
+  const questions = (d.filters || []).map((f) => ({ f, c: (sets.find((x) => x.key === d.dataset) || sets[0]).columns.find((c) => c.key === f.key) })).filter((q) => q.f.ask && q.c);
+  const strip = saved && questions.length ? h('div', { class: 'panel' }, h('form', { class: 'panel-body form-grid', onsubmit: (e) => { e.preventDefault(); run(); } },
+    questions.map(({ f, c }) => h('div', { class: 'field' }, h('label', {}, c.label), h('input', { type: c.kind === 'date' ? 'date' : 'text', 'aria-label': `Question: ${c.label}`, value: f.value || '', oninput: (e) => { f.value = e.target.value; } }))),
+    h('button', { type: 'submit', class: 'sr-submit', tabindex: -1, 'aria-hidden': 'true' }, 'Run'))) : null;
+  const design = h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, field({ name: 'name', label: 'Report name', kind: 'text' }, v, !writable)), builder);
+  shell([strip, saved ? h('details', { class: 'design' }, h('summary', {}, 'Design'), design) : design, h('div', { class: 'files-gap' }, holder)], { title: saved ? ((d.title) || saved.name) : 'New report', actions });
   if (saved) run();
 }
 

@@ -70,7 +70,7 @@ pub async fn meta(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>> {
     // Customers in the portal see none of how a company has set itself up.
     let custom: Vec<Value> = sqlx::query_scalar("select jsonb_build_object('resource', resource, 'name', name, 'label', label, 'kind', kind, 'options', options, 'required', required, 'show_in_list', show_in_list) from custom_fields where $1 order by name").bind(ctx.party_id.is_none()).fetch_all(&mut *tx).await?;
     let staged: Vec<String> = if ctx.party_id.is_none() { sqlx::query_scalar("select resource from workflows where active").fetch_all(&mut *tx).await? } else { vec![] };
-    let saved: Vec<Value> = if ctx.can("reports.read") { sqlx::query_scalar("select jsonb_build_object('id', id, 'name', name) from custom_reports order by name").fetch_all(&mut *tx).await? } else { vec![] };
+    let saved: Vec<Value> = if ctx.can("reports.read") { sqlx::query_scalar("select jsonb_build_object('id', c.id, 'name', c.name) from custom_reports c where c.role_id is null or $2 or c.role_id = (select m.role_id from memberships m where m.user_id = $1) order by c.name").bind(ctx.user_id).bind(ctx.perms.iter().any(|p| p == "*")).fetch_all(&mut *tx).await? } else { vec![] };
     tx.commit().await?;
     Ok(Json(json!({
         "currencies": currencies,

@@ -186,6 +186,36 @@ async function act(page, label, { dialog = false } = {}) {
   const savedId = await page.evaluate(() => fetch('/api/meta').then((r) => r.json()).then((m) => m.custom_reports[0].id));
   await page.goto(BASE + `/#/designer/${savedId}`);
   await page.waitForSelector('.report tbody tr td');
+  // A chart, subtotals, a question, a drill through to the record, and the file outputs.
+  const built = await page.evaluate(async () => {
+    const send = (m, u, b) => fetch(u, { method: m, headers: { 'content-type': 'application/json', 'x-requested-with': 'keelson' }, body: JSON.stringify(b) }).then((r) => r.json());
+    const def = { dataset: 'sales_invoices', title: 'Sales by customer', columns: [{ key: 'customer' }, { key: 'net_base', agg: 'sum' }], chart: { kind: 'bar', x: 'customer', y: 'net_base' }, filters: [{ key: 'customer', op: 'contains', value: '', ask: true }] };
+    const a = await send('POST', '/api/r/custom_reports', { name: 'Sales by customer', dataset: 'sales_invoices', definition: def });
+    const b = await send('POST', '/api/r/custom_reports', { name: 'Customer list', dataset: 'screen:customers', definition: { dataset: 'screen:customers', columns: [{ key: 'code' }, { key: 'name' }] } });
+    return [a.id, b.id];
+  });
+  await page.goto(BASE + `/#/designer/${built[0]}`);
+  await page.waitForSelector('.report .chart svg path.bar-rev');
+  const bars = await page.locator('.report .chart svg path.bar-rev').count();
+  assert.ok(bars >= 1, 'a bar for each customer, not one for the total');
+  assert.equal(await page.locator('.report tr.total').count(), 1);
+  assert.equal(await page.locator('details.design[open]').count(), 0, 'a saved report opens as a report');
+  await page.locator('details.design > summary').click();
+  assert.equal(await page.locator('details.design select[aria-label="Filter column"], details.design .toolbar').count() > 0, true, 'its filter is listed');
+  assert.ok(!(await page.locator('details.design').innerText()).includes('[object'), 'nothing renders as an object');
+  await page.locator('details.design > summary').click();
+  await page.fill('input[aria-label="Question: Customer"]', 'no such customer');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('.report >> text=No rows.');
+  const [dl] = await Promise.all([page.waitForEvent('download'), page.locator('.bar-actions button', { hasText: 'Excel' }).click()]);
+  assert.match(dl.suggestedFilename(), /\.xlsx$/);
+  await page.goto(BASE + `/#/designer/${built[1]}`);
+  await page.waitForSelector('.report tbody tr.link');
+  await page.locator('.report tbody tr.link').first().click();
+  await page.waitForFunction(() => /#\/r\/customers\//.test(location.hash));
+  // The monitor opens, and a role can be narrowed screen by screen.
+  await page.goto(BASE + '/#/system');
+  await page.waitForSelector('text=Signed in');
   console.log('report designer works');
 
   // The home screen: move a panel, add a saved report, and find it the same after a reload.
