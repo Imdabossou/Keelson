@@ -356,10 +356,16 @@ async function act(page, label, { dialog = false } = {}) {
   await page.waitForSelector('text=Areas in the menu');
   const navText = async () => page.locator('nav.nav').innerText();
   assert.match(await navText(), /Payables/);
-  await page.locator('#area-ap').uncheck();
-  await page.waitForFunction(() => !document.querySelector('#area-ap').checked);
-  await page.locator('#area-payroll').uncheck();
+  // Two quick ticks both count, and the page stays where it is.
+  await page.locator('#area-ap').scrollIntoViewIfNeeded();
+  const whereAmI = () => page.evaluate(() => { const m = document.querySelector('.main'); return Math.round(document.scrollingElement.scrollTop + (m ? m.scrollTop : 0)); });
+  const scrolledTo = await whereAmI();
+  assert.ok(scrolledTo > 100, 'Settings is long enough to be scrolled');
+  await page.evaluate(() => { document.querySelector('#area-ap').click(); document.querySelector('#area-payroll').click(); });
   await page.waitForFunction(() => !/Payroll/.test(document.querySelector('nav.nav').innerText));
+  await page.waitForTimeout(300);
+  assert.ok(!(await page.locator('#area-ap').isChecked()) && !(await page.locator('#area-payroll').isChecked()), 'both stayed unticked');
+  assert.ok(Math.abs((await whereAmI()) - scrolledTo) < 5, 'saving does not send the page back to the top');
   await page.evaluate(() => [...document.querySelectorAll('nav.nav details')].forEach((d) => { d.open = true; }));
   const tidy = await page.evaluate(() => [...document.querySelectorAll('nav.nav a')].map((a) => a.textContent));
   assert.ok(tidy.includes('Vendors'), 'purchasing still needs vendors');

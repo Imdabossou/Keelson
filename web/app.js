@@ -523,8 +523,25 @@ function shell(content, { title, tag, actions, back }) {
   // The page changes and the menu is drawn afresh, but it stays where it was scrolled to.
   const oldNav = document.querySelector('.nav');
   const navTop = oldNav ? oldNav.scrollTop : 0;
+  // Redrawing the page you're on, after saving something, leaves you where you were. Going to another page starts at its top.
+  const samePage = state.drawnPage === cur;
+  state.drawnPage = cur;
+  const pageScroller = document.scrollingElement;
+  const pageTop = samePage ? pageScroller.scrollTop : 0;
+  const oldMain = document.querySelector('.main');
+  const mainTop = samePage && oldMain ? oldMain.scrollTop : 0;
+  // Some panels fill in a moment later, so the page holds its height until they have, and stays put.
+  const oldContent = samePage ? document.querySelector('.main .content') : null;
+  const heldHeight = oldContent ? oldContent.offsetHeight : 0;
   $app.replaceChildren(h('div', { class: 'shell' }, side, main));
   nav.scrollTop = navTop;
+  if (heldHeight) {
+    const fresh = main.querySelector('.content');
+    fresh.style.minHeight = `${heldHeight}px`;
+    setTimeout(() => { fresh.style.minHeight = ''; }, 1500);
+  }
+  main.scrollTop = mainTop;
+  pageScroller.scrollTop = pageTop;
   // Reaching a page some other way, the current link is brought into sight, moving the menu no further than that.
   const here = [...nav.querySelectorAll('a.on')];
   if (here.length) {
@@ -2439,13 +2456,17 @@ function settingsScreen() {
   }
   if (t && can('admin.write')) {
     const hidden = new Set(state.meta.hidden_modules || []);
+    let areaQueue = Promise.resolve();
+    let areaSaves = 0;
     const box = h('div', { class: 'col-picks' }, state.meta.modules.filter((mod) => mod.key !== 'admin').map((mod) => {
       const id = `area-${mod.key}`;
       return h('div', { class: 'col-pick' }, h('span', { class: 'col-name' }, h('input', { type: 'checkbox', id, checked: !hidden.has(mod.key), onchange: guard(async (e) => {
         if (e.target.checked) hidden.delete(mod.key); else hidden.add(mod.key);
-        await api('POST', '/admin/company', { hidden_modules: [...hidden] });
-        await loadSession();
-        render();
+        // Quick ticks are saved in the order they were made, and the page redraws once, after the last.
+        areaSaves += 1;
+        areaQueue = areaQueue.then(() => api('POST', '/admin/company', { hidden_modules: [...hidden] }));
+        try { await areaQueue; } finally { areaSaves -= 1; }
+        if (areaSaves === 0) { await loadSession(); render(); }
       }) }), h('label', { for: id }, mod.title)));
     }));
     panels.push(h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Areas in the menu')), h('div', { class: 'panel-body' },
