@@ -176,7 +176,7 @@ pub async fn email_campaign(ctx: &Ctx, st: &AppState, id: Uuid) -> Result<Json<V
     tx.commit().await?;
     let (mut sent, mut failed) = (0, 0);
     for (to, text) in outgoing {
-        match crate::mailbox::send(st, ctx.tenant_id, &to, &subject, text, None).await {
+        match crate::mailbox::send(st, ctx.tenant_id, "campaigns", &to, &subject, text, None).await {
             Ok(()) => sent += 1,
             Err(e) => {
                 tracing::error!("campaign email failed: {e:#}");

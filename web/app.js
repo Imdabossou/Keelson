@@ -95,6 +95,7 @@ function actionFits(a, rec) {
   switch (a.name) {
     case 'apply_credit': case 'refund': return rec.doc_type === 'credit';
     case 'send_to_printer': return !!f.printers;
+    case 'send_email': return f.email !== false;
     case 'submit': return !!state.meta.timesheet_approval;
     case 'release': return !(state.meta.timesheet_approval && 'billable' in rec);
     case 'deduct_cis': return rec.doc_type === 'invoice' && n('open_balance') > 0;
@@ -463,7 +464,7 @@ function shell(content, { title, tag, actions, back }) {
       if (mod.key === 'inventory' && !off.has('inventory') && can('inventory.read')) { det.append(navLink('#/pick', 'Pick', cur)); det.append(navLink('#/put-away', 'Put away', cur)); }
       if (mod.key === 'service' && !off.has('service') && can('service.read')) det.append(navLink('#/board', 'Technicians\u2019 board', cur));
       if (mod.key === 'sales' && !off.has('sales') && can('sales.post')) det.append(navLink('#/pos', 'Till', cur));
-      if (mod.key === 'admin' && can('admin.read')) { det.append(navLink('#/users', 'Users', cur)); det.append(navLink('#/system', 'System monitor', cur)); }
+      if (mod.key === 'admin' && can('admin.read')) { det.append(navLink('#/users', 'Users', cur)); det.append(navLink('#/email-accounts', 'Email accounts', cur)); det.append(navLink('#/system', 'System monitor', cur)); }
       if (mod.key === 'admin' && can('admin.write')) det.append(navLink('#/opening', 'Opening balances', cur));
       work.forEach((r) => det.append(link(r)));
       if (setup.length && work.length) det.append(h('div', { class: 'sub' }, 'Records and setup'));
@@ -807,9 +808,11 @@ async function recordScreen(r, id) {
   const dirty = () => { state.dirty = true; if (saveBtn) saveBtn.disabled = false; };
 
   let syncLines = () => {};
+  const helper = r.name === 'email_templates' ? templateHelper(rec) : null;
   const onHeaderChange = (f, v) => {
     dirty();
     syncLines();
+    if (helper && f && f.name === 'resource') helper.refresh();
     if (f && ['name', 'email', 'phone'].includes(f.name)) checkSimilar();
     // A monthly pay date decides its tax month, so the two can't drift apart while a run is being set up.
     if (r.name === 'pay_runs' && f && f.name === 'pay_date' && v && String(rec.periods_per_year) === '12') {
@@ -974,6 +977,7 @@ async function recordScreen(r, id) {
   const headerTitle = isNew ? `New ${r.singular.toLowerCase()}` : (rec.number || rec.code || rec.sku || rec.name || rec.subject || r.singular);
   const parts = [
     h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, grid, similarNote, moreDetails)),
+    helper ? helper.panel : null,
     linesPanel, totals,
   ];
   if (!isNew && r.name === 'workflows') parts.push(workflowDiagram(rec));
@@ -2021,51 +2025,83 @@ function ssoPanel() {
   return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Single sign-on')), body);
 }
 
-function mailboxPanel() {
-  const body = h('div', { class: 'panel-body' }, 'Loading');
-  const show = guard(async () => {
-    const d = await api('GET', '/admin/mailbox');
-    const m = d.mailbox;
-    const v = { provider: (m && m.provider) || 'microsoft', client_id: (m && m.client_id) || '', client_secret: '', directory: (m && m.directory) || 'organizations' };
-    const test = { to: '' };
-    const save = h('button', { onclick: guard(async () => { await api('PUT', '/admin/mailbox', v); setMsg('Saved. Now connect the mailbox.', 'ok'); await show(); }) }, 'Save app details');
-    const connect = m ? h('button', { class: 'primary', onclick: guard(async () => { const r = await api('POST', '/admin/mailbox/connect', {}); location.href = r.url; }) }, m.status === 'connected' ? 'Connect a different mailbox' : 'Connect the mailbox') : null;
-    const status = !m ? 'Not set up. Mail goes through the server\u2019s own address, if it has one.' : m.status === 'connected' ? `Sending from ${m.address}.` : m.status === 'needs_reconnecting' ? `${m.address} has stopped allowing access. Connect it again: nothing is being sent until then.` : 'Not connected yet.';
-    body.replaceChildren(...[
-      h('p', {}, status), m && m.last_error ? h('p', { class: 'msg error' }, m.last_error) : null,
-      d.callback_url ? h('p', {}, 'In your app registration, set the redirect address to:') : h('p', { class: 'when' }, 'Connecting a mailbox needs PUBLIC_ORIGIN to be set on the server.'), d.callback_url ? h('div', { class: 'secret' }, d.callback_url) : null, h('p', {}),
-      h('div', { class: 'form-grid' },
-        field({ name: 'provider', label: 'Mailbox is on', kind: 'enum', options: ['microsoft', 'google'] }, v, false), field({ name: 'client_id', label: 'Client ID', kind: 'text' }, v, false),
-        field({ name: 'client_secret', label: m ? 'Client secret, blank to keep' : 'Client secret', kind: 'text' }, v, false), field({ name: 'directory', label: 'Microsoft directory, or organizations', kind: 'text' }, v, false),
-        h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('div', { class: 'toolbar' }, save, connect))),
-      m && m.status === 'connected' ? h('div', { class: 'form-grid' }, field({ name: 'to', label: 'Send a test to', kind: 'text' }, test, false), h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('div', { class: 'toolbar' },
-        h('button', { onclick: guard(async () => { await api('POST', '/admin/mailbox/test', { to: test.to }); setMsg('Test sent.', 'ok'); }) }, 'Send test'),
-        h('button', { class: 'danger', onclick: guard(async () => { if (!confirm('Disconnect this mailbox? Mail goes back to the server\u2019s own address, if it has one.')) return; await api('DELETE', '/admin/mailbox'); setMsg('Disconnected.', 'ok'); await show(); }) }, 'Disconnect')))) : null].filter(Boolean));
-  });
-  show();
-  return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Company mailbox')), body);
+const PROVIDERS = { microsoft: 'Microsoft 365', google: 'Google', smtp: 'Other, over SMTP' };
+
+function emailAccountForm(a, callback) {
+  const v = { name: a.name || '', provider: a.provider || 'microsoft', client_id: a.client_id || '', client_secret: '', directory: a.directory || 'organizations', address: a.address || '', smtp_host: a.smtp_host || '', smtp_port: a.smtp_port || 587, smtp_user: a.smtp_user || '', smtp_password: '' };
+  const rest = h('div', { class: 'form-grid' });
+  const draw = () => {
+    const smtp = v.provider === 'smtp';
+    rest.replaceChildren(...(smtp ? [
+      field({ name: 'address', label: 'Mail comes from', kind: 'text' }, v, false), field({ name: 'smtp_host', label: 'Mail server', kind: 'text' }, v, false), field({ name: 'smtp_port', label: 'Port', kind: 'int' }, v, false),
+      field({ name: 'smtp_user', label: 'User name, blank for the address', kind: 'text' }, v, false), field({ name: 'smtp_password', label: a.id ? 'Password, blank to keep' : 'Password', kind: 'text' }, v, false),
+    ] : [
+      field({ name: 'client_id', label: 'Client ID', kind: 'text' }, v, false), field({ name: 'client_secret', label: a.id ? 'Client secret, blank to keep' : 'Client secret', kind: 'text' }, v, false),
+      ...(v.provider === 'microsoft' ? [field({ name: 'directory', label: 'Microsoft directory, or organizations', kind: 'text' }, v, false)] : []),
+    ]));
+  };
+  draw();
+  const kind = h('div', { class: 'field' }, h('label', {}, 'Mailbox is on'), h('select', { 'aria-label': 'Mailbox is on', onchange: (e) => { v.provider = e.target.value; draw(); } }, Object.entries(PROVIDERS).map(([k, l]) => h('option', { value: k, selected: k === v.provider }, l))));
+  return [h('div', { class: 'form-grid' }, field({ name: 'name', label: 'Name, such as Invoices', kind: 'text' }, v, false), kind), rest,
+    h('p', { class: 'when' }, callback ? `For Microsoft or Google, register an app and set its redirect address to ${callback}` : 'Microsoft and Google need PUBLIC_ORIGIN to be set on the server.'), v];
 }
 
-function privacyPanel() {
-  const results = h('div', {});
-  const v = { q: '' };
-  const draw = (rows) => results.replaceChildren(rows.length ? h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, ['Who', 'Email', 'What', 'Details kept until', ''].map((t) => h('th', {}, t)))), h('tbody', {}, rows.map((p) => h('tr', {},
-    h('td', {}, p.name), h('td', {}, p.email || ''), h('td', {}, nice(p.kind)), h('td', {}, p.kept_until ? fmtDate(p.kept_until) : 'Can go now'),
-    h('td', {}, h('div', { class: 'toolbar' },
-      h('button', { class: 'mini', onclick: guard(async () => {
-        const d = await api('GET', `/privacy/${p.kind}/${p.id}`);
-        const a = h('a', { href: URL.createObjectURL(new Blob([JSON.stringify(d, null, 2)], { type: 'application/json' })), download: 'personal-data.json' });
-        a.click();
-      }) }, 'Download a copy'),
-      h('button', { class: 'mini danger', disabled: !!p.kept_until || !can('admin.write'), onclick: guard(async () => {
-        if (!confirm(`Erase ${p.name}? This can't be undone.`)) return;
-        await api('POST', `/privacy/${p.kind}/${p.id}/erase`, { confirm: true });
-        setMsg('Erased. Look through any notes or documents that name them in free text, which can\u2019t be found automatically.', 'ok');
-        draw(rows.filter((x) => x !== p));
-      }) }, 'Erase')))))))) : h('p', { class: 'when' }, 'Nobody found.'));
-  return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Personal data requests')), h('div', { class: 'panel-body' },
-    h('div', { class: 'form-grid' }, field({ name: 'q', label: 'Name or email address', kind: 'text' }, v, false), h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('button', { onclick: guard(async () => { const d = await api('GET', '/privacy/search' + qs({ q: v.q })); draw(d.rows); }) }, 'Find'))),
-    results));
+async function emailAccountsScreen() {
+  const d = await api('GET', '/admin/email-accounts');
+  const write = can('admin.write');
+  const edit = (a) => guard(async () => {
+    const parts = emailAccountForm(a, d.callback_url);
+    const v = parts.pop();
+    const ok = await dialog(a.id ? `Edit ${a.name}` : 'Add an email account', () => parts, 'Save', () => (a.id ? api('PUT', `/admin/email-accounts/${a.id}`, v) : api('POST', '/admin/email-accounts', v)));
+    if (ok) { await render(); setMsg('Saved.', 'ok'); }
+  });
+  const test = (a) => guard(async () => {
+    const v = { to: state.me.email };
+    const ok = await dialog(`Send a test from ${a.name}`, () => [field({ name: 'to', label: 'Send to', kind: 'text' }, v, false)], 'Send test', () => api('POST', `/admin/email-accounts/${a.id}/test`, v));
+    if (ok) setMsg('Test sent.', 'ok');
+  });
+  const state_of = (a) => (a.status === 'connected' ? (a.address ? `Sending from ${a.address}` : 'Connected') : a.status === 'needs_reconnecting' ? 'Needs connecting again' : 'Not connected yet');
+  const accounts = h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Accounts'), write ? h('button', { class: 'primary', onclick: edit({}) }, 'Add an account') : null),
+    d.accounts.length ? h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, ['Name', 'On', 'Status', ''].map((t) => h('th', {}, t)))), h('tbody', {}, d.accounts.map((a) => h('tr', {},
+      h('td', {}, a.name, a.is_default ? h('span', { class: 'muted' }, ' (default)') : null), h('td', {}, PROVIDERS[a.provider]), h('td', {}, state_of(a), a.last_error ? h('div', { class: 'msg error' }, a.last_error) : null),
+      h('td', { class: 'n' }, write ? h('div', { class: 'toolbar user-tools' },
+        a.provider !== 'smtp' ? h('button', { class: 'mini', 'aria-label': `Connect ${a.name}`, onclick: guard(async () => { const r = await api('POST', `/admin/email-accounts/${a.id}/connect`, {}); location.href = r.url; }) }, a.status === 'connected' ? 'Reconnect' : 'Connect') : null,
+        a.status === 'connected' ? h('button', { class: 'mini', 'aria-label': `Send a test from ${a.name}`, onclick: test(a) }, 'Send test') : null,
+        !a.is_default ? h('button', { class: 'mini', 'aria-label': `Make ${a.name} the default`, onclick: guard(async () => { await api('POST', `/admin/email-accounts/${a.id}/default`, {}); await render(); }) }, 'Make default') : null,
+        h('button', { class: 'mini', 'aria-label': `Edit ${a.name}`, onclick: edit(a) }, 'Edit'),
+        h('button', { class: 'mini danger', 'aria-label': `Remove ${a.name}`, onclick: guard(async () => { if (!confirm(`Remove ${a.name}? What it sends goes back to the default account.`)) return; await api('DELETE', `/admin/email-accounts/${a.id}`); await render(); }) }, 'Remove')) : null)))))) : h('div', { class: 'empty' }, d.server_mail ? 'None yet, so email goes from the server\u2019s own address.' : 'None yet. Add one to send email.'));
+  const chosen = (task) => (d.routes.find((r) => r.task === task) || {}).mailbox_id || '';
+  const fallback = d.accounts.find((a) => a.is_default);
+  const routes = d.accounts.length ? h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'What sends from where')), h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Email'), h('th', {}, 'Sends from'))), h('tbody', {}, d.tasks.map((t) => h('tr', {}, h('td', {}, t.label), h('td', {}, h('select', { disabled: !write, 'aria-label': `${t.label} sends from`, onchange: guard(async (e) => { await api('PUT', '/admin/email-routes', { task: t.key, mailbox_id: e.target.value || null }); setMsg('Saved.', 'ok'); }) },
+    h('option', { value: '' }, fallback ? `Default (${fallback.name})` : 'Default'), d.accounts.map((a) => h('option', { value: a.id, selected: chosen(t.key) === a.id }, a.name)))))))))) : null;
+  shell([accounts, routes], { title: 'Email accounts' });
+}
+
+// Beside a template: everything it can use, a click to add it, and what it looks like with a real record.
+function templateHelper(rec) {
+  const box = h('div', { class: 'var-list' });
+  const preview = h('div', {});
+  const insert = (key) => {
+    const area = document.querySelector('textarea[aria-label="Message"]');
+    const text = `{{${key}}}`;
+    if (!area) return;
+    const at = area.selectionStart ?? area.value.length;
+    area.setRangeText(text, at, area.selectionEnd ?? at, 'end');
+    area.dispatchEvent(new Event('input', { bubbles: true }));
+    area.focus();
+  };
+  const load = guard(async () => {
+    if (!rec.resource) { box.replaceChildren(h('p', { class: 'when' }, 'Choose what this template is for to see what it can use.')); return; }
+    const d = await api('GET', `/email-templates/variables/${rec.resource}`);
+    const groups = [...new Set(d.variables.map((v) => v.group))];
+    box.replaceChildren(...groups.map((g, i) => h('details', { class: 'var-group', open: i === 0 }, h('summary', {}, g), h('div', { class: 'var-buttons' }, d.variables.filter((v) => v.group === g).map((v) => h('button', { type: 'button', class: 'mini', title: `{{${v.key}}}`, 'aria-label': `Add ${v.key}`, onclick: () => insert(v.key) }, v.label))))));
+  });
+  load();
+  const showPreview = rec.id ? h('button', { onclick: guard(async () => {
+    const p = await api('GET', `/email-templates/${rec.id}/preview`);
+    preview.replaceChildren(...(p.empty ? [h('p', { class: 'when' }, 'There\u2019s no record of this kind yet to try it on.')] : [h('p', {}, `To: ${p.to || 'nobody yet'}`), h('p', {}, h('strong', {}, p.subject)), h('pre', { class: 'mail-preview' }, p.body)]));
+  }) }, 'Preview with the latest record') : null;
+  return { panel: h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'What it can use')), h('div', { class: 'panel-body' }, h('p', { class: 'when' }, 'Click one to add it to the message. Saving checks every one, so a typing slip can\u2019t reach a customer.'), box, showPreview, preview)), refresh: load };
 }
 
 function favouritesPanel() {
@@ -2270,7 +2306,7 @@ function settingsScreen() {
   if (can('admin.read') && t && !state.me.self_hosted) panels.push(billingPanel());
   if (can('gl.read') && t) panels.push(hmrcPanel());
   if (can('payroll.read') && t) panels.push(payrollPanel());
-  if (can('admin.write')) panels.push(brandingPanel(), mailboxPanel(), onlinePaymentsPanel(), ssoPanel(), portalInvitePanel(), privacyPanel());
+  if (can('admin.write')) panels.push(brandingPanel(), onlinePaymentsPanel(), ssoPanel(), portalInvitePanel(), privacyPanel());
   if (can('admin.write')) {
     const tok = { name: '' };
     const tokBox = h('div', { class: 'secret', hidden: true });
@@ -2459,6 +2495,7 @@ async function render() {
     if (seg[0] === 'receipt' && seg[1]) return receiptScreen(seg[1]);
     if (seg[0] === 'configure' && seg[1]) return configureScreen(seg[1]);
     if (seg[0] === 'users') return await usersScreen();
+    if (seg[0] === 'email-accounts') return await emailAccountsScreen();
     if (seg[0] === 'system') return await systemScreen();
     if (seg[0] === 'designer') return await designerScreen(seg[1]);
     if (seg[0] === 'report') return reportScreen(seg[1], query);

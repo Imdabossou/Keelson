@@ -766,8 +766,14 @@ pub async fn create(ctx: Ctx, State(st): State<AppState>, Path(name): Path<Strin
     let body = body_map(body)?;
     let mut tx = ctx.begin(&st).await?;
     guard_admin_write(&ctx, r, &body)?;
+    if r.name == "email_templates" && body.get("is_default") != Some(&Value::Bool(false)) && let Some(resource) = body.get("resource").and_then(Value::as_str) {
+        crate::emailing::take_over_default(&mut tx, resource, None).await?;
+    }
     let id = create_record(&mut tx, &ctx, r, body).await?;
     let row = read_row(&mut tx, r, id).await?;
+    if r.name == "email_templates" {
+        crate::emailing::check_template(&row)?;
+    }
     let mail = crate::automation::on_change(&mut tx, &ctx, r.name, id, None, &row).await?;
     tx.commit().await?;
     crate::automation::send_all(&st, ctx.tenant_id, mail).await;
@@ -817,6 +823,9 @@ pub async fn update(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Path
         return rule(format!("This {} can no longer be edited.", r.singular.to_lowercase()));
     }
     let before = read_row(&mut tx, r, id).await?;
+    if r.name == "email_templates" && body.get("is_default") == Some(&Value::Bool(true)) && let Some(resource) = body.get("resource").or(before.get("resource")).and_then(Value::as_str) {
+        crate::emailing::take_over_default(&mut tx, resource, Some(id)).await?;
+    }
     let obj = clean(&r.fields, &body, false)?;
     let version = body.get("version").and_then(Value::as_i64);
     // Any change at all moves the version on, since an approval is for one exact version.
@@ -836,6 +845,9 @@ pub async fn update(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Path
         ensure_admin_remains(&mut tx).await?;
     }
     let after = read_row(&mut tx, r, id).await?;
+    if r.name == "email_templates" {
+        crate::emailing::check_template(&after)?;
+    }
     gl::audit(&mut tx, &ctx, r.name, Some(id), "update", Some(&before), Some(&after)).await?;
     let mail = crate::automation::on_change(&mut tx, &ctx, r.name, id, Some(&before), &after).await?;
     tx.commit().await?;

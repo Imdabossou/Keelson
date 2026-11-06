@@ -117,6 +117,13 @@ pub struct Erase {
     pub confirm: bool,
 }
 
+/// Their address and what was sent to them come out of the record of emails. That something was sent stays.
+async fn wipe_mail(c: &mut PgConnection, table: &str, filter: &str, id: Uuid) -> Result<()> {
+    let sql = format!("update email_log set to_address = 'erased', subject = 'Erased', error = null where to_address <> 'erased' and lower(to_address) in (select lower(email) from {table} where {filter} and email is not null)");
+    sqlx::query(sqlx::AssertSqlSafe(sql)).bind(id).execute(&mut *c).await?;
+    Ok(())
+}
+
 async fn wipe_trail(c: &mut PgConnection, entities: &[&str], ids: &[Uuid]) -> Result<()> {
     sqlx::query("update audit_log set before = '{\"erased\": true}', after = '{\"erased\": true}' where entity = any($1) and entity_id = any($2) and (before is not null or after is not null)")
         .bind(entities)
@@ -141,6 +148,7 @@ pub async fn erase(ctx: Ctx, State(st): State<AppState>, Path((kind, id)): Path<
     let found = match kind.as_str() {
         "contact" => erase_contacts(c, "id = $1", id).await?,
         "lead" => {
+            wipe_mail(c, "leads", "id = $1", id).await?;
             sqlx::query("update activities set notes = null where lead_id = $1").bind(id).execute(&mut *c).await?;
             sqlx::query("delete from campaign_members where lead_id = $1").bind(id).execute(&mut *c).await?;
             let n = sqlx::query("update leads set name = $2, company = null, email = null, phone = null, notes = null, do_not_contact = true, version = version + 1 where id = $1").bind(id).bind(ERASED).execute(&mut *c).await?.rows_affected();
@@ -151,6 +159,8 @@ pub async fn erase(ctx: Ctx, State(st): State<AppState>, Path((kind, id)): Path<
             if sqlx::query_scalar::<_, bool>("select exists(select 1 from invoices where party_id = $1 and open_balance <> 0)").bind(id).fetch_one(&mut *c).await? {
                 return rule("This account still has money open on it.");
             }
+            wipe_mail(c, "business_accounts", "id = $1", id).await?;
+            wipe_mail(c, "customer_sites", "party_id = $1", id).await?;
             erase_contacts(c, "account_id = $1", id).await?;
             sqlx::query("update customer_sites set name = $2, address = null, contact = null, phone = null, email = null, active = false, version = version + 1 where party_id = $1").bind(id).bind(ERASED).execute(&mut *c).await?;
             sqlx::query("update shipments set ship_name = null, ship_address = null where party_id = $1").bind(id).execute(&mut *c).await?;
@@ -172,6 +182,7 @@ pub async fn erase(ctx: Ctx, State(st): State<AppState>, Path((kind, id)): Path<
             if sqlx::query_scalar::<_, bool>("select payroll_active and active from employees where id = $1").bind(id).fetch_optional(&mut *c).await?.unwrap_or(false) {
                 return rule("Take this person off the payroll first.");
             }
+            wipe_mail(c, "employees", "id = $1", id).await?;
             sqlx::query("update time_entries set notes = null where employee_id = $1").bind(id).execute(&mut *c).await?;
             sqlx::query("update holiday_requests set notes = null where employee_id = $1").bind(id).execute(&mut *c).await?;
             sqlx::query("delete from holiday_adjustments where employee_id = $1").bind(id).execute(&mut *c).await?;
@@ -198,6 +209,7 @@ pub async fn erase(ctx: Ctx, State(st): State<AppState>, Path((kind, id)): Path<
 }
 
 async fn erase_contacts(c: &mut PgConnection, filter: &str, id: Uuid) -> Result<u64> {
+    wipe_mail(c, "contacts", filter, id).await?;
     let ids: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("select id from contacts where {filter}"))).bind(id).fetch_all(&mut *c).await?;
     sqlx::query("delete from unsubscribe_tokens where contact_id = any($1)").bind(&ids).execute(&mut *c).await?;
     sqlx::query("delete from campaign_members where contact_id = any($1)").bind(&ids).execute(&mut *c).await?;

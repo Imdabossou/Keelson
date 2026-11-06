@@ -23,6 +23,7 @@ pub mod designer;
 pub mod documents;
 pub mod edi;
 pub mod edi_transport;
+pub mod emailing;
 pub mod error;
 pub mod fieldwork;
 pub mod files;
@@ -185,9 +186,14 @@ pub fn router(state: AppState) -> Router {
         .route("/reports/{name}", get(reports::run))
         .route("/reports/{name}/export.csv", get(reports::export))
         .route("/admin/invites", post(auth::create_invite))
-        .route("/admin/mailbox", get(mailbox::get_settings).put(mailbox::put_settings).delete(mailbox::disconnect))
-        .route("/admin/mailbox/connect", post(mailbox::connect))
-        .route("/admin/mailbox/test", post(mailbox::test))
+        .route("/admin/email-accounts", get(mailbox::list).post(mailbox::create))
+        .route("/admin/email-accounts/{id}", axum::routing::put(mailbox::update).delete(mailbox::remove))
+        .route("/admin/email-accounts/{id}/connect", post(mailbox::connect))
+        .route("/admin/email-accounts/{id}/default", post(mailbox::make_default))
+        .route("/admin/email-accounts/{id}/test", post(mailbox::test))
+        .route("/admin/email-routes", axum::routing::put(mailbox::set_route))
+        .route("/email-templates/variables/{resource}", get(emailing::list_variables))
+        .route("/email-templates/{id}/preview", get(emailing::preview))
         .route("/mailbox/callback", get(mailbox::callback))
         .route("/service/board", get(fieldwork::board))
         .route("/guided/queue", get(guided::queue))

@@ -17,6 +17,13 @@ async fn a_person_can_be_found_copied_and_erased_with_the_trail_cleaned() {
     let party = w.customer.clone();
     let c = w.c.make("contacts", json!({"account_id":party,"name":"Priya Patel","email":"priya@example.com","phone":"07700900123"})).await;
     let lead = w.c.make("leads", json!({"name":"Priya Patel","company":"Patel Ltd","email":"priya@example.com","notes":"Met at show"})).await;
+    // Something was emailed to them.
+    let tenant0: uuid::Uuid = w.c.get("/api/me").await["tenant"]["id"].as_str().unwrap().parse().unwrap();
+    {
+        let mut tx = keelson::db::tenant_tx(&st.pool, tenant0, uuid::Uuid::nil()).await.unwrap();
+        sqlx::query("insert into email_log (task, to_address, subject, status) values ('sales','PRIYA@example.com','Hello Priya','sent'),('sales','other@example.com','Hello Other','sent')").execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+    }
     let found = find(&mut w.c, "PRIYA@example").await;
     assert_eq!(found.len(), 2, "{found:?}");
     assert!(found.iter().all(|r| r["kept_until"].is_null()));
@@ -56,6 +63,9 @@ async fn a_person_can_be_found_copied_and_erased_with_the_trail_cleaned() {
     let (s, m) = erase(&mut w.c, "contact", &c).await;
     assert_eq!(s, StatusCode::OK, "{m}");
     assert_eq!(find(&mut w.c, "priya").await.len(), 0);
+    let log = w.c.get("/api/r/email_log").await.to_string();
+    assert!(!log.to_lowercase().contains("priya"), "{log}");
+    assert!(log.contains("other@example.com"), "only theirs goes");
 }
 
 #[tokio::test]
@@ -217,11 +227,11 @@ async fn every_column_that_could_hold_personal_details_has_been_considered() {
         // Erased.
         "business_accounts.address", "business_accounts.email", "business_accounts.phone", "business_accounts.sort_code", "business_accounts.account_number", "business_accounts.iban", "business_accounts.bic", "business_accounts.cis_utr",
         "contacts.email", "contacts.phone", "customer_sites.address", "customer_sites.contact", "customer_sites.email", "customer_sites.phone", "employees.address", "employees.date_of_birth", "employees.email", "employees.postcode", "employees.tax_reference",
-        "leads.email", "leads.phone", "shipments.ship_address", "shipments.ship_name",
+        "leads.email", "leads.phone", "shipments.ship_address", "shipments.ship_name", "email_log.to_address",
         // People signed in to the service: their own account, removed by the operator.
         "users.email", "users.email_verified_at", "invites.email", "auth_events.ip", "sessions.ip",
         // The company's own details, or not about a person.
-        "tenants.doc_address", "tenants.doc_email", "tenants.doc_phone", "bank_accounts.iban", "warehouses.address", "mailboxes.address", "campaigns.email_subject", "campaigns.email_body", "automation_rules.email_body", "automation_rules.email_to", "automation_schedules.email_to", "export_scenarios.email_to", "dunning_letters.emailed_to",
+        "tenants.doc_address", "tenants.doc_email", "tenants.doc_phone", "email_log.from_address", "bank_accounts.iban", "warehouses.address", "mailboxes.address", "campaigns.email_subject", "campaigns.email_body", "automation_rules.email_body", "automation_rules.email_to", "automation_schedules.email_to", "export_scenarios.email_to", "dunning_letters.emailed_to",
         // Links, not details.
         "campaign_members.contact_id", "cases.contact_id", "unsubscribe_tokens.contact_id",
     ];

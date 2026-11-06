@@ -167,16 +167,15 @@ async fn a_company_can_word_its_own_emails() {
     let to = json!({"to":"pay@example.com"});
     w.c.act("ar_invoices", &inv, "email", to.clone()).await;
     assert!(outbox.lock().unwrap().last().unwrap().subject.starts_with("Invoice INV-"), "built-in wording first");
-    w.c.make("email_templates", json!({"kind":"invoice","subject":"Your bill {{number}}","body":"Hello {{customer}}, {{currency}} {{total}} is due on {{due_date}}. From {{company}}. {{nonsense}}"})).await;
+    w.c.make("email_templates", json!({"name":"Invoice","resource":"ar_invoices","subject":"Your bill {{number}}","body":"Hello {{customer}}, {{currency}} {{total}} is due on {{due_date}}. From {{company}}."})).await;
     w.c.act("ar_invoices", &inv, "email", to).await;
     let sent = outbox.lock().unwrap().last().unwrap().clone();
     assert!(sent.subject.starts_with("Your bill INV-"), "{}", sent.subject);
     assert!(sent.body.contains("Hello Customer One, GBP") && !sent.body.contains("{{"), "{}", sent.body);
-    // One kind at a time, and only known kinds.
-    assert_eq!(w.c.call("POST", "/api/r/email_templates", Some(json!({"kind":"invoice","subject":"x","body":"y"}))).await.0.as_u16(), 409);
-    assert_eq!(w.c.call("POST", "/api/r/email_templates", Some(json!({"kind":"nonsense","subject":"x","body":"y"}))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    // Only known kinds of record.
+    assert_eq!(w.c.call("POST", "/api/r/email_templates", Some(json!({"name":"Odd","resource":"nonsense","subject":"x","body":"y"}))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
     // Vendors are asked in the company's words too.
-    w.c.make("email_templates", json!({"kind":"vendor_quote","subject":"Quote please {{number}}","body":"{{vendor}}: {{lines}}"})).await;
+    w.c.make("email_templates", json!({"name":"Quote","resource":"vendor_quotes","subject":"Quote please {{number}}","body":"{{vendor}}: {{lines}}"})).await;
     let v = w.c.make("vendors", json!({"code":"VM","name":"Mail Vendor","email":"v@example.com"})).await;
     let rfq = w.c.make("rfqs", json!({"lines":[{"item_id":w.widget,"qty":"10"}]})).await;
     let q = w.c.act("rfqs", &rfq, "invite", json!({"vendor_id":v})).await["redirect"]["id"].as_str().unwrap().to_string();

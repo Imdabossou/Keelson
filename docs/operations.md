@@ -105,14 +105,15 @@ KEELSON_URL=https://your.server KEELSON_PRINT_TOKEN=kpa_... ./keelson-print-agen
 
 A job tries up to five times and then shows as failed in the print queue, with the reason, where it can be sent again.
 
-## Company mailbox
+## Email accounts
 
-A company registers its own app with Microsoft or Google, then connects a mailbox under Settings by signing in to it. Set `PUBLIC_ORIGIN` and `ENCRYPTION_KEY` first, and give the provider the redirect address that Settings shows.
+Administrators add accounts under Email accounts, and choose there which kind of email goes from which. Anything not chosen goes from the default account, and with no accounts at all, from the server's `SMTP_URL`. Set `ENCRYPTION_KEY` first. Microsoft and Google also need `PUBLIC_ORIGIN`, and the redirect address that the screen shows given to the provider.
 
-- **Microsoft**: an app registration with the delegated `Mail.Send`, `User.Read` and `offline_access` permissions. Sign in as the mailbox itself, such as invoices@company.com.
+- **Microsoft**: an app registration with the delegated `Mail.Send`, `User.Read` and `offline_access` permissions. Sign in as the mailbox itself, such as invoices@company.com. One app can serve several mailboxes.
 - **Google**: a web OAuth client with the `gmail.send`, `openid` and `email` scopes.
+- **SMTP**: the server name, port, user and password. Encryption is required: port 465 uses TLS from the start, and others must offer STARTTLS. Private addresses are refused unless `ALLOW_PRIVATE_URLS` is on.
 
-Once connected, everything the company sends goes from that mailbox. Sign-in mail, such as password resets, still comes from the server. If the mailbox stops allowing access, sending fails with a message and Settings asks for it to be connected again. Mail never quietly falls back to another address.
+A person asking for their own password reset gets it from the server's address, because nobody is signed in yet to say which company it is. If a chosen account can't send, the send fails with a message and shows under Emails sent. Mail never quietly goes from another address.
 
 ## Personal data requests
 

@@ -721,9 +721,10 @@ pub async fn create_invite(ctx: Ctx, State(state): State<AppState>, Json(b): Jso
     tx.commit().await?;
     let path = format!("/#/invite/{token}");
     let mut emailed = false;
-    if let Some(origin) = state.cfg.public_origin.as_ref().filter(|_| state.mailer.enabled()) {
+    let can_mail = crate::mailbox::enabled(&state, ctx.tenant_id).await;
+    if let Some(origin) = state.cfg.public_origin.as_ref().filter(|_| can_mail) {
         let body = format!("{} has invited you to Keelson. Use this link within 7 days to join:\n\n{origin}{path}", ctx.user_name);
-        match state.mailer.send(&email, "You are invited to Keelson", body).await {
+        match crate::mailbox::send(&state, ctx.tenant_id, "notices", &email, "You are invited to Keelson", body, None).await {
             Ok(()) => emailed = true,
             Err(e) => tracing::error!("invitation email failed: {e:#}"),
         }

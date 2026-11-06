@@ -969,15 +969,40 @@ fn all() -> Vec<Res> {
             boolean("active", "Active").def("true").ls(),
         ],
     ));
-    v.push(master(
-        Res { importable: false, ..base("email_templates", "Email wording", "Email wording", "admin", "email_templates", "kind", "kind") },
-        &["subject"],
-        vec![
-            en("kind", "Which email", &["invoice", "statement", "vendor_quote"]).req().ls(),
+    v.push(Res {
+        search: vec!["name", "subject"],
+        importable: false,
+        fields: vec![
+            text("name", "Name").req().ls(),
+            en("resource", "For", &["ar_invoices", "customers", "sales_orders", "shipments", "purchase_orders", "requisitions", "vendor_quotes", "service_orders", "service_appointments", "cases", "holiday_requests"]).req().ls(),
+            en("task", "Sends from the account for, blank for the usual", &["invoices", "statements", "reminders", "sales", "purchasing", "service", "support", "people", "campaigns", "reports", "notices"]).ls(),
+            text("to_expr", "Send to, blank for the usual. Can use {{customer.email}}"),
             text("subject", "Subject").req().ls(),
-            long("body", "Body. Fill in details like {{number}}, {{customer}}, {{company}}, {{total}}, {{currency}}, {{due_date}}").req(),
+            long("body", "Message").req(),
+            boolean("attach_pdf", "Attach the PDF, if it has one").def("true"),
+            boolean("is_default", "The usual one for this kind of record").def("true").ls(),
+            boolean("active", "Active").def("true").ls(),
         ],
-    ));
+        ..base("email_templates", "Email templates", "Email template", "admin", "email_templates", "name", "name")
+    });
+    v.push(Res {
+        search: vec!["to_address", "subject"],
+        can_create: false,
+        can_edit: false,
+        can_delete: false,
+        importable: false,
+        fields: vec![
+            f("sent_at", "When", "datetime").ro().ls(),
+            text("task", "What for").ro().ls(),
+            text("from_address", "From").ro().ls(),
+            text("to_address", "To").ro().ls(),
+            text("subject", "Subject").ro().ls(),
+            en("status", "How it went", &["sent", "failed"]).ro().ls(),
+            text("error", "What went wrong").ro().ls(),
+        ],
+        ..base("email_log", "Emails sent", "Email sent", "admin", "email_log", "subject", "sent_at desc")
+    });
+
     v.push(master(
         Res { hidden: vec!["updated_at"], ..base("kb_articles", "Knowledge base", "Article", "crm", "kb_articles", "title", "title") },
         &["title", "category", "body"],
@@ -1537,8 +1562,9 @@ fn all() -> Vec<Res> {
             text("value", "This value").ls(),
             en("effect", "Then", &["block", "task", "email", "webhook"]).req().ls(),
             text("message", "Message. {{number}} fills in a field"),
-            text("email_to", "Email to"),
-            long("email_body", "Email text. {{status}} fills in a field"),
+            rf("template_id", "Email template", "email_templates"),
+            text("email_to", "Email to. Blank with a template sends to the usual person"),
+            long("email_body", "Email text if there's no template. {{status}} fills in a field"),
             boolean("active", "Active").def("true").ls(),
         ],
         ..base("automation_rules", "Business events", "Business event", "admin", "automation_rules", "name", "name")
@@ -1982,6 +2008,7 @@ fn all() -> Vec<Res> {
         actions: vec![
             act("confirm", "Confirm order", &["draft"], "sales.post").primary(),
             act("create_shipment", "Create shipment", &["open"], "inventory.post").primary(),
+            act("send_email", "Email", &["draft", "open", "closed"], "sales.post").params(vec![rf("template_id", "Template, blank for the usual", "email_templates"), text("to", "Send to, blank for the usual")]),
             act("send_to_printer", "Send to printer", &["open"], "inventory.post").params(vec![rf("printer_id", "Printer", "printers").req(), int("copies", "Copies").def("1")]),
             act("create_invoice", "Create invoice", &["open"], "sales.post"),
             act("create_drop_ship", "Create drop ship order", &["open"], "purchasing.post"),
@@ -2023,7 +2050,7 @@ fn all() -> Vec<Res> {
             fields: vec![rf("item_id", "Item", "items").ro(), qty("qty", "Quantity").req(), text("lots", "Lots or serials"), text("bin", "Bin"), money("value", "Cost").ro(), qty("packed_qty", "Packed").ro()],
         }),
         links: vec![Link { label: "Pick list", path: "/api/pdf/shipments/{id}", when: vec!["draft"] }, Link { label: "Delivery note", path: "/api/pdf/shipments/{id}", when: vec!["released"] }, Link { label: "EDI file", path: "/api/edi/outbound/shipment/{id}", when: vec!["released"] }],
-        actions: vec![act("release", "Release", &["draft"], "inventory.post").primary(), act("send_to_printer", "Send to printer", &["draft", "released"], "inventory.post").params(vec![rf("printer_id", "Printer", "printers").req(), int("copies", "Copies").def("1")])],
+        actions: vec![act("release", "Release", &["draft"], "inventory.post").primary(), act("send_email", "Email", &["draft", "released"], "inventory.post").params(vec![rf("template_id", "Template, blank for the usual", "email_templates"), text("to", "Send to, blank for the usual")]), act("send_to_printer", "Send to printer", &["draft", "released"], "inventory.post").params(vec![rf("printer_id", "Printer", "printers").req(), int("copies", "Copies").def("1")])],
         // Sales raises the shipment; the warehouse confirms what actually left.
         ..base("shipments", "Shipments", "Shipment", "inventory", "shipments", "number", "date desc, number desc")
     });
@@ -2161,6 +2188,7 @@ fn all() -> Vec<Res> {
         lines: Some(order_lines(false)),
         links: vec![Link { label: "PDF", path: "/api/pdf/purchase_orders/{id}", when: vec!["draft", "open", "closed"] }],
         actions: vec![
+            act("send_email", "Email", &[], "purchasing.post").params(vec![rf("template_id", "Template, blank for the usual", "email_templates"), text("to", "Send to, blank for the usual")]),
             act("approve", "Approve order", &["draft"], "purchasing.post").primary(),
             act("create_receipt", "Create receipt", &["open"], "inventory.post").primary(),
             act("create_bill", "Create bill", &["open"], "purchasing.post"),
@@ -2229,6 +2257,7 @@ fn all() -> Vec<Res> {
         }),
         collection_actions: vec![act("replenish", "Raise from reorder points", &[], "purchasing.post")],
         actions: vec![
+            act("send_email", "Email", &[], "purchasing.write").params(vec![rf("template_id", "Template, blank for the usual", "email_templates"), text("to", "Send to, blank for the usual")]),
             act("approve", "Approve", &["draft"], "purchasing.post").primary(),
             act("reject", "Reject", &["draft"], "purchasing.post").confirm("Reject this requisition?"),
             act("create_orders", "Raise purchase orders", &["approved"], "purchasing.post").primary(),
@@ -2745,6 +2774,7 @@ fn all() -> Vec<Res> {
             long("resolution", "Answer, which the customer sees"),
         ],
         actions: vec![
+            act("send_email", "Email", &[], "crm.post").params(vec![rf("template_id", "Template, blank for the usual", "email_templates"), text("to", "Send to, blank for the usual")]),
             act("resolve", "Resolve", &["open", "waiting"], "crm.post").primary().params(vec![long("resolution", "Answer, which the customer sees")]),
             act("reopen", "Reopen", &["resolved", "closed"], "crm.post"),
             act("close", "Close", &["resolved"], "crm.post"),
@@ -3193,6 +3223,7 @@ fn all() -> Vec<Res> {
         }),
         actions: vec![
             act("open", "Open", &["draft"], "service.post").primary(),
+            act("send_email", "Email", &["draft", "open", "completed"], "service.post").params(vec![rf("template_id", "Template, blank for the usual", "email_templates"), text("to", "Send to, blank for the usual")]),
             act("complete", "Complete", &["open"], "service.post").primary().confirm("Complete this job? Parts on it leave stock."),
             act("create_invoice", "Create invoice", &["completed"], "service.post").primary(),
             act("cancel", "Cancel", &["draft", "open"], "service.post").confirm("Cancel this service order?"),

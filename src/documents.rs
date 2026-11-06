@@ -700,6 +700,17 @@ async fn pick_list_pdf(c: &mut PgConnection, tenant: Uuid, id: Uuid) -> Result<(
     Ok((format!("pick-list-{number}.pdf"), s.done()))
 }
 
+/// The PDF for a record, if that kind of record has one.
+pub async fn pdf_for(c: &mut PgConnection, ctx: &Ctx, res: &str, id: Uuid) -> Result<Option<(String, Vec<u8>)>> {
+    Ok(match res {
+        "ar_invoices" => Some(invoice_pdf(c, ctx.tenant_id, id).await?),
+        "sales_orders" => Some(order_pdf(c, ctx.tenant_id, id, true).await?),
+        "purchase_orders" => Some(order_pdf(c, ctx.tenant_id, id, false).await?),
+        "shipments" => Some(shipment_pdf(c, ctx.tenant_id, id).await?),
+        _ => None,
+    })
+}
+
 fn pdf_response(name: &str, body: Vec<u8>) -> Response {
     let safe: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).collect();
     ([(header::CONTENT_TYPE, "application/pdf".to_string()), (header::CONTENT_DISPOSITION, format!("inline; filename=\"{safe}\""))], body).into_response()
@@ -862,9 +873,9 @@ pub async fn email_statement(ctx: &Ctx, st: &AppState, party: Uuid, p: &Value) -
     let (name, pdf) = statement_pdf(&mut tx, ctx, party, from, today).await?;
     let company: String = sqlx::query_scalar("select name from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
     gl::audit(&mut tx, ctx, "customers", Some(party), "email statement", None, Some(&json!({"to": to}))).await?;
-    let (subject, body) = crate::rfq::email_wording(&mut tx, "statement", format!("Statement from {company}"), format!("Your statement from {company} is attached."), &json!({"company": company})).await?;
+    let (subject, body, task) = crate::emailing::wording(&mut tx, "customers", party, format!("Statement from {company}"), format!("Your statement from {company} is attached."), &json!({"company": company})).await?;
     tx.commit().await?;
-    crate::mailbox::send(st, ctx.tenant_id, &to, &subject, body, Some((name, pdf))).await.map_err(|e| {
+    crate::mailbox::send(st, ctx.tenant_id, &task, &to, &subject, body, Some((name, pdf))).await.map_err(|e| {
         tracing::error!("statement email failed: {e:#}");
         AppError::Rule("The mail server did not accept this message.".into())
     })?;
@@ -911,7 +922,7 @@ pub async fn email_letter(ctx: &Ctx, st: &AppState, id: Uuid) -> Result<Json<Val
     let Some(to) = email else { return rule("This customer has no email address.") };
     let (name, subject, body, pdf) = dunning_pdf(&mut tx, ctx, id).await?;
     tx.commit().await?;
-    crate::mailbox::send(st, ctx.tenant_id, &to, &subject, body, Some((name, pdf))).await.map_err(|e| {
+    crate::mailbox::send(st, ctx.tenant_id, "reminders", &to, &subject, body, Some((name, pdf))).await.map_err(|e| {
         tracing::error!("reminder email failed: {e:#}");
         AppError::Rule("The mail server did not accept this message.".into())
     })?;

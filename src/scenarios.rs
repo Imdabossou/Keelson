@@ -133,7 +133,7 @@ pub async fn run_export(ctx: &Ctx, st: &AppState, id: Uuid) -> Result<String> {
     let rows = table.rows.len();
     let outcome: std::result::Result<String, String> = match e.get::<String, _>("destination").as_str() {
         "email" => match e.get::<Option<String>, _>("email_to").filter(|t| t.contains('@')) {
-            Some(to) => crate::mailbox::send(st, ctx.tenant_id, &to, &format!("{name}: {rows} rows"), format!("{name} is attached.\n"), Some((file.clone(), bytes))).await.map(|_| format!("Emailed {rows} rows to {to}.")).map_err(|_| "The mail server did not accept this.".to_string()),
+            Some(to) => crate::mailbox::send(st, ctx.tenant_id, "reports", &to, &format!("{name}: {rows} rows"), format!("{name} is attached.\n"), Some((file.clone(), bytes))).await.map(|_| format!("Emailed {rows} rows to {to}.")).map_err(|_| "The mail server did not accept this.".to_string()),
             None => Err("This scenario has no email address.".to_string()),
         },
         "sftp" => {
@@ -247,7 +247,7 @@ async fn run_schedule(ctx: &Ctx, st: &AppState, row: &sqlx::postgres::PgRow) -> 
             let to = row.get::<Option<String>, _>("email_to").filter(|t| t.contains('@')).ok_or("This schedule has no email address.")?;
             let bytes = to_csv(&table).map_err(|e| e.to_string())?;
             let rows = table.rows.len();
-            crate::mailbox::send(st, ctx.tenant_id, &to, &format!("{name}: {rows} rows"), format!("{name} is attached, with {rows} rows.\n"), Some((file_name(&name, "csv"), bytes))).await.map_err(|_| "The mail server did not accept this.".to_string())?;
+            crate::mailbox::send(st, ctx.tenant_id, "reports", &to, &format!("{name}: {rows} rows"), format!("{name} is attached, with {rows} rows.\n"), Some((file_name(&name, "csv"), bytes))).await.map_err(|_| "The mail server did not accept this.".to_string())?;
             Ok(format!("Emailed {rows} rows to {to}."))
         }
         _ => {

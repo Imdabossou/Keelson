@@ -149,6 +149,9 @@ pub async fn run(ctx: Ctx, State(st): State<AppState>, Path((name, id, action)):
         tx.commit().await?;
         return Ok(Json(json!({"record": row})));
     }
+    if action == "send_email" {
+        return crate::emailing::send_record(&ctx, &st, r, id, &params).await;
+    }
     if action == "new_secret" {
         return Ok(Json(crate::webhooks::new_secret(&ctx, &st, id, r).await?));
     }
@@ -184,11 +187,7 @@ pub async fn run(ctx: Ctx, State(st): State<AppState>, Path((name, id, action)):
     let mail = crate::automation::after(&mut tx, &ctx, r.name, &action, id, &after).await?;
     tx.commit().await?;
     // The action has happened. A mail server's trouble is logged, and does not undo it.
-    for (to, subject, text) in mail {
-        if let Err(e) = crate::mailbox::send(&st, ctx.tenant_id, &to, &subject, text, None).await {
-            tracing::error!("rule email failed: {e:#}");
-        }
-    }
+    crate::automation::send_all(&st, ctx.tenant_id, mail).await;
     Ok(Json(json!({"record": after, "redirect": redirect})))
 }
 
@@ -212,11 +211,11 @@ async fn email_invoice(ctx: &Ctx, st: &AppState, r: &Res, id: Uuid, p: &Value) -
     let currency = row["currency"].as_str().unwrap_or("");
     body.push_str(&format!("\nSubtotal: {}\nTax: {}\nTotal: {} {currency}\nStill to pay: {} {currency}\n", row["subtotal"], row["tax_total"], row["total"], row["open_balance"]));
     let details = json!({"number": number, "customer": name, "company": company, "date": row["date"], "due_date": row["due_date"], "total": row["total"], "open_balance": row["open_balance"], "currency": currency});
-    let (subject, body) = crate::rfq::email_wording(&mut tx, "invoice", format!("Invoice {number} from {company}"), body, &details).await?;
+    let (subject, body, task) = crate::emailing::wording(&mut tx, "ar_invoices", id, format!("Invoice {number} from {company}"), body, &details).await?;
     let (file, pdf) = crate::documents::invoice_pdf(&mut tx, ctx.tenant_id, id).await?;
     gl::audit(&mut tx, ctx, r.name, Some(id), "email", None, Some(&json!({"to": to}))).await?;
     tx.commit().await?;
-    if let Err(e) = crate::mailbox::send(st, ctx.tenant_id, &to, &subject, body, Some((file, pdf))).await {
+    if let Err(e) = crate::mailbox::send(st, ctx.tenant_id, &task, &to, &subject, body, Some((file, pdf))).await {
         tracing::error!("invoice email failed: {e:#}");
         return rule("The mail server did not accept this message. Check the address and try again.");
     }

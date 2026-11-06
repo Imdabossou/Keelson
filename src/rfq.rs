@@ -80,15 +80,6 @@ pub async fn accept(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<Uuid> {
     Ok(po)
 }
 
-/// A company's own wording for an email if it has any, or the built-in one, with the document's details filled in.
-pub async fn email_wording(c: &mut PgConnection, kind: &str, subject: String, body: String, details: &Value) -> Result<(String, String)> {
-    let own = sqlx::query("select subject, body from email_templates where kind = $1").bind(kind).fetch_optional(&mut *c).await?;
-    Ok(match own {
-        Some(t) => (crate::automation::fill(t.get("subject"), details), crate::automation::fill(t.get("body"), details)),
-        None => (subject, body),
-    })
-}
-
 /// Emails a vendor what is being asked for. Sent after the transaction, so a slow mail server holds no locks.
 pub async fn email_quote(ctx: &Ctx, st: &crate::AppState, id: Uuid) -> Result<axum::Json<Value>> {
     if !crate::mailbox::enabled(st, ctx.tenant_id).await {
@@ -106,11 +97,11 @@ pub async fn email_quote(ctx: &Ctx, st: &crate::AppState, id: Uuid) -> Result<ax
     let number: String = q.get("number");
     let needed = q.get::<Option<chrono::NaiveDate>, _>("needed_by").map(|d| d.to_string()).unwrap_or_default();
     let details = json!({"number": number, "vendor": q.get::<String, _>("name"), "company": company, "needed_by": needed, "lines": list});
-    let (subject, body) = email_wording(&mut tx, "vendor_quote", format!("Request for quotation {number} from {company}"), format!("{company} would like your best price and lead time for:\n\n{list}\nNeeded by: {needed}\nPlease quote {number} in your reply.\n"), &details).await?;
+    let (subject, body, task) = crate::emailing::wording(&mut tx, "vendor_quotes", id, format!("Request for quotation {number} from {company}"), format!("{company} would like your best price and lead time for:\n\n{list}\nNeeded by: {needed}\nPlease quote {number} in your reply.\n"), &details).await?;
     crate::gl::audit(&mut tx, ctx, "vendor_quotes", Some(id), "email", None, Some(&json!({"to": to}))).await?;
     let row = crud::read_row(&mut tx, crud::res("vendor_quotes")?, id).await?;
     tx.commit().await?;
-    crate::mailbox::send(st, ctx.tenant_id, &to, &subject, body, None).await.map_err(|e| {
+    crate::mailbox::send(st, ctx.tenant_id, &task, &to, &subject, body, None).await.map_err(|e| {
         tracing::error!("quote request email failed: {e:#}");
         crate::error::AppError::Rule("The mail server did not accept this message.".into())
     })?;

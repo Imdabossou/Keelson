@@ -161,9 +161,10 @@ pub async fn reset_password(ctx: Ctx, State(st): State<AppState>, Path(id): Path
     let path = format!("/#/reset/{token}");
     let email: String = m.get("email");
     let mut emailed = false;
-    if let Some(origin) = st.cfg.public_origin.as_ref().filter(|_| st.mailer.enabled()) {
+    let can_mail = crate::mailbox::enabled(&st, ctx.tenant_id).await;
+    if let Some(origin) = st.cfg.public_origin.as_ref().filter(|_| can_mail) {
         let body = format!("{} has asked for your Keelson password to be reset. Use this link within an hour to choose a new one:\n\n{origin}{path}", ctx.user_name);
-        match st.mailer.send(&email, "Reset your Keelson password", body).await {
+        match crate::mailbox::send(&st, ctx.tenant_id, "notices", &email, "Reset your Keelson password", body, None).await {
             Ok(()) => emailed = true,
             Err(e) => tracing::error!("reset email failed: {e:#}"),
         }
