@@ -1,6 +1,6 @@
 // Keeps only the app's own files, so it opens with no signal. Company data never passes through here.
-const CACHE = 'keelson-shell-1';
-const SHELL = ['/', 'app.js', 'style.css', 'theme.js', 'icon.svg', 'manifest.webmanifest'];
+const CACHE = 'keelson-shell-2';
+const SHELL = ['/', 'app.js', 'style.css', 'theme.js', 'fonts/ibm-plex-sans-latin-400-normal.woff2', 'fonts/ibm-plex-sans-latin-500-normal.woff2', 'fonts/ibm-plex-sans-latin-600-normal.woff2', 'icon.svg', 'manifest.webmanifest'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));

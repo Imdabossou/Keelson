@@ -65,6 +65,7 @@ pub mod routes;
 pub mod explore;
 pub mod opening;
 pub mod treasury;
+pub mod themes;
 pub mod users;
 pub mod web;
 pub mod webhooks;
@@ -205,6 +206,9 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/users/{id}/reset-password", post(users::reset_password))
         .route("/admin/users/{id}/reset-two-factor", post(users::reset_two_factor))
         .route("/admin/invites/{id}", delete(users::cancel_invite))
+        .route("/admin/themes", get(themes::list).post(themes::create))
+        .route("/admin/themes/{id}", axum::routing::put(themes::update).delete(themes::remove))
+        .route("/outstanding/{res}", get(reports::outstanding))
         .route("/favourites", axum::routing::put(users::save_favourites))
         .route("/list-widths/{res}", axum::routing::put(users::save_list_widths))
         .route("/privacy/search", get(privacy::search))

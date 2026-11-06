@@ -94,7 +94,7 @@ async function act(page, label, { dialog = false } = {}) {
   assert.match(page.url(), /ar_invoices/);
   await page.waitForTimeout(300);
   await act(page, 'Release');
-  assert.strictEqual(await status(page), 'Released');
+  assert.strictEqual(await status(page), 'Open');
   const invoiceUrl = page.url();
   console.log('invoiced');
 
@@ -195,7 +195,7 @@ async function act(page, label, { dialog = false } = {}) {
   // A document shows its figures without scrolling, and doesn't waste the top of the screen.
   await page.locator('table.cards tbody tr').first().click();
   await page.waitForSelector('.doc-summary');
-  assert.ok((await page.locator('.doc-top').boundingBox()).height < 210, 'the top of a document stays compact');
+  assert.ok((await page.locator('.doc-top').boundingBox()).height < 270, 'the top of a document stays compact');
 
   // The menu stays put when a link in it is clicked, however far down it is.
   await page.goto(BASE + '/#/r/sales_orders');
@@ -219,6 +219,152 @@ async function act(page, label, { dialog = false } = {}) {
   await page.waitForSelector('.side');
   assert.strictEqual(await page.evaluate(() => document.documentElement.dataset.theme), 'light');
   await page.selectOption('select[aria-label=Appearance]', 'system');
+
+  // An invoice says how far it has been settled, from its balance and due date.
+  {
+    const call = (method, url, body) => page.evaluate(async ([m, u, b]) => {
+      const res = await fetch('/api' + u, { method: m, headers: { 'Content-Type': 'application/json' }, body: b ? JSON.stringify(b) : undefined });
+      const out = await res.json();
+      if (!res.ok) throw new Error(`${m} ${u}: ${JSON.stringify(out)}`);
+      return out;
+    }, [method, url, body]);
+    const customer = (await call('GET', '/r/customers?limit=1')).rows[0].id;
+    const bank = (await call('GET', '/r/bank_accounts?limit=1')).rows[0].id;
+    const invoice = async (date, due) => {
+      const made = await call('POST', '/r/ar_invoices', { party_id: customer, date, due_date: due, reference: 'SETTLE', lines: [{ description: 'Test', qty: '1', unit_price: '1000' }] });
+      await call('POST', `/r/ar_invoices/${made.id}/actions/release`, {});
+      return call('GET', `/r/ar_invoices/${made.id}`);
+    };
+    const pay = async (inv, share) => {
+      const amount = (Number(inv.total) * share).toFixed(2);
+      const made = await call('POST', '/r/ar_payments', { party_id: customer, bank_account_id: bank, date: inv.date, amount });
+      await call('POST', `/r/ar_payments/${made.id}/actions/release`, {});
+      await call('POST', `/r/ar_payments/${made.id}/actions/apply`, { invoice_id: inv.id, amount });
+    };
+    const future = new Date(Date.now() + 20 * 86400000).toISOString().slice(0, 10);
+    const past = new Date(Date.now() - 12 * 86400000).toISOString().slice(0, 10);
+    const open = await invoice(past, future);
+    const part = await invoice(past, future);
+    await pay(part, 0.6);
+    const late = await invoice(past, past);
+    const lateAndPart = await invoice(past, past);
+    await pay(lateAndPart, 0.25);
+    const paid = await invoice(past, past);
+    await pay(paid, 1);
+    const look = async (inv) => {
+      await page.goto(BASE + `/#/r/ar_invoices/${inv.id}`);
+      await page.waitForFunction((no) => document.querySelector('.bar-title h1')?.textContent === no && document.querySelector('.doc-summary'), inv.number);
+      return { tag: await status(page), steps: (await page.locator('.doc-steps').innerText()).replace(/\n/g, ' > '), summary: (await page.locator('.doc-summary').innerText()).replace(/\s+/g, ' '), meter: await page.locator('.doc-summary .meter').count() };
+    };
+    const a = await look(open);
+    assert.strictEqual(a.tag, 'Open');
+    assert.strictEqual(a.meter, 0, 'no meter until something is paid');
+    const b = await look(part);
+    assert.strictEqual(b.tag, 'Part paid');
+    assert.ok(b.steps.includes('Part paid, 60%'), b.steps);
+    assert.strictEqual(b.meter, 1);
+    assert.ok(/paid or credited/.test(b.summary), b.summary);
+    const c = await look(late);
+    assert.strictEqual(c.tag, 'Overdue');
+    assert.ok(c.summary.includes('12 days overdue'), c.summary);
+    const d = await look(lateAndPart);
+    assert.strictEqual(d.tag, 'Overdue', 'being late matters more than having paid some');
+    assert.strictEqual(d.meter, 1);
+    const e = await look(paid);
+    assert.strictEqual(e.tag, 'Paid');
+    assert.ok(e.steps.endsWith('Paid'), e.steps);
+    assert.ok(!e.summary.includes('overdue') && !e.summary.includes('Due'), 'paid is never late');
+    // And the same in the list.
+    await page.goto(BASE + '/#/r/ar_invoices?q=SETTLE');
+    await page.waitForSelector('.owed');
+    await page.waitForFunction(() => document.querySelectorAll('table.cards tbody tr a.rec-link').length === 5);
+    const rows = await page.locator('table.cards tbody tr').allInnerTexts();
+    const row = (inv) => rows.find((t) => t.includes(inv.number));
+    assert.ok(row(late).includes('12 days late') && row(late).includes('Overdue'), row(late));
+    assert.ok(!row(paid).includes('late') && row(paid).includes('Paid'), row(paid));
+    assert.ok(!row(open).includes('late') && row(open).includes('Open'), row(open));
+    assert.strictEqual(await page.locator('table.cards tbody .meter').count(), 2, 'a meter only where part is paid');
+  }
+
+  // A theme changes how things look and nothing else: the same words, statuses, links and icons in each.
+  const readList = async () => {
+    await page.goto(BASE + '/#/r/ar_invoices');
+    await page.waitForSelector('.owed');
+    await page.waitForSelector('table.cards tbody tr a.rec-link');
+    await page.waitForTimeout(200);
+    return page.evaluate(() => ({
+      text: document.querySelector('.main').innerText.replace(/\s+/g, ' '),
+      statusIcons: [...document.querySelectorAll('.tag .tag-icon')].filter((e) => e.getBoundingClientRect().width > 0).length,
+      menuIcons: [...document.querySelectorAll('.side .nav-icon')].filter((e) => e.getBoundingClientRect().width > 0).length,
+      links: [...document.querySelectorAll('.rec-link, .rec-linkq')].filter((e) => e.getBoundingClientRect().width > 0).length,
+      skin: document.documentElement.dataset.skin,
+      menu: getComputedStyle(document.documentElement).getPropertyValue('--side').trim().toLowerCase(),
+    }));
+  };
+  const useTheme = async (name) => {
+    await page.goto(BASE + '/#/themes');
+    const card = page.locator(`[data-theme-card="${name}"]`);
+    await card.locator('button', { hasText: 'Use this theme' }).click();
+    await page.waitForSelector(`[data-theme-card="${name}"].in-use`);
+  };
+  const harbour = await readList();
+  assert.strictEqual(harbour.skin, 'harbour', 'Harbour is the default');
+  assert.ok(harbour.statusIcons > 0 && harbour.menuIcons > 5 && harbour.links > 0);
+  assert.ok(harbour.text.includes('Owed to you') && harbour.text.includes('Of which late'));
+  await useTheme('Basic');
+  const basic = await readList();
+  assert.strictEqual(basic.skin, 'basic');
+  assert.notStrictEqual(basic.menu, harbour.menu, 'Basic looks different');
+  for (const k of ['text', 'statusIcons', 'menuIcons', 'links']) assert.deepStrictEqual(basic[k], harbour[k], `${k} is the same in every theme`);
+  await page.reload();
+  await page.waitForSelector('.side');
+  assert.strictEqual(await page.evaluate(() => document.documentElement.dataset.skin), 'basic', 'the choice is remembered');
+
+  // Both included themes pass the checks a company's own theme has to pass, in light and in dark.
+  for (const from of ['basic', 'harbour']) {
+    await page.goto(BASE + `/#/themes/new/${from}`);
+    await page.waitForSelector('.maker');
+    assert.strictEqual(await page.locator('.legible .bad-pair').count(), 0, `${from} is easy to read`);
+    await page.fill('#theme-name', `Copy of ${from}`);
+    await page.locator('.bar-actions button', { hasText: 'Save theme' }).click();
+    await page.waitForSelector(`[data-theme-card="Copy of ${from}"]`);
+  }
+
+  // The maker shows a colour change straight away, warns about one that can't be read, and won't save it.
+  await page.goto(BASE + '/#/themes/new/harbour');
+  await page.waitForSelector('.maker');
+  await page.fill('#theme-name', 'Forest');
+  await page.fill('input[aria-label="Links"]', '#111111');
+  await page.waitForSelector('.legible .bad-pair');
+  await page.locator('.bar-actions button', { hasText: 'Save theme' }).click();
+  await page.waitForFunction(() => document.getElementById('msg').textContent.includes('Links on tiles'));
+  assert.ok(await page.locator('.maker').count(), 'still on the maker, nothing lost');
+  await page.fill('input[aria-label="Links"]', '#6fd08f');
+  await page.waitForFunction(() => !document.querySelector('.legible .bad-pair'));
+  await page.fill('input[aria-label="Background"] >> nth=0', '#143d23');
+  assert.strictEqual(await page.locator('.tp.big').evaluate((el) => el.style.getPropertyValue('--side')), '#143d23', 'the preview follows');
+  const saveBox = await page.locator('.bar-actions button', { hasText: 'Save theme' }).boundingBox();
+  await page.locator('.mode-switch button', { hasText: 'Light' }).click();
+  assert.deepStrictEqual(await page.locator('.bar-actions button', { hasText: 'Save theme' }).boundingBox(), saveBox, 'switching modes moves nothing');
+  assert.notStrictEqual(await page.locator('.tp.big').evaluate((el) => el.style.getPropertyValue('--side')), '#143d23', 'light has its own colours');
+  await page.locator('.mode-switch button', { hasText: 'Dark' }).click();
+  await page.locator('.bar-actions button', { hasText: 'Save theme' }).click();
+  await page.waitForSelector('[data-theme-card="Forest"]');
+  await useTheme('Forest');
+  const forest = await readList();
+  assert.strictEqual(forest.menu, '#143d23', 'the company now uses its own colours');
+  for (const k of ['text', 'statusIcons', 'menuIcons', 'links']) assert.deepStrictEqual(forest[k], harbour[k], `${k} is the same in a company's own theme`);
+  // Before the first paint on the next visit, and for the sign-in page too.
+  await page.reload({ waitUntil: 'commit' });
+  await page.waitForSelector('html[data-skin]');
+  assert.strictEqual(await page.evaluate(() => document.documentElement.style.getPropertyValue('--side')), '#143d23', 'no flash of another theme');
+
+  // Back to the default, tidying up what was made.
+  await useTheme('Harbour');
+  page.once('dialog', (d) => d.accept());
+  await page.locator('[data-theme-card="Forest"] button', { hasText: 'Delete' }).click();
+  await page.waitForFunction(() => !document.querySelector('[data-theme-card="Forest"]'));
+  assert.strictEqual(await page.evaluate(() => document.documentElement.style.getPropertyValue('--side')), '', 'nothing of the old theme is left behind');
 
   // Group reports need two companies, so add one, look, and go back.
   await page.evaluate(() => fetch('/api/auth/company', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ company: 'Second Co', base_currency: 'GBP' }) }));

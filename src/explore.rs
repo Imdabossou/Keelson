@@ -22,6 +22,7 @@ const LINKS_BY_HAND: &[(&str, &str, &str)] = &[
     ("contracts", "ar_invoices", "t.id in (select b.invoice_id from contract_bills b where b.contract_id = $1)"),
     ("ar_invoices", "sales_orders", "t.id = (select i.source_order_id from invoices i where i.id = $1)"),
     ("ap_bills", "purchase_orders", "t.id = (select i.source_order_id from invoices i where i.id = $1)"),
+    ("ar_invoices", "shipments", "t.order_id = (select i.source_order_id from invoices i where i.id = $1)"),
     ("ar_invoices", "contracts", "t.id in (select b.contract_id from contract_bills b where b.invoice_id = $1)"),
 ];
 

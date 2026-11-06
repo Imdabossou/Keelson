@@ -157,10 +157,142 @@ function displayCell(f, row) {
   return v == null ? '' : String(v);
 }
 
+// A status is always an icon and a word, in every theme, so colour is never the only sign.
+const STATUS_ICONS = {
+  check: [['M5 12.5l4.5 4.5L19 7']],
+  open: [['M12 5a7 7 0 1 0 0 14a7 7 0 1 0 0-14']],
+  half: [['M12 5a7 7 0 1 0 0 14a7 7 0 1 0 0-14'], ['M12 5a7 7 0 0 1 0 14z', { fill: 'currentColor', stroke: 'none' }]],
+  wait: [['M12 5a7 7 0 1 0 0 14a7 7 0 1 0 0-14'], ['M12 8.5V12l2.5 1.5']],
+  alert: [['M12 4.5l8.5 15h-17z'], ['M12 10v4.5'], ['M12 17v.5']],
+  stop: [['M6.5 6.5l11 11'], ['M17.5 6.5l-11 11']],
+  dash: [['M6 12h12']],
+};
+const STATUS_LOOK = {};
+for (const [tone, shape, words] of [
+  ['good', 'check', 'paid used posted completed complete won matched approved done sent printed accepted resolved converted received filed billed invoiced credited ok final picked'],
+  ['info', 'open', 'open released active in_transit counting submitted ordered quoted answered qualified contacted scheduled planned proposal negotiation prospect new invited imported'],
+  ['warn', 'half', 'part_paid part_used'],
+  ['warn', 'wait', 'on_hold waiting pending queued requested unmatched accrued'],
+  ['bad', 'alert', 'overdue failed refused rejected declined lost'],
+  ['', 'stop', 'void cancelled reversed superseded disposed'],
+  ['', 'dash', 'draft closed ended fully_depreciated'],
+]) words.split(' ').forEach((w) => { STATUS_LOOK[w] = { tone, shape }; });
+
 function statusTag(v) {
   if (!v) return null;
-  const strong = ['released', 'posted', 'open', 'active', 'completed', 'won', 'matched'].includes(v);
-  return h('span', { class: 'tag' + (strong ? ' solid' : '') }, nice(v));
+  const look = STATUS_LOOK[v] || { tone: '', shape: 'dash' };
+  return h('span', { class: `tag ${look.tone}`.trim() },
+    svg('0 0 24 24', STATUS_ICONS[look.shape], { class: 'tag-icon', 'aria-hidden': 'true', 'stroke-width': '2.4', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }), nice(v));
+}
+
+// Invoices and bills are "released" for as long as they are on the books. What people need to know is how far
+// they have been settled, worked out here from the balance and the due date. Null for anything not yet released.
+const SETTLED = new Set(['ar_invoices', 'ap_bills']);
+const daysSince = (date) => Math.floor((new Date(today() + 'T00:00:00Z') - new Date(String(date).slice(0, 10) + 'T00:00:00Z')) / 86400000);
+function settlement(r, row) {
+  if (!SETTLED.has(r.name) || row.status !== 'released' || row.open_balance == null) return null;
+  const total = Number(row.total), open = Number(row.open_balance);
+  if (!(total > 0)) return null;
+  const credit = row.doc_type === 'credit';
+  const late = !credit && row.due_date && open > 0 ? Math.max(0, daysSince(row.due_date)) : 0;
+  const part = open > 0 && open < total;
+  const word = open <= 0 ? (credit ? 'used' : 'paid') : late > 0 ? 'overdue' : part ? (credit ? 'part_used' : 'part_paid') : 'open';
+  return { word, late, part, credit, open, total, share: Math.max(0, Math.min(1, (total - open) / total)) };
+}
+const meter = (share, extra = '') => {
+  const fill = h('span', {});
+  fill.style.width = `${(share * 100).toFixed(1)}%`;
+  return h('span', { class: `meter ${extra}`.trim(), role: 'img', 'aria-label': `${Math.round(share * 100)}% settled` }, fill);
+};
+const lateWords = (n) => `${n} day${n === 1 ? '' : 's'} late`;
+
+// Somewhere a reference can take you: a screen that exists and this person may open.
+const refScreen = (f) => {
+  if (!f.target || f.target === 'currencies' || !state.meta) return null;
+  const to = (state.meta.resources || []).find((x) => x.name === f.target);
+  return to && canRes(to, 'read') ? to : null;
+};
+
+// One cell of a list. The same information in every theme; only the colours change.
+function listCell(r, f, row, first) {
+  const source = f.custom ? (row.custom || {}) : row;
+  const s = settlement(r, row);
+  if (f.name === 'status' || f.name === 'stage') return statusTag(s ? s.word : row[f.name]);
+  const text = displayCell(f, source);
+  const stay = (e) => e.stopPropagation();
+  if (first && text !== '') return h('a', { class: 'rec-link', href: `#/r/${r.name}/${row.id}`, tabindex: -1, onclick: stay }, text);
+  if (f.kind === 'ref' && source[f.name] && !f.custom && refScreen(f)) return h('a', { class: 'rec-linkq', href: `#/r/${f.target}/${source[f.name]}`, onclick: stay, onkeydown: stay }, text);
+  if (s && f.name === 'due_date') {
+    if (s.word === 'paid' || s.word === 'used') return h('span', { class: 'quiet' }, text);
+    if (s.late > 0) return h('span', {}, text, h('span', { class: 'late-flag' }, lateWords(s.late)));
+  }
+  if (s && f.name === 'open_balance') {
+    if (s.open <= 0) return h('span', { class: 'quiet' }, text);
+    if (s.part) return h('span', {}, meter(s.share, 'cell-meter'), text);
+  }
+  return text;
+}
+
+// The aged report's own totals, so this and the report always agree.
+function owedPanel(r, d) {
+  const parts = [['current', 'Not due yet'], ['d30', '1 to 30 days late'], ['d60', '31 to 60 days late'], ['d90', '61 to 90 days late'], ['over90', 'Over 90 days late']]
+    .map(([key, label], i) => ({ label, i, value: Number(d[key]) })).filter((p) => p.value !== 0);
+  const bar = h('div', { class: 'owed-bar', role: 'img', 'aria-label': parts.map((p) => `${p.label}: ${money(p.value)}`).join(', ') },
+    parts.filter((p) => p.value > 0).map((p) => { const seg = h('span', { class: `age-${p.i}`, title: `${p.label}: ${money(p.value)}` }); seg.style.flexGrow = String(p.value); return seg; }));
+  const hasReport = (state.meta.reports || []).some((x) => x.name === d.report);
+  return h('div', { class: 'panel owed' },
+    h('div', { class: 'owed-figs' },
+      h('div', { class: 'doc-figure' }, h('span', { class: 'muted' }, `${r.name === 'ar_invoices' ? 'Owed to you' : 'You owe'}${state.me.tenant && state.me.tenant.base_currency ? ` ${state.me.tenant.base_currency}` : ''}`), h('strong', {}, money(d.total))),
+      h('div', { class: 'doc-figure' }, h('span', { class: 'muted' }, 'Of which late'), h('strong', { class: Number(d.late) > 0 ? 'late' : '' }, money(d.late))),
+      hasReport ? h('a', { class: 'rec-linkq owed-report', href: `#/report/${d.report}` }, 'Open the aged report') : null),
+    bar,
+    h('div', { class: 'owed-legend' }, parts.map((p) => h('span', {}, h('span', { class: `owed-swatch age-${p.i}` }), p.label, h('b', {}, money(p.value))))));
+}
+
+// Where a document has got to, from what is actually on file.
+const STEP_ENDS = new Set(['cancelled', 'void', 'rejected', 'lost', 'declined', 'refused', 'reversed', 'superseded', 'failed']);
+function docSteps(r, rec, groups) {
+  const steps = [];
+  if (SETTLED.has(r.name)) {
+    if (rec.doc_type === 'credit' || rec.status === 'void') return null;
+    const has = (res) => groups.some((g) => g.res === res);
+    const s = settlement(r, rec);
+    if (has(r.name === 'ar_invoices' ? 'sales_orders' : 'purchase_orders')) steps.push({ label: 'Ordered', state: 'done' });
+    if (r.name === 'ar_invoices' && has('shipments')) steps.push({ label: 'Shipped', state: 'done' });
+    const issued = r.name === 'ar_invoices' ? 'Invoiced' : 'Billed';
+    if (rec.status === 'draft') {
+      steps.push({ label: 'Draft', state: 'now' }, { label: issued, state: 'next' }, { label: 'Paid', state: 'next' });
+    } else if (s) {
+      const paid = s.word === 'paid';
+      if (s.part) {
+        steps.push({ label: issued, state: 'done' }, { label: `Part paid, ${Math.floor(s.share * 100)}%`, state: 'now', tone: s.late ? 'bad' : 'warn' });
+      } else {
+        steps.push({ label: issued, state: paid ? 'done' : 'now', tone: s.late ? 'bad' : 'info' });
+      }
+      steps.push({ label: 'Paid', state: paid ? 'done' : 'next' });
+    } else return null;
+  } else {
+    const field = r.fields.find((f) => f.name === 'status');
+    if (!field || !field.options || STEP_ENDS.has(rec.status)) return null;
+    const path = field.options.filter((o) => !STEP_ENDS.has(o));
+    const at = path.indexOf(rec.status);
+    if (path.length < 3 || at < 0) return null;
+    path.forEach((o, i) => steps.push({ label: nice(o), state: i < at || at === path.length - 1 ? 'done' : i === at ? 'now' : 'next' }));
+  }
+  return h('ol', { class: 'doc-steps', 'aria-label': 'Progress' }, steps.map((x) => {
+    const li = h('li', { class: x.state, 'aria-current': x.state === 'now' ? 'step' : null }, h('span', { class: 'dot' }), x.label);
+    if (x.tone) li.style.setProperty('--tone', `var(--${x.tone})`);
+    return li;
+  }));
+}
+
+function connectedPanel(groups) {
+  const single = (g) => ((state.meta.resources || []).find((x) => x.name === g.res) || {}).singular || g.title;
+  return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Connected')),
+    h('div', { class: 'panel-body related-chips' }, groups.flatMap((g) => [
+      ...g.rows.map((x) => h('a', { class: 'chip', href: `#/r/${g.res}/${x.id}` }, single(g), h('span', { class: 'chip-label' }, x.label || ''), x.status ? statusTag(x.status) : null)),
+      ...(g.total > g.rows.length ? [h('span', { class: 'chip-more' }, `and ${g.total - g.rows.length} more`)] : []),
+    ])));
 }
 
 function setMsg(text, kind) {
@@ -186,6 +318,9 @@ document.addEventListener('click', (e) => { if (state.picker && !e.target.closes
 document.addEventListener('scroll', (e) => { if (state.picker && !(e.target.closest && e.target.closest('.picker-list'))) closePicker(); }, true);
 
 function refPicker(f, value, label, onChange, opts = {}) {
+  if (opts.disabled && value && label && refScreen(f)) {
+    return h('div', { class: 'ref-read' }, h('a', { class: 'rec-linkq', href: `#/r/${f.target}/${value}`, 'aria-label': `${f.label}: ${label}` }, label));
+  }
   const input = h('input', { type: 'text', value: label || '', autocomplete: 'off', role: 'combobox', 'aria-label': f.label, disabled: opts.disabled, placeholder: opts.disabled ? '' : 'Search' });
   let current = value || null, currentLabel = label || '', items = [], active = -1, timer = null, mine = null;
   const show = (rows) => {
@@ -450,7 +585,7 @@ function shell(content, { title, tag, actions, back }) {
       const rs = m.resources.filter((r) => shown.has(r.name) && r.module === mod.key && r.nav && (!term || r.title.toLowerCase().includes(term)));
       const reps = off.has(mod.key) ? [] : m.reports.filter((r) => r.module === mod.key && (!term || r.title.toLowerCase().includes(term)));
       if (!rs.length && !reps.length) continue;
-      const isCur = rs.some((r) => cur.startsWith(`#/r/${r.name}`)) || reps.some((r) => cur.startsWith(`#/report/${r.name}`));
+      const isCur = rs.some((r) => cur.startsWith(`#/r/${r.name}`)) || reps.some((r) => cur.startsWith(`#/report/${r.name}`)) || (mod.key === 'admin' && ['#/users', '#/email-accounts', '#/themes', '#/system'].some((p) => cur.startsWith(p)));
       const key = 'ks-nav-' + mod.key;
       let saved = null; try { saved = localStorage.getItem(key); } catch { /* private mode */ }
       // A section that opened because you went there stays open for this visit: closing it as you move on would shift everything below.
@@ -467,7 +602,7 @@ function shell(content, { title, tag, actions, back }) {
       if (mod.key === 'inventory' && !off.has('inventory') && can('inventory.read')) { det.append(navLink('#/pick', 'Pick', cur)); det.append(navLink('#/put-away', 'Put away', cur)); }
       if (mod.key === 'service' && !off.has('service') && can('service.read')) det.append(navLink('#/board', 'Technicians\u2019 board', cur));
       if (mod.key === 'sales' && !off.has('sales') && can('sales.post')) det.append(navLink('#/pos', 'Till', cur));
-      if (mod.key === 'admin' && can('admin.read')) { det.append(navLink('#/users', 'Users', cur)); det.append(navLink('#/email-accounts', 'Email accounts', cur)); det.append(navLink('#/system', 'System monitor', cur)); }
+      if (mod.key === 'admin' && can('admin.read')) { det.append(navLink('#/users', 'Users', cur)); det.append(navLink('#/email-accounts', 'Email accounts', cur)); det.append(navLink('#/themes', 'Themes', cur)); det.append(navLink('#/system', 'System monitor', cur)); }
       if (mod.key === 'admin' && can('admin.write')) det.append(navLink('#/opening', 'Opening balances', cur));
       work.forEach((r) => det.append(link(r)));
       if (setup.length && work.length) det.append(h('div', { class: 'sub' }, 'Records and setup'));
@@ -556,7 +691,7 @@ function shell(content, { title, tag, actions, back }) {
 }
 
 // ---------- list screen
-function listScreen(r, query) {
+async function listScreen(r, query) {
   const params = { q: query.get('q') || '', sort: query.get('sort') || '', dir: query.get('dir') || '', offset: Number(query.get('offset') || 0) };
   // Narrowing a list: by each choice it shows, and by date. Kept in the address, so a filtered list can be shared or come back to.
   const extras = customFields(r).filter((c) => c.list);
@@ -746,7 +881,7 @@ function listScreen(r, query) {
     tbody.replaceChildren(...d.rows.map((row) => {
       return h('tr', { class: 'link', tabindex: 0, onclick: () => go(`#/r/${r.name}/${row.id}`), onkeydown: (e) => { if (e.key === 'Enter' && e.target.tagName !== 'INPUT') go(`#/r/${r.name}/${row.id}`); } },
         canBulk ? h('td', { class: 'pick-col', onclick: (e) => e.stopPropagation() }, h('input', { type: 'checkbox', class: 'pick', value: row.id, 'aria-label': `Select ${nameOfRow(row)}`, checked: selected.has(row.id), onchange: (e) => { if (e.target.checked) selected.add(row.id); else selected.delete(row.id); drawBulk(); } })) : null,
-        cols.map((f) => h('td', { class: NUMERIC.has(f.kind) ? 'n' : '', 'data-label': f.label }, f.name === 'status' || f.name === 'stage' ? statusTag(row[f.name]) : displayCell(f, f.custom ? (row.custom || {}) : row))));
+        cols.map((f, i) => h('td', { class: NUMERIC.has(f.kind) ? 'n' : '', 'data-label': f.label }, listCell(r, f, row, i === 0))));
     }));
     if (canBulk) drawBulk();
     if (!d.rows.length) {
@@ -778,7 +913,11 @@ function listScreen(r, query) {
     r.importable && canRes(r, 'write') ? [importFile, h('button', { onclick: () => importFile.click(), title: 'Import from a CSV file with a heading row' }, 'Import')] : null,
     h('button', { onclick: () => { location.href = `/api/r/${r.name}/export.csv` + qs({ q: params.q, ...filtersOnly() }); } }, 'Export'));
   const actions = [r.can_create && canRes(r, 'write') ? h('button', { class: 'primary', onclick: () => go(`#/r/${r.name}/new`) }, 'New') : null];
-  shell([toolbar, canBulk ? bulkBar : null, h('div', { class: 'panel' }, h('div', { class: 'table-wrap' }, table), h('div', { class: 'pager' }, info, prev, next))], { title: r.title, actions });
+  // Fetched before the page is drawn, so the list never moves down to make room for it.
+  const owedToken = renderToken;
+  const owed = SETTLED.has(r.name) ? await api('GET', `/outstanding/${r.name}`).catch(() => null) : null;
+  if (owedToken !== renderToken) return;
+  shell([owed ? owedPanel(r, owed) : null, toolbar, canBulk ? bulkBar : null, h('div', { class: 'panel' }, h('div', { class: 'table-wrap' }, table), h('div', { class: 'pager' }, info, prev, next))], { title: r.title, actions });
   load();
 }
 
@@ -1115,25 +1254,38 @@ async function recordScreen(r, id) {
   if (isNew && saveBtn) saveBtn.classList.add('primary');
 
   // What matters most about a document, at the top where it's seen without scrolling past the lines.
-  const owed = Number(rec.open_balance || 0);
-  const daysLate = rec.due_date && owed > 0 && rec.status !== 'draft' ? Math.floor((new Date(today()) - new Date(rec.due_date)) / 86400000) : 0;
-  const docSummary = isDoc && !isNew ? h('div', { class: 'panel doc-summary' },
-    h('div', { class: 'doc-figure' }, h('span', { class: 'muted' }, `Total${rec.currency ? ` ${rec.currency}` : ''}`), h('strong', {}, money(rec.total, rec.currency))),
-    'open_balance' in rec && rec.status !== 'draft' ? h('div', { class: 'doc-figure' }, h('span', { class: 'muted' }, 'Still to pay'), h('span', {}, money(rec.open_balance, rec.currency))) : null,
-    daysLate > 0 ? h('div', { class: 'doc-late' }, `${daysLate} day${daysLate === 1 ? '' : 's'} overdue`) : null) : null;
-  const headerPanel = h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, grid, similarNote, moreDetails));
+  const settled = isNew ? null : settlement(r, rec);
+  // The heading has no room for the status on a phone, so it sits with the figures there.
+  const phoneStatus = () => h('div', { class: 'phone-status' }, statusTag(settled ? settled.word : rec.status));
+  const docSummary = !isDoc || isNew ? null : settled ? h('div', { class: 'panel doc-summary' },
+    phoneStatus(),
+    h('div', { class: 'doc-figure' }, h('span', { class: 'muted' }, `${settled.credit ? 'Credit left' : 'Still to pay'}${rec.currency ? ` ${rec.currency}` : ''}`), h('strong', {}, money(rec.open_balance, rec.currency))),
+    h('div', { class: 'doc-note' }, `of ${money(rec.total, rec.currency)} total`),
+    settled.part ? meter(settled.share) : null,
+    settled.part ? h('div', { class: 'doc-note' }, `${money(settled.total - settled.open, rec.currency)} paid or credited`) : null,
+    rec.due_date && settled.open > 0 && !settled.credit ? h('div', { class: 'doc-note' }, `Due ${fmtDate(rec.due_date)}`) : null,
+    settled.late > 0 ? h('div', { class: 'doc-late' }, `${settled.late} day${settled.late === 1 ? '' : 's'} overdue`) : null)
+    : h('div', { class: 'panel doc-summary' }, phoneStatus(), h('div', { class: 'doc-figure' }, h('span', { class: 'muted' }, `Total${rec.currency ? ` ${rec.currency}` : ''}`), h('strong', {}, money(rec.total, rec.currency))));
+  // Fetched before the page is drawn: progress and links are part of the document, and nothing shifts when they arrive.
+  const relatedToken = renderToken;
+  const related = isDoc && !isNew ? (await api('GET', `/r/${r.name}/${id}/related`).catch(() => ({ groups: [] }))).groups : [];
+  if (relatedToken !== renderToken) return;
+  const staged = (state.meta.staged || []).includes(r.name);
+  const steps = isDoc && !isNew && !staged ? docSteps(r, rec, related) : null;
+  const headerPanel = h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, grid, similarNote, moreDetails), steps);
   const headerTitle = isNew ? `New ${r.singular.toLowerCase()}` : (rec.number || rec.code || rec.sku || rec.name || rec.subject || r.singular);
   const parts = [
     docSummary ? h('div', { class: 'doc-top' }, headerPanel, docSummary) : headerPanel,
+    related.length ? connectedPanel(related) : null,
     helper ? helper.panel : null,
     linesPanel, totals,
   ];
   if (!isNew && r.name === 'workflows') parts.push(workflowDiagram(rec));
   if (!isNew && r.name === 'roles') parts.push(accessPanel(rec));
   if (!isNew && r.name === 'sales_orders') parts.push(orderStockPanel(id));
-  if (!isNew) parts.push(relatedPanel(r, id), activityPanel(r, id), h('div', { class: 'files-gap' }, filesPanel(r, id)));
-  if (!isNew && (state.meta.staged || []).includes(r.name)) parts.unshift(stagePanel(r, id));
-  shell(parts, { title: headerTitle, tag: statusTag(rec.status || rec.stage), back: `#/r/${r.name}`, actions });
+  if (!isNew) parts.push(isDoc ? null : relatedPanel(r, id), activityPanel(r, id), h('div', { class: 'files-gap' }, filesPanel(r, id)));
+  if (!isNew && staged) parts.unshift(stagePanel(r, id));
+  shell(parts, { title: headerTitle, tag: statusTag(settled ? settled.word : rec.status || rec.stage), back: `#/r/${r.name}`, actions });
 }
 
 const labelCache = {};
@@ -1333,7 +1485,7 @@ async function dashboard() {
   }
   const overdue = h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Overdue invoices')),
     d.overdue.length ? h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Invoice'), h('th', {}, 'Customer'), h('th', {}, 'Due'), h('th', { class: 'n' }, 'Open'))),
-      h('tbody', {}, d.overdue.map((o) => h('tr', { class: 'link', onclick: () => go(`#/r/ar_invoices/${o.id}`) }, h('td', {}, o.number), h('td', {}, o.customer), h('td', {}, fmtDate(o.due)), h('td', { class: 'n' }, `${money(o.open, o.currency)} ${o.currency}`))))))
+      h('tbody', {}, d.overdue.map((o) => h('tr', { class: 'link', onclick: () => go(`#/r/ar_invoices/${o.id}`) }, h('td', {}, h('a', { class: 'rec-link', href: `#/r/ar_invoices/${o.id}`, onclick: (e) => e.stopPropagation() }, o.number)), h('td', {}, o.customer), h('td', {}, fmtDate(o.due)), h('td', { class: 'n' }, `${money(o.open, o.currency)} ${o.currency}`))))))
       : h('div', { class: 'empty' }, 'Nothing is overdue.'));
   const acts = h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Upcoming activities')),
     d.activities.length ? h('div', { class: 'table-wrap' }, h('table', {}, h('tbody', {}, d.activities.map((a) => h('tr', { class: 'link', onclick: () => go(`#/r/activities/${a.id}`) }, h('td', {}, nice(a.type)), h('td', {}, a.subject), h('td', { class: 'n' }, fmtDate(a.due)))))))
@@ -1430,7 +1582,7 @@ function themeControl() {
   return h('select', { 'aria-label': 'Appearance', onchange: (e) => {
     const v = e.target.value;
     try { if (v === 'system') localStorage.removeItem('ks-theme'); else localStorage.setItem('ks-theme', v); } catch { /* private mode */ }
-    if (v === 'system') delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = v;
+    window.ksApplyLook();
   } }, ['system', 'light', 'dark'].map((o) => h('option', { value: o, selected: o === cur }, o === 'system' ? 'Match this device' : nice(o))));
 }
 
@@ -1969,6 +2121,175 @@ function scanScreen() {
 }
 
 // The system monitor: is everything running, what is waiting, and who is signed in. One company's view only.
+// ---------- themes
+// Appearance only. A theme is colours and a font; every screen shows the same things whichever is chosen.
+const COLOUR_VARS = { bg: '--bg', surface: '--surface', ink: '--ink', muted: '--muted', line: '--line', side: '--side', side_ink: '--side-ink', side_on: '--side-on', link: '--link', primary: '--primary', on_primary: '--on-primary', good: '--good', info: '--info', warn: '--warn', bad: '--bad' };
+const COLOUR_GROUPS = [
+  ['Menu', [['side', 'Background'], ['side_ink', 'Text and icons'], ['side_on', 'Selected page']]],
+  ['Workspace', [['bg', 'Page background'], ['surface', 'Tiles and tables'], ['line', 'Lines']]],
+  ['Text', [['ink', 'Main text'], ['muted', 'Quiet text'], ['link', 'Links']]],
+  ['Main button', [['primary', 'Background'], ['on_primary', 'Text']]],
+  ['Status', [['good', 'Good: paid, done'], ['info', 'In progress: open'], ['warn', 'Needs attention: part paid'], ['bad', 'Bad: late, failed']]],
+];
+const SYSTEM_FONT = 'system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", "Helvetica Neue", Arial, sans-serif';
+const isHex = (s) => /^#[0-9a-f]{6}$/i.test(s);
+const mixHex = (a, b, t) => '#' + [1, 3, 5].map((i) => Math.round(parseInt(a.slice(i, i + 2), 16) * (1 - t) + parseInt(b.slice(i, i + 2), 16) * t).toString(16).padStart(2, '0')).join('');
+function contrastRatio(a, b) {
+  const lum = (x) => { const part = (i) => { const v = parseInt(x.slice(i, i + 2), 16) / 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }; return 0.2126 * part(1) + 0.7152 * part(3) + 0.0722 * part(5); };
+  const [p, q] = [lum(a), lum(b)];
+  return (Math.max(p, q) + 0.05) / (Math.min(p, q) + 0.05);
+}
+// Everything a screen needs, worked out from the colours a company chose.
+function lookVars(c, font) {
+  const out = {};
+  for (const [key, name] of Object.entries(COLOUR_VARS)) out[name] = c[key];
+  Object.assign(out, {
+    '--raised': c.surface, '--faint': mixHex(c.muted, c.surface, 0.3), '--line-strong': mixHex(c.line, c.ink, 0.25),
+    '--hover': mixHex(c.surface, c.ink, 0.05), '--select': mixHex(c.surface, c.ink, 0.12),
+    '--link-q': mixHex(c.link, c.ink, 0.5), '--btn': c.primary, '--on-btn': c.on_primary,
+    '--error': c.bad, '--error-bg': mixHex(c.surface, c.bad, 0.12), '--ok': mixHex(c.good, c.ink, 0.25),
+    '--side-muted': mixHex(c.side_ink, c.side, 0.2), '--side-faint': mixHex(c.side_ink, c.side, 0.4), '--side-line': mixHex(c.side, c.side_ink, 0.18),
+    '--side-on-ink': c.side_ink, '--side-hover': mixHex(c.side, c.side_ink, 0.08), '--side-input': mixHex(c.side, c.side_ink, 0.06),
+  });
+  if (font === 'system') out['--sans'] = SYSTEM_FONT;
+  return out;
+}
+function applyCompanyLook(theme) {
+  if (!theme || !window.ksHoldSkin) return;
+  const c = theme.custom;
+  window.ksHoldSkin(c ? { base: 'harbour', light: lookVars(c.light, c.font), dark: lookVars(c.dark, c.font) } : { base: theme.key });
+}
+// The included themes' colours live in one place, the style sheet, and are read from it here.
+function includedColours(key, mode) {
+  const probe = h('div', { hidden: true });
+  probe.dataset.skin = key;
+  probe.dataset.theme = mode;
+  document.body.append(probe);
+  const cs = getComputedStyle(probe);
+  const out = {};
+  for (const [k, name] of Object.entries(COLOUR_VARS)) out[k] = cs.getPropertyValue(name).trim().toLowerCase();
+  probe.remove();
+  return out;
+}
+function paintPreview(el, c, font) {
+  for (const [name, v] of Object.entries(lookVars(c, font))) el.style.setProperty(name, v);
+  if (font !== 'system') el.style.removeProperty('--sans');
+}
+// A small working picture of the app, drawn with the same parts the real screens use.
+function themePreview(mode, big) {
+  const row = (no, who, status) => h('div', { class: 'tp-row' }, h('span', { class: 'linkish' }, no), big ? h('span', { class: 'muted-word' }, who) : null, statusTag(status));
+  const el = h('div', { class: 'tp' + (big ? ' big' : ''), 'aria-hidden': 'true' },
+    h('div', { class: 'tp-side' }, [['home', 'Home'], ['ar', 'Receivables'], ['sales', 'Sales'], ['inventory', 'Inventory'], ...(big ? [['payroll', 'Payroll'], ['admin', 'Administration']] : [])].map(([k, label], i) => h('div', { class: 'tp-nav' + (i === 1 ? ' on' : '') }, icon(k), h('span', { class: 'tp-word' }, label)))),
+    h('div', { class: 'tp-main' },
+      h('div', { class: 'tp-tile' }, h('div', { class: 'tp-row' }, h('span', { class: 'muted-word' }, big ? 'Owed to you' : 'Owed'), h('strong', {}, '45,204.00'))),
+      h('div', { class: 'tp-tile' }, row('INV-000034', 'Walk-in customer', 'paid'), row('INV-000028', 'Alder Street', 'part_paid'), row('INV-000026', 'Cornfield Trust', 'overdue'), big ? row('INV-000033', 'Brook & Tide', 'open') : null),
+      h('div', { class: 'tp-btn' }, 'New invoice')));
+  el.dataset.skin = 'harbour';
+  el.dataset.theme = mode;
+  return el;
+}
+
+async function themesScreen() {
+  const started = renderToken;
+  const d = await api('GET', '/admin/themes');
+  if (started !== renderToken) return;
+  const write = can('admin.write') && !state.meta.read_only;
+  const pair = (key, custom) => h('div', { class: 'theme-pair' }, ['light', 'dark'].map((mode) => {
+    const p = themePreview(mode);
+    if (custom) paintPreview(p, custom[mode], custom.font); else p.dataset.skin = key;
+    return p;
+  }));
+  const use = (key, name) => guard(async () => {
+    await api('POST', '/admin/company', { theme: key });
+    await loadSession();
+    await render();
+    setMsg(`${name} is now the theme for everyone in this company.`, 'ok');
+  });
+  const card = (key, name, about, custom) => {
+    const inUse = d.current === key;
+    return h('div', { class: 'panel theme-card' + (inUse ? ' in-use' : ''), 'data-theme-card': name },
+      h('div', { class: 'theme-card-head' }, h('h2', {}, name), inUse ? statusTag('active') : null),
+      about ? h('div', { class: 'doc-note' }, about) : null,
+      pair(key, custom),
+      write ? h('div', { class: 'theme-tools' },
+        h('button', { class: 'mini', disabled: inUse, onclick: use(key, name) }, inUse ? 'In use' : 'Use this theme'),
+        h('a', { class: 'btn mini', href: `#/themes/new/${key}` }, 'Copy'),
+        ...(custom ? [
+          h('a', { class: 'btn mini', href: `#/themes/${key}` }, 'Edit'),
+          h('button', { class: 'mini danger', disabled: inUse, title: inUse ? 'Choose another theme first' : null, onclick: guard(async () => {
+            if (!confirm(`Delete the theme ${name}?`)) return;
+            await api('DELETE', `/admin/themes/${key}`);
+            render();
+          }) }, 'Delete'),
+        ] : [])) : null);
+  };
+  shell([
+    h('p', { class: 'muted' }, 'This changes how Keelson looks for everyone in this company. Every theme shows the same information and works the same way. People choose light or dark for themselves in Settings.'),
+    h('div', { class: 'theme-cards' },
+      card('harbour', 'Harbour', 'A deep navy menu and white tiles on a soft blue page. The default.'),
+      card('basic', 'Basic', 'Plain and monochrome, in this device\'s own font.'),
+      d.custom.map((t) => card(t.id, t.name, null, t))),
+  ], { title: 'Themes', actions: write ? [h('button', { class: 'primary', onclick: () => go('#/themes/new/harbour') }, 'New theme')] : [] });
+}
+
+async function themeMaker(which, from) {
+  const started = renderToken;
+  const d = await api('GET', '/admin/themes');
+  if (started !== renderToken) return;
+  const isNew = which === 'new';
+  const source = d.custom.find((t) => t.id === (isNew ? from : which));
+  if (!isNew && !source) return shell(h('div', { class: 'panel panel-body' }, 'That theme no longer exists.'), { title: 'Themes', back: '#/themes' });
+  const included = !source && ['harbour', 'basic'].includes(from) ? from : !source ? 'harbour' : null;
+  const theme = source
+    ? { name: isNew ? `${source.name} copy` : source.name, font: source.font, light: { ...source.light }, dark: { ...source.dark } }
+    : { name: '', font: included === 'basic' ? 'system' : 'plex', light: includedColours(included, 'light'), dark: includedColours(included, 'dark') };
+  let mode = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+  const preview = themePreview(mode, true);
+  const legible = h('div', { class: 'legible', 'aria-live': 'polite' });
+  const inputs = {};
+  const refresh = () => {
+    preview.dataset.theme = mode;
+    paintPreview(preview, theme[mode], theme.font);
+    for (const [key, pair] of Object.entries(inputs)) {
+      pair[0].value = theme[mode][key];
+      if (document.activeElement !== pair[1]) pair[1].value = theme[mode][key];
+    }
+    const failing = ['light', 'dark'].flatMap((m) => d.checks.map(([fg, bg, need, what]) => ({ m, what, need, ratio: contrastRatio(theme[m][fg], theme[m][bg]) })).filter((x) => x.ratio < x.need));
+    legible.replaceChildren(...(failing.length
+      ? failing.map((x) => h('div', { class: 'bad-pair' }, `${nice(x.m)}: ${x.what}, ${x.ratio.toFixed(1)} to 1, needs ${x.need.toFixed(1)}`))
+      : [statusTag('ok'), h('div', { class: 'doc-note' }, 'Everything is easy to read in light and dark.')]));
+  };
+  const switchBtns = ['light', 'dark'].map((m) => h('button', { type: 'button', 'aria-pressed': String(m === mode), onclick: () => {
+    mode = m;
+    switchBtns.forEach((b, i) => b.setAttribute('aria-pressed', String(['light', 'dark'][i] === m)));
+    refresh();
+  } }, nice(m)));
+  const colourRow = (key, label) => {
+    const set = (v) => { theme[mode][key] = v.toLowerCase(); refresh(); };
+    const pick = h('input', { type: 'color', 'aria-label': `${label} colour picker`, oninput: (e) => set(e.target.value) });
+    const text = h('input', { type: 'text', 'aria-label': label, maxlength: 7, spellcheck: 'false', oninput: (e) => { if (isHex(e.target.value)) set(e.target.value); }, onblur: (e) => { e.target.value = theme[mode][key]; } });
+    inputs[key] = [pick, text];
+    return h('div', { class: 'colour-row' }, h('span', {}, label), pick, text);
+  };
+  const nameBox = h('input', { type: 'text', id: 'theme-name', maxlength: 60, value: theme.name, oninput: (e) => { theme.name = e.target.value; } });
+  const save = h('button', { class: 'primary', onclick: guard(async () => {
+    if (isNew) await api('POST', '/admin/themes', theme); else await api('PUT', `/admin/themes/${which}`, theme);
+    await loadSession();
+    go('#/themes');
+  }) }, 'Save theme');
+  const body = [h('div', { class: 'maker' },
+    h('div', { class: 'panel panel-body' },
+      h('div', { class: 'field' }, h('label', { for: 'theme-name' }, 'Name'), nameBox),
+      h('div', { class: 'field' }, h('label', { for: 'theme-font' }, 'Font'), h('select', { id: 'theme-font', onchange: (e) => { theme.font = e.target.value; refresh(); } },
+        h('option', { value: 'plex', selected: theme.font === 'plex' }, 'IBM Plex Sans'), h('option', { value: 'system', selected: theme.font === 'system' }, 'This device\'s own font'))),
+      COLOUR_GROUPS.map(([title, rows]) => h('div', { class: 'colour-group' }, h('h3', {}, title), rows.map(([k, label]) => colourRow(k, label))))),
+    h('div', { class: 'maker-side' },
+      h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Preview'), h('div', { class: 'mode-switch', role: 'group', 'aria-label': 'Which colours to edit' }, switchBtns)), h('div', { class: 'panel-body' }, preview)),
+      h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Easy to read?')), h('div', { class: 'panel-body' }, legible))))];
+  refresh();
+  shell(body, { title: isNew ? 'New theme' : theme.name, back: '#/themes', actions: [save] });
+}
+
 async function systemScreen() {
   const started = renderToken;
   const [d, signIns] = await Promise.all([api('GET', '/system/status'), api('GET', '/system/sessions')]);
@@ -2614,6 +2935,7 @@ function loadSession() {
       });
       state.me = me;
       state.meta = meta;
+      applyCompanyLook(meta.theme);
     })().finally(() => { sessionLoad = null; });
   }
   return sessionLoad;
@@ -2669,6 +2991,7 @@ async function render() {
     if (seg[0] === 'receipt' && seg[1]) return receiptScreen(seg[1]);
     if (seg[0] === 'configure' && seg[1]) return configureScreen(seg[1]);
     if (seg[0] === 'users') return await usersScreen();
+    if (seg[0] === 'themes') return await (seg[1] ? themeMaker(seg[1], seg[2]) : themesScreen());
     if (seg[0] === 'email-accounts') return await emailAccountsScreen();
     if (seg[0] === 'system') return await systemScreen();
     if (seg[0] === 'designer') return await designerScreen(seg[1]);
@@ -2678,7 +3001,7 @@ async function render() {
       const r = res(seg[1]);
       if (!r) return notFound();
       if (seg[2]) return await recordScreen(r, seg[2]);
-      return listScreen(r, query);
+      return await listScreen(r, query);
     }
     return notFound();
   } catch (e) {

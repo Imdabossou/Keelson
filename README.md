@@ -7,12 +7,13 @@ and CRM, in one self-hostable Rust service backed by PostgreSQL.
 Check [what has not been tried for real](#checked-against-the-real-thing-and-not) and the [known gaps](#known-gaps)
 before relying on it, and take your accountant's advice before using it for statutory records.
 
-![Dashboard, dark theme](docs/screenshots/dashboard-dark.png)
+![Dashboard, Harbour theme in dark](docs/screenshots/dashboard-dark.png)
 
 | | |
 |---|---|
 | ![Sales order](docs/screenshots/sales-order-dark.png) | ![Income statement](docs/screenshots/income-statement-light.png) |
 | ![Invoices](docs/screenshots/invoices-light.png) | ![Balance sheet](docs/screenshots/balance-sheet-dark.png) |
+| ![An invoice part paid](docs/screenshots/invoice-light.png) | ![Themes](docs/screenshots/themes-light.png) |
 
 ## What it does
 
@@ -47,6 +48,7 @@ before relying on it, and take your accountant's advice before using it for stat
 | Getting around | A filter under every column of every list, and columns you can drag to the width you want, remembered for each person. Filters by status and date on every list, acting on several records at once, what is connected to a record, and one box that finds any record you are allowed to see |
 | Customising | Custom fields on any screen, with filtering and CSV. A report builder inside the app that works on any screen or prepared dataset: groups with subtotals, charts, pivots, questions asked when it runs, click through to the record, PDF, Excel and CSV, shared by role, and never showing more than the reader's role allows. Rules a company writes itself: when something happens to a document and a field meets a condition, stop it, raise a task or send an email. Workflows: stages and moves a company draws for a screen, with roles on the moves, and rules that can depend on the stage. Workflows are arranged on a drag-and-drop canvas |
 | Reports | 64 built in, including trial balance, income statement, balance sheet, cash flow, general ledger, budget against actual, tax detail, aging, statements, bank reconciliation, stock valuation, lot trace, material requirements, work center load, payslips, sales analysis, project profitability, pipeline and asset register. All export to CSV and print |
+| Looks | Harbour by default, Basic if you prefer plain, or your own: a theme maker with a live preview that won't save colours people can't read. Themes change appearance only, so every status icon, late warning, link between records, payment meter and progress line is there in all of them, in light and dark |
 | Users | Add, edit, switch off and delete people, reset passwords and two-factor, and manage invitations. Favourites that follow each person |
 | Platform | Many companies per user, invitations, built-in and custom roles, two-factor sign-in, single sign-on with OpenID Connect, email confirmation, password reset, subscription billing through Stripe, API tokens, REST API with an OpenAPI document, audit trail, notes and file attachments on every record, CSV import and export, whole-company data export, optimistic locking, light and dark themes, phone layouts. A home screen each person arranges, with saved reports on it. Installable as an app. Signed outbound webhooks with retries |
 
@@ -225,3 +227,5 @@ including commercially. If you run a changed version for other people over a net
 source code. In plain words: it stays open for everyone.
 
 Report security problems privately, as described in [SECURITY.md](SECURITY.md).
+
+The Harbour theme uses IBM Plex Sans, under the SIL Open Font License: see [web/fonts/LICENSE.txt](web/fonts/LICENSE.txt).

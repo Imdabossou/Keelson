@@ -72,13 +72,14 @@ pub async fn meta(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>> {
     let custom: Vec<Value> = sqlx::query_scalar("select jsonb_build_object('resource', resource, 'name', name, 'label', label, 'kind', kind, 'options', options, 'required', required, 'show_in_list', show_in_list) from custom_fields where $1 order by name").bind(ctx.party_id.is_none()).fetch_all(&mut *tx).await?;
     let staged: Vec<String> = if ctx.party_id.is_none() { sqlx::query_scalar("select resource from workflows where active").fetch_all(&mut *tx).await? } else { vec![] };
     let saved: Vec<Value> = if ctx.can("reports.read") { sqlx::query_scalar("select jsonb_build_object('id', c.id, 'name', c.name) from custom_reports c order by c.name").fetch_all(&mut *tx).await? } else { vec![] };
-    let settings = sqlx::query("select hidden_modules, default_tax_code_id, year_start_month, vat_scheme, holiday_year_month, working_days, timesheet_approval, retention_years, portal_auto_confirm, balance_branches from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
+    let settings = sqlx::query("select hidden_modules, default_tax_code_id, year_start_month, vat_scheme, holiday_year_month, working_days, timesheet_approval, retention_years, portal_auto_confirm, balance_branches, theme from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
     let hidden_modules: Vec<String> = settings.get("hidden_modules");
     let has_edi: bool = sqlx::query_scalar("select exists(select 1 from edi_partners)").fetch_one(&mut *tx).await?;
     let houses: Vec<uuid::Uuid> = sqlx::query_scalar("select id from warehouses limit 2").fetch_all(&mut *tx).await?;
     let default_tax: Option<uuid::Uuid> = settings.get("default_tax_code_id");
     let favourites = crate::users::favourites(&mut tx, ctx.user_id).await?;
     let list_widths = crate::users::list_widths(&mut tx, ctx.user_id).await?;
+    let theme = crate::themes::active(&mut tx, &settings.get::<String, _>("theme")).await?;
     let has_printers: bool = sqlx::query_scalar("select exists(select 1 from printers where active)").fetch_one(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(json!({
@@ -87,6 +88,7 @@ pub async fn meta(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>> {
         "vat_scheme": settings.get::<String, _>("vat_scheme"),
         "holiday_year_month": settings.get::<i32, _>("holiday_year_month"),
         "favourites": favourites,
+        "theme": theme,
         "list_widths": list_widths,
         "retention_years": settings.get::<i32, _>("retention_years"),
         "portal_auto_confirm": settings.get::<bool, _>("portal_auto_confirm"),

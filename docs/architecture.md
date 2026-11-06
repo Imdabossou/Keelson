@@ -166,3 +166,10 @@ Adjustments live in their own tables, not in `journals`. Nothing that reads the 
 
 A trigger refuses editing the class or cost of a depreciated asset, because those live on ledger accounts. Transfer and split set `app.asset_move` for the length of their own update, and a split keeps `depreciated_through` so the new part doesn't start charging again from the day it was bought.
 
+## Themes
+
+A theme is colours, a font and how soft the corners are. It lives entirely in CSS variables and never decides what a screen shows: statuses, late warnings, links and progress are drawn the same way whichever theme is on, and the browser smoke test compares the visible text and icons between themes. `theme.js` runs before the first paint and always sets `data-theme` (light or dark, the person's choice) and `data-skin` (the company's theme). The included themes' colours exist in one place, `style.css`, keyed on those two attributes, so a preview is just an element carrying them, and the maker reads a theme's starting colours from a hidden element the same way. A company's own theme stores only 15 chosen colours per mode, checked on the server against `CHECKS` in `src/themes.rs`; the client shows the same rules live. `lookVars` in `app.js` works out the remaining variables and they are set through the CSSOM, which the content security policy allows. The last theme is remembered in the browser, which is why there is no flash on the next visit.
+
+## How far an invoice has got
+
+A released invoice's status stays `released` in the database and in the books. "Open", "Part paid", "Paid" and "Overdue" are worked out in `settlement()` in `app.js` from the balance, total and due date, for display only. The total at the top of the invoice and bill lists is the aged report's own total row (`reports::outstanding`), and branch limits apply to it as to any report.

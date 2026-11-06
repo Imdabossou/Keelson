@@ -482,6 +482,7 @@ pub struct CompanySettings {
     pub retention_years: Option<i32>,
     pub working_days: Option<Vec<i32>>,
     pub timesheet_approval: Option<bool>,
+    pub theme: Option<String>,
 }
 
 pub async fn company_settings(ctx: Ctx, State(state): State<AppState>, Json(b): Json<CompanySettings>) -> Result<Json<Value>> {
@@ -553,6 +554,10 @@ pub async fn company_settings(ctx: Ctx, State(state): State<AppState>, Json(b): 
         }
         sqlx::query("update tenants set ownership_percent = $2 where id = $1").bind(ctx.tenant_id).bind(owned).execute(&mut *tx).await?;
         crate::gl::audit(&mut tx, &ctx, "tenants", Some(ctx.tenant_id), "ownership", None, Some(&json!({"ownership_percent": owned}))).await?;
+    }
+    if let Some(theme) = &b.theme {
+        crate::themes::choose(&mut tx, ctx.tenant_id, theme).await?;
+        crate::gl::audit(&mut tx, &ctx, "tenants", Some(ctx.tenant_id), "theme", None, Some(&json!({"theme": theme}))).await?;
     }
     if let Some(hidden) = &b.hidden_modules {
         if let Some(bad) = hidden.iter().find(|h| !crate::meta::MODULES.iter().any(|(k, _)| k == h)) {

@@ -448,6 +448,32 @@ async fn aging(c: &mut PgConnection, q: &Q, side: &str) -> Result<Value> {
     Ok(json!({"columns": [col("code","Code","text"), col("name","Name","text"), col("current","Not yet due","money"), col("d30","1-30 days","money"), col("d60","31-60 days","money"), col("d90","61-90 days","money"), col("over90","Over 90 days","money"), col("total","Total","money")], "rows": out}))
 }
 
+/// What the invoice and bill lists show at the top. It runs the aged report itself, so the two can never disagree.
+pub async fn outstanding(ctx: Ctx, State(st): State<AppState>, Path(res): Path<String>) -> Result<Json<Value>> {
+    let side = match res.as_str() {
+        "ar_invoices" => "ar",
+        "ap_bills" => "ap",
+        _ => return Err(AppError::NotFound),
+    };
+    let report = report_meta(&format!("{side}_aging"))?;
+    if !ctx.can_report(report.name, report.module) {
+        return Err(AppError::Forbidden("Your role does not allow this report.".into()));
+    }
+    ctx.need_res(crate::crud::res(&res)?, "read")?;
+    if ctx.field_hidden(&res, "open_balance") {
+        return Err(AppError::NotFound);
+    }
+    // Someone limited to some branches gets those branches' figures: the database holds them to it, as for any report.
+    let mut tx = ctx.begin(&st).await?;
+    let aged = aging(&mut tx, &Q::new(), side).await?;
+    tx.commit().await?;
+    let rows = aged["rows"].as_array().cloned().unwrap_or_default();
+    let total = rows.last().cloned().unwrap_or_else(|| json!({}));
+    let amount = |key: &str| Decimal::from_str(&total[key].to_string()).unwrap_or_default();
+    let late = amount("total") - amount("current");
+    Ok(Json(json!({"report": report.name, "current": total["current"], "d30": total["d30"], "d60": total["d60"], "d90": total["d90"], "over90": total["over90"], "total": total["total"], "late": n(late)})))
+}
+
 pub async fn customer_statement(c: &mut PgConnection, q: &Q) -> Result<Value> {
     let party = p_uuid(q, "party_id")?;
     let from = p_date(q, "from", year_start())?;
