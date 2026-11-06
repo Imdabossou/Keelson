@@ -2157,7 +2157,9 @@ function lookVars(c, font) {
 function applyCompanyLook(theme) {
   if (!theme || !window.ksHoldSkin) return;
   const c = theme.custom;
-  window.ksHoldSkin(c ? { base: 'harbour', light: lookVars(c.light, c.font), dark: lookVars(c.dark, c.font) } : { base: theme.key });
+  const login = c ? { style: c.login_style, heading: c.login_heading, message: c.login_message, image: c.login_image_url } : { style: theme.key === 'basic' ? 'plain' : 'waves' };
+  state.loginLook = login;
+  window.ksHoldSkin(c ? { base: 'harbour', light: lookVars(c.light, c.font), dark: lookVars(c.dark, c.font), login } : { base: theme.key, login });
 }
 // The included themes' colours live in one place, the style sheet, and are read from it here.
 function includedColours(key, mode) {
@@ -2189,6 +2191,18 @@ function themePreview(mode, big) {
   return el;
 }
 
+// A small sign-in screen, drawn with the same parts as the real one.
+function loginPreview(look, mode, big) {
+  const el = h('div', { class: `tp-login auth-${look.style}${big ? ' big' : ''}`, 'aria-hidden': 'true' }, loginBackdrop(look),
+    h('div', { class: 'tp-login-card' },
+      big && look.heading ? h('strong', {}, look.heading) : null,
+      big && look.message ? h('div', { class: 'tp-login-note' }, look.message) : null,
+      h('div', { class: 'tp-login-title' }, 'Sign in'), h('div', { class: 'tp-login-input' }), h('div', { class: 'tp-login-input' }), h('div', { class: 'tp-login-btn' })));
+  el.dataset.skin = 'harbour';
+  el.dataset.theme = mode;
+  return el;
+}
+
 async function themesScreen() {
   const started = renderToken;
   const d = await api('GET', '/admin/themes');
@@ -2205,12 +2219,20 @@ async function themesScreen() {
     await render();
     setMsg(`${name} is now the theme for everyone in this company.`, 'ok');
   });
+  const loginPair = (key, custom) => h('div', { class: 'theme-pair' }, ['light', 'dark'].map((mode) => {
+    const look = custom ? { style: custom.login_style, heading: custom.login_heading, message: custom.login_message, image: custom.login_image_url } : { style: key === 'basic' ? 'plain' : 'waves' };
+    const p = loginPreview(look, mode);
+    if (custom) paintPreview(p, custom[mode], custom.font); else p.dataset.skin = key;
+    return p;
+  }));
+  const linkBox = h('input', { type: 'text', id: 'login-link', maxlength: 41, value: d.login_link || '', placeholder: 'your-company' });
   const card = (key, name, about, custom) => {
     const inUse = d.current === key;
     return h('div', { class: 'panel theme-card' + (inUse ? ' in-use' : ''), 'data-theme-card': name },
       h('div', { class: 'theme-card-head' }, h('h2', {}, name), inUse ? statusTag('active') : null),
       about ? h('div', { class: 'doc-note' }, about) : null,
       pair(key, custom),
+      loginPair(key, custom),
       write ? h('div', { class: 'theme-tools' },
         h('button', { class: 'mini', disabled: inUse, onclick: use(key, name) }, inUse ? 'In use' : 'Use this theme'),
         h('a', { class: 'btn mini', href: `#/themes/new/${key}` }, 'Copy'),
@@ -2229,6 +2251,10 @@ async function themesScreen() {
       card('harbour', 'Harbour', 'A deep navy menu and white tiles on a soft blue page. The default.'),
       card('basic', 'Basic', 'Plain and monochrome, in this device\'s own font.'),
       d.custom.map((t) => card(t.id, t.name, null, t))),
+    write ? h('div', { class: 'panel login-link' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Sign-in link')), h('div', { class: 'panel-body' },
+      h('p', { class: 'doc-note' }, 'A browser remembers the look of the last company used on it. Share this link so people see your theme the first time too.'),
+      h('div', { class: 'login-link-row' }, h('label', { for: 'login-link', class: 'login-link-base' }, `${location.origin}/#/login/`), linkBox,
+        h('button', { class: 'mini', onclick: guard(async () => { await api('PUT', '/admin/login-link', { slug: linkBox.value }); setMsg(linkBox.value.trim() ? 'Sign-in link saved.' : 'Sign-in link removed.', 'ok'); }) }, 'Save')))) : null,
   ], { title: 'Themes', actions: write ? [h('button', { class: 'primary', onclick: () => go('#/themes/new/harbour') }, 'New theme')] : [] });
 }
 
@@ -2241,15 +2267,21 @@ async function themeMaker(which, from) {
   if (!isNew && !source) return shell(h('div', { class: 'panel panel-body' }, 'That theme no longer exists.'), { title: 'Themes', back: '#/themes' });
   const included = !source && ['harbour', 'basic'].includes(from) ? from : !source ? 'harbour' : null;
   const theme = source
-    ? { name: isNew ? `${source.name} copy` : source.name, font: source.font, light: { ...source.light }, dark: { ...source.dark } }
-    : { name: '', font: included === 'basic' ? 'system' : 'plex', light: includedColours(included, 'light'), dark: includedColours(included, 'dark') };
+    ? { name: isNew ? `${source.name} copy` : source.name, font: source.font, light: { ...source.light }, dark: { ...source.dark }, login_style: source.login_style, login_heading: source.login_heading, login_message: source.login_message }
+    : { name: '', font: included === 'basic' ? 'system' : 'plex', light: includedColours(included, 'light'), dark: includedColours(included, 'dark'), login_style: included === 'basic' ? 'plain' : 'waves', login_heading: '', login_message: '' };
+  // A copy starts without the original's picture, which belongs to that theme, unless one is chosen.
+  let pictureUrl = source && !isNew ? source.login_image_url : null;
   let mode = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
   const preview = themePreview(mode, true);
+  const loginHolder = h('div', {});
   const legible = h('div', { class: 'legible', 'aria-live': 'polite' });
   const inputs = {};
   const refresh = () => {
     preview.dataset.theme = mode;
     paintPreview(preview, theme[mode], theme.font);
+    const loginView = loginPreview({ style: theme.login_style, heading: theme.login_heading, message: theme.login_message, image: pictureUrl }, mode, true);
+    paintPreview(loginView, theme[mode], theme.font);
+    loginHolder.replaceChildren(loginView);
     for (const [key, pair] of Object.entries(inputs)) {
       pair[0].value = theme[mode][key];
       if (document.activeElement !== pair[1]) pair[1].value = theme[mode][key];
@@ -2271,6 +2303,17 @@ async function themeMaker(which, from) {
     inputs[key] = [pick, text];
     return h('div', { class: 'colour-row' }, h('span', {}, label), pick, text);
   };
+  const loginText = (id, key, label, max, tag = 'input') => h('div', { class: 'field' }, h('label', { for: id }, label),
+    h(tag, { id, maxlength: max, ...(tag === 'input' ? { type: 'text', value: theme[key] } : {}), oninput: (e) => { theme[key] = e.target.value; refresh(); } }, tag === 'textarea' ? theme[key] : null));
+  const pictureInput = h('input', { type: 'file', id: 'login-picture', accept: 'image/png,image/jpeg,image/webp', onchange: guard(async (e) => {
+    const f = e.target.files[0];
+    if (!f) return;
+    if (f.size > 1536 * 1024) { e.target.value = ''; throw new Error('That picture is too big. Use one under 1.5 MB.'); }
+    const url = await new Promise((ok, no) => { const rd = new FileReader(); rd.onload = () => ok(rd.result); rd.onerror = () => no(new Error('That picture could not be read.')); rd.readAsDataURL(f); });
+    theme.login_image = url;
+    pictureUrl = url;
+    refresh();
+  }) });
   const nameBox = h('input', { type: 'text', id: 'theme-name', maxlength: 60, value: theme.name, oninput: (e) => { theme.name = e.target.value; } });
   const save = h('button', { class: 'primary', onclick: guard(async () => {
     if (isNew) await api('POST', '/admin/themes', theme); else await api('PUT', `/admin/themes/${which}`, theme);
@@ -2282,9 +2325,14 @@ async function themeMaker(which, from) {
       h('div', { class: 'field' }, h('label', { for: 'theme-name' }, 'Name'), nameBox),
       h('div', { class: 'field' }, h('label', { for: 'theme-font' }, 'Font'), h('select', { id: 'theme-font', onchange: (e) => { theme.font = e.target.value; refresh(); } },
         h('option', { value: 'plex', selected: theme.font === 'plex' }, 'IBM Plex Sans'), h('option', { value: 'system', selected: theme.font === 'system' }, 'This device\'s own font'))),
-      COLOUR_GROUPS.map(([title, rows]) => h('div', { class: 'colour-group' }, h('h3', {}, title), rows.map(([k, label]) => colourRow(k, label))))),
+      COLOUR_GROUPS.map(([title, rows]) => h('div', { class: 'colour-group' }, h('h3', {}, title), rows.map(([k, label]) => colourRow(k, label)))),
+      h('div', { class: 'colour-group login-group' }, h('h3', {}, 'Sign-in screen'),
+        h('div', { class: 'field' }, h('label', { for: 'login-style' }, 'Background'), h('select', { id: 'login-style', onchange: (e) => { theme.login_style = e.target.value; refresh(); } },
+          [['waves', 'Waves in the theme\'s colours'], ['plain', 'Plain'], ['picture', 'A picture']].map(([v, label]) => h('option', { value: v, selected: theme.login_style === v }, label)))),
+        h('div', { class: 'field' }, h('label', { for: 'login-picture' }, 'Picture: PNG, JPEG or WebP, under 1.5 MB. Anyone can see it, as it shows before signing in.'), pictureInput),
+        loginText('login-heading', 'login_heading', 'Heading', 60), loginText('login-message', 'login_message', 'Message', 200, 'textarea'))),
     h('div', { class: 'maker-side' },
-      h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Preview'), h('div', { class: 'mode-switch', role: 'group', 'aria-label': 'Which colours to edit' }, switchBtns)), h('div', { class: 'panel-body' }, preview)),
+      h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Preview'), h('div', { class: 'mode-switch', role: 'group', 'aria-label': 'Which colours to edit' }, switchBtns)), h('div', { class: 'panel-body maker-previews' }, preview, loginHolder)),
       h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Easy to read?')), h('div', { class: 'panel-body' }, legible))))];
   refresh();
   shell(body, { title: isNew ? 'New theme' : theme.name, back: '#/themes', actions: [save] });
@@ -2819,6 +2867,45 @@ function settingsScreen() {
 }
 
 // ---------- sign-in screens
+// ---------- the sign-in screen
+// A long swell, made of waves that repeat exactly so it can drift forever without a seam. Each layer takes its
+// colour from the theme in the style sheet, and the front crests echo the double rule under the name.
+function seaWaves() {
+  const W = 1440;
+  const wave = (base, parts) => {
+    const pts = [];
+    // Pointed crests and rounded troughs, as real waves have, over a slower swell.
+    const [[a, k, p], [sa, sk, sp]] = parts;
+    for (let x = 0; x <= W * 2; x += 4) pts.push([x, base + a * (2 * Math.abs(Math.sin((Math.PI * k * x) / W + p)) ** 0.8 - 1) + sa * Math.sin((2 * Math.PI * sk * x) / W + sp)]);
+    return pts.map(([x, y], i) => `${i ? 'L' : 'M'}${x} ${y.toFixed(1)}`).join('');
+  };
+  const layer = (n, base, parts, crests) => {
+    const line = wave(base, parts);
+    const el = svg(`0 0 ${W * 2} 400`, [
+      [`${line}L${W * 2} 400L0 400Z`, { class: 'wave-fill', stroke: 'none' }],
+      ...(crests ? [[line, { class: 'wave-crest' }], [wave(base + 9, parts), { class: 'wave-crest thin' }]] : []),
+    ], { class: `sea-layer sea-${n}`, preserveAspectRatio: 'none', 'aria-hidden': 'true' });
+    return el;
+  };
+  return h('div', { class: 'sea', 'aria-hidden': 'true' },
+    layer(1, 110, [[9, 9, 0.4], [14, 2, 1.1]]),
+    layer(2, 175, [[12, 7, 2.1], [16, 2, 0.3]]),
+    layer(3, 245, [[16, 5, 1.2], [12, 1, 2.6]], true),
+    layer(4, 320, [[20, 4, 0.7], [9, 1, 0.9]], true));
+}
+function loginLook() {
+  let skin = null;
+  try { skin = JSON.parse(localStorage.getItem('ks-skin')); } catch { /* private mode */ }
+  return (skin && skin.login) || state.loginLook || { style: skin && skin.base === 'basic' ? 'plain' : 'waves' };
+}
+const loginBackdrop = (look) => (look.style === 'waves' ? seaWaves() : look.style === 'picture' && look.image ? h('img', { class: 'auth-picture', src: look.image, alt: '' }) : null);
+function authPage(...children) {
+  const look = loginLook();
+  return h('div', { class: `auth auth-${look.style}` }, loginBackdrop(look), h('div', { class: 'auth-front' },
+    look.heading || look.message ? h('div', { class: 'auth-welcome' }, look.heading ? h('h2', {}, look.heading) : null, look.message ? h('p', {}, look.message) : null) : null,
+    ...children));
+}
+
 function authBox(title, fields, submit, onSubmit, alt) {
   const msg = h('div', { class: 'msg', role: 'alert' });
   const form = h('form', { class: 'panel', onsubmit: async (e) => {
@@ -2826,7 +2913,7 @@ function authBox(title, fields, submit, onSubmit, alt) {
     msg.textContent = ''; msg.className = 'msg';
     try { await onSubmit(); } catch (err) { msg.textContent = err.message; msg.className = 'msg error'; }
   } }, h('div', { class: 'panel-body' }, h('h1', {}, title), fields, msg, h('button', { class: 'primary', type: 'submit' }, submit)));
-  $app.replaceChildren(h('div', { class: 'auth' }, h('div', { class: 'auth-box' }, h('div', {}, h('span', { class: 'wordmark' }, logo())), form, alt ? h('div', { class: 'auth-alt' }, alt) : null)));
+  $app.replaceChildren(authPage(h('div', { class: 'auth-box' }, h('div', {}, h('span', { class: 'wordmark' }, logo())), form, alt ? h('div', { class: 'auth-alt' }, alt) : null)));
 }
 
 function authField(label, type, vals, key, extra = {}) {
@@ -2861,7 +2948,7 @@ function signupScreen() {
     async () => {
       const d = await api('POST', '/auth/signup', v);
       if (d.verify_email) {
-        $app.replaceChildren(h('div', { class: 'auth' }, h('div', { class: 'auth-box' }, h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, h('h1', {}, 'Check your email'), h('p', {}, `We sent a link to ${v.email}. Open it to confirm your address, then sign in.`), h('a', { href: '#/login' }, 'Back to sign in'))))));
+        $app.replaceChildren(authPage(h('div', { class: 'auth-box' }, h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, h('h1', {}, 'Check your email'), h('p', {}, `We sent a link to ${v.email}. Open it to confirm your address, then sign in.`), h('a', { href: '#/login' }, 'Back to sign in'))))));
         return;
       }
       await afterAuth();
@@ -2874,7 +2961,7 @@ function forgotScreen() {
   authBox('Reset your password', [authField('Email', 'email', v, 'email', { autocomplete: 'username' })], 'Send reset link', async () => {
     const d = await api('POST', '/auth/forgot', v);
     if (!d.email_enabled) throw new Error('Email is not set up on this server. Ask your administrator to reset your password.');
-    $app.replaceChildren(h('div', { class: 'auth' }, h('div', { class: 'auth-box' }, h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, h('h1', {}, 'Check your email'), h('p', {}, 'If that address has an account, a reset link is on its way. It works for one hour.'), h('a', { href: '#/login' }, 'Back to sign in'))))));
+    $app.replaceChildren(authPage(h('div', { class: 'auth-box' }, h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, h('h1', {}, 'Check your email'), h('p', {}, 'If that address has an account, a reset link is on its way. It works for one hour.'), h('a', { href: '#/login' }, 'Back to sign in'))))));
   }, h('a', { href: '#/login' }, 'Back to sign in'));
 }
 
@@ -2885,12 +2972,12 @@ function unsubscribeScreen(token) {
     await api('POST', '/unsubscribe', { token });
     form.replaceChildren(h('p', {}, 'Done. You will not get these emails again.'));
   }) }, h('p', {}, 'Stop these marketing emails?'), h('button', { type: 'submit', class: 'primary' }, 'Unsubscribe'));
-  $app.replaceChildren(h('div', { class: 'auth' }, h('div', { class: 'auth-box' }, h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, h('h1', {}, 'Unsubscribe'), form)))));
+  $app.replaceChildren(authPage(h('div', { class: 'auth-box' }, h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, h('h1', {}, 'Unsubscribe'), form)))));
 }
 
 async function verifyScreen(token) {
   const box = h('div', { class: 'panel-body' }, h('h1', {}, 'Confirming your email'));
-  $app.replaceChildren(h('div', { class: 'auth' }, h('div', { class: 'auth-box' }, h('div', { class: 'panel' }, box))));
+  $app.replaceChildren(authPage(h('div', { class: 'auth-box' }, h('div', { class: 'panel' }, box))));
   try {
     await api('POST', '/auth/verify-email', { token });
     box.replaceChildren(h('h1', {}, 'Email confirmed'), h('a', { class: 'btn', href: '#/login' }, 'Sign in'));
@@ -2961,8 +3048,13 @@ async function render() {
     if (seg[0] === 'unsubscribe') return unsubscribeScreen(seg[1]);
     if (seg[0] === 'sso-error') {
       const why = seg[1] === 'not-invited' ? 'You have not been given access to this company yet. Ask its administrator to invite you.' : 'Single sign-on did not finish. Try again, or ask your administrator to check the setup.';
-      $app.replaceChildren(h('div', { class: 'auth' }, h('div', { class: 'auth-box' }, h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, h('h1', {}, 'Could not sign you in'), h('p', {}, why), h('a', { href: '#/login' }, 'Back to sign in'))))));
+      $app.replaceChildren(authPage(h('div', { class: 'auth-box' }, h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, h('h1', {}, 'Could not sign you in'), h('p', {}, why), h('a', { href: '#/login' }, 'Back to sign in'))))));
       return;
+    }
+    // A company's sign-in link shows its look, even on a browser that has never been here.
+    if (seg[0] === 'login' && seg[1] && !state.me) {
+      const linked = await api('GET', `/login-look/${encodeURIComponent(seg[1])}`).catch(() => null);
+      if (linked) applyCompanyLook(linked.theme);
     }
     if (seg[0] === 'forgot' && !state.me) return forgotScreen();
     if (seg[0] === 'signup' && !state.me) return signupScreen();
@@ -3008,7 +3100,7 @@ async function render() {
     if (e.status === 404 || e.status === 403) return notFound();
     if (e.status === 401) return;
     console.error(e);
-    $app.replaceChildren(h('div', { class: 'auth' }, h('div', { class: 'panel auth-box' }, h('div', { class: 'panel-body' }, h('h1', {}, 'That did not load'), h('p', {}, e.message), h('button', { class: 'primary', onclick: () => render() }, 'Try again')))));
+    $app.replaceChildren(authPage(h('div', { class: 'panel auth-box' }, h('div', { class: 'panel-body' }, h('h1', {}, 'That did not load'), h('p', {}, e.message), h('button', { class: 'primary', onclick: () => render() }, 'Try again')))));
   }
 }
 

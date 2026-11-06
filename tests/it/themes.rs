@@ -200,3 +200,99 @@ async fn the_summary_is_only_for_people_who_could_see_those_figures() {
     let by_list: rust_decimal::Decimal = list["rows"].as_array().unwrap().iter().map(|r| num(&r["open_balance"])).sum();
     assert_eq!(seen, by_list, "the summary and the list agree");
 }
+
+const PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M/wHwAEBgIApD5fRAAAAABJRU5ErkJggg==";
+
+#[tokio::test]
+async fn a_theme_can_have_its_own_sign_in_screen() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let mut t = theme("Ours");
+    t["login_style"] = json!("picture");
+    // A picture screen needs a picture.
+    let (s, v) = w.c.call("POST", "/api/admin/themes", Some(t.clone())).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    for bad in [
+        "data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9ImFsZXJ0KDEpIi8+",
+        "data:image/png;base64,PHN2ZyBvbmxvYWQ9ImFsZXJ0KDEpIi8+",
+        "data:text/html;base64,PGh0bWw+",
+        "https://example.com/a.png",
+        "data:image/png;base64,not base64!",
+    ] {
+        t["login_image"] = json!(bad);
+        assert_eq!(w.c.call("POST", "/api/admin/themes", Some(t.clone())).await.0, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+    }
+    use base64::Engine;
+    let mut huge = b"\x89PNG\r\n\x1a\n".to_vec();
+    huge.resize(1536 * 1024 + 1, 0);
+    t["login_image"] = json!(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&huge)));
+    assert_eq!(w.c.call("POST", "/api/admin/themes", Some(t.clone())).await.0, StatusCode::UNPROCESSABLE_ENTITY, "too big");
+
+    t["login_image"] = json!(PNG);
+    t["login_heading"] = json!("Welcome aboard");
+    t["login_message"] = json!("<b>Not markup</b>");
+    let id = w.c.post("/api/admin/themes", t.clone()).await["id"].as_str().unwrap().to_string();
+    w.c.post("/api/admin/company", json!({"theme":id})).await;
+    let custom = w.c.get("/api/meta").await["theme"]["custom"].clone();
+    assert_eq!(custom["login_style"], "picture");
+    assert_eq!(custom["login_heading"], "Welcome aboard");
+    assert!(custom.get("login_image").is_none(), "the picture itself stays out of every page load");
+    let url = custom["login_image_url"].as_str().unwrap().to_string();
+
+    // Shown before anyone signs in, as a picture and nothing else.
+    let mut nobody = anon(&st);
+    let (s, _) = nobody.call("GET", &url, None).await;
+    assert_eq!(s, StatusCode::OK);
+    let wrong_company = url.replace(&w.c.get("/api/me").await["tenant"]["id"].as_str().unwrap().to_string(), &uuid::Uuid::new_v4().to_string());
+    assert_eq!(nobody.call("GET", &wrong_company, None).await.0, StatusCode::NOT_FOUND, "only through its own company");
+
+    // Saving without a new picture keeps the one there; asking to remove it means changing the style too.
+    let mut again = t.clone();
+    again.as_object_mut().unwrap().remove("login_image");
+    assert_eq!(w.c.call("PUT", &format!("/api/admin/themes/{id}"), Some(again.clone())).await.0, StatusCode::OK);
+    assert_eq!(nobody.call("GET", &url, None).await.0, StatusCode::OK);
+    again["login_image"] = json!("");
+    assert_eq!(w.c.call("PUT", &format!("/api/admin/themes/{id}"), Some(again.clone())).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    again["login_style"] = json!("waves");
+    assert_eq!(w.c.call("PUT", &format!("/api/admin/themes/{id}"), Some(again)).await.0, StatusCode::OK);
+    assert_eq!(w.c.get("/api/meta").await["theme"]["custom"]["login_image_url"], Value::Null);
+
+    // Sizes of text, and made-up styles.
+    let mut long = theme("Long");
+    long["login_heading"] = json!("x".repeat(61));
+    assert_eq!(w.c.call("POST", "/api/admin/themes", Some(long)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    let mut odd = theme("Odd");
+    odd["login_style"] = json!("video");
+    assert_eq!(w.c.call("POST", "/api/admin/themes", Some(odd)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn a_sign_in_link_shows_a_company_look_and_nothing_else() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let slug = format!("co-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+    let mut nobody = anon(&st);
+    assert_eq!(nobody.call("GET", &format!("/api/login-look/{slug}"), None).await.0, StatusCode::NOT_FOUND);
+
+    assert_eq!(w.c.call("PUT", "/api/admin/login-link", Some(json!({"slug":slug.to_uppercase()}))).await.0, StatusCode::OK);
+    assert_eq!(w.c.get("/api/admin/themes").await["login_link"], json!(slug));
+    let look = nobody.get(&format!("/api/login-look/{slug}")).await;
+    assert_eq!(look, json!({"theme":{"key":"harbour"}}), "a look, with no names or figures");
+
+    w.c.post("/api/admin/company", json!({"theme":"basic"})).await;
+    assert_eq!(nobody.get(&format!("/api/login-look/{slug}")).await["theme"]["key"], "basic");
+
+    for bad in ["a", "-bad", "has space", "semi;colon", &"x".repeat(42)] {
+        assert_eq!(w.c.call("PUT", "/api/admin/login-link", Some(json!({"slug":bad}))).await.0, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+    }
+    // Links are unique, and a refused change leaves the old one working.
+    let mut other = company(&st, "GBP").await;
+    assert_eq!(other.call("PUT", "/api/admin/login-link", Some(json!({"slug":slug}))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(nobody.call("GET", &format!("/api/login-look/{slug}"), None).await.0, StatusCode::OK);
+
+    let mut clerk = limited(&st, &mut w, vec!["ar.*"]).await;
+    assert_eq!(clerk.call("PUT", "/api/admin/login-link", Some(json!({"slug":"mine"}))).await.0, StatusCode::FORBIDDEN);
+
+    assert_eq!(w.c.call("PUT", "/api/admin/login-link", Some(json!({"slug":""}))).await.0, StatusCode::OK);
+    assert_eq!(nobody.call("GET", &format!("/api/login-look/{slug}"), None).await.0, StatusCode::NOT_FOUND);
+}

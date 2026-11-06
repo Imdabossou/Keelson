@@ -320,6 +320,22 @@ async function act(page, label, { dialog = false } = {}) {
   await page.waitForSelector('.side');
   assert.strictEqual(await page.evaluate(() => document.documentElement.dataset.skin), 'basic', 'the choice is remembered');
 
+  // The sign-in screen follows the theme: the sea for Harbour, plain black and white for Basic.
+  const signInPage = async () => {
+    const state = await ctx.storageState();
+    const away = await browser.newContext({ viewport: { width: 1360, height: 860 }, colorScheme: 'light', storageState: { cookies: [], origins: state.origins } });
+    const p = await away.newPage();
+    await p.goto(BASE + '/#/login');
+    await p.waitForSelector('.auth-box form, .auth-box');
+    return { p, away };
+  };
+  {
+    const { p, away } = await signInPage();
+    assert.strictEqual(await p.locator('.sea').count(), 0, 'Basic has no sea');
+    assert.strictEqual(await p.evaluate(() => document.documentElement.dataset.skin), 'basic');
+    await away.close();
+  }
+
   // Both included themes pass the checks a company's own theme has to pass, in light and in dark.
   for (const from of ['basic', 'harbour']) {
     await page.goto(BASE + `/#/themes/new/${from}`);
@@ -334,6 +350,9 @@ async function act(page, label, { dialog = false } = {}) {
   await page.goto(BASE + '/#/themes/new/harbour');
   await page.waitForSelector('.maker');
   await page.fill('#theme-name', 'Forest');
+  await page.selectOption('#login-style', 'plain');
+  await page.fill('#login-heading', 'Welcome to Forest');
+  await page.fill('#login-message', 'Sign in with your work email.');
   await page.fill('input[aria-label="Links"]', '#111111');
   await page.waitForSelector('.legible .bad-pair');
   await page.locator('.bar-actions button', { hasText: 'Save theme' }).click();
@@ -354,6 +373,12 @@ async function act(page, label, { dialog = false } = {}) {
   const forest = await readList();
   assert.strictEqual(forest.menu, '#143d23', 'the company now uses its own colours');
   for (const k of ['text', 'statusIcons', 'menuIcons', 'links']) assert.deepStrictEqual(forest[k], harbour[k], `${k} is the same in a company's own theme`);
+  {
+    const { p, away } = await signInPage();
+    assert.strictEqual(await p.locator('.auth-welcome h2').innerText(), 'Welcome to Forest', "a company's own words");
+    assert.strictEqual(await p.locator('.sea').count(), 0, 'its chosen background');
+    await away.close();
+  }
   // Before the first paint on the next visit, and for the sign-in page too.
   await page.reload({ waitUntil: 'commit' });
   await page.waitForSelector('html[data-skin]');
@@ -365,6 +390,13 @@ async function act(page, label, { dialog = false } = {}) {
   await page.locator('[data-theme-card="Forest"] button', { hasText: 'Delete' }).click();
   await page.waitForFunction(() => !document.querySelector('[data-theme-card="Forest"]'));
   assert.strictEqual(await page.evaluate(() => document.documentElement.style.getPropertyValue('--side')), '', 'nothing of the old theme is left behind');
+  {
+    const { p, away } = await signInPage();
+    assert.strictEqual(await p.locator('.sea .sea-layer').count(), 4, 'Harbour has the sea');
+    const fills = await p.locator('.sea .wave-fill').evaluateAll((els) => els.map((e) => getComputedStyle(e).fill));
+    assert.strictEqual(new Set(fills).size, 4, 'each layer its own shade');
+    await away.close();
+  }
 
   // Group reports need two companies, so add one, look, and go back.
   await page.evaluate(() => fetch('/api/auth/company', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ company: 'Second Co', base_currency: 'GBP' }) }));
