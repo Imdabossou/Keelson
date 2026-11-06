@@ -13,6 +13,7 @@ pub mod automation;
 pub mod billing;
 pub mod books;
 pub mod calc;
+pub mod company_copy;
 pub mod config;
 pub mod crud;
 pub mod ctx;
@@ -209,6 +210,8 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/users/{id}/reset-password", post(users::reset_password))
         .route("/admin/users/{id}/reset-two-factor", post(users::reset_two_factor))
         .route("/admin/invites/{id}", delete(users::cancel_invite))
+        .route("/admin/company/copy", post(company_copy::copy))
+        .route("/admin/company/delete", post(company_copy::delete))
         .route("/admin/access", get(tenants::access).put(tenants::set_access))
         .route("/admin/login-link", axum::routing::put(themes::set_login_link))
         .route("/admin/themes", get(themes::list).post(themes::create))

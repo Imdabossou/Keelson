@@ -40,7 +40,7 @@
   --link: #141414; --link-q: #141414; --primary: #141414; --on-primary: #ffffff; --btn: #141414; --on-btn: #ffffff;
   --good: #1b6e3c; --info: #5c5c5c; --warn: #8a6d00; --bad: #b3201a;
   --error: #b3201a; --error-bg: #fdecea; --ok: #1b6e3c;
-  --side: #ffffff; --side-ink: #141414; --side-muted: #5c5c5c; --side-faint: #8a8a8a; --side-line: #dcdcdc;
+  --side: #ffffff; --side-ink: #141414; --side-muted: #5c5c5c; --side-faint: #6f6f6f; --side-line: #dcdcdc;
   --side-on: #e4e4e4; --side-on-ink: #141414; --side-hover: #efefef; --side-input: #ffffff;
   --shadow: 0 6px 24px rgba(0,0,0,.14);
 }
@@ -86,7 +86,9 @@ h2 { font-size: 15px; }
 .nav summary:hover, .nav a:hover { background: var(--hover); }
 .nav a { display: block; padding: 4px 8px 4px 34px; border-radius: 5px; text-decoration: none; color: var(--muted); font-size: 13px; }
 .nav a.on { background: var(--select); color: var(--side-on-ink); font-weight: 600; }
-.nav .sub { padding: 6px 8px 2px 34px; color: var(--faint); font-size: 12px; }
+/* A heading inside a section, not a page: smaller, not clickable, and with a rule running out from it. */
+.nav .sub { display: flex; align-items: center; gap: 8px; margin-top: 10px; padding: 3px 8px 3px 34px; color: var(--faint); font-size: 11px; font-weight: 600; cursor: default; user-select: none; white-space: nowrap; }
+.nav .sub::after { content: ""; flex: 1; height: 1px; background: var(--line); }
 .nav a.home { padding-left: 8px; font-weight: 600; color: var(--ink); }
 .side-foot { border-top: 1px solid var(--line); padding: 10px; display: grid; gap: 6px; }
 .side-foot select { width: 100%; }
@@ -596,3 +598,5 @@ table.sized td, table.sized th { max-width: none; overflow: hidden; text-overflo
   [data-env="test"] body::before { content: "Test company"; position: fixed; z-index: 50; top: 0; left: 0; right: 0; height: 20px; font-size: 12px; font-weight: 600; line-height: 20px; text-align: center; color: #1a1400; background: repeating-linear-gradient(135deg, #F5B700 0 14px, #FFD24D 14px 28px); }
   .env-strip strong { display: none; }
 }
+
+.danger-row { margin-top: 12px; }

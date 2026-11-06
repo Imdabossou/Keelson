@@ -562,6 +562,10 @@ pub async fn company_settings(ctx: Ctx, State(state): State<AppState>, Json(b): 
         if kind != "production" && kind != "test" {
             return rule("A company is either production or test.");
         }
+        let copy: bool = sqlx::query_scalar("select copied_at is not null from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
+        if copy && kind == "production" {
+            return rule("A copy of another company stays a test company. It holds real customers' details from the day it was copied, and would start sending to them.");
+        }
         sqlx::query("update tenants set kind = $2 where id = $1").bind(ctx.tenant_id).bind(kind).execute(&mut *tx).await?;
         crate::gl::audit(&mut tx, &ctx, "tenants", Some(ctx.tenant_id), "kind", None, Some(&json!({"kind": kind}))).await?;
     }
@@ -611,7 +615,7 @@ pub async fn me(State(state): State<AppState>, headers: HeaderMap) -> Result<Jso
     if let Some(t) = su.active_tenant {
         let mut tx = db::tenant_tx(&state.pool, t, su.user_id).await?;
         let row = sqlx::query(
-            "select t.name, t.kind, t.ownership_percent, t.base_currency, ks_dp(t.base_currency) as dp, t.plan_code, t.trial_ends_at, t.require_2fa, r.perms, r.name as role, m.party_id
+            "select t.name, t.kind, t.copied_from_name, t.copied_at, t.ownership_percent, t.base_currency, ks_dp(t.base_currency) as dp, t.plan_code, t.trial_ends_at, t.require_2fa, r.perms, r.name as role, m.party_id
              from tenants t join memberships m on m.tenant_id = t.id join roles r on r.id = m.role_id
              where t.id = $1 and m.user_id = $2 and m.active",
         )
@@ -622,7 +626,7 @@ pub async fn me(State(state): State<AppState>, headers: HeaderMap) -> Result<Jso
         tx.commit().await?;
         if let Some(r) = row {
             out["tenant"] = json!({
-                "id": t, "name": r.get::<String,_>("name"), "kind": r.get::<String,_>("kind"), "base_currency": r.get::<String,_>("base_currency"), "base_decimals": r.get::<i32,_>("dp"),
+                "id": t, "name": r.get::<String,_>("name"), "kind": r.get::<String,_>("kind"), "copied_from": r.get::<Option<String>,_>("copied_from_name"), "copied_at": r.get::<Option<chrono::DateTime<chrono::Utc>>,_>("copied_at"), "base_currency": r.get::<String,_>("base_currency"), "base_decimals": r.get::<i32,_>("dp"),
                 "ownership_percent": r.get::<rust_decimal::Decimal,_>("ownership_percent"), "plan": r.get::<String,_>("plan_code"), "require_2fa": r.get::<bool,_>("require_2fa"), "role": r.get::<String,_>("role"),
                 "trial_ends_at": r.get::<Option<chrono::DateTime<chrono::Utc>>,_>("trial_ends_at"),
             });

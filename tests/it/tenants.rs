@@ -333,3 +333,235 @@ async fn a_test_company_leaves_other_systems_alone() {
     let log = w.c.get("/api/r/webhook_deliveries?limit=10").await;
     assert!(log.to_string().contains("test company"), "{log}");
 }
+
+// ---------- copying a company
+
+fn with_admin(st: &keelson::AppState) -> keelson::AppState {
+    let mut s = st.clone();
+    let mut cfg = (*s.cfg).clone();
+    cfg.admin_database_url = Some(admin_url());
+    s.cfg = Arc::new(cfg);
+    s
+}
+async fn owner_db() -> sqlx::PgPool {
+    sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&admin_url()).await.unwrap()
+}
+/// A full company: a year of invoices, bills, stock, projects and pay.
+async fn demo_company(st: &keelson::AppState) -> Client {
+    let email = format!("{}@demo.example", uuid::Uuid::new_v4());
+    keelson::demo::seed(st, &email, PASSWORD).await.unwrap();
+    let mut c = anon(st);
+    let (s, v) = c.call("POST", "/api/auth/login", Some(json!({"email":email,"password":PASSWORD}))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    c
+}
+
+#[tokio::test]
+async fn every_table_and_every_sensitive_column_has_been_decided_on() {
+    use keelson::company_copy::*;
+    let owner = owner_db().await;
+    state().await;
+    let tables: Vec<String> = sqlx::query_scalar("select c.table_name::text from information_schema.columns c join information_schema.tables t using (table_schema, table_name) where c.column_name = 'tenant_id' and c.table_schema = 'public' and t.table_type = 'BASE TABLE'").fetch_all(&owner).await.unwrap();
+    for t in &tables {
+        assert!(COPIED.contains(&t.as_str()) != LEFT_OUT.contains(&t.as_str()), "{t} must be on exactly one of COPIED and LEFT_OUT");
+    }
+    for t in COPIED.iter().chain(LEFT_OUT) {
+        assert!(tables.iter().any(|x| x == t), "{t} isn't a table");
+    }
+    // Anything that looks secret or personal in a copied table has to be blanked, or a named exception.
+    let safe = ["bank_account_id", "from_bank_account_id", "to_bank_account_id"];
+    let columns: Vec<(String, String)> = sqlx::query_as("select table_name::text, column_name::text from information_schema.columns where table_schema = 'public' and column_name ~* '(enc$|secret|token|password|bank|sort_code|iban|account_number|swift|bic|ni_number|national_insurance|nino|utr|date_of_birth|salary|wage|hash|certificate|private_key|api_key|tax_reference)'").fetch_all(&owner).await.unwrap();
+    for (table, column) in columns {
+        if !COPIED.contains(&table.as_str()) || safe.contains(&column.as_str()) {
+            continue;
+        }
+        let blanked = BLANKED.iter().any(|(t, cols)| *t == table && cols.contains(&column.as_str()));
+        assert!(blanked, "{table}.{column} looks sensitive and would be copied");
+    }
+    // The company's own row: decided column by column too.
+    let own: Vec<String> = sqlx::query_scalar("select column_name::text from information_schema.columns where table_schema = 'public' and table_name = 'tenants'").fetch_all(&owner).await.unwrap();
+    for c in &own {
+        assert!(COMPANY_COPIED.contains(&c.as_str()) != COMPANY_LEFT_OUT.contains(&c.as_str()), "tenants.{c} must be on exactly one list");
+    }
+}
+
+#[tokio::test]
+async fn a_copy_matches_its_original_to_the_penny_and_then_goes_its_own_way() {
+    let st = with_admin(&state().await);
+    let mut c = demo_company(&st).await;
+    let prod = c.get("/api/me").await["tenant"]["id"].as_str().unwrap().to_string();
+    let reports = ["trial_balance", "balance_sheet", "ar_aging", "ap_aging", "income_statement"];
+    let period = "from=2000-01-01&to=2100-01-01&as_of=2100-01-01";
+    let mut before = vec![];
+    for r in reports {
+        before.push(c.get(&format!("/api/reports/{r}?{period}")).await["rows"].clone());
+    }
+    let lists = ["ar_invoices", "ap_bills", "sales_orders", "purchase_orders", "items", "customers", "vendors", "journals", "employees", "projects", "stock_moves"];
+    let mut counts = vec![];
+    for l in lists {
+        let (s, v) = c.call("GET", &format!("/api/r/{l}?limit=1"), None).await;
+        counts.push(if s == StatusCode::OK { v["total"].clone() } else { json!(null) });
+    }
+    assert!(counts[0].as_i64().unwrap() > 10, "a real company to copy: {counts:?}");
+
+    let (s, v) = c.call("POST", "/api/admin/company/copy", Some(json!({"name":"Demo Test"}))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let copy = v["id"].as_str().unwrap().to_string();
+
+    // You are put in it, and it says what it is.
+    let me = c.get("/api/me").await;
+    assert_eq!(me["tenant"]["id"], copy.as_str());
+    assert_eq!(me["tenant"]["kind"], "test");
+    assert!(me["tenant"]["copied_from"].as_str().is_some(), "{me}");
+    assert_eq!(c.get("/api/me").await["companies"].as_array().unwrap().len(), 2);
+
+    // The same records and the same figures, report by report.
+    for (r, was) in reports.iter().zip(&before) {
+        assert_eq!(&c.get(&format!("/api/reports/{r}?{period}")).await["rows"], was, "{r}");
+    }
+    for (l, was) in lists.iter().zip(&counts) {
+        let (s, v) = c.call("GET", &format!("/api/r/{l}?limit=1"), None).await;
+        if s == StatusCode::OK {
+            assert_eq!(&v["total"], was, "{l}");
+        }
+    }
+    assert_books_balance(&mut c).await;
+
+    // What must not travel, didn't.
+    let owner = owner_db().await;
+    for (table, column) in [("bank_accounts", "iban"), ("business_accounts", "iban"), ("business_accounts", "sort_code"), ("business_accounts", "account_number"), ("employees", "date_of_birth"), ("employees", "annual_salary"), ("employees", "tax_reference"), ("employees", "address")] {
+        let filled: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("select count(*) from {table} where tenant_id = $1::uuid and {column} is not null and {column}::text !~ '^(0(\\.0+)?)?$'"))).bind(&copy).fetch_one(&owner).await.unwrap();
+        assert_eq!(filled, 0, "{table}.{column}");
+    }
+    for table in keelson::company_copy::LEFT_OUT.iter().filter(|t| **t != "memberships" && **t != "custom_themes") {
+        let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("select count(*) from {table} where tenant_id = $1::uuid"))).bind(&copy).fetch_one(&owner).await.unwrap();
+        // Anything here was written since the copy, by the app, and that's only ever the copy's own history.
+        assert!(n == 0 || *table == "audit_log", "{table} has {n} rows");
+    }
+    let members: i64 = sqlx::query_scalar("select count(*) from memberships where tenant_id = $1::uuid").bind(&copy).fetch_one(&owner).await.unwrap();
+    assert_eq!(members, 1, "only the person who made it can get in");
+    let bare: (Option<String>, Option<String>, Option<String>) = sqlx::query_as("select doc_bank_details, rti_password_enc, stripe_subscription_id from tenants where id = $1::uuid").bind(&copy).fetch_one(&owner).await.unwrap();
+    assert_eq!(bare, (None, None, None));
+
+    // It works: new documents carry on the numbering, post properly, and only touch the copy.
+    let customer = c.get("/api/r/customers?limit=1").await["rows"][0]["id"].as_str().unwrap().to_string();
+    let inv = c.make("ar_invoices", json!({"party_id":customer,"lines":[{"description":"Only in the copy","qty":"1","unit_price":"123.45"}]})).await;
+    c.act("ar_invoices", &inv, "release", json!({})).await;
+    assert_books_balance(&mut c).await;
+    let copied_customer = customer.clone();
+    c.call("PUT", &format!("/api/r/customers/{copied_customer}"), Some(json!({"name":"Renamed in the copy"}))).await;
+    assert_ne!(c.get(&format!("/api/reports/ar_aging?{period}")).await["rows"], before[2], "the copy moved");
+
+    switch(&mut c, &prod).await;
+    for (r, was) in reports.iter().zip(&before) {
+        assert_eq!(&c.get(&format!("/api/reports/{r}?{period}")).await["rows"], was, "{r} in the original didn't move");
+    }
+    assert_eq!(c.call("GET", &format!("/api/r/ar_invoices/{inv}"), None).await.0, StatusCode::NOT_FOUND, "the copy's invoice isn't here");
+    assert_ne!(c.read("customers", &customer).await["name"], "Renamed in the copy", "the same id here is its own record");
+    // And work in the original doesn't reach the copy.
+    let later = c.make("customers", json!({"code":"LATER","name":"After the copy"})).await;
+    switch(&mut c, &copy).await;
+    assert_eq!(c.call("GET", &format!("/api/r/customers/{later}"), None).await.0, StatusCode::NOT_FOUND);
+
+    // A copy can't become production, however it is asked.
+    let (s, v) = c.call("POST", "/api/admin/company", Some(json!({"kind":"production"}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert_eq!(c.get("/api/me").await["tenant"]["kind"], "test");
+}
+
+#[tokio::test]
+async fn only_an_administrator_copies_or_deletes_and_only_test_companies_go() {
+    let st = with_admin(&state().await);
+    let mut w = world(&st).await;
+    let prod = tenant_id(&mut w.c).await;
+    let name = w.c.get("/api/me").await["tenant"]["name"].as_str().unwrap().to_string();
+    let (mut clerk, _, clerk_id) = invited(&st, &mut w.c, vec!["ar.*"]).await;
+    assert_eq!(clerk.call("POST", "/api/admin/company/copy", Some(json!({"name":"Mine"}))).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(clerk.get("/api/me").await["companies"].as_array().unwrap().len(), 1);
+    assert_eq!(w.c.call("POST", "/api/admin/company/copy", Some(json!({"name":"  "}))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    // Production can't be deleted, even with the right name typed.
+    let (s, v) = w.c.call("POST", "/api/admin/company/delete", Some(json!({"name":name}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert_eq!(tenant_id(&mut w.c).await, prod);
+
+    let copy = w.c.post("/api/admin/company/copy", json!({"name":"Doomed"})).await["id"].as_str().unwrap().to_string();
+    // The clerk wasn't brought along.
+    assert_eq!(clerk.call("POST", "/api/auth/switch", Some(json!({"tenant_id":copy}))).await.0, StatusCode::NOT_FOUND);
+    // Letting them in works as for any company, and they can't delete it with a clerk's role.
+    let access = w.c.get("/api/admin/access").await;
+    let role = access["companies"].as_array().unwrap().iter().find(|c| c["id"] == copy.as_str()).unwrap()["roles"].as_array().unwrap().iter().find(|r| r["name"] != "Administrator" && r["name"] != "Owner").unwrap()["id"].clone();
+    assert_eq!(w.c.call("PUT", "/api/admin/access", Some(json!({"user_id":clerk_id,"tenant_id":copy,"role_id":role}))).await.0, StatusCode::OK);
+    switch(&mut clerk, &copy).await;
+    if clerk.get("/api/me").await["perms"].to_string().contains("admin.write") { panic!("picked a role with admin rights"); }
+    assert_eq!(clerk.call("POST", "/api/admin/company/delete", Some(json!({"name":"Doomed"}))).await.0, StatusCode::FORBIDDEN);
+
+    // The wrong name changes nothing.
+    assert_eq!(w.c.call("POST", "/api/admin/company/delete", Some(json!({"name":"doomed"}))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    let (s, v) = w.c.call("POST", "/api/admin/company/delete", Some(json!({"name":"Doomed"}))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    // Gone completely, and everyone in it is put back to choosing.
+    let owner = owner_db().await;
+    let tables: Vec<String> = sqlx::query_scalar("select c.table_name::text from information_schema.columns c join information_schema.tables t using (table_schema, table_name) where c.column_name = 'tenant_id' and c.table_schema = 'public' and t.table_type = 'BASE TABLE'").fetch_all(&owner).await.unwrap();
+    for t in tables {
+        let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("select count(*) from {t} where tenant_id = $1::uuid"))).bind(&copy).fetch_one(&owner).await.unwrap();
+        assert_eq!(n, 0, "{t}");
+    }
+    let left: i64 = sqlx::query_scalar("select count(*) from sessions where active_tenant_id = $1::uuid").bind(&copy).fetch_one(&owner).await.unwrap();
+    assert_eq!(left, 0, "no sign-in still points at it");
+    assert_eq!(clerk.get("/api/me").await["tenant"], Value::Null);
+    assert_eq!(clerk.call("GET", "/api/r/customers", None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(w.c.get("/api/me").await["companies"].as_array().unwrap().len(), 1);
+    // The original is untouched by the copy coming and going.
+    switch(&mut w.c, &prod).await;
+    assert_eq!(w.c.call("GET", &format!("/api/r/customers/{}", w.customer.clone()), None).await.0, StatusCode::OK);
+    assert_books_balance(&mut w.c).await;
+}
+
+#[tokio::test]
+async fn inside_a_company_you_only_ever_see_that_company() {
+    let st = with_admin(&state().await);
+    let mut c = demo_company(&st).await;
+    let prod = tenant_id(&mut c).await;
+    let staff_before = c.get("/api/system/status").await["counts"]["staff"].clone();
+    invited(&st, &mut c, vec!["ar.*"]).await;
+    new_company(&mut c, "Elsewhere", "production").await;
+    switch(&mut c, &prod).await;
+    c.post("/api/admin/company/copy", json!({"name":"Copy"})).await;
+    switch(&mut c, &prod).await;
+    let me = c.get("/api/me").await["id"].as_str().unwrap().to_string();
+
+    // A person in three companies, one a copy with the very same role ids: the database shows only this one.
+    let owner_app = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&app_url()).await.unwrap();
+    let mut tx = owner_app.begin().await.unwrap();
+    sqlx::query("select set_config('app.tenant_id', $1, true), set_config('app.user_id', $2, true)").bind(&prod).bind(&me).execute(&mut *tx).await.unwrap();
+    let mine: Vec<uuid::Uuid> = sqlx::query_scalar("select tenant_id from memberships where user_id = $1::uuid").bind(&me).fetch_all(&mut *tx).await.unwrap();
+    assert_eq!(mine, vec![prod.parse::<uuid::Uuid>().unwrap()], "only this company's row");
+    let tenants: i64 = sqlx::query_scalar("select count(*) from tenants").fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(tenants, 1);
+    tx.rollback().await.unwrap();
+    // Before choosing, you see all of yours, and that is all you see.
+    let mut tx = owner_app.begin().await.unwrap();
+    sqlx::query("select set_config('app.user_id', $1, true)").bind(&me).execute(&mut *tx).await.unwrap();
+    let all: i64 = sqlx::query_scalar("select count(*) from memberships").fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(all, 3, "yours in each of your companies");
+    tx.rollback().await.unwrap();
+
+    // So the guards hold however many companies you are in. The last administrator can't step down here, even
+    // though the same person is an administrator with the same role id in the copy.
+    let plain = c.make("roles", json!({"name":"Plain","perms":["ar.read"]})).await;
+    let (s, v) = c.call("PUT", "/api/admin/access", Some(json!({"user_id":me,"tenant_id":prod,"role_id":plain}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    let memberships = c.get("/api/r/memberships?limit=100").await;
+    let mine = memberships["rows"].as_array().unwrap().iter().find(|m| m["user_id"] == me.as_str()).unwrap()["id"].as_str().unwrap().to_string();
+    let (s, v) = c.call("PUT", &format!("/api/r/memberships/{mine}"), Some(json!({"role_id":plain}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    // Counts are this company's.
+    let staff = c.get("/api/system/status").await["counts"]["staff"].as_i64().unwrap();
+    assert_eq!(staff, staff_before.as_i64().unwrap() + 1, "this company's people, not everyone's elsewhere");
+    let people = c.get("/api/admin/users").await["people"].as_array().unwrap().len();
+    assert_eq!(people as i64, staff, "listed once each, despite the copy");
+    // The people page still knows who else is in another company, as that changes what may be done to them.
+    let shared = c.get("/api/admin/users").await["people"].as_array().unwrap().iter().find(|p| p["you"] == true).unwrap()["shared"].clone();
+    assert_eq!(shared, true);
+}

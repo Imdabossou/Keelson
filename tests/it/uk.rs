@@ -39,6 +39,9 @@ async fn amounts_for(w: &mut World, line: &str) -> Vec<(String, rust_decimal::De
 
 // Worked by hand from GOV.UK's 2026 to 2027 tables. 36,000 a year is 3,000 a month.
 // Primary threshold 1,048, upper earnings limit 4,189, secondary threshold 417, Freeport 2,083.
+/// Sending to shops looks across every company, so two tests doing it at once would pick up each other's work.
+static SHOP_SENDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn each_national_insurance_letter_charges_what_the_tables_say() {
     let st = state().await;
@@ -188,6 +191,7 @@ fn private_ok(st: &keelson::AppState) -> keelson::AppState {
 
 #[tokio::test]
 async fn tracking_goes_back_to_the_shop_once_the_whole_order_has_shipped() {
+    let _one_at_a_time = SHOP_SENDING.lock().await;
     let log: Arc<Mutex<Vec<(String, Value, String)>>> = Arc::default();
     let fail = Arc::new(Mutex::new(1));
     let (l1, l2, l3, l4, f) = (log.clone(), log.clone(), log.clone(), log.clone(), fail.clone());
@@ -333,6 +337,7 @@ async fn a_companys_own_rules_stop_things_raise_tasks_and_send_email() {
 // Woo has no part shipments: each gets a note, and only the last completes the order.
 #[tokio::test]
 async fn woocommerce_hears_each_shipment_and_completes_on_the_last() {
+    let _one_at_a_time = SHOP_SENDING.lock().await;
     let log: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
     let (l1, l2) = (log.clone(), log.clone());
     let shop = Router::new()

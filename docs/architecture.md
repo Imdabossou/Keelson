@@ -182,3 +182,13 @@ Each company is sealed off by row level security, so there is no code path that 
 
 Access across companies (`src/tenants.rs`) never reaches past a company's own rules. For each company it builds a real `Ctx` for that person, with that company's roles, address limits and plan, and does the work through it. An administrator can only add someone already in a company they administer; anyone else needs an invitation, so a user's id alone is worth nothing.
 
+## Copying a company
+
+`src/company_copy.rs` copies a company into a new test company. Only the tables on `COPIED` travel, and `LEFT_OUT` names the rest; a test fails if a table is on neither, or if a copied column looks secret and isn't on `BLANKED`, so a new table or column has to be decided on before it can ship. Records keep their ids, which works because tables are keyed by company and id together, so links need no rewriting and the same id in two companies is two records.
+
+It runs as the database owner in one repeatable read transaction, with triggers off, because rows are being placed as they are rather than created: closed period checks and the like would refuse them. That needs an owner allowed to set `session_replication_role`. The checks triggers would have done are done at the end instead: every foreign key in the copy leads somewhere, every table came across whole, and each ledger account adds up to what it does in the original. If any fails the transaction rolls back and nothing exists.
+
+Because ids repeat between a company and its copy, a join on id alone no longer tells them apart, so row level security has to do it. People can see their own memberships in every company only before choosing one (`member_self`); inside a company, they see that company's rows and no others.
+
+A copy can never be made production: it holds real customers from the day it was copied and would start sending to them. Deleting is for test companies only, and removes rows table by table for the same reason, as with triggers off foreign keys don't cascade.
+

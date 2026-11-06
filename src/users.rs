@@ -15,9 +15,9 @@ use uuid::Uuid;
 
 /// How many companies this person is in, which needs looking past this company's own view for a moment.
 async fn companies_of(c: &mut PgConnection, ctx: &Ctx, user: Uuid) -> Result<i64> {
-    sqlx::query("select set_config('app.user_id', $1, true)").bind(user.to_string()).execute(&mut *c).await?;
+    sqlx::query("select set_config('app.user_id', $1, true), set_config('app.tenant_id', '', true)").bind(user.to_string()).execute(&mut *c).await?;
     let n: i64 = sqlx::query_scalar("select count(*) from memberships where user_id = $1").bind(user).fetch_one(&mut *c).await?;
-    sqlx::query("select set_config('app.user_id', $1, true)").bind(ctx.user_id.to_string()).execute(&mut *c).await?;
+    sqlx::query("select set_config('app.user_id', $1, true), set_config('app.tenant_id', $2, true)").bind(ctx.user_id.to_string()).bind(ctx.tenant_id.to_string()).execute(&mut *c).await?;
     Ok(n)
 }
 

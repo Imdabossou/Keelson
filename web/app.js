@@ -2181,7 +2181,29 @@ async function companiesScreen() {
       await api('POST', '/admin/company', { kind: to });
       await loadSession();
       await render();
-    }) }, h('option', { value: 'production', selected: here.kind === 'production' }, 'Production'), h('option', { value: 'test', selected: here.kind === 'test' }, 'Test'))))) : null;
+    }) }, h('option', { value: 'production', selected: here.kind === 'production' }, 'Production'), h('option', { value: 'test', selected: here.kind === 'test' }, 'Test'))),
+    here.copied_from ? h('p', { class: 'doc-note' }, `Copied from ${here.copied_from} on ${fmtDate(here.copied_at)}. It stays a test company, as it holds real customers' details from that day.`) : null,
+    here.kind === 'test' ? h('div', { class: 'danger-row' }, h('button', { class: 'danger', onclick: guard(async () => {
+      const typed = prompt(`This deletes ${here.name} and everything in it, for everyone, and can't be undone. Type the company's name to confirm.`);
+      if (typed === null) return;
+      await api('POST', '/admin/company/delete', { name: typed });
+      await loadSession();
+      go('#/');
+    }) }, 'Delete this test company')) : null)) : null;
+  const copyBox = h('input', { type: 'text', id: 'copy-name', value: `${here.name} Test`, maxlength: 120 });
+  const copyBtn = h('button', { class: 'primary', onclick: guard(async () => {
+    copyBtn.disabled = true;
+    copyBtn.textContent = 'Copying...';
+    try {
+      await api('POST', '/admin/company/copy', { name: copyBox.value });
+      await loadSession();
+      go('#/');
+    } catch (err) { copyBtn.disabled = false; copyBtn.textContent = 'Copy to a test company'; throw err; }
+  }) }, 'Copy to a test company');
+  const copyPanel = can('admin.write') && !state.meta.read_only && !state.me.sso ? h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, `Copy ${here.name} to a test company`)), h('div', { class: 'panel-body' },
+    h('p', { class: 'doc-note' }, 'Makes a new test company holding this company\'s records, settings and figures as they are right now, to try changes on real data. Only you can get in until you give others access above. Nothing in it can reach the outside world, and changes in either company never affect the other.'),
+    h('p', { class: 'doc-note' }, 'Left out: bank and tax details, staff pay and personal details, pay runs, attached files, email accounts and connections to other systems, and the history log. It does hold customers\' and suppliers\' names and contact details, so delete it when you are finished. To start again from fresh data, delete it and copy again.'),
+    h('div', { class: 'form-grid' }, h('div', { class: 'field' }, h('label', { for: 'copy-name' }, 'Name of the test company'), copyBox), h('div', { class: 'field' }, h('label', {}, ' '), copyBtn)))) : null;
   const accessPanel2 = d && d.people.length ? (() => {
     const cell = (p, c) => {
       const has = p.access[c.id];
@@ -2202,7 +2224,7 @@ async function companiesScreen() {
       h('thead', {}, h('tr', {}, h('th', {}, 'Person'), d.companies.map((c) => h('th', {}, h('div', { class: 'access-head' }, c.name, envBadge(c.kind)))))),
       h('tbody', {}, d.people.map((p) => h('tr', {}, h('td', {}, h('div', {}, p.name), h('div', { class: 'when' }, p.email)), d.companies.map((c) => cell(p, c))))))));
   })() : null;
-  shell([yours, kindPanel, accessPanel2, create].filter(Boolean), { title: 'Companies and access' });
+  shell([yours, kindPanel, accessPanel2, copyPanel, create].filter(Boolean), { title: 'Companies and access' });
 }
 
 // ---------- themes
@@ -2963,19 +2985,21 @@ function seaWaves() {
     for (let x = 0; x <= W * 2; x += 4) pts.push([x, base + a * (2 * Math.abs(Math.sin((Math.PI * k * x) / W + p)) ** 0.8 - 1) + sa * Math.sin((2 * Math.PI * sk * x) / W + sp)]);
     return pts.map(([x, y], i) => `${i ? 'L' : 'M'}${x} ${y.toFixed(1)}`).join('');
   };
-  const layer = (n, base, parts, crests) => {
+  const layer = (n, seconds, base, parts, crests) => {
     const line = wave(base, parts);
     const el = svg(`0 0 ${W * 2} 400`, [
       [`${line}L${W * 2} 400L0 400Z`, { class: 'wave-fill', stroke: 'none' }],
       ...(crests ? [[line, { class: 'wave-crest' }], [wave(base + 9, parts), { class: 'wave-crest thin' }]] : []),
     ], { class: `sea-layer sea-${n}`, preserveAspectRatio: 'none', 'aria-hidden': 'true' });
+    // Set by the clock rather than from when it was drawn, so the sea carries on from screen to screen.
+    el.style.animationDelay = `${-((Date.now() / 1000) % seconds)}s`;
     return el;
   };
   return h('div', { class: 'sea', 'aria-hidden': 'true' },
-    layer(1, 110, [[9, 9, 0.4], [14, 2, 1.1]]),
-    layer(2, 175, [[12, 7, 2.1], [16, 2, 0.3]]),
-    layer(3, 245, [[16, 5, 1.2], [12, 1, 2.6]], true),
-    layer(4, 320, [[20, 4, 0.7], [9, 1, 0.9]], true));
+    layer(1, 70, 110, [[9, 9, 0.4], [14, 2, 1.1]]),
+    layer(2, 52, 175, [[12, 7, 2.1], [16, 2, 0.3]]),
+    layer(3, 40, 245, [[16, 5, 1.2], [12, 1, 2.6]], true),
+    layer(4, 30, 320, [[20, 4, 0.7], [9, 1, 0.9]], true));
 }
 function loginLook() {
   let skin = null;

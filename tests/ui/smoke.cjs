@@ -437,10 +437,17 @@ async function act(page, label, { dialog = false } = {}) {
   const chooser = await browser.newContext({ viewport: { width: 1360, height: 860 }, colorScheme: 'light' });
   const cp = await chooser.newPage();
   await cp.goto(BASE + '/#/login');
+  await cp.waitForTimeout(1000);
+  // The sea carries on from one step of signing in to the next, rather than starting again.
+  const seaAt = () => cp.locator('.sea-1').evaluate((el) => ({ time: el.getAnimations()[0].effect.getComputedTiming().progress * 70000, at: performance.now() }));
   await cp.fill('input[type=email]', process.env.EMAIL);
   await cp.fill('input[type=password]', process.env.PASSWORD);
+  const seaBefore = await seaAt();
   await cp.keyboard.press('Enter');
   await cp.waitForSelector('.company-choice');
+  const seaAfter = await seaAt();
+  const drift = Math.abs(((seaAfter.time - seaBefore.time) - (seaAfter.at - seaBefore.at)) % 70000);
+  assert.ok(drift < 200 || drift > 69800, `the waves jumped by ${drift}ms`);
   assert.strictEqual(await cp.locator('.side').count(), 0, 'no way in until one is chosen');
   const choices = await cp.locator('.company-choice').allInnerTexts();
   assert.ok(choices.length >= 3 && choices.some((t) => t.includes('Smoke Test Co') && t.includes('Test')) && /Production/.test(choices[0]), choices.join(' | '));
@@ -481,6 +488,24 @@ async function act(page, label, { dialog = false } = {}) {
   const heads = await page.locator('.access-grid thead th').allInnerTexts();
   assert.ok(heads.some((t) => t.includes('Smoke Test Co')) && heads.some((t) => t.includes('Second Co')), heads.join(' | '));
   await chooser.close();
+
+  // Copy this company to a test company: its figures come across, and it can be deleted again.
+  const owedHere = await page.evaluate(() => fetch('/api/outstanding/ar_invoices').then((r) => r.json()).then((d) => d.total));
+  await page.fill('#copy-name', 'Smoke Copy');
+  await page.locator('button', { hasText: 'Copy to a test company' }).click();
+  await page.waitForSelector('.env-strip', { timeout: 30000 });
+  assert.strictEqual(await page.evaluate(() => fetch('/api/outstanding/ar_invoices').then((r) => r.json()).then((d) => d.total)), owedHere, 'the same amount owed in the copy');
+  await page.goto(BASE + '/#/companies');
+  await page.waitForSelector('.danger-row button');
+  assert.ok((await page.locator('.panel', { hasText: 'Copied from' }).first().innerText()).includes('stays a test company'));
+  page.once('dialog', (d) => d.accept('Smoke Copy'));
+  await page.locator('.danger-row button').click();
+  await page.waitForSelector('.company-choice');
+  assert.ok(!(await page.locator('.company-choice').allInnerTexts()).some((t) => t.includes('Smoke Copy')), 'gone');
+  await page.locator('.company-choice', { hasText: 'Second Co' }).waitFor();
+  const mainName = await page.evaluate((id) => fetch('/api/me').then((r) => r.json()).then((m) => m.companies.find((c) => c.id === id).name), main);
+  await page.locator('.company-choice', { hasText: mainName }).click();
+  await page.waitForSelector('.side');
   console.log('test and production companies are kept apart');
 
   // Settings shows the connected-service panels without script errors.
