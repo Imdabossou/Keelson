@@ -64,6 +64,7 @@ pub mod routes;
 pub mod explore;
 pub mod opening;
 pub mod treasury;
+pub mod users;
 pub mod web;
 pub mod webhooks;
 pub mod workflow;
@@ -193,6 +194,12 @@ pub fn router(state: AppState) -> Router {
         .route("/guided/pick/{id}", get(guided::next).post(guided::pick))
         .route("/guided/put-away", get(guided::put_away_list))
         .route("/guided/move", post(guided::move_stock))
+        .route("/admin/users", get(users::list))
+        .route("/admin/users/{id}", axum::routing::put(users::edit).delete(users::delete))
+        .route("/admin/users/{id}/reset-password", post(users::reset_password))
+        .route("/admin/users/{id}/reset-two-factor", post(users::reset_two_factor))
+        .route("/admin/invites/{id}", delete(users::cancel_invite))
+        .route("/favourites", axum::routing::put(users::save_favourites))
         .route("/privacy/search", get(privacy::search))
         .route("/privacy/{kind}/{id}", get(privacy::export))
         .route("/privacy/{kind}/{id}/erase", post(privacy::erase))

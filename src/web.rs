@@ -77,6 +77,7 @@ pub async fn meta(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>> {
     let has_edi: bool = sqlx::query_scalar("select exists(select 1 from edi_partners)").fetch_one(&mut *tx).await?;
     let houses: Vec<uuid::Uuid> = sqlx::query_scalar("select id from warehouses limit 2").fetch_all(&mut *tx).await?;
     let default_tax: Option<uuid::Uuid> = settings.get("default_tax_code_id");
+    let favourites = crate::users::favourites(&mut tx, ctx.user_id).await?;
     let has_printers: bool = sqlx::query_scalar("select exists(select 1 from printers where active)").fetch_one(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(json!({
@@ -84,6 +85,7 @@ pub async fn meta(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>> {
         "year_start_month": settings.get::<i32, _>("year_start_month"),
         "vat_scheme": settings.get::<String, _>("vat_scheme"),
         "holiday_year_month": settings.get::<i32, _>("holiday_year_month"),
+        "favourites": favourites,
         "retention_years": settings.get::<i32, _>("retention_years"),
         "portal_auto_confirm": settings.get::<bool, _>("portal_auto_confirm"),
         "balance_branches": settings.get::<bool, _>("balance_branches"),

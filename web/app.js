@@ -413,6 +413,21 @@ function shownScreens(meta) {
 
 function navLink(href, label, cur) { return h('a', { href, class: cur === href ? 'on' : '' }, label); }
 
+// A star beside a page's title pins it to the top of the menu. Pins follow the person, not the device.
+function saveFavourites(list) {
+  return api('PUT', '/favourites', list).then((d) => { state.meta.favourites = d.favourites; });
+}
+function favouriteStar(title) {
+  const path = (location.hash || '#/').split('?')[0];
+  if (path === '#/' || !/^#\/[A-Za-z0-9/_-]*$/.test(path) || typeof title !== 'string') return null;
+  const list = () => state.meta.favourites || [];
+  const on = list().some((f) => f.path === path);
+  return h('button', { class: 'star' + (on ? ' on' : ''), 'aria-pressed': String(on), 'aria-label': on ? 'Remove from favourites' : 'Add to favourites', title: on ? 'Remove from favourites' : 'Add to favourites', onclick: guard(async () => {
+    await saveFavourites(on ? list().filter((f) => f.path !== path) : [...list(), { path, label: title }]);
+    await render();
+  }) }, on ? '\u2605' : '\u2606');
+}
+
 function shell(content, { title, tag, actions, back }) {
   const cur = location.hash || '#/';
   const m = state.meta;
@@ -424,6 +439,8 @@ function shell(content, { title, tag, actions, back }) {
     const term = search.value.trim().toLowerCase();
     if (!term) nav.append(h('a', { href: '#/', class: cur === '#/' ? 'on' : '' }, navTitle('home', 'Home')));
     if (!term) nav.lastChild.classList.add('home');
+    const favs = (m.favourites || []).filter((f) => !term || f.label.toLowerCase().includes(term));
+    if (favs.length) nav.append(h('div', { class: 'nav-favs' }, h('div', { class: 'nav-group' }, 'Favourites'), favs.map((f) => h('a', { href: f.path, class: cur === f.path ? 'on' : '' }, f.label))));
     const shown = shownScreens(m);
     const off = new Set(m.hidden_modules || []);
     for (const mod of m.modules) {
@@ -446,7 +463,7 @@ function shell(content, { title, tag, actions, back }) {
       if (mod.key === 'inventory' && !off.has('inventory') && can('inventory.read')) { det.append(navLink('#/pick', 'Pick', cur)); det.append(navLink('#/put-away', 'Put away', cur)); }
       if (mod.key === 'service' && !off.has('service') && can('service.read')) det.append(navLink('#/board', 'Technicians\u2019 board', cur));
       if (mod.key === 'sales' && !off.has('sales') && can('sales.post')) det.append(navLink('#/pos', 'Till', cur));
-      if (mod.key === 'admin' && can('admin.read')) det.append(navLink('#/system', 'System monitor', cur));
+      if (mod.key === 'admin' && can('admin.read')) { det.append(navLink('#/users', 'Users', cur)); det.append(navLink('#/system', 'System monitor', cur)); }
       if (mod.key === 'admin' && can('admin.write')) det.append(navLink('#/opening', 'Opening balances', cur));
       work.forEach((r) => det.append(link(r)));
       if (setup.length && work.length) det.append(h('div', { class: 'sub' }, 'Records and setup'));
@@ -494,7 +511,7 @@ function shell(content, { title, tag, actions, back }) {
     h('div', { class: 'bar-row' },
       h('button', { class: 'menu-btn', 'aria-label': 'Menu', onclick: () => side.classList.toggle('open') }, 'Menu'),
       back ? h('a', { class: 'btn', href: back }, 'Back') : null,
-      h('div', { class: 'bar-title' }, h('h1', {}, title), tag || null),
+      h('div', { class: 'bar-title' }, h('h1', {}, title), tag || null, favouriteStar(title)),
       h('div', { class: 'bar-actions' }, actions || [])),
     h('div', { id: 'msg', class: 'msg', role: 'status' }));
   const main = h('main', { class: 'main' }, bar, h('div', { class: 'content' }, content));
@@ -2051,6 +2068,50 @@ function privacyPanel() {
     results));
 }
 
+function favouritesPanel() {
+  const body = h('div', { class: 'panel-body' });
+  const draw = () => {
+    const list = state.meta.favourites || [];
+    const move = (i, by) => guard(async () => { const n = [...list]; const [x] = n.splice(i, 1); n.splice(i + by, 0, x); await saveFavourites(n); await render(); });
+    body.replaceChildren(list.length ? h('div', { class: 'table-wrap' }, h('table', {}, h('tbody', {}, list.map((f, i) => h('tr', {}, h('td', {}, h('a', { href: f.path }, f.label)), h('td', { class: 'n' }, h('div', { class: 'toolbar fav-tools' },
+      h('button', { class: 'mini', disabled: i === 0, 'aria-label': `Move ${f.label} up`, onclick: move(i, -1) }, 'Up'), h('button', { class: 'mini', disabled: i === list.length - 1, 'aria-label': `Move ${f.label} down`, onclick: move(i, 1) }, 'Down'), h('button', { class: 'mini', 'aria-label': `Remove ${f.label}`, onclick: guard(async () => { await saveFavourites(list.filter((x) => x !== f)); await render(); }) }, 'Remove')))))))) : h('p', { class: 'when' }, 'Press the star beside a page\u2019s title to keep it at the top of your menu.'));
+  };
+  draw();
+  return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Your favourites')), body);
+}
+
+async function usersScreen() {
+  const d = await api('GET', '/admin/users');
+  const write = can('admin.write');
+  const fresh = { name: '', email: '', role_id: null };
+  const showLink = (path, emailed, what) => { const box = document.querySelector('.invite-link'); box.textContent = location.origin + path; box.hidden = false; setMsg(emailed ? `${what} emailed. The link below works too.` : `Email isn't set up, so nothing was sent. Send them the link below.`, 'ok'); };
+  const link = h('div', { class: 'secret invite-link', hidden: true });
+  const editDialog = (p) => guard(async () => {
+    const v = { name: p.name, email: p.email, role_id: p.role_id, role_id__label: p.role };
+    const ok = await dialog(`Edit ${p.name}`, () => [
+      p.shared ? h('p', { class: 'when' }, 'This person is also in another company, so their name and email are theirs to change.') : null,
+      p.shared ? null : field({ name: 'name', label: 'Name', kind: 'text' }, v, false),
+      p.shared ? null : field({ name: 'email', label: 'Email', kind: 'text' }, v, false),
+      field({ name: 'role_id', label: 'Role', kind: 'ref', target: 'roles' }, v, false),
+    ], 'Save', () => api('PUT', `/admin/users/${p.id}`, p.shared ? { role_id: v.role_id } : v));
+    if (ok) { await render(); setMsg('Saved.', 'ok'); }
+  });
+  const row = (p) => h('tr', {}, h('td', {}, p.name, p.you ? h('span', { class: 'muted' }, ' (you)') : null), h('td', {}, p.email), h('td', {}, p.customer ? `Customer: ${p.customer}` : p.role), h('td', {}, statusTag(p.active ? 'active' : 'switched_off')), h('td', {}, p.two_factor ? 'On' : 'Off'), h('td', {}, p.last_seen ? fmtDate(p.last_seen) : 'Never'),
+    write ? h('td', { class: 'n' }, h('div', { class: 'toolbar user-tools' },
+      h('button', { class: 'mini', 'aria-label': `Edit ${p.name}`, onclick: editDialog(p) }, 'Edit'),
+      p.you ? null : h('button', { class: 'mini', 'aria-label': p.active ? `Switch off ${p.name}` : `Switch on ${p.name}`, onclick: guard(async () => { await api('PUT', `/admin/users/${p.id}`, { active: !p.active }); await render(); }) }, p.active ? 'Switch off' : 'Switch on'),
+      p.shared ? null : h('button', { class: 'mini', 'aria-label': `Reset password for ${p.name}`, onclick: guard(async () => { const r = await api('POST', `/admin/users/${p.id}/reset-password`, {}); showLink(r.path, r.emailed, 'Reset link'); }) }, 'Reset password'),
+      !p.shared && p.two_factor ? h('button', { class: 'mini', 'aria-label': `Reset two-factor for ${p.name}`, onclick: guard(async () => { if (!confirm(`Turn off two-factor sign-in for ${p.name}? They sign in with just a password until they set it up again.`)) return; await api('POST', `/admin/users/${p.id}/reset-two-factor`, {}); await render(); setMsg('Two-factor turned off.', 'ok'); }) }, 'Reset two-factor') : null,
+      p.you ? null : h('button', { class: 'mini danger', 'aria-label': `Delete ${p.name}`, onclick: guard(async () => { if (!confirm(`Delete ${p.name}? ${p.shared ? 'They leave this company, and keep their account for the others.' : 'Their account goes. What they did stays on record.'}`)) return; await api('DELETE', `/admin/users/${p.id}`); await render(); setMsg('Deleted.', 'ok'); }) }, 'Delete'))) : null);
+  const add = write ? h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Add someone')), h('div', { class: 'panel-body' }, h('div', { class: 'form-grid' },
+    field({ name: 'name', label: 'Name', kind: 'text' }, fresh, false), field({ name: 'email', label: 'Email', kind: 'text' }, fresh, false), field({ name: 'role_id', label: 'Role', kind: 'ref', target: 'roles' }, fresh, false),
+    h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('button', { class: 'primary', onclick: guard(async () => { const r = await api('POST', '/admin/invites', fresh); await render(); showLink(r.path, r.emailed, 'Invitation'); }) }, 'Invite'))),
+    h('p', { class: 'when' }, 'They choose their own password when they accept. The link works once, for 7 days.'), link)) : null;
+  const waiting = d.invites.length ? h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Waiting to accept')), h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, ['Email', 'Name', 'Role', 'Link runs out', ''].map((t) => h('th', {}, t)))), h('tbody', {}, d.invites.map((i) => h('tr', {}, h('td', {}, i.email), h('td', {}, i.name || ''), h('td', {}, i.customer ? `Customer: ${i.customer}` : i.role), h('td', {}, fmtDate(i.expires_at)), h('td', { class: 'n' }, write ? h('button', { class: 'mini', 'aria-label': `Cancel the invitation to ${i.email}`, onclick: guard(async () => { await api('DELETE', `/admin/invites/${i.id}`); await render(); }) }, 'Cancel') : null))))))) : null;
+  const heads = ['Name', 'Email', 'Role', 'Status', 'Two-factor', 'Last seen', ...(write ? [''] : [])];
+  shell([add, waiting, h('div', { class: 'panel' }, h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, heads.map((t) => h('th', {}, t)))), h('tbody', {}, d.people.map(row)))))], { title: 'Users' });
+}
+
 function hmrcPanel() {
   const body = h('div', { class: 'panel-body' }, 'Loading');
   guard(async () => {
@@ -2211,18 +2272,8 @@ function settingsScreen() {
   if (can('payroll.read') && t) panels.push(payrollPanel());
   if (can('admin.write')) panels.push(brandingPanel(), mailboxPanel(), onlinePaymentsPanel(), ssoPanel(), portalInvitePanel(), privacyPanel());
   if (can('admin.write')) {
-    const inv = { email: '', role_id: null };
-    const linkBox = h('div', { class: 'secret', hidden: true });
     const tok = { name: '' };
     const tokBox = h('div', { class: 'secret', hidden: true });
-    panels.push(h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Invite someone')), h('div', { class: 'panel-body' }, h('div', { class: 'form-grid' },
-      field({ name: 'email', label: 'Email', kind: 'text' }, inv, false),
-      field({ name: 'role_id', label: 'Role', kind: 'ref', target: 'roles' }, inv, false),
-      h('div', { class: 'field' }, h('label', {}, ' '), h('button', { onclick: guard(async () => {
-        const d = await api('POST', '/admin/invites', inv);
-        linkBox.textContent = location.origin + d.path; linkBox.hidden = false;
-        setMsg(d.emailed ? 'Invitation emailed. The link below works too: once, for 7 days.' : 'Invitation created. Send this link to them; it works once, for 7 days.', 'ok');
-      }) }, 'Create invitation link'))), h('p', {}, linkBox))));
     panels.push(h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'API tokens')), h('div', { class: 'panel-body' }, h('div', { class: 'form-grid' },
       field({ name: 'name', label: 'What it is for', kind: 'text' }, tok, false),
       h('div', { class: 'field' }, h('label', {}, ' '), h('button', { onclick: guard(async () => {
@@ -2232,6 +2283,7 @@ function settingsScreen() {
       }) }, 'Create token'))), h('p', {}, tokBox), h('p', {}, h('a', { href: '/api/openapi.json' }, 'API reference (OpenAPI)')))));
     panels.push(h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Your data')), h('div', { class: 'panel-body' }, h('p', {}, 'Download everything this company has stored as one JSON file.'), h('a', { class: 'btn', href: '/api/admin/export', download: 'keelson-export.json' }, 'Export all data'))));
   }
+  panels.splice(1, 0, favouritesPanel());
   shell(panels, { title: 'Settings' });
 }
 
@@ -2406,6 +2458,7 @@ async function render() {
     if (seg[0] === 'opening') return openingScreen();
     if (seg[0] === 'receipt' && seg[1]) return receiptScreen(seg[1]);
     if (seg[0] === 'configure' && seg[1]) return configureScreen(seg[1]);
+    if (seg[0] === 'users') return await usersScreen();
     if (seg[0] === 'system') return await systemScreen();
     if (seg[0] === 'designer') return await designerScreen(seg[1]);
     if (seg[0] === 'report') return reportScreen(seg[1], query);

@@ -36,5 +36,6 @@ mod security;
 mod settlement;
 mod support;
 mod uk;
+mod users;
 mod warehouse;
 mod workflow;

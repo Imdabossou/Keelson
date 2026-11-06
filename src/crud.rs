@@ -787,7 +787,7 @@ fn guard_admin_write(ctx: &Ctx, r: &Res, body: &Map<String, Value>) -> Result<()
 }
 
 /// Saving a role or user must never leave a company without an administrator.
-async fn ensure_admin_remains(c: &mut PgConnection) -> Result<()> {
+pub async fn ensure_admin_remains(c: &mut PgConnection) -> Result<()> {
     let n: i64 = sqlx::query_scalar(
         "select count(*) from memberships m join roles r on r.id = m.role_id where m.active and ('*' = any(r.perms) or 'admin.*' = any(r.perms))",
     )

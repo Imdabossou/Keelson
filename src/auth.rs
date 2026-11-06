@@ -689,6 +689,7 @@ pub async fn change_password(State(state): State<AppState>, headers: HeaderMap, 
 pub struct NewInvite {
     pub email: String,
     pub role_id: Uuid,
+    pub name: Option<String>,
 }
 
 pub async fn create_invite(ctx: Ctx, State(state): State<AppState>, Json(b): Json<NewInvite>) -> Result<Json<Value>> {
@@ -709,10 +710,11 @@ pub async fn create_invite(ctx: Ctx, State(state): State<AppState>, Json(b): Jso
         return rule(format!("This plan allows {max} users. Upgrade the plan or remove a user first."));
     }
     let token = new_token();
-    sqlx::query("insert into invites (email, role_id, token_hash, expires_at) values ($1,$2,$3, now() + interval '7 days')")
+    sqlx::query("insert into invites (email, role_id, token_hash, expires_at, name) values ($1,$2,$3, now() + interval '7 days', $4)")
         .bind(&email)
         .bind(b.role_id)
         .bind(sha256_hex(&token))
+        .bind(b.name.as_deref().map(str::trim).filter(|n| !n.is_empty()))
         .execute(&mut *tx)
         .await?;
     crate::gl::audit(&mut tx, &ctx, "invites", None, "create", None, Some(&json!({"email": email}))).await?;
@@ -742,7 +744,7 @@ pub async fn accept_invite(State(state): State<AppState>, headers: HeaderMap, Js
     let hash = sha256_hex(&b.token);
     let mut tx = state.pool.begin().await?;
     sqlx::query("select set_config('app.lookup_hash', $1, true)").bind(&hash).execute(&mut *tx).await?;
-    let inv = sqlx::query("select tenant_id, id, email, role_id, party_id from invites where token_hash = $1 and accepted_at is null and expires_at > now()")
+    let inv = sqlx::query("select tenant_id, id, email, role_id, party_id, name from invites where token_hash = $1 and accepted_at is null and expires_at > now()")
         .bind(&hash)
         .fetch_optional(&mut *tx)
         .await?
@@ -763,7 +765,8 @@ pub async fn accept_invite(State(state): State<AppState>, headers: HeaderMap, Js
         }
         None => {
             check_password_rules(&b.password)?;
-            let name = b.name.as_deref().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| AppError::Rule("Enter your name.".into()))?;
+            let offered: Option<String> = inv.get("name");
+            let name = b.name.as_deref().map(str::trim).filter(|s| !s.is_empty()).or(offered.as_deref()).ok_or_else(|| AppError::Rule("Enter your name.".into()))?;
             let h = hash_password(b.password.clone()).await?;
             sqlx::query_scalar("insert into users (email, name, password_hash, email_verified_at) values ($1,$2,$3, now()) returning id")
                 .bind(&email)

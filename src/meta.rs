@@ -3315,6 +3315,7 @@ fn all() -> Vec<Res> {
     ));
     v.push(Res {
         can_create: false,
+        nav: false,
         lookup_extra: vec![],
         hidden: vec![],
         fields: vec![
@@ -3330,6 +3331,7 @@ fn all() -> Vec<Res> {
         can_edit: false,
         hidden: vec!["token_hash"],
         fields: vec![
+            text("name", "Name").ro().ls(),
             text("email", "Email").ro().ls(),
             rf("role_id", "Role", "roles").ro().ls(),
             f("expires_at", "Expires", "datetime").ro().ls(),
