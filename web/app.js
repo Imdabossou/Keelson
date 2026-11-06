@@ -3333,7 +3333,9 @@ function twoFactorScreen(challenge) {
     h('a', { href: '#/login', onclick: () => loginScreen() }, 'Start again'));
 }
 
-function loginScreen() {
+async function loginScreen() {
+  // Asked before anything is drawn, so nothing appears or vanishes under someone about to type.
+  const open = await api('GET', '/sign-up-open').then((d) => d.open).catch(() => true);
   const v = {};
   authBox('Sign in', [authField('Email', 'email', v, 'email', { autocomplete: 'username' }), authField('Password', 'password', v, 'password', { autocomplete: 'current-password' })], 'Sign in',
     async () => {
@@ -3341,7 +3343,7 @@ function loginScreen() {
       if (d.two_factor) return twoFactorScreen(d.challenge);
       await afterAuth();
     },
-    [h('a', { href: '#/signup' }, 'New here? Start a free trial'), ' or ', h('a', { href: '#/forgot' }, 'reset your password')]);
+    open ? [h('a', { href: '#/signup' }, 'New here? Start a free trial'), ' or ', h('a', { href: '#/forgot' }, 'reset your password')] : h('a', { href: '#/forgot' }, 'Reset your password'));
 }
 
 const CURRENCIES = ['GBP', 'USD', 'EUR', 'CAD', 'AUD', 'NZD', 'CHF', 'SEK', 'NOK', 'DKK', 'ZAR', 'INR', 'SGD', 'HKD', 'PLN', 'MXN', 'BRL', 'JPY', 'CNY', 'AED'];
@@ -3473,7 +3475,7 @@ async function render() {
     if (seg[0] === 'signup' && !state.me) return signupScreen();
     if (!state.me) {
       try { await joinSession(); } catch (e) {
-        if (e.status === 401) { if (seg[0] !== 'login' && seg[0] !== 'signup' && location.hash) location.hash = '#/login'; return seg[0] === 'signup' ? signupScreen() : loginScreen(); }
+        if (e.status === 401) { if (seg[0] !== 'login' && seg[0] !== 'signup' && location.hash) location.hash = '#/login'; return seg[0] === 'signup' ? signupScreen() : await loginScreen(); }
         throw e;
       }
     }

@@ -225,6 +225,11 @@ async fn create_account_with(state: &AppState, b: Signup, verified: bool) -> Res
     Ok((user_id, tenant))
 }
 
+/// Whether the sign-in screen should offer signing up.
+pub async fn sign_up_open(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({"open": state.cfg.allow_signup}))
+}
+
 pub async fn signup(State(state): State<AppState>, headers: HeaderMap, Json(b): Json<Signup>) -> Result<Response> {
     if !state.cfg.allow_signup {
         return Err(AppError::Forbidden("Sign-up is closed on this server. Ask an administrator for an invitation.".into()));

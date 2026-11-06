@@ -190,6 +190,7 @@ pub fn router(state: AppState) -> Router {
         .route("/scim/v2/Users/{id}", get(scim::users_get).put(scim::users_replace).patch(scim::users_patch).delete(scim::users_delete))
         .route("/scim/v2/Groups", get(scim::groups_list).post(scim::groups_create))
         .route("/scim/v2/Groups/{id}", get(scim::groups_get).put(scim::groups_replace).patch(scim::groups_patch).delete(scim::groups_delete))
+        .route("/sign-up-open", get(auth::sign_up_open))
         .route("/login-look/{slug}", get(themes::login_look))
         .route("/login-image/{company}/{id}", get(themes::login_image))
         .route("/auth/forgot", post(auth::forgot))

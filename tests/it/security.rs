@@ -260,3 +260,16 @@ fn every_screen_and_panel_the_app_calls_exists() {
         }
     }
 }
+
+#[tokio::test]
+async fn signing_up_is_only_offered_when_it_is_open() {
+    let st = state().await;
+    assert_eq!(anon(&st).get("/api/sign-up-open").await["open"], true);
+    let mut closed = st.clone();
+    let mut cfg = (*closed.cfg).clone();
+    cfg.allow_signup = false;
+    closed.cfg = std::sync::Arc::new(cfg);
+    let mut c = anon(&closed);
+    assert_eq!(c.get("/api/sign-up-open").await["open"], false);
+    assert_eq!(c.call("POST", "/api/auth/signup", Some(json!({"name":"X","email":"x@y.example","password":"correct-horse-battery","company":"C"}))).await.0, StatusCode::FORBIDDEN);
+}
