@@ -3403,7 +3403,7 @@ fn all() -> Vec<Res> {
 const MORE_DETAILS: &[(&str, &[&str])] = &[
     ("ar_invoices", &["reason_code_id", "rate", "branch_id", "salesperson_id", "retainage_percent", "retained", "discount_date", "discount_amount"]),
     ("ap_bills", &["reason_code_id", "rate", "branch_id", "retainage_percent", "retained", "discount_date", "discount_amount"]),
-    ("sales_orders", &["rate", "branch_id", "project_id", "salesperson_id", "priority"]),
+    ("sales_orders", &["from_portal", "rate", "branch_id", "project_id", "salesperson_id", "priority"]),
     ("purchase_orders", &["rate", "branch_id", "project_id"]),
     ("items", &["variant_of", "attributes", "std_cost", "tax_category", "revenue_account_id", "expense_account_id", "cogs_account_id", "inventory_account_id", "last_counted_on"]),
     ("customers", &["tax_zone_id", "salesperson_id", "price_list_id", "discount_percent", "latitude", "longitude"]),

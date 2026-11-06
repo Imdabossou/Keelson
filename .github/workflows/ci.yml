@@ -38,5 +38,22 @@ jobs:
       - run: sudo apt-get update -q && sudo apt-get install -yq libxml2-utils xsltproc
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked -- --test-threads=4
+      # Opening the app in a browser: the tests above can't see what a person would.
+      - name: Browser smoke test
+        env:
+          DATABASE_URL: postgres://ks_app:ci-app@127.0.0.1:5432/keelson_ui
+          DATABASE_ADMIN_URL: postgres://ks_owner:ci-owner@127.0.0.1:5432/keelson_ui
+          SECURE_COOKIES: "false"
+          SELF_HOSTED: "true"
+          BIND: 127.0.0.1:38400
+        run: |
+          psql -h 127.0.0.1 -U ks_owner -d keelson -c "create database keelson_ui"
+          cargo build --locked
+          ./target/debug/keelson migrate
+          ./target/debug/keelson seed-demo demo@example.com demo-password-1
+          ./target/debug/keelson serve &
+          for i in $(seq 1 30); do curl -sf -o /dev/null http://127.0.0.1:38400/ && break; sleep 1; done
+          npm install --prefix /tmp/pw --no-save playwright-core@1.64.1
+          NODE_PATH=/tmp/pw/node_modules BASE=http://127.0.0.1:38400 EMAIL=demo@example.com PASSWORD=demo-password-1 CHROME=$(command -v google-chrome) node tests/ui/smoke.cjs
       - name: Docker image builds
         run: docker build -t keelson-ci .

@@ -240,3 +240,23 @@ fn the_web_app_at_least_parses() {
     };
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }
+
+/// A screen or panel that's called but no longer exists only fails once someone opens that page.
+#[test]
+fn every_screen_and_panel_the_app_calls_exists() {
+    let source = include_str!("../../web/app.js");
+    for suffix in ["Panel(", "Screen("] {
+        let mut rest = source;
+        while let Some(at) = rest.find(suffix) {
+            let before = &rest[..at];
+            let start = before.rfind(|c: char| !c.is_alphanumeric() && c != '_').map_or(0, |i| i + 1);
+            let name = &before[start..];
+            rest = &rest[at + suffix.len()..];
+            if name.is_empty() || before[..start].ends_with('.') {
+                continue;
+            }
+            let full = format!("{name}{}", suffix.trim_end_matches('('));
+            assert!(source.contains(&format!("function {full}(")) || source.contains(&format!("const {full} =")), "{full} is called but isn't defined");
+        }
+    }
+}

@@ -16,7 +16,14 @@ async function pick(page, container, text) {
 
 const field = (page, label) => page.locator('.field', { has: page.locator(`label:has-text("${label}")`) }).first();
 const status = (page) => page.locator('.bar-title .tag').innerText();
+// Less common actions sit behind More, so open it if that's where this one is.
+async function openMore(page, label) {
+  const menu = page.locator('.bar-actions .more-menu');
+  if (await menu.count() && await menu.locator('button, a', { hasText: label }).count()) await menu.evaluate((d) => { d.open = true; });
+}
+
 async function act(page, label, { dialog = false } = {}) {
+  await openMore(page, label);
   await page.locator('.bar-actions button', { hasText: label }).first().click();
   if (dialog) await page.locator('dialog button[type=submit]').click();
   await page.waitForTimeout(450);

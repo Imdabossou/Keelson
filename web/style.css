@@ -289,7 +289,12 @@ details.design > summary { cursor: pointer; padding: 8px 0; font-weight: 600; }
 /* A title keeps its width, and the actions drop to a row of their own when they will not fit beside it. */
 .bar-row { flex-wrap: wrap; }
 .bar-title { flex: 1 1 160px; }
-.bar-actions { flex-wrap: wrap; justify-content: flex-end; }
+.bar-actions { justify-content: flex-end; }
+.more-menu { position: relative; }
+.more-menu summary { list-style: none; cursor: pointer; }
+.more-menu summary::-webkit-details-marker { display: none; }
+.more-items { position: absolute; right: 0; top: calc(100% + 4px); z-index: 20; display: flex; flex-direction: column; gap: 4px; min-width: 190px; padding: 6px; border: 1px solid var(--line); border-radius: 8px; background: var(--raised); }
+.more-items > * { width: 100%; text-align: left; white-space: nowrap; }
 input:disabled, select:disabled, textarea:disabled { border-color: transparent; }
 select:disabled { appearance: none; }
 .lines input:not([type=checkbox]), .lines select { min-width: 88px; }

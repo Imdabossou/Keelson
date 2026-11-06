@@ -962,9 +962,12 @@ async function recordScreen(r, id) {
     setMsg(`${a.label}: done.`, 'ok');
   });
   var saveBtn = editable ? h('button', { disabled: !isNew, onclick: guard(async () => { await save(); if (!isNew) { await render(); setMsg('Saved.', 'ok'); } }) }, isNew ? 'Create' : 'Save') : null;
+  const docLinks = !isNew ? (r.links || []).filter((l) => l.when.includes(rec.status || '') && (l.label !== 'Pro forma' || rec.doc_type === 'invoice') && (l.label !== 'EDI file' || (state.meta.features || {}).edi) && (l.label !== 'CIS statement' || rec.cis_status)).map((l) => h('a', { class: 'btn', href: l.path.replace('{id}', id), target: '_blank', rel: 'noopener' }, l.label)) : null;
+  const secondary = [...others.map((a) => h('button', { onclick: act(a) }, a.label)), ...(Array.isArray(docLinks) ? docLinks : [])];
+  // A long row would wrap and move the main button, so past a couple they go behind More.
+  const moreMenu = secondary.length > 2 ? h('details', { class: 'more-menu', onclick: (e) => { if (e.target.closest('button, a')) e.currentTarget.open = false; } }, h('summary', { class: 'btn' }, 'More'), h('div', { class: 'more-items' }, secondary)) : null;
   const actions = [
-    others.map((a) => h('button', { onclick: act(a) }, a.label)),
-        !isNew ? (r.links || []).filter((l) => l.when.includes(rec.status || '') && (l.label !== 'Pro forma' || rec.doc_type === 'invoice') && (l.label !== 'EDI file' || (state.meta.features || {}).edi) && (l.label !== 'CIS statement' || rec.cis_status)).map((l) => h('a', { class: 'btn', href: l.path.replace('{id}', id), target: '_blank', rel: 'noopener' }, l.label)) : null,
+    moreMenu || secondary,
     !isNew && r.can_delete && writable && (!r.delete_when.length || r.delete_when.includes(rec.status)) ? h('button', { class: 'danger', onclick: guard(async () => {
       const ok = await dialog(`Delete this ${r.singular.toLowerCase()}?`, () => h('div', {}, 'This cannot be undone.'), 'Delete', () => api('DELETE', `/r/${r.name}/${id}`));
       if (ok) go(`#/r/${r.name}`);
@@ -2023,6 +2026,28 @@ function ssoPanel() {
         h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('button', { onclick: guard(async () => { await api('PUT', '/admin/sso', v); setMsg('Single sign-on saved.', 'ok'); }) }, 'Save single sign-on'))));
   })();
   return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Single sign-on')), body);
+}
+
+function privacyPanel() {
+  const results = h('div', {});
+  const v = { q: '' };
+  const draw = (rows) => results.replaceChildren(rows.length ? h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, ['Who', 'Email', 'What', 'Details kept until', ''].map((t) => h('th', {}, t)))), h('tbody', {}, rows.map((p) => h('tr', {},
+    h('td', {}, p.name), h('td', {}, p.email || ''), h('td', {}, nice(p.kind)), h('td', {}, p.kept_until ? fmtDate(p.kept_until) : 'Can go now'),
+    h('td', {}, h('div', { class: 'toolbar' },
+      h('button', { class: 'mini', onclick: guard(async () => {
+        const d = await api('GET', `/privacy/${p.kind}/${p.id}`);
+        const a = h('a', { href: URL.createObjectURL(new Blob([JSON.stringify(d, null, 2)], { type: 'application/json' })), download: 'personal-data.json' });
+        a.click();
+      }) }, 'Download a copy'),
+      h('button', { class: 'mini danger', disabled: !!p.kept_until || !can('admin.write'), onclick: guard(async () => {
+        if (!confirm(`Erase ${p.name}? This can't be undone.`)) return;
+        await api('POST', `/privacy/${p.kind}/${p.id}/erase`, { confirm: true });
+        setMsg('Erased. Look through any notes or documents that name them in free text, which can\u2019t be found automatically.', 'ok');
+        draw(rows.filter((x) => x !== p));
+      }) }, 'Erase')))))))) : h('p', { class: 'when' }, 'Nobody found.'));
+  return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Personal data requests')), h('div', { class: 'panel-body' },
+    h('div', { class: 'form-grid' }, field({ name: 'q', label: 'Name or email address', kind: 'text' }, v, false), h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('button', { onclick: guard(async () => { const d = await api('GET', '/privacy/search' + qs({ q: v.q })); draw(d.rows); }) }, 'Find'))),
+    results));
 }
 
 const PROVIDERS = { microsoft: 'Microsoft 365', google: 'Google', smtp: 'Other, over SMTP' };
