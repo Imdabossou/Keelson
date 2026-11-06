@@ -625,10 +625,14 @@ async function act(page, label, { dialog = false } = {}) {
   await page.waitForSelector('table tbody tr');
   await page.goto(BASE + '/#/settings');
   await page.waitForSelector('#area-ap');
-  await page.locator('#area-ap').check();
-  await page.waitForFunction(() => document.querySelector('#area-ap').checked);
-  await page.locator('#area-payroll').check();
-  await page.waitForFunction(() => /Payroll/.test(document.querySelector('nav.nav').innerText));
+  // On a slow connection the second tick lands while the page is still refreshing from the first. A refresh
+  // that started before a save must not be taken as the result of that save.
+  await page.route('**/api/meta', async (route) => { const held = await route.fetch(); await new Promise((ok) => setTimeout(ok, 500)); await route.fulfill({ response: held }); });
+  await page.evaluate(() => document.querySelector('#area-ap').click());
+  await page.waitForTimeout(150);
+  await page.evaluate(() => document.querySelector('#area-payroll').click());
+  await page.waitForFunction(() => /Payroll/.test(document.querySelector('nav.nav').innerText), null, { timeout: 8000 });
+  await page.unroute('**/api/meta');
   console.log('areas tidy the menu');
 
   // The home screen: move a panel, add a saved report, and find it the same after a reload.

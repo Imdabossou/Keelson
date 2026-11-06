@@ -3094,26 +3094,31 @@ async function afterAuth() { await loadSession(); if (location.hash === '#/') re
 // Both arrive together or not at all, and a render that starts during a load waits for that same load.
 // Setting them one at a time let a quick click draw a screen with a user but no menu data.
 let sessionLoad = null;
-function loadSession() {
-  if (!sessionLoad) {
-    sessionLoad = (async () => {
-      const me = await api('GET', '/me');
-      state.shownCompany = me.tenant ? me.tenant.id : null;
-      const meta = me.tenant ? await api('GET', '/meta') : { modules: [], resources: [], reports: [] };
-      // What a role may not see or change of a screen's fields never reaches its forms or lists.
-      (meta.resources || []).forEach((r) => {
-        const rule = (f) => (meta.field_rules || {})[`${r.name}.${f.name}`];
-        r.fields = r.fields.filter((f) => rule(f) !== 'none').map((f) => (rule(f) === 'view' ? { ...f, readonly: true, required: false } : f));
-        if (r.lines) r.lines.fields = r.lines.fields.filter((f) => rule(f) !== 'none').map((f) => (rule(f) === 'view' ? { ...f, readonly: true, required: false } : f));
-      });
-      state.me = me;
-      state.meta = meta;
-      applyCompanyLook(meta.theme);
-      if (me.tenant) document.documentElement.dataset.env = me.tenant.kind; else delete document.documentElement.dataset.env;
-    })().finally(() => { sessionLoad = null; });
-  }
-  return sessionLoad;
+async function fetchSession() {
+  const me = await api('GET', '/me');
+  state.shownCompany = me.tenant ? me.tenant.id : null;
+  const meta = me.tenant ? await api('GET', '/meta') : { modules: [], resources: [], reports: [] };
+  // What a role may not see or change of a screen's fields never reaches its forms or lists.
+  (meta.resources || []).forEach((r) => {
+    const rule = (f) => (meta.field_rules || {})[`${r.name}.${f.name}`];
+    r.fields = r.fields.filter((f) => rule(f) !== 'none').map((f) => (rule(f) === 'view' ? { ...f, readonly: true, required: false } : f));
+    if (r.lines) r.lines.fields = r.lines.fields.filter((f) => rule(f) !== 'none').map((f) => (rule(f) === 'view' ? { ...f, readonly: true, required: false } : f));
+  });
+  state.me = me;
+  state.meta = meta;
+  applyCompanyLook(meta.theme);
+  if (me.tenant) document.documentElement.dataset.env = me.tenant.kind; else delete document.documentElement.dataset.env;
 }
+function queueSession(after) {
+  const mine = (after ? after.catch(() => {}) : Promise.resolve()).then(fetchSession).finally(() => { if (sessionLoad === mine) sessionLoad = null; });
+  sessionLoad = mine;
+  return mine;
+}
+// Used after saving something, so it always reads afresh: a load already under way may have read before the save
+// went in, and taking that as the answer shows the old settings. Loads run one after another, so the last one wins.
+function loadSession() { return queueSession(sessionLoad); }
+// Used when drawing a page that just needs a session, any load under way will do.
+function joinSession() { return sessionLoad || queueSession(null); }
 
 function notFound() {
   shell(h('div', { class: 'panel' }, h('div', { class: 'empty' }, 'That page does not exist, or your role cannot open it.')), { title: 'Not found' });
@@ -3146,7 +3151,7 @@ async function render() {
     if (seg[0] === 'forgot' && !state.me) return forgotScreen();
     if (seg[0] === 'signup' && !state.me) return signupScreen();
     if (!state.me) {
-      try { await loadSession(); } catch (e) {
+      try { await joinSession(); } catch (e) {
         if (e.status === 401) { if (seg[0] !== 'login' && seg[0] !== 'signup' && location.hash) location.hash = '#/login'; return seg[0] === 'signup' ? signupScreen() : loginScreen(); }
         throw e;
       }
