@@ -178,7 +178,7 @@ const STATUS_ICONS = {
 };
 const STATUS_LOOK = {};
 for (const [tone, shape, words] of [
-  ['good', 'check', 'paid used posted completed complete won matched approved done sent printed accepted resolved converted received filed billed invoiced credited ok final picked'],
+  ['good', 'check', 'verified paid used posted completed complete won matched approved done sent printed accepted resolved converted received filed billed invoiced credited ok final picked'],
   ['info', 'open', 'open released active in_transit counting submitted ordered quoted answered qualified contacted scheduled planned proposal negotiation prospect new invited imported'],
   ['warn', 'half', 'part_paid part_used'],
   ['warn', 'wait', 'on_hold waiting pending queued requested unmatched accrued'],
@@ -594,7 +594,7 @@ function shell(content, { title, tag, actions, back }) {
       const rs = m.resources.filter((r) => shown.has(r.name) && r.module === mod.key && r.nav && (!term || r.title.toLowerCase().includes(term)));
       const reps = off.has(mod.key) ? [] : m.reports.filter((r) => r.module === mod.key && (!term || r.title.toLowerCase().includes(term)));
       if (!rs.length && !reps.length) continue;
-      const isCur = rs.some((r) => cur.startsWith(`#/r/${r.name}`)) || reps.some((r) => cur.startsWith(`#/report/${r.name}`)) || (mod.key === 'admin' && ['#/users', '#/email-accounts', '#/themes', '#/companies', '#/system'].some((p) => cur.startsWith(p)));
+      const isCur = rs.some((r) => cur.startsWith(`#/r/${r.name}`)) || reps.some((r) => cur.startsWith(`#/report/${r.name}`)) || (mod.key === 'admin' && ['#/users', '#/identity', '#/email-accounts', '#/themes', '#/companies', '#/system'].some((p) => cur.startsWith(p)));
       const key = 'ks-nav-' + mod.key;
       let saved = null; try { saved = localStorage.getItem(key); } catch { /* private mode */ }
       // A section that opened because you went there stays open for this visit: closing it as you move on would shift everything below.
@@ -611,7 +611,7 @@ function shell(content, { title, tag, actions, back }) {
       if (mod.key === 'inventory' && !off.has('inventory') && can('inventory.read')) { det.append(navLink('#/pick', 'Pick', cur)); det.append(navLink('#/put-away', 'Put away', cur)); }
       if (mod.key === 'service' && !off.has('service') && can('service.read')) det.append(navLink('#/board', 'Technicians\u2019 board', cur));
       if (mod.key === 'sales' && !off.has('sales') && can('sales.post')) det.append(navLink('#/pos', 'Till', cur));
-      if (mod.key === 'admin' && can('admin.read')) { det.append(navLink('#/users', 'Users', cur)); det.append(navLink('#/email-accounts', 'Email accounts', cur)); det.append(navLink('#/themes', 'Themes', cur)); det.append(navLink('#/companies', 'Companies and access', cur)); det.append(navLink('#/system', 'System monitor', cur)); }
+      if (mod.key === 'admin' && can('admin.read')) { det.append(navLink('#/users', 'Users', cur)); det.append(navLink('#/identity', 'Sign-in and directory', cur)); det.append(navLink('#/email-accounts', 'Email accounts', cur)); det.append(navLink('#/themes', 'Themes', cur)); det.append(navLink('#/companies', 'Companies and access', cur)); det.append(navLink('#/system', 'System monitor', cur)); }
       if (mod.key === 'admin' && can('admin.write')) det.append(navLink('#/opening', 'Opening balances', cur));
       work.forEach((r) => det.append(link(r)));
       if (setup.length && work.length) det.append(h('div', { class: 'sub' }, 'Records and setup'));
@@ -2854,8 +2854,112 @@ function favouritesPanel() {
   return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Your favourites')), body);
 }
 
+const SIGN_IN_WORDS = { password: 'password', sso: 'single sign-on', ldap: 'directory' };
+
+function ownPasswordScreen() {
+  const v = {};
+  authBox('Choose your own password', [
+    h('p', { class: 'doc-note' }, 'Your administrator set this one for you. Choose your own to carry on.'),
+    authField('The password you were given', 'password', v, 'current', { autocomplete: 'current-password' }),
+    authField('New password, at least 10 characters', 'password', v, 'new', { autocomplete: 'new-password', minlength: 10 }),
+  ], 'Save and carry on', async () => { await api('POST', '/auth/password', v); await loadSession(); await render(); },
+  h('button', { class: 'link', type: 'button', onclick: guard(async () => { await api('POST', '/auth/logout', {}); state.me = null; go('#/login'); }) }, 'Sign out'));
+}
+
+async function importPeopleScreen() {
+  const v = { csv: '', sign_in: 'link' };
+  const result = h('div', {});
+  const importBtn = h('button', { class: 'primary', disabled: true }, 'Import');
+  const check = guard(async () => {
+    const d = await api('POST', '/admin/users/import', v);
+    const words = { add: 'Add', change_role: 'Change role', same: 'Nothing to do' };
+    result.replaceChildren(h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, d.errors ? `${d.errors} lines need fixing` : `${d.rows.length} people look fine`)), h('div', { class: 'table-wrap' }, h('table', { class: 'import-check' },
+      h('thead', {}, h('tr', {}, ['Line', 'Email', 'Name', 'Role', 'What happens'].map((t) => h('th', {}, t)))),
+      h('tbody', {}, d.rows.map((r) => h('tr', { class: r.error ? 'bad-row' : '' }, h('td', {}, String(r.line)), h('td', {}, r.email || ''), h('td', {}, r.name || ''), h('td', {}, r.role || ''), h('td', {}, r.error || words[r.action]))))))));
+    importBtn.disabled = d.errors > 0 || !d.rows.length;
+  });
+  importBtn.onclick = guard(async () => {
+    const d = await api('POST', '/admin/users/import', { ...v, commit: true });
+    const unsent = d.links.filter((l) => !l.emailed);
+    result.replaceChildren(h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Imported')), h('div', { class: 'panel-body' }, h('p', {}, `${d.rows.filter((r) => r.action === 'add').length} added, ${d.rows.filter((r) => r.action === 'change_role').length} changed.`),
+      unsent.length ? h('p', { class: 'doc-note' }, 'Email isn\'t set up, so pass these links on. Each works for 7 days:') : null,
+      unsent.map((l) => h('div', { class: 'secret' }, `${l.email}: ${location.origin}${l.path}`)))));
+    importBtn.disabled = true;
+  });
+  const fileBox = h('input', { type: 'file', accept: '.csv,text/csv', 'aria-label': 'File to import', onchange: guard(async (e) => { const f = e.target.files[0]; if (!f) return; v.csv = await f.text(); text.value = v.csv; await check(); }) });
+  const text = h('textarea', { 'aria-label': 'People to import', rows: 8, placeholder: 'email,name,role,branches\npat@yourcompany.com,Pat Lee,Sales,NORTH;SOUTH', oninput: (e) => { v.csv = e.target.value; importBtn.disabled = true; } });
+  shell([h('div', { class: 'panel' }, h('div', { class: 'panel-body' },
+    h('p', { class: 'doc-note' }, 'One person a line, with a heading line first: email, name, role, and if you like, branches separated by semicolons. Everyone must be on a domain your company has proved it owns. Check first: nothing changes until you import, and one bad line stops the whole file.'),
+    h('div', { class: 'form-grid' }, h('div', { class: 'field' }, h('label', {}, 'File'), fileBox),
+      h('div', { class: 'field' }, h('label', { for: 'import-signin' }, 'How they sign in'), h('select', { id: 'import-signin', onchange: (e) => { v.sign_in = e.target.value; importBtn.disabled = true; } }, h('option', { value: 'link' }, 'Send each a link to choose a password'), h('option', { value: 'sso' }, 'Company single sign-on')))),
+    h('div', { class: 'field wide' }, h('label', {}, 'Or paste it here'), text),
+    h('div', { class: 'theme-tools' }, h('button', { onclick: check }, 'Check')))), result], { title: 'Import people', back: '#/users', actions: [importBtn] });
+}
+
+async function identityScreen() {
+  const started = renderToken;
+  const [dom, ldap, roles] = await Promise.all([api('GET', '/admin/domains'), api('GET', '/admin/ldap'), api('GET', '/r/roles?limit=200&sort=name')]);
+  if (started !== renderToken) return;
+  const write = can('admin.write') && !state.meta.read_only;
+  const newDomain = { domain: '' };
+  const domains = h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Your email domains')), h('div', { class: 'panel-body' },
+    h('p', { class: 'doc-note' }, 'Prove your company owns a domain and everyone on it can be managed: you set them up in advance, they are ready to sign in at once, and you can reset their passwords. Nobody on it can sign themselves up. People on any other address join as guests.'),
+    dom.rows.map((x) => h('div', { class: 'domain-row' }, h('strong', {}, x.domain), statusTag(x.verified ? 'verified' : 'pending'), x.verified ? h('span', { class: 'doc-note' }, `${x.people} managed`) : null,
+      write && !x.verified ? h('button', { class: 'mini', onclick: guard(async () => { await api('POST', `/admin/domains/${x.id}/verify`, {}); await render(); setMsg(`${x.domain} is proved.`, 'ok'); }) }, 'Check now') : null,
+      write ? h('button', { class: 'mini danger', onclick: guard(async () => { if (!confirm(`Remove ${x.domain}?`)) return; await api('DELETE', `/admin/domains/${x.id}`); await render(); }) }, 'Remove') : null,
+      !x.verified && !dom.operator_verifies ? h('div', { class: 'secret' }, `Add a TXT record for ${dom.record}.${x.domain} with the value keelson-verify=${x.token}`) : null)),
+    write ? h('div', { class: 'form-grid' }, field({ name: 'domain', label: 'Domain, like yourcompany.com', kind: 'text' }, newDomain, false), h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('button', { onclick: guard(async () => { await api('POST', '/admin/domains', newDomain); await render(); }) }, 'Add domain'))) : null));
+  const sso = h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Single sign-on')), h('div', { class: 'panel-body' }, h('p', { class: 'doc-note' }, 'Set up under Settings. Managed people added with "Company single sign-on" sign in through it, with the role you gave them already in place.'), h('a', { class: 'btn', href: '#/settings' }, 'Open Settings')));
+  const c = ldap.config || {};
+  const v = { url: c.url || '', bind_dn: c.bind_dn || '', bind_password: '', base_dn: c.base_dn || '', user_filter: c.user_filter || '(objectClass=person)', attr_email: c.attr_email || 'mail', attr_name: c.attr_name || 'cn', attr_group: c.attr_group || 'memberOf', default_role_id: c.default_role_id || '' };
+  let maps = (ldap.maps || []).map((m) => ({ ...m }));
+  const roleOptions = (sel, blank) => [...(blank ? [h('option', { value: '', selected: !sel }, blank)] : []), ...roles.rows.map((r) => h('option', { value: r.id, selected: sel === r.id }, r.name))];
+  const mapBox = h('div', {});
+  const drawMaps = () => mapBox.replaceChildren(...maps.map((m, i) => h('div', { class: 'map-row' },
+    h('input', { type: 'text', 'aria-label': 'Directory group', placeholder: 'cn=sales,ou=groups,dc=yourcompany,dc=com', value: m.group_dn, oninput: (e) => { m.group_dn = e.target.value; } }),
+    h('select', { 'aria-label': 'Gets this role', onchange: (e) => { m.role_id = e.target.value; } }, roleOptions(m.role_id)),
+    h('button', { class: 'mini', type: 'button', onclick: () => { maps.splice(i, 1); drawMaps(); } }, 'Remove'))),
+    h('button', { class: 'mini', type: 'button', onclick: () => { maps.push({ group_dn: '', role_id: roles.rows[0].id }); drawMaps(); } }, 'Add a group'));
+  drawMaps();
+  const preview = h('div', {});
+  const box = (name, label, type = 'text', hint) => h('div', { class: 'field' }, h('label', { for: `ldap-${name}` }, label), h('input', { type, id: `ldap-${name}`, value: v[name], placeholder: hint || '', autocomplete: 'off', oninput: (e) => { v[name] = e.target.value; } }));
+  const savePanel = guard(async () => { await api('PUT', '/admin/ldap', { ...v, default_role_id: v.default_role_id || null, maps }); });
+  const check = guard(async () => {
+    await api('PUT', '/admin/ldap', { ...v, default_role_id: v.default_role_id || null, maps });
+    const d = await api('POST', '/admin/ldap/preview', {});
+    const chosen = new Map(d.rows.filter((r) => r.action === 'add' || r.action === 'change_role').map((r) => [r.dn, r]));
+    const off = new Set();
+    const words = { add: 'Add', change_role: 'Change role', same: 'Up to date', skip: 'Can\'t bring in' };
+    const go2 = h('button', { class: 'primary', onclick: guard(async () => {
+      const people = [...chosen.values()].filter((r) => r.role_id).map((r) => ({ dn: r.dn, role_id: r.role_id }));
+      if (people.length !== chosen.size) throw new Error('Choose a role for everyone you are bringing in, or untick them.');
+      const r = await api('POST', '/admin/ldap/import', { people, switch_off: [...off] });
+      await render();
+      setMsg(`${r.added} added, ${r.updated} updated, ${r.switched_off} switched off.`, 'ok');
+    }) }, 'Import these people');
+    preview.replaceChildren(h('div', { class: 'table-wrap' }, h('table', { class: 'import-check' }, h('thead', {}, h('tr', {}, ['', 'Name', 'Email', 'Role', 'What happens'].map((t) => h('th', {}, t)))),
+      h('tbody', {}, d.rows.map((r) => h('tr', { class: r.action === 'skip' ? 'quiet-row' : '' },
+        h('td', {}, r.action === 'add' || r.action === 'change_role' ? h('input', { type: 'checkbox', checked: true, 'aria-label': `Bring in ${r.name}`, onchange: (e) => { if (e.target.checked) chosen.set(r.dn, r); else chosen.delete(r.dn); } }) : null),
+        h('td', {}, r.name), h('td', {}, r.email),
+        h('td', {}, r.action === 'skip' ? '' : h('select', { 'aria-label': `Role for ${r.name}`, onchange: (e) => { r.role_id = e.target.value || null; } }, roleOptions(r.role_id, 'Choose a role'))),
+        h('td', {}, r.note || words[r.action])))))),
+      d.gone.length ? h('div', { class: 'panel-body' }, h('h3', {}, 'No longer in the directory'), d.gone.map((g) => h('label', { class: 'role-level gone-row' }, h('input', { type: 'checkbox', 'aria-label': `Switch off ${g.name}`, onchange: (e) => { if (e.target.checked) off.add(g.user_id); else off.delete(g.user_id); } }), `Switch off ${g.name} (${g.email})`))) : null,
+      h('div', { class: 'panel-body' }, go2));
+  });
+  const directory = h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Directory (LDAP or Active Directory)')), h('div', { class: 'panel-body' },
+    h('p', { class: 'doc-note' }, 'Bring people in from your directory with their roles decided by their groups. They sign in with their directory password, which stays there. Nothing changes until you have checked who would come across.'),
+    h('div', { class: 'form-grid' }, box('url', 'Address', 'text', 'ldaps://directory.yourcompany.com'), box('bind_dn', 'Account to connect with'), box('bind_password', c.url ? 'Its password (saved, blank keeps it)' : 'Its password', 'password'), box('base_dn', 'Where to look for people', 'text', 'ou=people,dc=yourcompany,dc=com'), box('user_filter', 'Which entries are people'), box('attr_email', 'Field holding their email'), box('attr_name', 'Field holding their name'), box('attr_group', 'Field holding their groups'),
+      h('div', { class: 'field' }, h('label', { for: 'ldap-default' }, 'Role for anyone not in a group below'), h('select', { id: 'ldap-default', onchange: (e) => { v.default_role_id = e.target.value; } }, roleOptions(v.default_role_id, 'No role: I\'ll choose')))),
+    h('h3', { class: 'builder-head' }, 'Groups and the roles they give'), mapBox,
+    write ? h('div', { class: 'theme-tools ldap-actions' }, h('button', { onclick: guard(async () => { await savePanel(); setMsg('Saved.', 'ok'); }) }, 'Save'), h('button', { onclick: check }, 'Check who would come across')) : null,
+    c.last_import_at ? h('p', { class: 'doc-note' }, `Last imported ${fmtDateTime(c.last_import_at)}.`) : null), preview);
+  shell([domains, sso, directory], { title: 'Sign-in and directory', actions: [] });
+}
+
 async function usersScreen() {
-  const d = await api('GET', '/admin/users');
+  const [d, domainList, branchList] = await Promise.all([api('GET', '/admin/users'), api('GET', '/admin/domains').catch(() => ({ rows: [] })), api('GET', '/r/branches?limit=200').catch(() => ({ rows: [] }))]);
+  const verified = domainList.rows.filter((x) => x.verified).map((x) => x.domain);
+  const branches = branchList.rows;
   const write = can('admin.write');
   const fresh = { name: '', email: '', role_id: null };
   const showLink = (path, emailed, what) => { const box = document.querySelector('.invite-link'); box.textContent = location.origin + path; box.hidden = false; setMsg(emailed ? `${what} emailed. The link below works too.` : `Email isn't set up, so nothing was sent. Send them the link below.`, 'ok'); };
@@ -2870,19 +2974,68 @@ async function usersScreen() {
     ], 'Save', () => api('PUT', `/admin/users/${p.id}`, p.shared ? { role_id: v.role_id } : v));
     if (ok) { await render(); setMsg('Saved.', 'ok'); }
   });
-  const row = (p) => h('tr', {}, h('td', {}, p.name, p.you ? h('span', { class: 'muted' }, ' (you)') : null), h('td', {}, p.email), h('td', {}, p.customer ? `Customer: ${p.customer}` : p.role), h('td', {}, statusTag(p.active ? 'active' : 'switched_off')), h('td', {}, p.two_factor ? 'On' : 'Off'), h('td', {}, p.last_seen ? fmtDate(p.last_seen) : 'Never'),
+  const row = (p) => h('tr', {}, h('td', {}, p.name, p.you ? h('span', { class: 'muted' }, ' (you)') : null), h('td', {}, p.email), h('td', {}, p.customer ? 'Customer' : p.managed ? `Managed, ${SIGN_IN_WORDS[p.signs_in_with]}` : p.you ? 'Own account' : 'Guest'), h('td', {}, p.customer ? `Customer: ${p.customer}` : p.role), h('td', {}, statusTag(p.active ? 'active' : 'switched_off')), h('td', {}, p.two_factor ? 'On' : 'Off'), h('td', {}, p.last_seen ? fmtDate(p.last_seen) : 'Never'),
     write ? h('td', { class: 'n' }, h('div', { class: 'toolbar user-tools' },
       h('button', { class: 'mini', 'aria-label': `Edit ${p.name}`, onclick: editDialog(p) }, 'Edit'),
       p.you ? null : h('button', { class: 'mini', 'aria-label': p.active ? `Switch off ${p.name}` : `Switch on ${p.name}`, onclick: guard(async () => { await api('PUT', `/admin/users/${p.id}`, { active: !p.active }); await render(); }) }, p.active ? 'Switch off' : 'Switch on'),
-      p.shared ? null : h('button', { class: 'mini', 'aria-label': `Reset password for ${p.name}`, onclick: guard(async () => { const r = await api('POST', `/admin/users/${p.id}/reset-password`, {}); showLink(r.path, r.emailed, 'Reset link'); }) }, 'Reset password'),
+      p.managed && p.signs_in_with === 'password' && !p.you && !p.shared ? h('button', { class: 'mini', 'aria-label': `Set password for ${p.name}`, onclick: guard(async () => {
+        const v = { password: '' };
+        const ok = await dialog(`Set a password for ${p.name}`, () => [h('p', { class: 'when' }, 'They are signed out, and choose their own at next sign-in.'), field({ name: 'password', label: 'New password', kind: 'text' }, v, false)], 'Set password', () => api('POST', `/admin/users/${p.id}/set-password`, v));
+        if (ok) setMsg(`Password set. Tell ${p.name} what it is.`, 'ok');
+      }) }, 'Set password') : null,
+      p.shared || p.signs_in_with !== 'password' ? null : h('button', { class: 'mini', 'aria-label': `Reset password for ${p.name}`, onclick: guard(async () => { const r = await api('POST', `/admin/users/${p.id}/reset-password`, {}); showLink(r.path, r.emailed, 'Reset link'); }) }, 'Reset password'),
       !p.shared && p.two_factor ? h('button', { class: 'mini', 'aria-label': `Reset two-factor for ${p.name}`, onclick: guard(async () => { if (!confirm(`Turn off two-factor sign-in for ${p.name}? They sign in with just a password until they set it up again.`)) return; await api('POST', `/admin/users/${p.id}/reset-two-factor`, {}); await render(); setMsg('Two-factor turned off.', 'ok'); }) }, 'Reset two-factor') : null,
       p.you ? null : h('button', { class: 'mini danger', 'aria-label': `Delete ${p.name}`, onclick: guard(async () => { if (!confirm(`Delete ${p.name}? ${p.shared ? 'They leave this company, and keep their account for the others.' : 'Their account goes. What they did stays on record.'}`)) return; await api('DELETE', `/admin/users/${p.id}`); await render(); setMsg('Deleted.', 'ok'); }) }, 'Delete'))) : null);
-  const add = write ? h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Add someone')), h('div', { class: 'panel-body' }, h('div', { class: 'form-grid' },
-    field({ name: 'name', label: 'Name', kind: 'text' }, fresh, false), field({ name: 'email', label: 'Email', kind: 'text' }, fresh, false), field({ name: 'role_id', label: 'Role', kind: 'ref', target: 'roles' }, fresh, false),
-    h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('button', { class: 'primary', onclick: guard(async () => { const r = await api('POST', '/admin/invites', fresh); await render(); showLink(r.path, r.emailed, 'Invitation'); }) }, 'Invite'))),
-    h('p', { class: 'when' }, 'They choose their own password when they accept. The link works once, for 7 days.'), link)) : null;
+  // Whether someone is managed or a guest follows from their address. Either way, their access is decided here, first.
+  const kindNote = h('p', { class: 'person-kind' });
+  const signIn = h('select', { id: 'person-signin', onchange: (e) => { fresh.sign_in = e.target.value; drawKind(); } },
+    [['link', 'Send them a link to choose a password'], ['password', 'I\'ll set a password now'], ['sso', 'Company single sign-on']].map(([v, t]) => h('option', { value: v }, t)));
+  const signInField = h('div', { class: 'field' }, h('label', { for: 'person-signin' }, 'How they sign in'), signIn);
+  const passwordBox = h('input', { type: 'text', id: 'person-password', autocomplete: 'off', oninput: (e) => { fresh.password = e.target.value; } });
+  const passwordField = h('div', { class: 'field' }, h('label', { for: 'person-password' }, 'Password, which they change at first sign-in'), passwordBox);
+  const addBtn = h('button', { class: 'primary' });
+  fresh.sign_in = 'link';
+  fresh.branch_ids = [];
+  const isManaged = () => {
+    const domain = (fresh.email || '').trim().toLowerCase().split('@')[1];
+    return !!domain && verified.includes(domain);
+  };
+  const drawKind = () => {
+    const managed = isManaged();
+    kindNote.textContent = managed
+      ? 'Managed: on your company\'s domain. They are ready to sign in as soon as you add them, and you can reset their password.'
+      : (fresh.email || '').includes('@')
+        ? 'Guest: on an address of their own. They get an invitation, their access is ready when they accept, and they keep their own password.'
+        : verified.length ? `Addresses on ${verified.join(', ')} are managed. Anyone else joins as a guest.` : 'Everyone joins as a guest until your company proves it owns a domain, under Sign-in and directory.';
+    signInField.classList.toggle('unused', !managed);
+    passwordField.classList.toggle('unused', !(managed && fresh.sign_in === 'password'));
+    addBtn.textContent = managed ? 'Add person' : 'Send invitation';
+  };
+  addBtn.onclick = guard(async () => {
+    if (isManaged()) {
+      const r = await api('POST', '/admin/users/managed', fresh);
+      await render();
+      if (r.path) showLink(r.path, r.emailed, 'Welcome link');
+      else setMsg(`${fresh.name} is added and can sign in now.`, 'ok');
+    } else {
+      const r = await api('POST', '/admin/invites', fresh);
+      await render();
+      showLink(r.path, r.emailed, 'Invitation');
+    }
+  });
+  const emailField = field({ name: 'email', label: 'Email', kind: 'text' }, fresh, false, () => drawKind());
+  const branchPicks = branches.length ? h('div', { class: 'field wide' }, h('label', {}, 'Limited to these branches (none means all)'), h('div', { class: 'branch-picks' }, branches.map((b) => h('label', { class: 'role-level' },
+    h('input', { type: 'checkbox', onchange: (e) => { fresh.branch_ids = e.target.checked ? [...fresh.branch_ids, b.id] : fresh.branch_ids.filter((x) => x !== b.id); } }), b.name)))) : null;
+  const add = write ? h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Add someone'),
+    h('div', { class: 'theme-tools' }, h('a', { class: 'btn mini', href: '#/users/import' }, 'Import from a file'), h('a', { class: 'btn mini', href: '#/identity' }, 'Sign-in and directory'))),
+    h('div', { class: 'panel-body' }, h('div', { class: 'form-grid' },
+      field({ name: 'name', label: 'Name', kind: 'text' }, fresh, false), emailField, field({ name: 'role_id', label: 'Role', kind: 'ref', target: 'roles', required: true }, fresh, false),
+      signInField, passwordField, branchPicks,
+      h('div', { class: 'field' }, h('label', {}, ' '), addBtn)),
+      kindNote, link)) : null;
+  drawKind();
   const waiting = d.invites.length ? h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Waiting to accept')), h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, ['Email', 'Name', 'Role', 'Link runs out', ''].map((t) => h('th', {}, t)))), h('tbody', {}, d.invites.map((i) => h('tr', {}, h('td', {}, i.email), h('td', {}, i.name || ''), h('td', {}, i.customer ? `Customer: ${i.customer}` : i.role), h('td', {}, fmtDate(i.expires_at)), h('td', { class: 'n' }, write ? h('button', { class: 'mini', 'aria-label': `Cancel the invitation to ${i.email}`, onclick: guard(async () => { await api('DELETE', `/admin/invites/${i.id}`); await render(); }) }, 'Cancel') : null))))))) : null;
-  const heads = ['Name', 'Email', 'Role', 'Status', 'Two-factor', 'Last seen', ...(write ? [''] : [])];
+  const heads = ['Name', 'Email', 'Type', 'Role', 'Status', 'Two-factor', 'Last seen', ...(write ? [''] : [])];
   shell([add, waiting, h('div', { class: 'panel' }, h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, heads.map((t) => h('th', {}, t)))), h('tbody', {}, d.people.map(row)))))], { title: 'Users' });
 }
 
@@ -3214,7 +3367,7 @@ let sessionLoad = null;
 async function fetchSession() {
   const me = await api('GET', '/me');
   state.shownCompany = me.tenant ? me.tenant.id : null;
-  const meta = me.tenant ? await api('GET', '/meta') : { modules: [], resources: [], reports: [] };
+  const meta = me.tenant && !me.must_change_password ? await api('GET', '/meta') : { modules: [], resources: [], reports: [] };
   // What a role may not see or change of a screen's fields never reaches its forms or lists.
   (meta.resources || []).forEach((r) => {
     const rule = (f) => (meta.field_rules || {})[`${r.name}.${f.name}`];
@@ -3275,6 +3428,7 @@ async function render() {
     }
     if (seg[0] === 'login' || seg[0] === 'signup') { location.hash = '#/'; return; }
     if (token !== renderToken) return;
+    if (state.me.must_change_password) return ownPasswordScreen();
     if (!state.me.tenant && state.me.companies.length) return chooseCompanyScreen();
     if (!state.me.tenant) return settingsScreen();
     if (state.me.portal) {
@@ -3292,7 +3446,9 @@ async function render() {
     if (seg[0] === 'opening') return openingScreen();
     if (seg[0] === 'receipt' && seg[1]) return receiptScreen(seg[1]);
     if (seg[0] === 'configure' && seg[1]) return configureScreen(seg[1]);
+    if (seg[0] === 'users' && seg[1] === 'import') return await importPeopleScreen();
     if (seg[0] === 'users') return await usersScreen();
+    if (seg[0] === 'identity') return await identityScreen();
     if (seg[0] === 'companies') return await companiesScreen();
     if (seg[0] === 'themes') return await (seg[1] ? themeMaker(seg[1], seg[2]) : themesScreen());
     if (seg[0] === 'email-accounts') return await emailAccountsScreen();

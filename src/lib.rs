@@ -33,6 +33,7 @@ pub mod guided;
 pub mod hmrc;
 pub mod gl;
 pub mod mail;
+pub mod identity;
 pub mod jobs;
 pub mod mailbox;
 pub mod meta;
@@ -206,6 +207,16 @@ pub fn router(state: AppState) -> Router {
         .route("/guided/put-away", get(guided::put_away_list))
         .route("/guided/move", post(guided::move_stock))
         .route("/admin/users", get(users::list))
+        .route("/admin/users/managed", post(identity::create))
+        .route("/admin/users/import", post(identity::import))
+        .route("/admin/users/{id}/set-password", post(identity::set_password))
+        .route("/admin/invites/{id}/edit", axum::routing::put(users::edit_invite))
+        .route("/admin/domains", get(identity::domains).post(identity::add_domain))
+        .route("/admin/domains/{id}", delete(identity::remove_domain))
+        .route("/admin/domains/{id}/verify", post(identity::verify_domain))
+        .route("/admin/ldap", get(identity::ldap_get).put(identity::ldap_put))
+        .route("/admin/ldap/preview", post(identity::ldap_preview))
+        .route("/admin/ldap/import", post(identity::ldap_import))
         .route("/admin/users/{id}", axum::routing::put(users::edit).delete(users::delete))
         .route("/admin/users/{id}/reset-password", post(users::reset_password))
         .route("/admin/users/{id}/reset-two-factor", post(users::reset_two_factor))

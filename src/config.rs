@@ -18,6 +18,8 @@ pub struct Config {
     pub encryption_key: Option<String>,
     /// Lets customer-configured addresses reach private networks. For tests and closed deployments only.
     pub allow_private_urls: bool,
+    /// Where to look up proof that a company owns a domain. Only changed by tests.
+    pub dns_api_base: Option<String>,
     pub stripe_secret_key: Option<String>,
     /// For tests only: where the mailbox providers are. Never read from the environment.
     pub mail_api_base: Option<String>,
@@ -62,6 +64,7 @@ impl Config {
             mail_from: std::env::var("MAIL_FROM").ok().filter(|s| !s.is_empty()),
             encryption_key: opt("ENCRYPTION_KEY"),
             allow_private_urls: flag("ALLOW_PRIVATE_URLS", false),
+            dns_api_base: None,
             stripe_secret_key: opt("STRIPE_SECRET_KEY"),
             mail_api_base: None,
             stripe_webhook_secret: opt("STRIPE_WEBHOOK_SECRET"),

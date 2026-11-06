@@ -57,7 +57,7 @@ pub async fn verify_password(pw: String, hash: String) -> bool {
     .unwrap_or(false)
 }
 
-fn check_password_rules(pw: &str) -> Result<()> {
+pub fn check_password_rules(pw: &str) -> Result<()> {
     if pw.chars().count() < 10 {
         return rule("Use a password of at least 10 characters.");
     }
@@ -205,6 +205,9 @@ async fn create_account_with(state: &AppState, b: Signup, verified: bool) -> Res
     check_password_rules(&b.password)?;
     let hash = hash_password(b.password).await?;
     let mut tx = state.pool.begin().await?;
+    if crate::identity::holder(&mut tx, &email).await?.is_some() {
+        return Err(AppError::Forbidden("Your company manages accounts on this email address. Ask your administrator to set you up.".into()));
+    }
     let user_id: Option<Uuid> = sqlx::query_scalar(
         "insert into users (email, name, password_hash, email_verified_at) values ($1,$2,$3, case when $4 then now() end) on conflict (lower(email)) do nothing returning id",
     )
@@ -288,7 +291,7 @@ pub async fn login(State(state): State<AppState>, headers: HeaderMap, Json(b): J
     let email = b.email.trim().to_lowercase();
     state.limiter.hit(&format!("login-ip:{}", client_ip(&state, &headers)), 60, Duration::from_secs(300))?;
     state.limiter.hit(&format!("login:{email}"), 10, Duration::from_secs(300))?;
-    let row = sqlx::query("select id, password_hash, email_verified_at is not null as verified, totp_enabled from users where lower(email) = $1 and not disabled")
+    let row = sqlx::query("select id, password_hash, email_verified_at is not null as verified, totp_enabled, auth_source, ldap_dn, managed_by from users where lower(email) = $1 and not disabled")
         .bind(&email)
         .fetch_optional(&state.pool)
         .await?;
@@ -296,7 +299,12 @@ pub async fn login(State(state): State<AppState>, headers: HeaderMap, Json(b): J
         Some(r) => (Some(r.get::<Uuid, _>("id")), r.get::<String, _>("password_hash")),
         None => (None, DUMMY_HASH.to_string()),
     };
-    let ok = verify_password(b.password, hash).await;
+    // Someone from a company's directory has their password checked there.
+    let directory = row.as_ref().filter(|r| r.get::<String, _>("auth_source") == "ldap").and_then(|r| Some((r.get::<Option<Uuid>, _>("managed_by")?, r.get::<Option<String>, _>("ldap_dn")?)));
+    let ok = match directory {
+        Some((company, dn)) => crate::identity::check_directory_password(&state, company, &dn, &b.password).await,
+        None => verify_password(b.password, hash).await,
+    };
     let Some(user) = id.filter(|_| ok) else {
         if let Some(u) = id {
             record_event(&state, u, "wrong_password", &headers).await;
@@ -611,7 +619,7 @@ pub async fn me(State(state): State<AppState>, headers: HeaderMap) -> Result<Jso
     .await?;
     tx.commit().await?;
     let two_factor: bool = sqlx::query_scalar("select totp_enabled from users where id = $1").bind(su.user_id).fetch_one(&state.pool).await?;
-    let mut out = json!({"self_hosted": state.cfg.self_hosted, "id": su.user_id, "name": su.name, "email": su.email, "companies": companies, "tenant": null, "perms": [], "two_factor": two_factor, "sso": su.sso_tenant.is_some(), "can_create_company": crate::tenants::can_create_company(&state, su.user_id, su.sso_tenant).await?});
+    let mut out = json!({"self_hosted": state.cfg.self_hosted, "id": su.user_id, "name": su.name, "email": su.email, "companies": companies, "tenant": null, "perms": [], "two_factor": two_factor, "sso": su.sso_tenant.is_some(), "must_change_password": su.must_change_password, "can_create_company": crate::tenants::can_create_company(&state, su.user_id, su.sso_tenant).await?});
     if let Some(t) = su.active_tenant {
         let mut tx = db::tenant_tx(&state.pool, t, su.user_id).await?;
         let row = sqlx::query(
@@ -699,15 +707,20 @@ pub struct ChangePassword {
 pub async fn change_password(State(state): State<AppState>, headers: HeaderMap, Json(b): Json<ChangePassword>) -> Result<Json<Value>> {
     ctx::check_origin(&state, &axum::http::Method::POST, &headers)?;
     let su = ctx::session_user(&state, &headers).await?;
-    su.need_full_session()?;
+    if su.sso_tenant.is_some() {
+        return Err(AppError::Forbidden("This is managed by your company's single sign-on.".into()));
+    }
     state.limiter.hit(&format!("pw:{}", su.user_id), 10, Duration::from_secs(300))?;
     check_password_rules(&b.new)?;
+    if b.new == b.current {
+        return rule("Choose a password different from the one you were given.");
+    }
     let hash: String = sqlx::query_scalar("select password_hash from users where id = $1").bind(su.user_id).fetch_one(&state.pool).await?;
     if !verify_password(b.current, hash).await {
         return rule("Current password is wrong.");
     }
     let new_hash = hash_password(b.new).await?;
-    sqlx::query("update users set password_hash = $1 where id = $2").bind(new_hash).bind(su.user_id).execute(&state.pool).await?;
+    sqlx::query("update users set password_hash = $1, must_change_password = false where id = $2").bind(new_hash).bind(su.user_id).execute(&state.pool).await?;
     // Every other session ends: a changed password should lock out whoever had the old one.
     sqlx::query("delete from sessions where user_id = $1 and token_hash <> $2").bind(su.user_id).bind(&su.token_hash).execute(&state.pool).await?;
     record_event(&state, su.user_id, "password_changed", &headers).await;
@@ -719,6 +732,8 @@ pub struct NewInvite {
     pub email: String,
     pub role_id: Uuid,
     pub name: Option<String>,
+    #[serde(default)]
+    pub branch_ids: Vec<Uuid>,
 }
 
 pub async fn create_invite(ctx: Ctx, State(state): State<AppState>, Json(b): Json<NewInvite>) -> Result<Json<Value>> {
@@ -728,6 +743,13 @@ pub async fn create_invite(ctx: Ctx, State(state): State<AppState>, Json(b): Jso
         return rule("Enter a valid email address.");
     }
     let mut tx = ctx.begin(&state).await?;
+    // Someone on the company's own domain is set up directly. They only need inviting if they already have an account.
+    if crate::identity::holder(&mut tx, &email).await? == Some(ctx.tenant_id) {
+        let has_account: bool = sqlx::query_scalar("select exists(select 1 from users where lower(email) = $1)").bind(&email).fetch_one(&mut *tx).await?;
+        if !has_account {
+            return rule("That address is on your company's domain, so add them as a managed person rather than inviting them.");
+        }
+    }
     let (used, max): (i64, i32) = sqlx::query_as(
         "select (select count(*) from memberships where active and party_id is null) + (select count(*) from invites where accepted_at is null and expires_at > now() and party_id is null),
                 p.max_users from tenants t join plans p on p.code = t.plan_code where t.id = $1",
@@ -739,11 +761,12 @@ pub async fn create_invite(ctx: Ctx, State(state): State<AppState>, Json(b): Jso
         return rule(format!("This plan allows {max} users. Upgrade the plan or remove a user first."));
     }
     let token = new_token();
-    sqlx::query("insert into invites (email, role_id, token_hash, expires_at, name) values ($1,$2,$3, now() + interval '7 days', $4)")
+    sqlx::query("insert into invites (email, role_id, token_hash, expires_at, name, branch_ids) values ($1,$2,$3, now() + interval '7 days', $4, $5)")
         .bind(&email)
         .bind(b.role_id)
         .bind(sha256_hex(&token))
         .bind(b.name.as_deref().map(str::trim).filter(|n| !n.is_empty()))
+        .bind(&b.branch_ids)
         .execute(&mut *tx)
         .await?;
     crate::gl::audit(&mut tx, &ctx, "invites", None, "create", None, Some(&json!({"email": email}))).await?;
@@ -774,7 +797,7 @@ pub async fn accept_invite(State(state): State<AppState>, headers: HeaderMap, Js
     let hash = sha256_hex(&b.token);
     let mut tx = state.pool.begin().await?;
     sqlx::query("select set_config('app.lookup_hash', $1, true)").bind(&hash).execute(&mut *tx).await?;
-    let inv = sqlx::query("select tenant_id, id, email, role_id, party_id, name from invites where token_hash = $1 and accepted_at is null and expires_at > now()")
+    let inv = sqlx::query("select branch_ids, tenant_id, id, email, role_id, party_id, name from invites where token_hash = $1 and accepted_at is null and expires_at > now()")
         .bind(&hash)
         .fetch_optional(&mut *tx)
         .await?
@@ -812,6 +835,12 @@ pub async fn accept_invite(State(state): State<AppState>, headers: HeaderMap, Js
         .bind(inv.get::<Option<Uuid>, _>("party_id"))
         .execute(&mut *tx)
         .await?;
+    // Limits decided when they were invited are in place from their first moment.
+    let member: Uuid = sqlx::query_scalar("select id from memberships where user_id = $1 and tenant_id = $2").bind(user).bind(tenant).fetch_one(&mut *tx).await?;
+    let limits: Vec<Uuid> = inv.get("branch_ids");
+    for b in &limits {
+        sqlx::query("insert into branch_access (membership_id, branch_id) values ($1,$2) on conflict do nothing").bind(member).bind(b).execute(&mut *tx).await?;
+    }
     sqlx::query("update invites set accepted_at = now() where id = $1").bind(inv.get::<Uuid, _>("id")).execute(&mut *tx).await?;
     tx.commit().await?;
     // A password alone is not a sign-in for someone with two-factor on, however it arrived.
@@ -871,7 +900,7 @@ pub async fn reset(State(state): State<AppState>, headers: HeaderMap, Json(b): J
         .await?;
     let Some(user) = user else { return rule("This link has expired or was already used. Ask for a new one.") };
     // The reset email reached them, which also proves the address.
-    sqlx::query("update users set password_hash = $1, email_verified_at = coalesce(email_verified_at, now()) where id = $2").bind(hash).bind(user).execute(&mut *tx).await?;
+    sqlx::query("update users set password_hash = $1, must_change_password = false, email_verified_at = coalesce(email_verified_at, now()) where id = $2").bind(hash).bind(user).execute(&mut *tx).await?;
     sqlx::query("delete from sessions where user_id = $1").bind(user).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(json!({"ok": true})))

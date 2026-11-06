@@ -55,6 +55,7 @@ pub const COPIED: &[&str] = &[
 
 /// Never copied: people's access, secrets and connections to the outside world, what individuals are paid, and files.
 pub const LEFT_OUT: &[&str] = &[
+    "domain_claims", "ldap_configs", "ldap_role_maps",
     "api_tokens", "approval_delegates", "attachments", "audit_log", "branch_access", "custom_themes", "edi_messages",
     "edi_partners", "email_log", "email_routes", "export_scenarios", "holiday_adjustments", "intercompany_links", "invites",
     "job_runs", "mailboxes", "memberships", "online_payment_settings", "online_payments", "pay_run_amounts", "pay_run_lines",
@@ -284,6 +285,8 @@ pub async fn delete(ctx: Ctx, State(st): State<AppState>, headers: HeaderMap, Js
     sqlx::query("delete from sso_states where company = $1").bind(tenant).execute(&mut *tx).await?;
     sqlx::query("delete from tax_oauth_states where company = $1").bind(tenant).execute(&mut *tx).await?;
     sqlx::query("delete from login_links where company = $1").bind(tenant).execute(&mut *tx).await?;
+    sqlx::query("delete from managed_domains where company = $1").bind(tenant).execute(&mut *tx).await?;
+    sqlx::query("update users set managed_by = null where managed_by = $1").bind(tenant).execute(&mut *tx).await?;
     sqlx::query("delete from tenants where id = $1").bind(tenant).execute(&mut *tx).await?;
     tx.commit().await?;
     c.close().await.ok();

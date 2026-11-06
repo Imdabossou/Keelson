@@ -8,6 +8,8 @@ use axum::http::{HeaderMap, Method, request::Parts};
 use sqlx::Row;
 use uuid::Uuid;
 
+pub const MUST_CHANGE: &str = "Choose your own password first.";
+
 /// Starts this way so the web app knows to refresh the page rather than simply showing it.
 pub const SWITCHED: &str = "This tab was showing another company. You switched in another tab, so it has been refreshed and nothing was changed.";
 
@@ -214,6 +216,7 @@ pub async fn system(state: &AppState, tenant_id: Uuid, name: &str) -> Result<Ctx
 
 /// User from the session alone, with no company needed yet.
 pub struct SessionUser {
+    pub must_change_password: bool,
     pub user_id: Uuid,
     pub name: String,
     pub email: String,
@@ -231,6 +234,14 @@ impl SessionUser {
         if self.sso_tenant.is_some() {
             return Err(AppError::Forbidden("This is managed by your company's single sign-on.".into()));
         }
+        self.need_own_password()
+    }
+
+    /// Someone given a password by an administrator chooses their own before anything else.
+    pub fn need_own_password(&self) -> Result<()> {
+        if self.must_change_password {
+            return Err(AppError::Forbidden(MUST_CHANGE.into()));
+        }
         Ok(())
     }
 }
@@ -239,7 +250,7 @@ pub async fn session_user(state: &AppState, headers: &HeaderMap) -> Result<Sessi
     let token = session_token(headers).ok_or(AppError::Unauthorized)?;
     let hash = auth::sha256_hex(&token);
     let row = sqlx::query(
-        "select s.user_id, s.active_tenant_id, s.sso_tenant_id, u.name, u.email, extract(epoch from now() - s.last_seen_at)::bigint as idle_seconds from sessions s join users u on u.id = s.user_id
+        "select s.user_id, s.active_tenant_id, s.sso_tenant_id, u.name, u.email, u.must_change_password, extract(epoch from now() - s.last_seen_at)::bigint as idle_seconds from sessions s join users u on u.id = s.user_id
          where s.token_hash = $1 and s.expires_at > now() and not u.disabled",
     )
     .bind(&hash)
@@ -260,6 +271,7 @@ pub async fn session_user(state: &AppState, headers: &HeaderMap) -> Result<Sessi
         email: row.get("email"),
         active_tenant: row.get::<Option<Uuid>, _>("sso_tenant_id").or(row.get("active_tenant_id")),
         sso_tenant: row.get("sso_tenant_id"),
+        must_change_password: row.get("must_change_password"),
         token_hash: hash,
     })
 }
@@ -342,6 +354,7 @@ impl FromRequestParts<AppState> for Ctx {
         }
         check_origin(state, &parts.method, &parts.headers)?;
         let su = session_user(state, &parts.headers).await?;
+        su.need_own_password()?;
         let tenant = su.active_tenant.ok_or_else(|| AppError::Forbidden("Choose a company first.".into()))?;
         let idle = su.idle_seconds;
         let token_hash = su.token_hash.clone();

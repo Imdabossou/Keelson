@@ -137,7 +137,7 @@ async fn known_to(st: &AppState, companies: &[(Ctx, String, String)], user: Uuid
     Ok(false)
 }
 
-async fn seats_left(c: &mut PgConnection, st: &AppState, tenant: Uuid) -> Result<()> {
+pub async fn seats_left(c: &mut PgConnection, st: &AppState, tenant: Uuid) -> Result<()> {
     let (used, max): (i64, i32) = sqlx::query_as(
         "select (select count(*) from memberships where active and party_id is null), p.max_users from tenants t join plans p on p.code = t.plan_code where t.id = $1",
     )

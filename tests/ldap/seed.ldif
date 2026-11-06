@@ -1,0 +1,36 @@
+dn: ou=people,dc=acme,dc=test
+objectClass: organizationalUnit
+ou: people
+
+dn: ou=groups,dc=acme,dc=test
+objectClass: organizationalUnit
+ou: groups
+
+dn: uid=alice,ou=people,dc=acme,dc=test
+objectClass: inetOrgPerson
+uid: alice
+cn: Alice Directory
+sn: Directory
+mail: alice@acme.test
+userPassword: alice-directory-pass
+
+dn: uid=bob,ou=people,dc=acme,dc=test
+objectClass: inetOrgPerson
+uid: bob
+cn: Bob Directory
+sn: Directory
+mail: bob@acme.test
+userPassword: bob-directory-pass
+
+dn: uid=carol,ou=people,dc=acme,dc=test
+objectClass: inetOrgPerson
+uid: carol
+cn: Carol Elsewhere
+sn: Elsewhere
+mail: carol@elsewhere.test
+userPassword: carol-directory-pass
+
+dn: cn=sales,ou=groups,dc=acme,dc=test
+objectClass: groupOfUniqueNames
+cn: sales
+uniqueMember: uid=alice,ou=people,dc=acme,dc=test

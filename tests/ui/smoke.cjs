@@ -444,6 +444,52 @@ async function act(page, label, { dialog = false } = {}) {
   assert.strictEqual(await page.locator('#role-everything').isDisabled(), true);
   console.log('roles are made by choosing');
 
+  // Someone on the company's own domain is ready the moment they're added; anyone else gets an invitation.
+  await page.goto(BASE + '/#/identity');
+  await page.waitForSelector('.panel');
+  await field(page, 'Domain, like').locator('input').fill('smoke-managed.test');
+  await page.locator('button', { hasText: 'Add domain' }).click();
+  await page.locator('.domain-row button', { hasText: 'Check now' }).click();
+  await page.waitForFunction(() => document.getElementById('msg').textContent.includes('is proved'));
+  await page.goto(BASE + '/#/users');
+  await page.waitForSelector('.person-kind');
+  const addButton = page.locator('.panel', { hasText: 'Add someone' }).locator('button.primary');
+  await field(page, 'Name').locator('input').first().fill('Mo Managed');
+  await field(page, 'Email').locator('input').first().fill('friend@personal.test');
+  assert.strictEqual(await addButton.innerText(), 'Send invitation');
+  assert.ok((await page.locator('.person-kind').innerText()).startsWith('Guest'));
+  assert.ok(!(await page.locator('#person-signin').isVisible()), 'a guest chooses for themselves');
+  const addBox = await addButton.boundingBox();
+  await field(page, 'Email').locator('input').first().fill('mo@smoke-managed.test');
+  assert.strictEqual(await addButton.innerText(), 'Add person');
+  assert.ok((await page.locator('.person-kind').innerText()).startsWith('Managed'));
+  assert.deepStrictEqual(await addButton.boundingBox(), addBox, 'typing an address moves nothing');
+  await pick(page, field(page, 'Role'), 'Sales');
+  await page.selectOption('#person-signin', 'password');
+  await page.fill('#person-password', 'given-by-admin-1');
+  await addButton.click();
+  await page.waitForFunction(() => document.getElementById('msg').textContent.includes('can sign in now'));
+  await page.waitForSelector('tr:has-text("mo@smoke-managed.test")');
+  assert.ok((await page.locator('tr', { hasText: 'mo@smoke-managed.test' }).innerText()).includes('Managed'));
+  assert.strictEqual(await page.locator('tr', { hasText: 'mo@smoke-managed.test' }).getByRole('button', { name: 'Set password for Mo Managed', exact: true }).count(), 1);
+  const moCtx = await browser.newContext({ viewport: { width: 1360, height: 860 }, colorScheme: 'light' });
+  const mo = await moCtx.newPage();
+  await mo.goto(BASE + '/#/login');
+  await mo.fill('input[type=email]', 'mo@smoke-managed.test');
+  await mo.fill('input[type=password]', 'given-by-admin-1');
+  await mo.keyboard.press('Enter');
+  await mo.waitForSelector('text=Choose your own password');
+  assert.strictEqual(await mo.locator('.side').count(), 0, 'nothing else until then');
+  const moBoxes = mo.locator('input[type=password]');
+  await moBoxes.nth(0).fill('given-by-admin-1');
+  await moBoxes.nth(1).fill('mo-chose-this-one');
+  await mo.locator('button.primary').click();
+  await mo.waitForSelector('.nav');
+  assert.ok(await mo.locator('.nav summary', { hasText: 'Sales' }).count(), 'in, with the access decided in advance');
+  assert.strictEqual(await mo.locator('.nav summary', { hasText: 'Payroll' }).count(), 0);
+  await moCtx.close();
+  console.log('managed people are ready at once');
+
   // A test company can't be mistaken for production, on any screen, in any theme.
   await page.goto(BASE + '/#/companies');
   await page.waitForSelector('#new-company-name');

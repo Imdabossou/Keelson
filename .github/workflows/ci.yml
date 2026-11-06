@@ -37,7 +37,16 @@ jobs:
       - run: psql -h 127.0.0.1 -U ks_owner -d keelson -c "create role ks_app login password 'ci-app' nosuperuser nobypassrls"
       - run: sudo apt-get update -q && sudo apt-get install -yq libxml2-utils xsltproc
       - run: cargo clippy --all-targets --locked -- -D warnings
+      # A real directory, so bringing people in from LDAP is tested against the real thing.
+      - name: Start a directory
+        run: |
+          docker run -d --name ldap -p 127.0.0.1:38389:389 -e LDAP_ORGANISATION=Acme -e LDAP_DOMAIN=acme.test -e LDAP_ADMIN_PASSWORD=ldap-admin-pass -e LDAP_TLS=false osixia/openldap:1.5.0
+          for i in $(seq 1 30); do docker exec ldap ldapwhoami -x -D cn=admin,dc=acme,dc=test -w ldap-admin-pass >/dev/null 2>&1 && break; sleep 2; done
+          docker cp tests/ldap/seed.ldif ldap:/tmp/seed.ldif
+          docker exec ldap ldapadd -x -D cn=admin,dc=acme,dc=test -w ldap-admin-pass -f /tmp/seed.ldif
       - run: cargo test --locked -- --test-threads=4
+        env:
+          LDAP_TEST_URL: ldap://127.0.0.1:38389
       # Opening the app in a browser: the tests above can't see what a person would.
       - name: Browser smoke test
         env:

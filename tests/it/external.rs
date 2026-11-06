@@ -834,3 +834,38 @@ async fn overdue_customers_get_letters_at_the_right_level_and_not_too_often() {
     assert!(st_mail.subject.starts_with("Statement"));
     assert!(st_mail.attachment.is_some());
 }
+
+#[tokio::test]
+async fn someone_set_up_in_advance_arrives_through_single_sign_on_with_their_role_ready() {
+    let st = with_cfg(&state().await, |c| {
+        c.allow_private_urls = true;
+        c.self_hosted = true;
+    });
+    let (issuer, provider) = idp().await;
+    let mut admin = company(&st, "GBP").await;
+    let tenant = admin.get("/api/me").await["tenant"]["id"].as_str().unwrap().to_string();
+    let roles = admin.get("/api/r/roles?limit=100").await;
+    let role_named = |n: &str| roles["rows"].as_array().unwrap().iter().find(|r| r["name"] == n).unwrap()["id"].clone();
+    let domain = format!("sso{}.test", uuid::Uuid::new_v4().simple());
+    let d = admin.post("/api/admin/domains", json!({"domain":domain})).await["id"].as_str().unwrap().to_string();
+    admin.post(&format!("/api/admin/domains/{d}/verify"), json!({})).await;
+    let email = format!("kim@{domain}");
+    // Nothing to sign in through yet.
+    let body = json!({"email":email,"name":"Kim","role_id":role_named("Sales"),"sign_in":"sso"});
+    assert_eq!(admin.call("POST", "/api/admin/users/managed", Some(body.clone())).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    // Adding strangers automatically is off and the usual role is a weak one, so only being set up gets Kim in, as Sales.
+    admin.call("PUT", "/api/admin/sso", Some(json!({"issuer":issuer,"client_id":"app","client_secret":"topsecret","default_role_id":role_named("Viewer"),"auto_provision":false}))).await;
+    assert_eq!(admin.call("POST", "/api/admin/users/managed", Some(body)).await.0, StatusCode::OK);
+    // They have no password here.
+    let mut direct = anon(&st);
+    assert_eq!(direct.call("POST", "/api/auth/login", Some(json!({"email":email,"password":"!sso-only"}))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let exp = chrono::Utc::now().timestamp() + 300;
+    *provider.claims.lock().unwrap() = json!({"iss":issuer,"aud":"app","exp":exp,"sub":"kim-1","email":email,"email_verified":true,"name":"Kim"});
+    let (target, cookie) = sso_login(&st, &tenant, &provider, false).await;
+    assert_eq!(target, "/#/");
+    let mut kim = anon(&st);
+    kim.cookie = cookie;
+    assert_eq!(kim.get("/api/me").await["tenant"]["role"], "Sales");
+    assert_eq!(kim.call("GET", "/api/r/sales_orders", None).await.0, StatusCode::OK);
+}

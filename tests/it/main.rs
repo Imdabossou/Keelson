@@ -11,6 +11,7 @@ mod extras;
 mod factory;
 mod gaps;
 mod guided;
+mod identity;
 mod jobs;
 mod limits;
 mod lists;

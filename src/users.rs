@@ -22,12 +22,13 @@ async fn companies_of(c: &mut PgConnection, ctx: &Ctx, user: Uuid) -> Result<i64
 }
 
 async fn member(c: &mut PgConnection, id: Uuid) -> Result<sqlx::postgres::PgRow> {
-    sqlx::query("select m.user_id, m.active, u.name, u.email, u.password_hash = '!sso-only' as sso_only from memberships m join users u on u.id = m.user_id where m.id = $1 and m.tenant_id = app_tenant() for update of m").bind(id).fetch_optional(&mut *c).await?.ok_or(AppError::NotFound)
+    sqlx::query("select m.user_id, m.active, u.name, u.email, u.password_hash in ('!sso-only', '!directory') as sso_only from memberships m join users u on u.id = m.user_id where m.id = $1 and m.tenant_id = app_tenant() for update of m").bind(id).fetch_optional(&mut *c).await?.ok_or(AppError::NotFound)
 }
 
-async fn only_here(c: &mut PgConnection, ctx: &Ctx, user: Uuid) -> Result<()> {
-    if companies_of(c, ctx, user).await? > 1 {
-        return rule("This person also belongs to another company, so only they can change their own account.");
+/// Changes to the person themselves are for whoever looks after every company they are in.
+async fn only_here(st: &AppState, ctx: &Ctx, user: Uuid) -> Result<()> {
+    if !crate::identity::controls_account(st, ctx, user).await? {
+        return rule("This person also belongs to another company you don't administer, so only they can change their own account.");
     }
     Ok(())
 }
@@ -36,7 +37,7 @@ pub async fn list(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>> {
     ctx.need("admin.read")?;
     let mut tx = ctx.begin(&st).await?;
     let people = sqlx::query(
-        "select m.id, m.user_id, m.role_id, m.active, m.party_id, m.created_at, u.name, u.email, u.totp_enabled, r.name as role, b.name as customer,
+        "select m.id, m.user_id, m.role_id, m.active, m.party_id, m.created_at, u.name, u.email, u.totp_enabled, u.managed_by = app_tenant() as managed, u.auth_source, r.name as role, b.name as customer,
                 (select max(s.last_seen_at) from sessions s where s.user_id = u.id) as last_seen
          from memberships m join users u on u.id = m.user_id join roles r on r.id = m.role_id left join business_accounts b on b.id = m.party_id
          where m.tenant_id = app_tenant() order by (m.party_id is not null), lower(u.name)",
@@ -46,11 +47,11 @@ pub async fn list(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>> {
     let mut rows = vec![];
     for p in &people {
         let user: Uuid = p.get("user_id");
-        let shared = companies_of(&mut tx, &ctx, user).await? > 1;
-        rows.push(json!({"id": p.get::<Uuid, _>("id"), "user_id": user, "name": p.get::<String, _>("name"), "email": p.get::<String, _>("email"), "role_id": p.get::<Uuid, _>("role_id"), "role": p.get::<String, _>("role"), "active": p.get::<bool, _>("active"), "customer": p.get::<Option<String>, _>("customer"), "two_factor": p.get::<bool, _>("totp_enabled"), "last_seen": p.get::<Option<chrono::DateTime<chrono::Utc>>, _>("last_seen"), "shared": shared, "you": user == ctx.user_id}));
+        let shared = companies_of(&mut tx, &ctx, user).await? > 1 && !crate::identity::controls_account(&st, &ctx, user).await?;
+        rows.push(json!({"managed": p.get::<Option<bool>, _>("managed").unwrap_or(false), "signs_in_with": p.get::<String, _>("auth_source"), "id": p.get::<Uuid, _>("id"), "user_id": user, "name": p.get::<String, _>("name"), "email": p.get::<String, _>("email"), "role_id": p.get::<Uuid, _>("role_id"), "role": p.get::<String, _>("role"), "active": p.get::<bool, _>("active"), "customer": p.get::<Option<String>, _>("customer"), "two_factor": p.get::<bool, _>("totp_enabled"), "last_seen": p.get::<Option<chrono::DateTime<chrono::Utc>>, _>("last_seen"), "shared": shared, "you": user == ctx.user_id}));
     }
     let invites: Vec<Value> = sqlx::query_scalar(
-        "select jsonb_build_object('id', i.id, 'email', i.email, 'name', i.name, 'role', r.name, 'expires_at', i.expires_at, 'customer', b.name) from invites i join roles r on r.id = i.role_id left join business_accounts b on b.id = i.party_id where i.accepted_at is null and i.expires_at > now() order by i.email",
+        "select jsonb_build_object('id', i.id, 'email', i.email, 'name', i.name, 'role', r.name, 'expires_at', i.expires_at, 'customer', b.name, 'role_id', i.role_id, 'branch_ids', i.branch_ids) from invites i join roles r on r.id = i.role_id left join business_accounts b on b.id = i.party_id where i.accepted_at is null and i.expires_at > now() order by i.email",
     )
     .fetch_all(&mut *tx)
     .await?;
@@ -89,7 +90,7 @@ pub async fn edit(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>, Js
     let renames = name.is_some_and(|n| n != m.get::<String, _>("name"));
     let moves = email.as_deref().is_some_and(|e| e != m.get::<String, _>("email").to_lowercase());
     if renames || moves {
-        only_here(&mut tx, &ctx, user).await?;
+        only_here(&st, &ctx, user).await?;
     }
     if renames {
         let n = name.unwrap_or_default();
@@ -159,13 +160,33 @@ pub async fn leave_company(c: &mut PgConnection, ctx: &Ctx, id: Uuid, user: Uuid
     Ok(())
 }
 
+#[derive(Deserialize)]
+pub struct EditInvite {
+    pub role_id: Uuid,
+    pub name: Option<String>,
+    pub branch_ids: Vec<Uuid>,
+}
+
+/// What someone will get can be changed right up until they accept.
+pub async fn edit_invite(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>, Json(b): Json<EditInvite>) -> Result<Json<Value>> {
+    ctx.need("admin.write")?;
+    let mut tx = ctx.begin(&st).await?;
+    let done = sqlx::query("update invites set role_id = $2, name = $3, branch_ids = $4 where id = $1 and accepted_at is null").bind(id).bind(b.role_id).bind(b.name.as_deref().map(str::trim).filter(|n| !n.is_empty())).bind(&b.branch_ids).execute(&mut *tx).await?;
+    if done.rows_affected() == 0 {
+        return Err(crate::error::AppError::NotFound);
+    }
+    gl::audit(&mut tx, &ctx, "invites", Some(id), "edit", None, Some(&json!({"role_id": b.role_id}))).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"ok": true})))
+}
+
 /// A link for them to choose a new password, emailed if mail is set up. It's for them, so nobody sees their password.
 pub async fn reset_password(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>) -> Result<Json<Value>> {
     ctx.need("admin.write")?;
     let mut tx = ctx.begin(&st).await?;
     let m = member(&mut tx, id).await?;
     let user: Uuid = m.get("user_id");
-    only_here(&mut tx, &ctx, user).await?;
+    only_here(&st, &ctx, user).await?;
     if m.get::<bool, _>("sso_only") {
         return rule("This person signs in through your company's identity provider, so there's no password here to reset.");
     }
@@ -193,7 +214,7 @@ pub async fn reset_two_factor(ctx: Ctx, State(st): State<AppState>, Path(id): Pa
     let mut tx = ctx.begin(&st).await?;
     let m = member(&mut tx, id).await?;
     let user: Uuid = m.get("user_id");
-    only_here(&mut tx, &ctx, user).await?;
+    only_here(&st, &ctx, user).await?;
     sqlx::query("update users set totp_enabled = false, totp_secret_enc = null, totp_last_step = null where id = $1").bind(user).execute(&mut *tx).await?;
     sqlx::query("delete from recovery_codes where user_id = $1").bind(user).execute(&mut *tx).await?;
     sqlx::query("delete from sessions where user_id = $1").bind(user).execute(&mut *tx).await?;

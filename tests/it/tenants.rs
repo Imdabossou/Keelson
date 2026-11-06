@@ -561,7 +561,7 @@ async fn inside_a_company_you_only_ever_see_that_company() {
     assert_eq!(staff, staff_before.as_i64().unwrap() + 1, "this company's people, not everyone's elsewhere");
     let people = c.get("/api/admin/users").await["people"].as_array().unwrap().len();
     assert_eq!(people as i64, staff, "listed once each, despite the copy");
-    // The people page still knows who else is in another company, as that changes what may be done to them.
+    // You look after every company you're in here, so nothing about your own account is off limits.
     let shared = c.get("/api/admin/users").await["people"].as_array().unwrap().iter().find(|p| p["you"] == true).unwrap()["shared"].clone();
-    assert_eq!(shared, true);
+    assert_eq!(shared, false);
 }

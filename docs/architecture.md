@@ -192,3 +192,15 @@ Because ids repeat between a company and its copy, a join on id alone no longer 
 
 A copy can never be made production: it holds real customers from the day it was copied and would start sending to them. Deleting is for test companies only, and removes rows table by table for the same reason, as with triggers off foreign keys don't cascade.
 
+## Managed people and guests
+
+An account belongs to one person across every company they join, so what an administrator can do to it matters. `users.managed_by` marks an account as a company's own, and only ever happens on a domain that company has proved it owns: `domain_claims` holds each company's claim and its token, published as a TXT record and checked over DNS over HTTPS, and `managed_domains` holds the one company that won. On a self-hosted server, the person running it is trusted and the check is skipped. Public mail services can't be claimed, and addresses on a held domain can't sign themselves up.
+
+Changes to an account (`identity::controls_account`) are allowed only to someone who administers every company that person is in. Otherwise resetting a password in one company would open another. An existing account is never turned into a managed one by adding it; it has to be invited.
+
+`auth_source` says how someone signs in: `password`, `sso` or `ldap`. A directory person's password is checked by binding to the directory as them, and is never stored; an empty password is refused first, because directories treat that as an anonymous success. An import reads the directory again rather than trusting what the browser sent back, and the role comes from `ldap_role_maps`, the default, or what the administrator chose. Importing is on request, not on a schedule yet.
+
+## Roles
+
+A role is a list of rights: `sales.read`, `sales.*`, `screen:items=view`, `report:ar_aging=none`, `field:employees.annual_salary=none`, `companies.create`, or `*`. People never see this form: the roles screen chooses them and saves them together. The server refuses a right that doesn't exist (`crud::check_rights`). Standard roles can't be deleted, and the one with `*` can't be narrowed or renamed.
+

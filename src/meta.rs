@@ -3359,7 +3359,7 @@ fn all() -> Vec<Res> {
         search: vec!["email"],
         can_create: false,
         can_edit: false,
-        hidden: vec!["token_hash"],
+        hidden: vec!["token_hash", "branch_ids"],
         fields: vec![
             text("name", "Name").ro().ls(),
             text("email", "Email").ro().ls(),

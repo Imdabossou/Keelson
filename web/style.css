@@ -628,3 +628,17 @@ table.sized td, table.sized th { max-width: none; overflow: hidden; text-overflo
   .role-work { grid-template-columns: minmax(0, 1fr); }
   .role-rail { border-right: 0; border-bottom: 1px solid var(--line); max-height: 220px; overflow-y: auto; }
 }
+
+/* Managed people and guests. */
+.person-kind { min-height: 40px; margin: 8px 0 0; color: var(--muted); font-size: 13px; }
+/* Kept in the layout so the form doesn't shift as an address is typed. */
+.unused { visibility: hidden; }
+.branch-picks { display: flex; flex-wrap: wrap; gap: 4px 14px; }
+.domain-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.domain-row .secret { flex-basis: 100%; }
+.map-row { display: grid; grid-template-columns: minmax(0, 1fr) 200px auto; gap: 8px; margin-bottom: 6px; }
+.ldap-actions { margin-top: 12px; }
+.import-check td { height: auto; padding: 5px 10px; }
+.bad-row td { color: var(--error); }
+.quiet-row td { color: var(--muted); }
+.gone-row { display: flex; margin: 4px 0; }
