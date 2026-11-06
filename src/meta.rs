@@ -3333,8 +3333,8 @@ fn all() -> Vec<Res> {
     // ---------- Administration
     v.push(Res {
         search: vec!["name"],
-        hidden: vec!["builtin"],
-        fields: vec![text("name", "Name").req().ls(), f("perms", "Permissions", "tags").req().ls()],
+        hidden: vec![],
+        fields: vec![text("name", "Name").req().ls(), f("perms", "Permissions", "tags"), f("builtin", "Standard role", "bool").ro().ls()],
         edit_when: vec![],
         ..base("roles", "Roles", "Role", "admin", "roles", "name", "name")
     });

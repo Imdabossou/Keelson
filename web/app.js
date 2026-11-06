@@ -1293,7 +1293,6 @@ async function recordScreen(r, id) {
     linesPanel, totals,
   ];
   if (!isNew && r.name === 'workflows') parts.push(workflowDiagram(rec));
-  if (!isNew && r.name === 'roles') parts.push(accessPanel(rec));
   if (!isNew && r.name === 'sales_orders') parts.push(orderStockPanel(id));
   if (!isNew) parts.push(isDoc ? null : relatedPanel(r, id), activityPanel(r, id), h('div', { class: 'files-gap' }, filesPanel(r, id)));
   if (!isNew && staged) parts.unshift(stagePanel(r, id));
@@ -2479,37 +2478,131 @@ async function systemScreen() {
 }
 
 // Rights screen by screen. A right set here beats the module's, and an administration screen can only be narrowed.
-function accessPanel(rec) {
-  const body = h('div', {});
-  const LEVELS = [['', 'As the module says'], ['none', 'No access'], ['view', 'View only'], ['edit', 'View and edit'], ['full', 'Everything']];
-  let perms = [...(rec.perms || [])];
-  const levelOf = (kind, name) => { const prefix = `${kind}:${name}=`; const f = perms.find((p) => p.startsWith(prefix)); return f ? f.slice(prefix.length) : ''; };
-  const save = guard(async () => { await api('PUT', `/r/roles/${rec.id}`, { perms }); setMsg('Saved.', 'ok'); });
-  const pick = (kind, name, title, options) => h('tr', {}, h('td', {}, title), h('td', {}, h('select', { 'aria-label': `Rights on ${title}`, onchange: (e) => {
-    const prefix = `${kind}:${name}=`;
-    perms = perms.filter((p) => !p.startsWith(prefix));
-    if (e.target.value) perms.push(prefix + e.target.value);
-    save();
-  } }, options.map(([v, t]) => h('option', { value: v, selected: levelOf(kind, name) === v }, t)))));
-  const groups = state.meta.modules.map((mod) => {
-    const screens = state.meta.resources.filter((x) => x.module === mod.key && x.nav);
-    const reps = state.meta.reports.filter((x) => x.module === mod.key);
-    if (!screens.length && !reps.length) return null;
-    return h('details', { class: 'access-group' }, h('summary', {}, navTitle(mod.key, mod.title)),
-      h('table', { class: 'access' }, h('tbody', {}, screens.map((x) => pick('screen', x.name, x.title, mod.key === 'admin' ? LEVELS.slice(0, 2) : LEVELS)),
-        reps.map((x) => pick('report', x.name, `${x.title} (report)`, [['', 'As the module says'], ['none', 'No access'], ['view', 'Can run']])))));
-  });
-  body.append(...groups.filter(Boolean));
-  // Fields, one screen at a time: there are thousands of them across all the screens.
-  const fieldRows = h('div', { class: 'access-fields' });
-  const fieldsOf = (x) => {
-    if (!x) { fieldRows.replaceChildren(); return; }
-    fieldRows.replaceChildren(h('table', { class: 'access' }, h('tbody', {}, [...x.fields, ...(x.lines ? x.lines.fields.map((l) => ({ ...l, label: `${l.label} (on lines)` })) : [])].map((f) => pick('field', `${x.name}.${f.name}`, f.label, [['', 'As the screen says'], ['view', 'Read only'], ['none', 'Hidden']])))));
+// ---------- what a role may do
+// Everything here is chosen, never typed, and nothing is kept until Save. A role is stored as a list of rights:
+// `sales.read`, `sales.*`, `screen:items=view` and so on. This screen is the only thing most people should ever see of that.
+const MODULE_LEVELS = [['none', 'No access'], ['view', 'View'], ['edit', 'View and edit'], ['full', 'Everything, including posting and approving']];
+const LEVEL_WORDS = { none: 'No access', view: 'View', edit: 'View and edit', full: 'Everything', custom: 'Custom', every: 'Everything' };
+const SCREEN_LEVELS = [['none', 'No access'], ['view', 'View only'], ['edit', 'View and edit'], ['full', 'Everything']];
+
+async function roleEditor(r, which, query) {
+  const started = renderToken;
+  const isNew = which === 'new';
+  const [rec, list] = await Promise.all([isNew ? null : api('GET', `/r/roles/${which}`), api('GET', '/r/roles?limit=200&sort=name')]);
+  if (started !== renderToken) return;
+  const from = query.get ? query.get('from') : null;
+  const source = from ? list.rows.find((x) => x.id === from) : null;
+  const write = canRes(r, 'write');
+  const fixed = !!(rec && rec.builtin && (rec.perms || []).includes('*'));
+  const editable = write && !fixed;
+  let name = rec ? rec.name : (source ? `${source.name} copy` : '');
+  let perms = new Set((rec || source || { perms: [] }).perms || []);
+  const modules = state.meta.modules.map((m) => ({ ...m, screens: state.meta.resources.filter((x) => x.module === m.key && x.nav), reports: state.meta.reports.filter((x) => x.module === m.key) })).filter((m) => m.screens.length || m.reports.length);
+  let current = modules[0];
+  let fieldsFor = null;
+  let find = '';
+  const save = h('button', { class: 'primary', disabled: true }, isNew ? 'Create role' : 'Save role');
+  const changed = () => { state.dirty = true; save.disabled = !editable; };
+  const everything = () => perms.has('*');
+  const moduleLevel = (key) => {
+    if (everything() || perms.has(`${key}.*`)) return 'full';
+    const ops = ['read', 'write', 'post', 'delete'].filter((o) => perms.has(`${key}.${o}`));
+    const shown = ops.join();
+    return shown === '' ? 'none' : shown === 'read' ? 'view' : shown === 'read,write' ? 'edit' : 'custom';
   };
-  const screensForFields = state.meta.resources.filter((x) => x.nav && x.module !== 'admin');
-  const fieldScreen = h('select', { 'aria-label': 'Screen for field rules', onchange: (e) => fieldsOf(screensForFields.find((x) => x.name === e.target.value)) }, h('option', { value: '' }, 'Choose a screen'), screensForFields.map((x) => h('option', { value: x.name }, x.title)));
-  body.append(h('h3', { class: 'builder-head' }, 'Fields on a screen'), fieldScreen, fieldRows);
-  return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Access by screen')), h('div', { class: 'panel-body' }, body));
+  const setModule = (key, level) => {
+    for (const o of ['read', 'write', 'post', 'delete', '*']) perms.delete(`${key}.${o}`);
+    if (level === 'view') perms.add(`${key}.read`);
+    if (level === 'edit') { perms.add(`${key}.read`); perms.add(`${key}.write`); }
+    if (level === 'full') perms.add(`${key}.*`);
+  };
+  const rightOf = (kind, n) => { const prefix = `${kind}:${n}=`; const f = [...perms].find((p) => p.startsWith(prefix)); return f ? f.slice(prefix.length) : ''; };
+  const setRight = (kind, n, level) => { const prefix = `${kind}:${n}=`; [...perms].filter((p) => p.startsWith(prefix)).forEach((p) => perms.delete(p)); if (level) perms.add(prefix + level); };
+  const exceptions = (m) => m.screens.filter((x) => rightOf('screen', x.name)).length + m.reports.filter((x) => rightOf('report', x.name)).length
+    + [...perms].filter((p) => m.screens.some((x) => p.startsWith(`field:${x.name}.`))).length;
+
+  const rail = h('nav', { class: 'role-rail', 'aria-label': 'Areas' });
+  const pane = h('div', { class: 'role-pane' });
+  const drawRail = () => rail.replaceChildren(...modules.map((m) => {
+    const level = moduleLevel(m.key);
+    const extra = exceptions(m);
+    return h('button', { type: 'button', class: `role-area level-${level}${m === current ? ' on' : ''}`, 'aria-current': m === current ? 'true' : null, onclick: () => { current = m; fieldsFor = null; find = ''; draw(); } },
+      icon(m.key), h('span', { class: 'role-area-name' }, m.title), h('span', { class: 'role-area-level' }, LEVEL_WORDS[level], extra ? `, ${extra} set separately` : ''));
+  }));
+  const rowSelect = (label, value, inherited, options, onChange) => h('select', { 'aria-label': label, disabled: !editable || everything(), onchange: (e) => { onChange(e.target.value); changed(); drawRail(); } },
+    h('option', { value: '', selected: !value }, `Same as the area (${inherited})`), options.map(([v, t]) => h('option', { value: v, selected: value === v }, t)));
+  const screenRow = (m, x) => {
+    const inherited = LEVEL_WORDS[moduleLevel(m.key)];
+    const options = m.key === 'admin' ? SCREEN_LEVELS.slice(0, 1) : SCREEN_LEVELS;
+    const fieldCount = [...perms].filter((p) => p.startsWith(`field:${x.name}.`)).length;
+    return [h('tr', {}, h('td', {}, x.title),
+      h('td', {}, rowSelect(`Rights on ${x.title}`, rightOf('screen', x.name), inherited, options, (v) => setRight('screen', x.name, v))),
+      h('td', { class: 'n' }, m.key === 'admin' ? null : h('button', { class: 'mini', type: 'button', 'aria-expanded': String(fieldsFor === x.name), onclick: () => { fieldsFor = fieldsFor === x.name ? null : x.name; draw(); } }, fieldCount ? `Fields (${fieldCount} set)` : 'Fields'))),
+    fieldsFor === x.name ? h('tr', { class: 'role-fields' }, h('td', { colspan: 3 }, h('table', {}, h('tbody', {},
+      [...x.fields, ...(x.lines ? x.lines.fields.map((l) => ({ ...l, label: `${l.label} (on lines)` })) : [])].map((f) => h('tr', {}, h('td', {}, f.label),
+        h('td', {}, h('select', { 'aria-label': `Rights on ${f.label}`, disabled: !editable || everything(), onchange: (e) => { setRight('field', `${x.name}.${f.name}`, e.target.value); changed(); drawRail(); } },
+          [['', 'Same as the screen'], ['none', 'Hidden'], ['view', 'Can see, not change']].map(([v, t]) => h('option', { value: v, selected: rightOf('field', `${x.name}.${f.name}`) === v }, t)))))))))) : null].filter(Boolean);
+  };
+  const draw = () => {
+    drawRail();
+    const m = current;
+    const at = modules.indexOf(m);
+    const level = moduleLevel(m.key);
+    const term = find.trim().toLowerCase();
+    const screens = m.screens.filter((x) => !term || x.title.toLowerCase().includes(term));
+    const reports = m.reports.filter((x) => !term || x.title.toLowerCase().includes(term));
+    pane.replaceChildren(
+      h('div', { class: 'panel-head' }, h('h2', { class: 'role-pane-title' }, icon(m.key), m.title),
+        h('div', { class: 'role-step' },
+          h('button', { class: 'mini', type: 'button', disabled: at === 0, onclick: () => { current = modules[at - 1]; fieldsFor = null; find = ''; draw(); } }, 'Previous area'),
+          h('button', { class: 'mini', type: 'button', disabled: at === modules.length - 1, onclick: () => { current = modules[at + 1]; fieldsFor = null; find = ''; draw(); } }, 'Next area'))),
+      h('div', { class: 'panel-body' },
+        h('fieldset', { class: 'role-levels', disabled: !editable || everything() }, h('legend', {}, `Across ${m.title}`),
+          [...(m.key === 'admin' ? MODULE_LEVELS.slice(0, 3) : MODULE_LEVELS), ...(level === 'custom' ? [['custom', `Custom: ${['read', 'write', 'post', 'delete'].filter((o) => perms.has(`${m.key}.${o}`)).join(', ')}`]] : [])].map(([v, t]) => h('label', { class: 'role-level' },
+            h('input', { type: 'radio', name: `area-${m.key}`, value: v, checked: level === v, onchange: () => { setModule(m.key, v); changed(); draw(); } }), t))),
+        m.key === 'admin' ? h('div', { class: 'field check' }, h('input', { type: 'checkbox', id: 'may-start', checked: perms.has('companies.create'), disabled: !editable || everything(), onchange: (e) => { if (e.target.checked) perms.add('companies.create'); else perms.delete('companies.create'); changed(); } }), h('label', { for: 'may-start' }, 'Can start new companies')) : null,
+        m.screens.length + m.reports.length > 8 ? h('input', { type: 'search', class: 'role-find', placeholder: `Find in ${m.title}`, 'aria-label': `Find in ${m.title}`, value: find, oninput: (e) => { find = e.target.value; const pos = e.target.selectionStart; draw(); const box = pane.querySelector('.role-find'); box.focus(); box.setSelectionRange(pos, pos); } }) : null),
+      screens.length ? h('div', { class: 'table-wrap' }, h('table', { class: 'access' }, h('thead', {}, h('tr', {}, h('th', {}, 'Page'), h('th', {}, 'Access'), h('th', {}))), h('tbody', {}, screens.flatMap((x) => screenRow(m, x))))) : null,
+      reports.length ? h('div', { class: 'table-wrap' }, h('table', { class: 'access' }, h('thead', {}, h('tr', {}, h('th', {}, 'Report'), h('th', {}, 'Access'), h('th', {}))), h('tbody', {}, reports.map((x) => h('tr', {}, h('td', {}, x.title),
+        h('td', {}, rowSelect(`Rights on ${x.title} (report)`, rightOf('report', x.name), LEVEL_WORDS[level], [['none', 'No access'], ['view', 'Can run']], (v) => setRight('report', x.name, v))), h('td', {})))))) : null);
+    fullBox.checked = everything();
+    workspace.classList.toggle('all-allowed', everything());
+  };
+  const fullBox = h('input', { type: 'checkbox', id: 'role-everything', disabled: !editable, checked: everything(), onchange: (e) => { if (e.target.checked) perms.add('*'); else perms.delete('*'); changed(); draw(); } });
+  const nameBox = h('input', { type: 'text', id: 'role-name', value: name, disabled: !editable || fixed, maxlength: 120, oninput: (e) => { name = e.target.value; changed(); } });
+  const workspace = h('div', { class: 'panel role-work' }, rail, pane);
+  save.onclick = guard(async () => {
+    const body = { name, perms: [...perms] };
+    if (isNew) {
+      const made = await api('POST', '/r/roles', body);
+      state.dirty = false;
+      go(`#/r/roles/${made.id}`);
+    } else {
+      await api('PUT', `/r/roles/${which}`, { ...body, version: rec.version });
+      state.dirty = false;
+      await render();
+      setMsg('Saved.', 'ok');
+    }
+  });
+  const others = list.rows.filter((x) => !rec || x.id !== rec.id);
+  const top = h('div', { class: 'panel' }, h('div', { class: 'panel-body role-top' },
+    h('div', { class: 'field' }, h('label', { for: 'role-name' }, 'Name', h('span', { class: 'req' }, ' *')), nameBox),
+    isNew ? h('div', { class: 'field' }, h('label', { for: 'role-from' }, 'Start from'), h('select', { id: 'role-from', onchange: (e) => {
+      const from = list.rows.find((x) => x.id === e.target.value);
+      perms = new Set(from ? from.perms : []);
+      changed();
+      draw();
+    } }, h('option', { value: '' }, 'Nothing: no access to anything'), others.map((x) => h('option', { value: x.id, selected: source && source.id === x.id }, x.name)))) : null,
+    h('div', { class: 'field check role-all' }, fullBox, h('label', { for: 'role-everything' }, 'Everything in every area')),
+    fixed ? h('p', { class: 'doc-note' }, 'This standard role can always do everything, so a company can never lock itself out. To make something narrower, copy it.') : null,
+    rec && rec.builtin && !fixed ? h('p', { class: 'doc-note' }, 'This is a standard role. You can change what it allows, but it can\'t be deleted.') : null));
+  draw();
+  const actions = [
+    !isNew && write ? h('button', { onclick: () => go(`#/r/roles/new?from=${which}`) }, 'Copy') : null,
+    !isNew && write && !rec.builtin ? h('button', { class: 'danger', onclick: guard(async () => { if (!confirm(`Delete the role ${rec.name}?`)) return; await api('DELETE', `/r/roles/${which}`); state.dirty = false; go('#/r/roles'); }) }, 'Delete') : null,
+    editable ? save : null,
+  ].filter(Boolean);
+  shell([top, workspace], { title: isNew ? 'New role' : rec.name, back: '#/r/roles', actions });
 }
 
 async function groupScreen() {
@@ -3210,6 +3303,7 @@ async function render() {
     if (seg[0] === 'r') {
       const r = res(seg[1]);
       if (!r) return notFound();
+      if (seg[2] && r.name === 'roles') return await roleEditor(r, seg[2], query);
       if (seg[2]) return await recordScreen(r, seg[2]);
       return await listScreen(r, query);
     }

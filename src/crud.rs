@@ -804,6 +804,9 @@ pub async fn create(ctx: Ctx, State(st): State<AppState>, Path(name): Path<Strin
     if !r.can_create {
         return rule(format!("{} are not created directly.", r.title));
     }
+    if r.name == "roles" {
+        check_rights(body.get("perms"))?;
+    }
     let body = body_map(body)?;
     let mut tx = ctx.begin(&st).await?;
     guard_admin_write(&ctx, r, &body)?;
@@ -834,6 +837,28 @@ fn guard_admin_write(ctx: &Ctx, r: &Res, body: &Map<String, Value>) -> Result<()
 }
 
 /// Saving a role or user must never leave a company without an administrator.
+/// A role's rights have to be ones that exist, however they arrive. A mistyped right would otherwise do nothing, silently.
+fn check_rights(perms: Option<&Value>) -> Result<()> {
+    let Some(rights) = perms else { return Ok(()) };
+    let Some(rights) = rights.as_array() else { return rule("A role's rights must be a list.") };
+    let area = |m: &str| crate::meta::MODULES.iter().any(|(k, _)| *k == m) || m == "portal";
+    for right in rights {
+        let p = right.as_str().unwrap_or_default();
+        let ok = match p.split_once(':') {
+            _ if p == "*" || p == "companies.create" => true,
+            Some(("screen", rest)) => rest.split_once('=').is_some_and(|(s, l)| crate::meta::RESOURCES.iter().any(|r| r.name == s) && matches!(l, "none" | "view" | "edit" | "full")),
+            Some(("report", rest)) => rest.split_once('=').is_some_and(|(s, l)| crate::meta::REPORTS.iter().any(|r| r.name == s) && matches!(l, "none" | "view")),
+            Some(("field", rest)) => rest.split_once('=').is_some_and(|(s, l)| s.split_once('.').is_some_and(|(res, _)| crate::meta::RESOURCES.iter().any(|r| r.name == res)) && matches!(l, "none" | "view")),
+            Some(_) => false,
+            None => p.split_once('.').is_some_and(|(m, op)| area(m) && matches!(op, "read" | "write" | "post" | "delete" | "*")),
+        };
+        if !ok {
+            return rule(format!("There is no such right as {p}."));
+        }
+    }
+    Ok(())
+}
+
 pub async fn ensure_admin_remains(c: &mut PgConnection) -> Result<()> {
     let n: i64 = sqlx::query_scalar(
         "select count(*) from memberships m join roles r on r.id = m.role_id where m.active and ('*' = any(r.perms) or 'admin.*' = any(r.perms))",
@@ -864,6 +889,14 @@ pub async fn update(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Path
         return rule(format!("This {} can no longer be edited.", r.singular.to_lowercase()));
     }
     let before = read_row(&mut tx, r, id).await?;
+    if r.name == "roles" {
+        check_rights(body.get("perms"))?;
+        // The one role that can do everything stays that way, so a company can always get back in.
+        let everything = before["perms"].as_array().is_some_and(|p| p.iter().any(|x| x == "*"));
+        if before["builtin"] == true && everything && (body.get("perms").is_some_and(|p| p != &before["perms"]) || body.get("name").is_some_and(|n| n != &before["name"])) {
+            return rule("This standard role can always do everything. To make something narrower, copy it.");
+        }
+    }
     if r.name == "email_templates" && body.get("is_default") == Some(&Value::Bool(true)) && let Some(resource) = body.get("resource").or(before.get("resource")).and_then(Value::as_str) {
         crate::emailing::take_over_default(&mut tx, resource, Some(id)).await?;
     }
@@ -904,6 +937,16 @@ pub async fn delete(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Path
     }
     let mut tx = ctx.begin(&st).await?;
     let before = read_row(&mut tx, r, id).await?;
+    if r.name == "roles" {
+        if before["builtin"] == true {
+            return rule("Standard roles can't be deleted.");
+        }
+        let people: i64 = sqlx::query_scalar("select count(*) from memberships where role_id = $1").bind(id).fetch_one(&mut *tx).await?;
+        let waiting: i64 = sqlx::query_scalar("select count(*) from invites where role_id = $1 and accepted_at is null").bind(id).fetch_one(&mut *tx).await?;
+        if people + waiting > 0 {
+            return rule(format!("{} people have this role. Give them another first.", people + waiting));
+        }
+    }
     let status = before.get("status").and_then(Value::as_str);
     if !r.delete_when.is_empty() && !status.is_some_and(|s| r.delete_when.contains(&s)) {
         return rule(format!("This {} can no longer be deleted.", r.singular.to_lowercase()));

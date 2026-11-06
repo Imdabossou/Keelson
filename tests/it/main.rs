@@ -14,6 +14,7 @@ mod guided;
 mod jobs;
 mod limits;
 mod lists;
+mod roles;
 mod tenants;
 mod themes;
 mod depth;

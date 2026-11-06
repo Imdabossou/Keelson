@@ -411,6 +411,39 @@ async function act(page, label, { dialog = false } = {}) {
   await page.waitForTimeout(400);
   console.log('group report drawn');
 
+  // A role is made by choosing, with one Save for all of it, and nothing typed from memory.
+  await page.goto(BASE + '/#/r/roles/new');
+  await page.waitForSelector('.role-work');
+  assert.strictEqual(await page.locator('input[placeholder*="gl.read"]').count(), 0, 'no typing in rights');
+  await page.fill('#role-name', 'Smoke clerk');
+  await page.locator('.role-area', { hasText: 'Sales' }).click();
+  await page.locator('.role-level', { hasText: 'View and edit' }).locator('input').check();
+  assert.ok((await page.locator('.role-area', { hasText: 'Sales' }).innerText()).includes('View and edit'), 'the side shows what was chosen');
+  await page.selectOption('select[aria-label="Rights on Sales orders"]', 'view');
+  const saveRoleBox = await page.locator('.bar-actions button.primary').boundingBox();
+  await page.locator('button', { hasText: 'Next area' }).click();
+  assert.strictEqual(await page.locator('.role-pane-title').innerText(), 'Purchasing', 'stepping through the areas in order');
+  assert.deepStrictEqual(await page.locator('.bar-actions button.primary').boundingBox(), saveRoleBox, 'Save stays put');
+  assert.strictEqual(await page.evaluate(() => fetch('/api/r/roles?q=Smoke%20clerk').then((r) => r.json()).then((d) => d.total)), 0, 'nothing is kept until Save');
+  await page.locator('.bar-actions button.primary').click();
+  await page.waitForFunction(() => location.hash.match(/roles\/[0-9a-f-]{36}/));
+  await page.waitForSelector('.role-work');
+  const saved = await page.evaluate(() => fetch('/api/r/roles?q=Smoke%20clerk').then((r) => r.json()).then((d) => d.rows[0].perms));
+  assert.deepStrictEqual(saved.sort(), ['sales.read', 'sales.write', 'screen:sales_orders=view'].sort());
+  assert.strictEqual(await page.locator('.bar-actions button.primary').isDisabled(), true, 'nothing to save yet');
+  await page.locator('.role-area', { hasText: 'Sales' }).click();
+  assert.strictEqual(await page.locator('select[aria-label="Rights on Sales orders"]').inputValue(), 'view', 'opens as it was saved');
+  await page.locator('.bar-actions button', { hasText: 'Delete' }).waitFor();
+  // Standard roles can't be deleted, and the one that can do everything can't be narrowed.
+  await page.goto(BASE + '/#/r/roles');
+  await page.waitForSelector('table.cards tbody tr');
+  await page.locator('table.cards tbody a.rec-link', { hasText: 'Administrator' }).click();
+  await page.waitForSelector('.role-work');
+  assert.strictEqual(await page.locator('.bar-actions button', { hasText: 'Delete' }).count(), 0);
+  assert.strictEqual(await page.locator('.bar-actions button', { hasText: 'Save role' }).count(), 0);
+  assert.strictEqual(await page.locator('#role-everything').isDisabled(), true);
+  console.log('roles are made by choosing');
+
   // A test company can't be mistaken for production, on any screen, in any theme.
   await page.goto(BASE + '/#/companies');
   await page.waitForSelector('#new-company-name');
