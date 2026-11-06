@@ -330,9 +330,9 @@ table.sized td, table.sized th { max-width: none; overflow: hidden; text-overflo
 @media (max-width: 640px) {
   table.cards thead { display: none; }
   .phone-filters { display: block; width: 100%; }
-  .phone-filters summary { list-style: none; cursor: pointer; display: inline-block; margin-bottom: 8px; }
+  .phone-filters summary { list-style: none; cursor: pointer; display: inline-flex; align-items: center; margin-bottom: 8px; }
   .phone-filters .field { display: block; }
-  .phone-filters input, .phone-filters select { display: block; width: 100%; height: 36px; flex: none; }
+  .toolbar .phone-filters input, .toolbar .phone-filters select { display: block; width: 100%; max-width: none; height: 36px; flex: none; }
   .phone-filters .filter-range { gap: 4px; }
   table.cards, table.cards tbody { display: block; }
   table.cards tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 12px; padding: 10px 12px; border-bottom: 1px solid var(--line); }
