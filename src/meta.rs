@@ -2337,6 +2337,29 @@ fn all() -> Vec<Res> {
     }));
     v.push(Res {
         search: vec!["code", "name"],
+        fields: vec![text("code", "Code").req().ls(), text("name", "Name").req().ls(), boolean("active", "Active").def("true").ls()],
+        ..base("ledgers", "Other ledgers", "Ledger", "gl", "ledgers", "code || ' ' || name", "code")
+    });
+    v.push(doc_status_rules(Res {
+        search: vec!["number", "description"],
+        number: Some(("ledger_adjustment", "ADJ-")),
+        fields: vec![
+            text("number", "Number").ro().ls(),
+            rf("ledger_id", "Ledger", "ledgers").req().ls(),
+            date("date", "Date").req().def("today").ls(),
+            text("description", "What it's for").ls(),
+            rf("reverses_id", "Reverses", "ledger_adjustments").ro(),
+            status(&["draft", "posted", "reversed"]),
+        ],
+        lines: Some(Lines { table: "ledger_adjustment_lines", fk: "adjustment_id", show_when: None, title: "Lines", fixed: false, fields: vec![rf("account_id", "Account", "accounts").req(), text("description", "Description"), money("debit", "Debit").def("0"), money("credit", "Credit").def("0")] }),
+        actions: vec![
+            act("post", "Post to this ledger", &["draft"], "gl.post").primary(),
+            act("reverse", "Reverse", &["posted"], "gl.post").confirm("Add a mirror image of this to the ledger?").params(vec![date("date", "Date").req().def("today")]),
+        ],
+        ..base("ledger_adjustments", "Ledger adjustments", "Ledger adjustment", "gl", "ledger_adjustments", "number", "date desc, number desc")
+    }));
+    v.push(Res {
+        search: vec!["code", "name"],
         fields: vec![text("code", "Code").req().ls(), text("name", "Name").req().ls()],
         ..base("skills", "Skills and licences", "Skill or licence", "service", "skills", "name", "name")
     });
@@ -3234,11 +3257,28 @@ fn all() -> Vec<Res> {
             date("disposed_on", "Disposed").ro(),
             status(&["active", "fully_depreciated", "disposed"]),
         ],
-        actions: vec![act("dispose", "Dispose", &["active", "fully_depreciated"], "assets.post")
+        hidden: vec!["depreciated_through"],
+        actions: vec![act("transfer", "Transfer to another class", &["active", "fully_depreciated"], "assets.post").params(vec![rf("class_id", "New class", "asset_classes").req(), date("date", "Date").req().def("today")]), act("split", "Split off a part", &["active", "fully_depreciated"], "assets.post").params(vec![text("code", "New asset's code").req(), text("name", "Name, blank for the same"), dec("percent", "Share to split off, %").req()]), act("dispose", "Dispose", &["active", "fully_depreciated"], "assets.post")
             .confirm("Dispose of this asset? Its cost and depreciation leave the ledger.")
             .params(vec![date("date", "Disposal date").req().def("today"), money("proceeds", "Proceeds"), rf("bank_account_id", "Paid into", "bank_accounts")])],
         collection_actions: vec![act("depreciate", "Run depreciation", &[], "assets.post").params(vec![date("through", "Through date").req().def("today")])],
         ..base("assets", "Fixed assets", "Fixed asset", "assets", "assets", "code || ' ' || name", "code")
+    });
+    v.push(Res {
+        search: vec!["code", "name"],
+        fields: vec![text("code", "Code").req().ls(), text("name", "Name").req().ls()],
+        collection_actions: vec![act("run", "Run a book", &[], "assets.post").params(vec![rf("book_id", "Book", "asset_books").req(), date("through", "Through date").req().def("today")])],
+        ..base("asset_books", "Other depreciation books", "Depreciation book", "assets", "asset_books", "code || ' ' || name", "code")
+    });
+    v.push(Res {
+        fields: vec![
+            rf("book_id", "Book", "asset_books").req().ls(),
+            rf("class_id", "Asset class", "asset_classes").req().ls(),
+            en("method", "Method", &["straight_line", "reducing_balance"]).def("reducing_balance").ls(),
+            int("useful_life_months", "Life in months, for straight line").def("60").ls(),
+            dec("annual_rate", "Yearly rate %, for reducing balance").ls(),
+        ],
+        ..base("asset_book_classes", "Book rules by class", "Book rule", "assets", "asset_book_classes", "method", "book_id")
     });
     // ---------- Customisation
     v.push(Res {
@@ -3448,6 +3488,9 @@ pub static REPORTS: LazyLock<Vec<Report>> = LazyLock::new(|| {
         rep("master_schedule", "Master schedule", "manufacturing", vec![date("from", "From").req().def("today"), int("months", "Months").def("6")]),
         rep("who_can_do", "Who can do a job", "service", vec![rf("order_id", "Service order", "service_orders").req(), date("date", "On").req().def("today")]),
         rep("due_soon", "Coming due", "service", vec![int("days", "Within this many days").def("30")]),
+        rep("ledger_trial_balance", "Trial balance with a ledger", "gl", vec![rf("ledger_id", "Ledger", "ledgers").req(), date("as_of", "As of").req().def("today")]),
+        rep("branch_balances", "Branches level", "gl", asof()),
+        rep("asset_book_register", "Assets in another book", "assets", vec![rf("book_id", "Book", "asset_books").req(), date("as_of", "As of").req().def("today")]),
         rep("job_cost", "Job cost", "projects", vec![rf("project_id", "Project", "projects").req()]),
         rep("pipeline", "Sales pipeline", "crm", vec![]),
         rep("mrp", "Material requirements", "manufacturing", vec![]),

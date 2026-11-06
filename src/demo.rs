@@ -225,6 +225,9 @@ pub async fn seed(state: &AppState, email: &str, password: &str) -> Result<()> {
     let job = mk(c, &ctx, "service_orders", json!({"party_id":cust[2].0,"equipment_id":boiler,"warehouse_id":main,"priority":"high","description":"Two shelves have dropped on their brackets","lines":[{"item_id":fitting,"qty":"1"}]})).await?;
     act(c, &ctx, "service_orders", job, "open", Value::Null).await?;
     let start = chrono::Utc::now() + Duration::days(2);
+    // Other books to look at: a management ledger with an adjustment, and a tax view of the assets.
+    mk(c, &ctx, "ledgers", json!({"code":"MGMT","name":"Management accounts"})).await?;
+    mk(c, &ctx, "asset_books", json!({"code":"TAX","name":"Tax view"})).await?;
     mk(c, &ctx, "service_appointments", json!({"order_id":job,"employee_id":ben,"starts_at":start,"ends_at":start + Duration::hours(3),"notes":"Bring brackets"})).await?;
 
     sqlx::query("update tenants set doc_address = 'Unit 4, Quayside Works\nHarbour Road\nFalmouth TR11 2AB', doc_phone = '01326 555 014', doc_email = 'accounts@harbourvale.example', doc_tax_number = 'GB 123 4567 89', doc_bank_details = 'Bank transfer to Harbour & Vale Joinery Ltd, sort code 00-00-00, account 12345678. Please quote the invoice number.', doc_footer = 'Harbour & Vale Joinery Ltd. Registered in England and Wales, company number 01234567.' where id = $1").bind(tenant).execute(&mut *c).await?;

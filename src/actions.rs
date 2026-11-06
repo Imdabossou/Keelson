@@ -428,6 +428,16 @@ pub async fn dispatch(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action
         ("project_submittals", "resubmit") => crate::jobs::resubmit(c, id).await?,
         ("projects", "new_from_template") => return Ok(go("projects", crate::jobs::from_template(c, ctx, id, p).await?)),
         ("service_templates", "create_order") => return Ok(go("service_orders", crate::fieldwork::create_from_template(c, ctx, id, p).await?)),
+        ("ledger_adjustments", "post") => crate::books::post_adjustment(c, id).await?,
+        ("ledger_adjustments", "reverse") => {
+            crate::books::reverse_adjustment(c, id, p_date(p, "date")?).await?;
+        }
+        ("assets", "transfer") => crate::books::transfer_asset(c, ctx, id, p_uuid(p, "class_id")?, p_date(p, "date")?).await?,
+        ("assets", "split") => {
+            let percent = p_dec(p, "percent")?.unwrap_or_default();
+            let text = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+            return Ok(go("assets", crate::books::split_asset(c, ctx, id, &text("code"), &text("name"), percent).await?));
+        }
         ("disassemblies", "release") => crate::planning::release_disassembly(c, ctx, id).await?,
         ("holiday_requests", "approve") => crate::people::approve_holiday(c, ctx, id).await?,
         ("holiday_requests", "decline") => crate::people::decline_holiday(c, ctx, id).await?,
@@ -549,6 +559,7 @@ pub async fn dispatch_collection(c: &mut PgConnection, ctx: &Ctx, res: &str, act
             let months = p.get("months").and_then(|v| v.as_str().map(str::to_string).or_else(|| Some(v.to_string()))).and_then(|s| s.parse().ok()).filter(|m| (1..=36).contains(m)).unwrap_or(6);
             crate::planning::plan_production(c, ctx, p_date(p, "from")?, months, p_uuid(p, "warehouse_id")?).await
         }
+        ("asset_books", "run") => crate::books::run_book(c, ctx, p_uuid(p, "book_id")?, p_date(p, "through")?).await,
         ("maintenance_plans", "run_due") => crate::fieldwork::run_due(c, ctx, p_date(p, "through")?).await,
         ("non_working_days", "load_bank_holidays") => crate::people::load_bank_holidays(c, p.get("region").and_then(Value::as_str).unwrap_or("")).await,
         ("pick_waves", "create") => operations::create_wave(c, p_uuid(p, "warehouse_id")?, p_date(p, "date")?).await,
@@ -1336,7 +1347,7 @@ fn month_end(y: i32, m: u32) -> NaiveDate {
 pub async fn depreciate(c: &mut PgConnection, ctx: &Ctx, through: NaiveDate) -> Result<String> {
     let assets = sqlx::query(
         "select a.id, a.code, a.acquired_on, a.cost, a.salvage, a.accumulated, k.method, k.useful_life_months, k.annual_rate, k.accumulated_account_id, k.expense_account_id,
-                (select max(period_end) from depreciation_entries d where d.asset_id = a.id) as last
+                coalesce((select max(period_end) from depreciation_entries d where d.asset_id = a.id), a.depreciated_through) as last
          from assets a join asset_classes k on k.id = a.class_id where a.status = 'active' order by a.code for update of a",
     )
     .fetch_all(&mut *c)

@@ -115,6 +115,29 @@ pub struct Journal<'a> {
     pub lines: Vec<Line>,
 }
 
+/// A company can keep each branch's books level. A journal across branches gets a line per branch on the balancing account,
+/// so each one nets to nothing while the journal as a whole is unchanged. Anything with one branch or none has nothing to do.
+async fn balance_branches(c: &mut PgConnection, lines: &mut Vec<Line>) -> Result<()> {
+    let mut by: std::collections::BTreeMap<Option<Uuid>, Decimal> = Default::default();
+    for l in lines.iter() {
+        *by.entry(l.branch).or_default() += l.amount;
+    }
+    if by.keys().filter(|b| b.is_some()).count() < 2 {
+        return Ok(());
+    }
+    let on: bool = sqlx::query_scalar("select balance_branches from tenants where id = app_tenant()").fetch_one(&mut *c).await?;
+    if !on {
+        return Ok(());
+    }
+    let account = crate::treasury::account_for(c, "branch_balancing", "1950", "Between branches", "asset", "Other assets").await?;
+    for (branch, net) in by {
+        if !net.is_zero() {
+            lines.push(Line::new(account, -net).desc("Between branches").branch(branch));
+        }
+    }
+    Ok(())
+}
+
 /// Rounds, drops empty lines and posts. Returns None when there is nothing to post.
 pub async fn post(c: &mut PgConnection, ctx: &Ctx, j: Journal<'_>) -> Result<Option<Uuid>> {
     let mut lines: Vec<Line> = j
@@ -138,6 +161,7 @@ pub async fn post(c: &mut PgConnection, ctx: &Ctx, j: Journal<'_>) -> Result<Opt
         let acct = default_account(c, "rounding").await?;
         lines.push(Line::new(acct, -diff).desc("Rounding"));
     }
+    balance_branches(c, &mut lines).await?;
     let number = next_number(c, "journal", "JE-").await?;
     let id: Uuid = sqlx::query_scalar(
         "insert into journals (number, date, description, source, source_id, posted_by)
@@ -244,6 +268,15 @@ pub async fn post_manual(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()
     .await?;
     if let Some(a) = inactive {
         return rule(format!("Account {a} is inactive."));
+    }
+    // Keying a journal across branches gets the same balancing lines as anything else.
+    let existing = sqlx::query("select branch_id, debit - credit as amount from journal_lines where journal_id = $1").bind(id).fetch_all(&mut *c).await?;
+    let mut lines: Vec<Line> = existing.iter().map(|l| Line::new(Uuid::nil(), l.get("amount")).branch(l.get("branch_id"))).collect();
+    let keyed = lines.len();
+    balance_branches(c, &mut lines).await?;
+    for (i, l) in lines.iter().enumerate().skip(keyed) {
+        let (d, cr) = if l.amount > Decimal::ZERO { (l.amount, Decimal::ZERO) } else { (Decimal::ZERO, -l.amount) };
+        sqlx::query("insert into journal_lines (journal_id, line_no, account_id, description, debit, credit, branch_id) values ($1,$2,$3,$4,$5,$6,$7)").bind(id).bind(i as i32 + 1).bind(l.account).bind(&l.description).bind(d).bind(cr).bind(l.branch).execute(&mut *c).await?;
     }
     sqlx::query("update journals set status = 'posted', posted_by = $2 where id = $1")
         .bind(id)

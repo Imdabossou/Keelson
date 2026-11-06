@@ -154,3 +154,15 @@ Triggers on orders, shipments, waves and invoices queue jobs, so an order prints
 
 Calculating a pay run reads unpaid time and holiday with row locks and changes nothing about them. Releasing recalculates and then stamps `pay_line_id`, so a recalculation can't double anything and two runs can't pay the same hours.
 
+## Other ledgers
+
+Adjustments live in their own tables, not in `journals`. Nothing that reads the real books can pick them up by accident, and the only report that adds them in is the one that asks for a ledger by name.
+
+## Balancing branches
+
+`gl::post` and manual posting add lines on the balancing account when a journal touches two or more branches and the company has asked for it. A journal with one branch, even with some lines untagged, has nobody else to owe.
+
+## Moving assets
+
+A trigger refuses editing the class or cost of a depreciated asset, because those live on ledger accounts. Transfer and split set `app.asset_move` for the length of their own update, and a split keeps `depreciated_through` so the new part doesn't start charging again from the day it was bought.
+

@@ -11,6 +11,7 @@ pub mod auth;
 pub mod bankfiles;
 pub mod automation;
 pub mod billing;
+pub mod books;
 pub mod calc;
 pub mod config;
 pub mod crud;

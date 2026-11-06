@@ -4,6 +4,7 @@ mod access;
 mod accounting;
 mod analysis;
 mod automation;
+mod books;
 mod builder;
 mod contracts;
 mod extras;

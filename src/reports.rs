@@ -984,6 +984,9 @@ pub async fn build(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
         "lot_trace" => lot_trace(c, q).await,
         "rfq_comparison" => rfq_comparison(c, q).await,
         "cis_return" => cis_return(c, q).await,
+        "ledger_trial_balance" => crate::books::ledger_trial_balance(c, p_uuid(q, "ledger_id")?, p_date(q, "as_of", today())?).await,
+        "asset_book_register" => crate::books::book_register(c, p_uuid(q, "book_id")?, p_date(q, "as_of", today())?).await,
+        "branch_balances" => crate::books::branch_balances(c, p_date(q, "as_of", today())?).await,
         "bom_costs" => crate::planning::bom_costs(c).await,
         "where_used" => crate::planning::where_used(c, p_uuid(q, "item_id")?).await,
         "master_schedule" => {

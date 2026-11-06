@@ -477,6 +477,7 @@ pub struct CompanySettings {
     pub year_start_month: Option<i32>,
     pub vat_scheme: Option<String>,
     pub holiday_year_month: Option<i32>,
+    pub balance_branches: Option<bool>,
     pub portal_auto_confirm: Option<bool>,
     pub retention_years: Option<i32>,
     pub working_days: Option<Vec<i32>>,
@@ -525,6 +526,10 @@ pub async fn company_settings(ctx: Ctx, State(state): State<AppState>, Json(b): 
     }
     if let Some(on) = b.portal_auto_confirm {
         sqlx::query("update tenants set portal_auto_confirm = $2 where id = $1").bind(ctx.tenant_id).bind(on).execute(&mut *tx).await?;
+    }
+    if let Some(on) = b.balance_branches {
+        sqlx::query("update tenants set balance_branches = $2 where id = $1").bind(ctx.tenant_id).bind(on).execute(&mut *tx).await?;
+        crate::gl::audit(&mut tx, &ctx, "tenants", Some(ctx.tenant_id), "balance branches", None, Some(&json!({"balance_branches": on}))).await?;
     }
     if let Some(days) = &b.working_days {
         if days.is_empty() || days.iter().any(|d| !(1..=7).contains(d)) {
