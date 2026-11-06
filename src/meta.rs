@@ -159,7 +159,6 @@ pub struct Res {
     pub search: Vec<&'static str>,
     #[serde(skip)]
     pub fixed: Vec<(&'static str, &'static str)>,
-    #[serde(skip)]
     pub order: &'static str,
     #[serde(skip)]
     pub hidden: Vec<&'static str>,

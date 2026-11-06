@@ -624,11 +624,26 @@ function listScreen(r, query) {
     drawBulk();
   } }) : null;
   const head = h('tr', {}, canBulk ? h('th', { class: 'pick-col' }, allBox) : null, cols.map((f) => {
-    const sorted = params.sort === f.name;
     if (f.custom) return h('th', { class: 'resizable' + (NUMERIC.has(f.kind) ? ' n' : ''), scope: 'col', 'data-col': f.name }, f.label, resizeGrip(f));
-    return h('th', { 'data-col': f.name, class: 'resizable sort' + (NUMERIC.has(f.kind) ? ' n' : '') + (sorted ? ' sorted' + (params.dir === 'desc' ? '' : ' asc') : ''), scope: 'col',
-      onclick: () => { const dir = sorted && params.dir !== 'desc' ? 'desc' : 'asc'; update({ sort: f.name, dir, offset: 0 }); } }, f.label, resizeGrip(f));
+    return h('th', { 'data-col': f.name, class: 'resizable sort' + (NUMERIC.has(f.kind) ? ' n' : ''), scope: 'col',
+      onclick: () => { const now = sortNow(); update({ sort: f.name, dir: now.col === f.name && now.dir === 'asc' ? 'desc' : 'asc', offset: 0 }); drawSort(); } }, f.label, resizeGrip(f));
   }));
+  // What the list is in order of, whether someone chose it or it's the list's usual order, so the arrow is always telling the truth.
+  const sortNow = () => {
+    if (params.sort) return { col: params.sort, dir: params.dir === 'desc' ? 'desc' : 'asc' };
+    const [col, dir] = (r.order || '').split(',')[0].trim().split(/\s+/);
+    return { col, dir: dir === 'desc' ? 'desc' : 'asc' };
+  };
+  const drawSort = () => {
+    const now = sortNow();
+    head.querySelectorAll('th[data-col]').forEach((th) => {
+      const on = th.dataset.col === now.col;
+      th.classList.toggle('sorted', on);
+      th.classList.toggle('asc', on && now.dir === 'asc');
+      if (th.classList.contains('sort')) th.setAttribute('aria-sort', on ? (now.dir === 'asc' ? 'ascending' : 'descending') : 'none');
+    });
+  };
+  drawSort();
   // One filter under each heading. Typing waits a moment, so it doesn't ask the server at every letter.
   let filterTimer;
   const setFilter = (key, value, wait) => {
@@ -929,7 +944,8 @@ async function recordScreen(r, id) {
     const d = await api('GET', `/similar/${r.name}` + qs({ name: rec.name, email: rec.email, phone: rec.phone }));
     similarNote.replaceChildren(...(d.rows.length ? ['Already on file: ', ...d.rows.flatMap((x, i) => [i ? ', ' : '', h('a', { href: `#/r/${r.name}/${x.id}` }, x.name)])] : []));
   });
-  const grid = h('div', { class: 'form-grid' });
+  const isDoc = !!r.lines && r.fields.some((f) => f.name === 'total');
+  const grid = h('div', { class: 'form-grid' + (isDoc ? ' doc-grid' : '') });
   const pickerFor = (f) => {
     if (['ar_invoices', 'ap_bills'].includes(f.target)) return () => ({ open: 1, party: rec.party_id });
     if (f.target === 'customer_sites') return () => ({ party: rec.party_id });
@@ -943,7 +959,11 @@ async function recordScreen(r, id) {
     if (isNew && f.readonly) return;
     if (['subtotal', 'tax_total', 'total'].includes(f.name)) return;
     if (f.name === 'open_balance' && rec.status === 'draft') return;
-    const target = f.more && !(f.name !== 'rate' && isSet(rec[f.name])) ? extraGrid : grid;
+    // A document's title already says its number, and its figures have their own place beside the details.
+    if (isDoc && !isNew && (f.name === 'number' || f.name === 'open_balance')) return;
+    if (isDoc && !editable && f.name === 'doc_type' && rec.doc_type === 'invoice') return;
+    const quiet = isDoc && !isSet(rec[f.name]) && (f.kind === 'longtext' || !editable);
+    const target = quiet || (f.more && !(f.name !== 'rate' && isSet(rec[f.name]))) ? extraGrid : grid;
     target.append(field(f, rec, !editable || f.readonly, onHeaderChange, { pickerParams: pickerFor(f) }));
   });
   const moreDetails = extraGrid.children.length ? h('details', { class: 'more-details' }, h('summary', {}, 'More details'), extraGrid) : null;
@@ -1077,9 +1097,17 @@ async function recordScreen(r, id) {
   ];
   if (isNew && saveBtn) saveBtn.classList.add('primary');
 
+  // What matters most about a document, at the top where it's seen without scrolling past the lines.
+  const owed = Number(rec.open_balance || 0);
+  const daysLate = rec.due_date && owed > 0 && rec.status !== 'draft' ? Math.floor((new Date(today()) - new Date(rec.due_date)) / 86400000) : 0;
+  const docSummary = isDoc && !isNew ? h('div', { class: 'panel doc-summary' },
+    h('div', { class: 'doc-figure' }, h('span', { class: 'muted' }, `Total${rec.currency ? ` ${rec.currency}` : ''}`), h('strong', {}, money(rec.total, rec.currency))),
+    'open_balance' in rec && rec.status !== 'draft' ? h('div', { class: 'doc-figure' }, h('span', { class: 'muted' }, 'Still to pay'), h('span', {}, money(rec.open_balance, rec.currency))) : null,
+    daysLate > 0 ? h('div', { class: 'doc-late' }, `${daysLate} day${daysLate === 1 ? '' : 's'} overdue`) : null) : null;
+  const headerPanel = h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, grid, similarNote, moreDetails));
   const headerTitle = isNew ? `New ${r.singular.toLowerCase()}` : (rec.number || rec.code || rec.sku || rec.name || rec.subject || r.singular);
   const parts = [
-    h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, grid, similarNote, moreDetails)),
+    docSummary ? h('div', { class: 'doc-top' }, headerPanel, docSummary) : headerPanel,
     helper ? helper.panel : null,
     linesPanel, totals,
   ];

@@ -176,6 +176,27 @@ async function act(page, label, { dialog = false } = {}) {
   await page.getByRole('button', { name: 'Reset columns' }).click();
   await page.waitForTimeout(300);
 
+  // Clicking a heading sorts one way and then the other, and says which.
+  await page.goto(BASE + '/#/r/ar_invoices');
+  await page.waitForSelector('.filter-row');
+  await page.waitForTimeout(500);
+  const firstDate = () => page.locator('table.cards tbody tr').first().locator('td[data-label="Date"]').innerText();
+  const dateHead = page.locator('th[data-col="date"]');
+  assert.strictEqual(await dateHead.getAttribute('aria-sort'), 'descending', 'the usual order shows on the heading');
+  const newest = await firstDate();
+  await dateHead.click();
+  await page.waitForTimeout(500);
+  assert.strictEqual(await dateHead.getAttribute('aria-sort'), 'ascending');
+  assert.notStrictEqual(await firstDate(), newest, 'oldest first');
+  await dateHead.click();
+  await page.waitForTimeout(500);
+  assert.strictEqual(await dateHead.getAttribute('aria-sort'), 'descending');
+  assert.strictEqual(await firstDate(), newest, 'and back to newest first');
+  // A document shows its figures without scrolling, and doesn't waste the top of the screen.
+  await page.locator('table.cards tbody tr').first().click();
+  await page.waitForSelector('.doc-summary');
+  assert.ok((await page.locator('.doc-top').boundingBox()).height < 210, 'the top of a document stays compact');
+
   // The menu stays put when a link in it is clicked, however far down it is.
   await page.goto(BASE + '/#/r/sales_orders');
   await page.waitForSelector('.nav');
