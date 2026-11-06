@@ -328,6 +328,7 @@ table.sized td, table.sized th { max-width: none; overflow: hidden; text-overflo
 .phone-filters { display: none; }
 .doc-top { display: grid; grid-template-columns: minmax(0, 1fr) 230px; gap: 14px; align-items: start; }
 .doc-top + .panel { margin-top: 14px; }
+.doc-top .panel { margin-top: 0; }
 .doc-grid { grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 8px 14px; }
 .doc-summary { padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }
 .doc-figure { display: flex; flex-direction: column; font-variant-numeric: tabular-nums; }
