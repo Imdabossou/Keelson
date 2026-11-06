@@ -232,6 +232,27 @@ pub async fn save_favourites(ctx: Ctx, State(st): State<AppState>, Json(list): J
     Ok(Json(json!({"favourites": saved})))
 }
 
+/// How wide this person likes the columns, list by list.
+pub async fn list_widths(c: &mut PgConnection, user: Uuid) -> Result<Value> {
+    Ok(sqlx::query_scalar::<_, Value>("select coalesce(jsonb_object_agg(resource, widths), '{}') from user_list_widths where user_id = $1").bind(user).fetch_one(&mut *c).await?)
+}
+
+/// Saves one list's column widths for this person. An empty list goes back to fitting the page.
+pub async fn save_list_widths(ctx: Ctx, State(st): State<AppState>, Path(resource): Path<String>, Json(b): Json<serde_json::Map<String, Value>>) -> Result<Json<Value>> {
+    crate::crud::res(&resource)?;
+    if b.len() > 100 || b.iter().any(|(k, v)| k.len() > 80 || !v.as_i64().is_some_and(|w| (40..=2000).contains(&w))) {
+        return rule("Those column widths can't be saved.");
+    }
+    let mut tx = ctx.begin(&st).await?;
+    if b.is_empty() {
+        sqlx::query("delete from user_list_widths where user_id = $1 and resource = $2").bind(ctx.user_id).bind(&resource).execute(&mut *tx).await?;
+    } else {
+        sqlx::query("insert into user_list_widths (user_id, resource, widths) values ($1,$2,$3) on conflict (tenant_id, user_id, resource) do update set widths = $3").bind(ctx.user_id).bind(&resource).bind(Value::Object(b)).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(Json(json!({"ok": true})))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

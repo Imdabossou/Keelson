@@ -206,6 +206,7 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/users/{id}/reset-two-factor", post(users::reset_two_factor))
         .route("/admin/invites/{id}", delete(users::cancel_invite))
         .route("/favourites", axum::routing::put(users::save_favourites))
+        .route("/list-widths/{res}", axum::routing::put(users::save_list_widths))
         .route("/privacy/search", get(privacy::search))
         .route("/privacy/{kind}/{id}", get(privacy::export))
         .route("/privacy/{kind}/{id}/erase", post(privacy::erase))

@@ -542,19 +542,81 @@ function shell(content, { title, tag, actions, back }) {
 function listScreen(r, query) {
   const params = { q: query.get('q') || '', sort: query.get('sort') || '', dir: query.get('dir') || '', offset: Number(query.get('offset') || 0) };
   // Narrowing a list: by each choice it shows, and by date. Kept in the address, so a filtered list can be shared or come back to.
-  const choosers = r.fields.filter((f) => f.kind === 'enum' && f.options && f.options.length > 1 && f.list);
-  const dateField = r.fields.find((f) => f.kind === 'date' && f.list);
-  const filterKeys = [...choosers.map((f) => `filter.${f.name}`), ...r.fields.filter((f) => f.kind === 'ref').map((f) => `filter.${f.name}`), ...(dateField ? [`from.${dateField.name}`, `to.${dateField.name}`] : [])];
+  const extras = customFields(r).filter((c) => c.list);
+  const cols = [...r.fields.filter((f) => f.list), ...extras];
+  const isDateKind = (f) => ['date', 'datetime', 'datetime_edit'].includes(f.kind);
+  // What each column filters on. Kept in the address, so a filtered list can be shared or come back to.
+  const keysFor = (f) => {
+    if (f.custom) return [`customhas.${f.name}`];
+    if (f.kind === 'enum' || f.kind === 'bool') return [`filter.${f.name}`];
+    if (isDateKind(f)) return [`from.${f.name}`, `to.${f.name}`];
+    if (NUMERIC.has(f.kind)) return [`min.${f.name}`, `max.${f.name}`];
+    return [`has.${f.name}`];
+  };
+  const filterKeys = [...new Set([...cols.flatMap(keysFor), ...r.fields.filter((f) => f.kind === 'ref').map((f) => `filter.${f.name}`)])];
   filterKeys.forEach((k) => { if (query.get(k)) params[k] = query.get(k); });
   const filtersOnly = () => Object.fromEntries(filterKeys.filter((k) => params[k]).map((k) => [k, params[k]]));
+  // Column widths are each person's own. Until someone drags one, the table fits itself to the page.
+  const colEls = new Map();
+  const table = h('table', { class: 'cards' });
+  const savedWidths = () => (state.meta.list_widths || {})[r.name] || {};
+  const applyWidths = (w) => {
+    const sized = Object.keys(w).length > 0;
+    table.classList.toggle('sized', sized);
+    let total = 0;
+    colEls.forEach((col, key) => {
+      const px = key === '\u0000pick' ? 36 : (w[key] || 140);
+      col.style.width = sized ? `${px}px` : '';
+      total += px;
+    });
+    table.style.width = sized ? `${total}px` : '';
+  };
+  const measured = () => { const w = {}; cols.forEach((f) => { const c = table.querySelector(`th[data-col="${CSS.escape(f.name)}"]`); if (c) w[f.name] = Math.round(c.offsetWidth); }); return w; };
+  const saveWidths = guard(async (w) => { state.meta.list_widths = { ...(state.meta.list_widths || {}), [r.name]: w }; drawReset(); await api('PUT', `/list-widths/${r.name}`, w); });
+  const resetWidths = h('button', { onclick: guard(async () => { state.meta.list_widths = { ...(state.meta.list_widths || {}), [r.name]: {} }; applyWidths({}); drawReset(); await api('PUT', `/list-widths/${r.name}`, {}); }) }, 'Reset columns');
+  const drawReset = () => { resetWidths.disabled = !Object.keys(savedWidths()).length; };
+  const resizeGrip = (f) => h('span', { class: 'col-grip', role: 'separator', tabindex: 0, 'aria-orientation': 'vertical', 'aria-label': `Resize ${f.label}`, title: 'Drag to resize, double-click to fit',
+    onclick: (e) => e.stopPropagation(),
+    onpointerdown: (e) => {
+      e.preventDefault(); e.stopPropagation();
+      const grip = e.currentTarget;
+      const start = { ...savedWidths() };
+      const w = Object.keys(start).length ? { ...measured(), ...start } : measured();
+      applyWidths(w);
+      const x0 = e.clientX;
+      const w0 = w[f.name];
+      grip.setPointerCapture(e.pointerId);
+      const move = (m) => { w[f.name] = Math.min(2000, Math.max(50, Math.round(w0 + m.clientX - x0))); applyWidths(w); };
+      const up = () => { grip.removeEventListener('pointermove', move); grip.removeEventListener('pointerup', up); saveWidths(w); };
+      grip.addEventListener('pointermove', move);
+      grip.addEventListener('pointerup', up);
+    },
+    ondblclick: (e) => {
+      e.stopPropagation();
+      const w = { ...measured(), ...savedWidths() };
+      const i = [...table.querySelectorAll('thead tr:first-child th')].findIndex((c) => c.dataset.col === f.name);
+      let widest = 60;
+      table.classList.remove('sized');
+      table.querySelectorAll(`tbody tr td:nth-child(${i + 1})`).forEach((td) => { widest = Math.max(widest, td.scrollWidth); });
+      w[f.name] = Math.min(2000, Math.round(widest + 24));
+      applyWidths(w);
+      saveWidths(w);
+    },
+    onkeydown: (e) => {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      e.preventDefault(); e.stopPropagation();
+      const w = { ...measured(), ...savedWidths() };
+      w[f.name] = Math.min(2000, Math.max(50, w[f.name] + (e.key === 'ArrowRight' ? 16 : -16)));
+      applyWidths(w);
+      saveWidths(w);
+    },
+  });
   const selected = new Set();
   const bulkActions = r.actions.filter((a) => canAct(r, a) && !['email', 'pay_link', 'duplicate', 'make_recurring'].includes(a.name));
   // A few at once, one field at a time. The server checks each record just as if it were edited by hand.
   const massFields = r.can_edit && screenRight('screen', r.name) !== 'view' && (can(`${r.module}.write`) || can(`${r.module}.*`) || screenRight('screen', r.name) === 'full') ? r.fields.filter((f) => !f.readonly && ['ref', 'enum', 'bool', 'date'].includes(f.kind) && !f.name.endsWith('_currency') && f.name !== 'status') : [];
   const canBulk = (bulkActions.length > 0 && r.fields.some((f) => f.name === 'status')) || massFields.length > 0;
   const limit = 50;
-  const extras = customFields(r).filter((c) => c.list);
-  const cols = [...r.fields.filter((f) => f.list), ...extras];
   const tbody = h('tbody');
   const bulkBar = h('div', { class: 'toolbar bulk-bar' });
   const allBox = canBulk ? h('input', { type: 'checkbox', 'aria-label': 'Select all on this page', onchange: (e) => {
@@ -563,10 +625,35 @@ function listScreen(r, query) {
   } }) : null;
   const head = h('tr', {}, canBulk ? h('th', { class: 'pick-col' }, allBox) : null, cols.map((f) => {
     const sorted = params.sort === f.name;
-    if (f.custom) return h('th', { class: NUMERIC.has(f.kind) ? 'n' : '', scope: 'col' }, f.label);
-    return h('th', { class: 'sort' + (NUMERIC.has(f.kind) ? ' n' : '') + (sorted ? ' sorted' + (params.dir === 'desc' ? '' : ' asc') : ''), scope: 'col',
-      onclick: () => { const dir = sorted && params.dir !== 'desc' ? 'desc' : 'asc'; update({ sort: f.name, dir, offset: 0 }); } }, f.label);
+    if (f.custom) return h('th', { class: 'resizable' + (NUMERIC.has(f.kind) ? ' n' : ''), scope: 'col', 'data-col': f.name }, f.label, resizeGrip(f));
+    return h('th', { 'data-col': f.name, class: 'resizable sort' + (NUMERIC.has(f.kind) ? ' n' : '') + (sorted ? ' sorted' + (params.dir === 'desc' ? '' : ' asc') : ''), scope: 'col',
+      onclick: () => { const dir = sorted && params.dir !== 'desc' ? 'desc' : 'asc'; update({ sort: f.name, dir, offset: 0 }); } }, f.label, resizeGrip(f));
   }));
+  // One filter under each heading. Typing waits a moment, so it doesn't ask the server at every letter.
+  let filterTimer;
+  const setFilter = (key, value, wait) => {
+    params[key] = value;
+    clearTimeout(filterTimer);
+    filterTimer = setTimeout(() => { update({ offset: 0 }); drawClear(); }, wait ? 280 : 0);
+  };
+  const filterControl = (f) => {
+    const keys = keysFor(f);
+    if (f.kind === 'enum' || f.kind === 'bool') {
+      const options = f.kind === 'bool' ? [['true', 'Yes'], ['false', 'No']] : (f.options || []).map((o) => [o, nice(o)]);
+      return h('select', { 'aria-label': `Filter by ${f.label}`, onchange: (e) => setFilter(keys[0], e.target.value) }, h('option', { value: '' }, 'Any'), options.map(([v, l]) => h('option', { value: v, selected: params[keys[0]] === v }, l)));
+    }
+    if (isDateKind(f) || NUMERIC.has(f.kind)) {
+      const date = isDateKind(f);
+      const one = (key, word) => h('input', { type: date ? 'date' : 'number', step: 'any', placeholder: word, 'aria-label': `${f.label} ${word.toLowerCase()}`, title: word, value: params[key] || '', oninput: (e) => setFilter(key, e.target.value, true) });
+      return h('div', { class: 'filter-range' }, one(keys[0], date ? 'From' : 'Min'), one(keys[1], date ? 'To' : 'Max'));
+    }
+    return h('input', { type: 'search', placeholder: 'Filter', 'aria-label': `Filter by ${f.label}`, value: params[keys[0]] || '', oninput: (e) => setFilter(keys[0], e.target.value, true) });
+  };
+  const filterRow = h('tr', { class: 'filter-row' }, canBulk ? h('th', { class: 'pick-col' }) : null, cols.map((f) => h('th', { class: 'filter-cell' }, filterControl(f))));
+  const phoneFilters = h('details', { class: 'phone-filters' }, h('summary', { class: 'btn' }, 'Filters'), h('div', { class: 'form-grid' }, cols.map((f) => h('div', { class: 'field' }, h('label', {}, f.label), filterControl(f)))));
+  const clearFilters = h('button', { onclick: () => { filterKeys.forEach((k) => { delete params[k]; }); update({ offset: 0 }); render(); } }, 'Clear filters');
+  const drawClear = () => { clearFilters.disabled = !Object.keys(filtersOnly()).length; };
+  drawClear();
   const info = h('span', {}, '');
   const prev = h('button', { class: 'mini', onclick: () => update({ offset: Math.max(0, params.offset - limit) }) }, 'Previous');
   const next = h('button', { class: 'mini', onclick: () => update({ offset: params.offset + limit }) }, 'Next');
@@ -651,19 +738,15 @@ function listScreen(r, query) {
     const d = await runAction(r, a);
     if (d) { setMsg(d.message || 'Done.', 'ok'); load(); }
   }) }, a.label));
-  const narrow = [
-    ...choosers.map((f) => h('select', { 'aria-label': `Filter by ${f.label}`, onchange: (e) => { params[`filter.${f.name}`] = e.target.value; update({ offset: 0 }); } },
-      h('option', { value: '' }, `Any ${f.label.toLowerCase()}`), f.options.map((o) => h('option', { value: o, selected: params[`filter.${f.name}`] === o }, nice(o))))),
-    dateField ? h('span', { class: 'muted' }, 'From') : null,
-    dateField ? h('input', { type: 'date', 'aria-label': `${dateField.label} from`, value: params[`from.${dateField.name}`] || '', onchange: (e) => { params[`from.${dateField.name}`] = e.target.value; update({ offset: 0 }); } }) : null,
-    dateField ? h('span', { class: 'muted' }, 'to') : null,
-    dateField ? h('input', { type: 'date', 'aria-label': `${dateField.label} to`, value: params[`to.${dateField.name}`] || '', onchange: (e) => { params[`to.${dateField.name}`] = e.target.value; update({ offset: 0 }); } }) : null,
-  ];
-  const toolbar = h('div', { class: 'toolbar' }, search, narrow, h('div', { class: 'grow' }), collection,
+  const colgroup = h('colgroup', {}, canBulk ? (() => { const c = h('col', {}); colEls.set('\u0000pick', c); return c; })() : null, cols.map((f) => { const c = h('col', {}); colEls.set(f.name, c); return c; }));
+  table.append(colgroup, h('thead', {}, head, filterRow), tbody);
+  applyWidths(savedWidths());
+  drawReset();
+  const toolbar = h('div', { class: 'toolbar' }, search, phoneFilters, clearFilters, resetWidths, h('div', { class: 'grow' }), collection,
     r.importable && canRes(r, 'write') ? [importFile, h('button', { onclick: () => importFile.click(), title: 'Import from a CSV file with a heading row' }, 'Import')] : null,
     h('button', { onclick: () => { location.href = `/api/r/${r.name}/export.csv` + qs({ q: params.q, ...filtersOnly() }); } }, 'Export'));
   const actions = [r.can_create && canRes(r, 'write') ? h('button', { class: 'primary', onclick: () => go(`#/r/${r.name}/new`) }, 'New') : null];
-  shell([toolbar, canBulk ? bulkBar : null, h('div', { class: 'panel' }, h('div', { class: 'table-wrap' }, h('table', { class: 'cards' }, h('thead', {}, head), tbody)), h('div', { class: 'pager' }, info, prev, next))], { title: r.title, actions });
+  shell([toolbar, canBulk ? bulkBar : null, h('div', { class: 'panel' }, h('div', { class: 'table-wrap' }, table), h('div', { class: 'pager' }, info, prev, next))], { title: r.title, actions });
   load();
 }
 

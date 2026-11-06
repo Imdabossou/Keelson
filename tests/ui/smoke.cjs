@@ -146,6 +146,36 @@ async function act(page, label, { dialog = false } = {}) {
   }
   console.log(`opened ${meta.resources.filter((x) => x.nav).length} screens and ${meta.reports.length} reports`);
 
+  // Each column filters, and a column can be dragged wider and stays that way.
+  await page.goto(BASE + '/#/r/customers');
+  await page.waitForSelector('.filter-row');
+  await page.waitForTimeout(400);
+  const rowsNow = () => page.locator('table.cards tbody tr').count();
+  const allCustomers = await rowsNow();
+  await page.locator('.filter-row input[aria-label="Filter by Name"]').fill('alder');
+  await page.waitForTimeout(700);
+  assert.ok((await rowsNow()) < allCustomers, 'typing in a column narrows the list');
+  assert.ok(await page.evaluate(() => document.activeElement.getAttribute('aria-label') === 'Filter by Name'), 'the cursor stays in the box');
+  await page.getByRole('button', { name: 'Clear filters' }).click();
+  await page.waitForTimeout(500);
+  assert.strictEqual(await rowsNow(), allCustomers);
+  const nameHead = page.locator('th[data-col="name"]');
+  const w0 = (await nameHead.boundingBox()).width;
+  const grip = await nameHead.locator('.col-grip').boundingBox();
+  await page.mouse.move(grip.x + 4, grip.y + 8);
+  await page.mouse.down();
+  await page.mouse.move(grip.x + 94, grip.y + 8, { steps: 4 });
+  await page.mouse.up();
+  await page.waitForTimeout(400);
+  assert.ok(Math.abs((await nameHead.boundingBox()).width - w0 - 90) < 3, 'the column follows the drag');
+  assert.ok(!page.url().includes('sort='), 'dragging does not sort');
+  await page.reload();
+  await page.waitForSelector('.filter-row');
+  await page.waitForTimeout(400);
+  assert.ok(Math.abs((await page.locator('th[data-col="name"]').boundingBox()).width - w0 - 90) < 3, 'and stays that way');
+  await page.getByRole('button', { name: 'Reset columns' }).click();
+  await page.waitForTimeout(300);
+
   // The menu stays put when a link in it is clicked, however far down it is.
   await page.goto(BASE + '/#/r/sales_orders');
   await page.waitForSelector('.nav');

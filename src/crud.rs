@@ -212,6 +212,9 @@ fn drop_hidden_queries(ctx: &Ctx, r: &Res, q: &mut HashMap<String, String>) {
         q.remove(&format!("filter.{}", f.name));
         q.remove(&format!("from.{}", f.name));
         q.remove(&format!("to.{}", f.name));
+        q.remove(&format!("has.{}", f.name));
+        q.remove(&format!("min.{}", f.name));
+        q.remove(&format!("max.{}", f.name));
         if q.get("sort").is_some_and(|s| s == f.name) {
             q.remove("sort");
         }
@@ -259,6 +262,19 @@ struct ListQuery {
     binds: Vec<String>,
 }
 
+/// What a column shows, as SQL: its own value, the figure worked out for it, or the name of what it points to.
+/// Only ever built from a screen's definition, never from what someone sent.
+fn shown_sql(r: &Res, f: &Field) -> Option<String> {
+    if let Some((_, sql)) = r.computed.iter().find(|c| c.0 == f.name) {
+        return Some((*sql).to_string());
+    }
+    if let Some(target) = f.target {
+        let t = target_sql(target)?;
+        return Some(format!("(select {} from {} r where r.{} = t.{})", t.0, t.1, t.2, f.name));
+    }
+    Some(format!("t.{}", f.name))
+}
+
 fn build_where(r: &Res, q: &HashMap<String, String>) -> ListQuery {
     let mut w = format!("true{}", fixed_where(r, "t"));
     let mut binds: Vec<String> = vec![];
@@ -276,14 +292,33 @@ fn build_where(r: &Res, q: &HashMap<String, String>) -> ListQuery {
                 binds.push(v.clone());
                 w.push_str(&format!(" and t.{}::text = ${}", fld.name, binds.len()));
             }
+        // Typed into a column: anywhere in what it shows, whatever the case.
+        if let Some(col) = k.strip_prefix("has.")
+            && let Some(sql) = r.field(col).and_then(|f| shown_sql(r, f))
+            && !v.trim().is_empty()
+        {
+            binds.push(format!("%{}%", v.trim().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")));
+            w.push_str(&format!(" and ({sql})::text ilike ${}", binds.len()));
+        }
+        // A range on a number. Only a real number gets as far as the query.
+        for (prefix, op) in [("min.", ">="), ("max.", "<=")] {
+            if let Some(col) = k.strip_prefix(prefix)
+                && let Some(sql) = r.field(col).filter(|f| matches!(f.kind, "money" | "qty" | "decimal" | "int")).and_then(|f| shown_sql(r, f))
+                && v.trim().parse::<rust_decimal::Decimal>().is_ok()
+            {
+                binds.push(v.trim().to_string());
+                w.push_str(&format!(" and ({sql})::numeric {op} ${}::numeric", binds.len()));
+            }
+        }
         // Date ranges: the value is compared as a date, so it can only ever be one.
         for (prefix, op) in [("from.", ">="), ("to.", "<=")] {
             if let Some(col) = k.strip_prefix(prefix)
-                && let Some(fld) = r.column(col).filter(|f| f.kind == "date")
+                && let Some(fld) = r.column(col).filter(|f| matches!(f.kind, "date" | "datetime" | "datetime_edit"))
                 && chrono::NaiveDate::parse_from_str(v, "%Y-%m-%d").is_ok()
             {
                 binds.push(v.clone());
-                w.push_str(&format!(" and t.{} {op} ${}::date", fld.name, binds.len()));
+                // A time on the last day is still that day.
+                w.push_str(&format!(" and t.{}::date {op} ${}::date", fld.name, binds.len()));
             }
         }
     }
@@ -295,6 +330,12 @@ fn build_where(r: &Res, q: &HashMap<String, String>) -> ListQuery {
                 binds.push(v.clone());
                 let (a, b) = (binds.len() - 1, binds.len());
                 w.push_str(&format!(" and exists (select 1 from custom_values v where v.entity = '{}' and v.entity_id = t.id and v.data ->> ${a} = ${b})", r.name));
+            }
+            if let Some(name) = k.strip_prefix("customhas.").filter(|_| !v.trim().is_empty()) {
+                binds.push(name.to_string());
+                binds.push(format!("%{}%", v.trim().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")));
+                let (a, b) = (binds.len() - 1, binds.len());
+                w.push_str(&format!(" and exists (select 1 from custom_values v where v.entity = '{}' and v.entity_id = t.id and v.data ->> ${a} ilike ${b})", r.name));
             }
         }
     }
