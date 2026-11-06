@@ -217,7 +217,7 @@ async fn email_invoice(ctx: &Ctx, st: &AppState, r: &Res, id: Uuid, p: &Value) -
     tx.commit().await?;
     if let Err(e) = crate::mailbox::send(st, ctx.tenant_id, &task, &to, &subject, body, Some((file, pdf))).await {
         tracing::error!("invoice email failed: {e:#}");
-        return rule("The mail server did not accept this message. Check the address and try again.");
+        return rule(crate::mailbox::refusal(&e));
     }
     Ok(Json(json!({"record": row, "redirect": null})))
 }

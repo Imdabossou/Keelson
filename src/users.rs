@@ -128,12 +128,7 @@ pub async fn delete(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>) 
         return rule("You can't remove yourself. Ask another administrator.");
     }
     let last = companies_of(&mut tx, &ctx, user).await? <= 1;
-    sqlx::query("delete from branch_access where membership_id = $1").bind(id).execute(&mut *tx).await?;
-    sqlx::query("delete from approval_delegates where from_membership_id = $1 or to_membership_id = $1").bind(id).execute(&mut *tx).await?;
-    sqlx::query("delete from user_favourites where user_id = $1").bind(user).execute(&mut *tx).await?;
-    sqlx::query("delete from api_tokens where user_id = $1").bind(user).execute(&mut *tx).await?;
-    sqlx::query("delete from memberships where id = $1").bind(id).execute(&mut *tx).await?;
-    crate::crud::ensure_admin_remains(&mut tx).await?;
+    remove_membership(&mut tx, id, user).await?;
     if last {
         sqlx::query("delete from users where id = $1").bind(user).execute(&mut *tx).await?;
     } else {
@@ -142,6 +137,26 @@ pub async fn delete(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>) 
     gl::audit(&mut tx, &ctx, "memberships", Some(id), "remove user", None, Some(&json!({"name": m.get::<String, _>("name"), "account_deleted": last}))).await?;
     tx.commit().await?;
     Ok(Json(json!({"ok": true, "account_deleted": last})))
+}
+
+async fn remove_membership(c: &mut PgConnection, id: Uuid, user: Uuid) -> Result<()> {
+    sqlx::query("delete from branch_access where membership_id = $1").bind(id).execute(&mut *c).await?;
+    sqlx::query("delete from approval_delegates where from_membership_id = $1 or to_membership_id = $1").bind(id).execute(&mut *c).await?;
+    sqlx::query("delete from user_favourites where user_id = $1").bind(user).execute(&mut *c).await?;
+    sqlx::query("delete from api_tokens where user_id = $1").bind(user).execute(&mut *c).await?;
+    sqlx::query("delete from memberships where id = $1").bind(id).execute(&mut *c).await?;
+    crate::crud::ensure_admin_remains(&mut *c).await
+}
+
+/// Takes someone out of one company while they stay in others. Their only company goes through the Users page,
+/// which also closes the account.
+pub async fn leave_company(c: &mut PgConnection, ctx: &Ctx, id: Uuid, user: Uuid) -> Result<()> {
+    if companies_of(&mut *c, ctx, user).await? <= 1 {
+        return rule("This is their only company. To remove them altogether, use the Users page.");
+    }
+    remove_membership(&mut *c, id, user).await?;
+    sqlx::query("update sessions set active_tenant_id = null where user_id = $1 and active_tenant_id = $2").bind(user).bind(ctx.tenant_id).execute(&mut *c).await?;
+    Ok(())
 }
 
 /// A link for them to choose a new password, emailed if mail is set up. It's for them, so nobody sees their password.

@@ -70,6 +70,9 @@ fn minor_units(amount: Decimal, dp: i32) -> i64 {
 
 /// A hosted payment page for what is still owed on an invoice.
 pub async fn create_link(ctx: &Ctx, st: &AppState, invoice: Uuid) -> Result<String> {
+    if crate::tenants::is_test(st, ctx.tenant_id).await {
+        return rule(crate::tenants::NOT_SENT);
+    }
     let Some(origin) = st.cfg.public_origin.clone() else { return rule("Card payments need PUBLIC_ORIGIN to be set on the server.") };
     let mut tx = ctx.begin(st).await?;
     let cfg = sqlx::query("select s.stripe_secret_enc, b.currency as bank_currency from online_payment_settings s join bank_accounts b on b.id = s.bank_account_id where s.enabled").fetch_optional(&mut *tx).await?.ok_or_else(|| AppError::Rule("Card payments are not set up for this company.".into()))?;

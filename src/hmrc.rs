@@ -204,6 +204,9 @@ fn num0(d: Decimal) -> Value {
 /// Sends a final return. The answer comes back before anything changes here, so a refusal leaves it ready to retry.
 /// Holding the row's lock through the call stops the same return being filed twice.
 pub async fn file_return(ctx: &Ctx, st: &AppState, id: Uuid, client: &Value, ip: &str) -> Result<Json<Value>> {
+    if crate::tenants::is_test(st, ctx.tenant_id).await {
+        return rule(crate::tenants::NOT_SENT);
+    }
     let r = crud::res("tax_returns")?;
     let vrn = vrn_of(ctx, st).await?;
     let token = access_token(ctx, st).await?;

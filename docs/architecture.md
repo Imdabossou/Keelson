@@ -173,3 +173,12 @@ A theme is colours, a font and how soft the corners are. It lives entirely in CS
 ## How far an invoice has got
 
 A released invoice's status stays `released` in the database and in the books. "Open", "Part paid", "Paid" and "Overdue" are worked out in `settlement()` in `app.js` from the balance, total and due date, for display only. The total at the top of the invoice and bill lists is the aged report's own total row (`reports::outstanding`), and branch limits apply to it as to any report.
+
+## Several companies
+
+Each company is sealed off by row level security, so there is no code path that has to remember to filter by company. A sign-in with several companies starts with none active: `finish_login` leaves `active_tenant_id` empty and every tenant route refuses until one is chosen, so nobody lands in production by default. A browser tab sends the company it is showing as `X-Company`, and `Ctx` refuses a request whose company no longer matches the session, so a tab left open can't write to a company switched to elsewhere. API tokens belong to one company and don't send it.
+
+`tenants.kind` is production or test. A test company is marked on every screen, whatever the theme, and `tenants::is_test` stops anything leaving: email other than invitations and password resets, webhooks, EDI, web shop updates, HMRC filing and card payment links. A company whose kind can't be read counts as test, so a fault leaves something unsent rather than sent.
+
+Access across companies (`src/tenants.rs`) never reaches past a company's own rules. For each company it builds a real `Ctx` for that person, with that company's roles, address limits and plan, and does the work through it. An administrator can only add someone already in a company they administer; anyone else needs an invitation, so a user's id alone is worth nothing.
+

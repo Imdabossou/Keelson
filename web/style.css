@@ -91,6 +91,9 @@ h2 { font-size: 15px; }
 .side-foot { border-top: 1px solid var(--line); padding: 10px; display: grid; gap: 6px; }
 .side-foot select { width: 100%; }
 .who { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.company-switch { padding: 0 10px 8px; display: grid; gap: 5px; justify-items: start; }
+.company-switch select { width: 100%; }
+.company-name { font-weight: 600; font-size: 13px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .foot-row { display: flex; gap: 6px; }
 .foot-row > * { flex: 1; }
 
@@ -271,7 +274,7 @@ dialog::backdrop { background: rgba(0,0,0,.45); }
   .side { position: fixed; inset: 0 auto 0 0; width: 280px; z-index: 30; transform: translateX(-100%); transition: transform .15s; box-shadow: var(--shadow); }
   .side.open { transform: none; }
   .menu-btn { display: inline-flex; }
-  .bar { padding: 8px 12px 0; }
+  .bar { --bar-top: 8px; --bar-side: 12px; padding: 8px 12px 0; }
   .content { padding: 0 12px 24px; }
   .two { grid-template-columns: minmax(0, 1fr); }
   .toolbar input[type=search] { width: 100%; }
@@ -572,3 +575,24 @@ table.sized td, table.sized th { max-width: none; overflow: hidden; text-overflo
 .login-link-base { color: var(--muted); font-size: 13px; }
 .login-group .field { margin-bottom: 8px; }
 .login-group input[type=text], .login-group select, .login-group textarea, .login-group input[type=file] { width: 100%; }
+
+/* Production or test, on every screen and in every theme. These colours are a warning, so no theme changes them. */
+.env-badge { display: inline-block; font-size: 11px; font-weight: 600; line-height: 18px; padding: 0 8px; border-radius: 4px; white-space: nowrap; }
+.env-production { background: #17734A; color: #ffffff; }
+.env-test { color: #1a1400; background: repeating-linear-gradient(135deg, #F5B700 0 8px, #FFD24D 8px 16px); }
+.env-strip { margin: calc(-1 * var(--bar-top, 12px)) calc(-1 * var(--bar-side, 20px)) 10px; padding: 5px var(--bar-side, 20px); color: #1a1400; font-size: 13px; background: repeating-linear-gradient(135deg, #F5B700 0 14px, #FFD24D 14px 28px); }
+.env-strip strong { margin-right: 6px; }
+.env-line { margin: calc(-1 * var(--bar-top, 12px)) calc(-1 * var(--bar-side, 20px)) 9px; height: 3px; background: #17734A; }
+[data-env="test"] .side { border-top: 6px solid #F5B700; }
+.company-list { display: grid; gap: 6px; }
+.company-choice { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; height: auto; min-height: 42px; padding: 6px 12px; text-align: left; white-space: normal; }
+.company-choice-name { font-weight: 500; min-width: 0; overflow-wrap: anywhere; }
+.access-head { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; }
+.access-grid td { height: auto; padding: 6px 10px; max-width: none; }
+@media print { .env-strip, .env-line { display: none; } }
+/* On a phone the heading scrolls away, and the warning must not: a band stays fixed across the top. */
+@media (max-width: 860px) {
+  [data-env="test"] .shell { padding-top: 20px; }
+  [data-env="test"] body::before { content: "Test company"; position: fixed; z-index: 50; top: 0; left: 0; right: 0; height: 20px; font-size: 12px; font-weight: 600; line-height: 20px; text-align: center; color: #1a1400; background: repeating-linear-gradient(135deg, #F5B700 0 14px, #FFD24D 14px 28px); }
+  .env-strip strong { display: none; }
+}

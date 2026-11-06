@@ -411,6 +411,78 @@ async function act(page, label, { dialog = false } = {}) {
   await page.waitForTimeout(400);
   console.log('group report drawn');
 
+  // A test company can't be mistaken for production, on any screen, in any theme.
+  await page.goto(BASE + '/#/companies');
+  await page.waitForSelector('#new-company-name');
+  assert.strictEqual(await page.locator('.company-switch .env-production').count(), 1, 'production says so');
+  assert.strictEqual(await page.locator('.env-strip').count(), 0, 'and has no test warning');
+  await page.fill('#new-company-name', 'Smoke Test Co');
+  await page.selectOption('#new-company-kind', 'test');
+  await page.locator('button', { hasText: 'Start company' }).click();
+  await page.waitForSelector('.env-strip');
+  assert.strictEqual(await page.locator('.company-switch .env-test').count(), 1);
+  assert.ok((await page.locator('.env-strip').innerText()).includes('nothing is sent'));
+  assert.ok((await page.title()).startsWith('TEST: '), 'the browser tab says so too');
+  await page.goto(BASE + '/#/r/ar_invoices');
+  await page.waitForSelector('.env-strip');
+  await page.waitForSelector('.owed');
+  assert.strictEqual(await page.locator('table.cards tbody tr a.rec-link').count(), 0, "production's invoices aren't here");
+  const stripBox = await page.locator('.env-strip').boundingBox();
+  assert.ok(stripBox.height >= 20 && stripBox.y <= 1, 'the warning is at the very top');
+  await page.locator('.main').evaluate((m) => { m.scrollTop = 500; });
+  await page.waitForTimeout(100);
+  assert.ok((await page.locator('.env-strip').boundingBox()).y <= 1, 'and stays there when scrolling');
+
+  // Signing in with a choice of companies asks which, and shows which is which.
+  const chooser = await browser.newContext({ viewport: { width: 1360, height: 860 }, colorScheme: 'light' });
+  const cp = await chooser.newPage();
+  await cp.goto(BASE + '/#/login');
+  await cp.fill('input[type=email]', process.env.EMAIL);
+  await cp.fill('input[type=password]', process.env.PASSWORD);
+  await cp.keyboard.press('Enter');
+  await cp.waitForSelector('.company-choice');
+  assert.strictEqual(await cp.locator('.side').count(), 0, 'no way in until one is chosen');
+  const choices = await cp.locator('.company-choice').allInnerTexts();
+  assert.ok(choices.length >= 3 && choices.some((t) => t.includes('Smoke Test Co') && t.includes('Test')) && /Production/.test(choices[0]), choices.join(' | '));
+  await cp.locator('.company-choice', { hasText: 'Smoke Test Co' }).click();
+  await cp.waitForSelector('.env-strip');
+
+  // One tab switching doesn't let another write to the wrong company.
+  const main = await page.evaluate(() => fetch('/api/me').then((r) => r.json()).then((m) => m.companies.find((c) => c.kind === 'production' && c.name !== 'Second Co').id));
+  await page.goto(BASE + '/#/r/customers/new');
+  await page.waitForSelector('.env-strip');
+  await page.waitForSelector('.form-grid');
+  const errorsBefore = errors.length;
+  await page.evaluate((id) => fetch('/api/auth/switch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ tenant_id: id }) }), main);
+  await field(page, 'Code').locator('input').first().fill('WRONG');
+  await field(page, 'Name').locator('input').first().fill('Meant for test');
+  await page.locator('.bar-actions button.primary').click();
+  await page.waitForFunction(() => document.getElementById('msg').textContent.includes('another tab'));
+  await page.waitForFunction(() => !document.querySelector('.env-strip'));
+  const wrong = await page.evaluate(() => fetch('/api/r/customers?q=WRONG').then((r) => r.json()).then((r) => r.total));
+  assert.strictEqual(wrong, 0, 'nothing landed in production');
+  // The refusals this set up on purpose show as failed requests in the browser's log, and only those.
+  const staged = errors.splice(errorsBefore);
+  assert.ok(staged.every((e) => e.includes('409')), staged.join(' | '));
+
+  // The switcher moves between them, and the warning goes.
+  await page.goto(BASE + '/#/');
+  await page.waitForSelector('select[aria-label=Company]');
+  const testCo = await page.locator('select[aria-label=Company] option', { hasText: 'Smoke Test Co' }).getAttribute('value');
+  await page.selectOption('select[aria-label=Company]', testCo);
+  await page.waitForSelector('.env-strip');
+  await page.selectOption('select[aria-label=Company]', main);
+  await page.waitForFunction(() => !document.querySelector('.env-strip'));
+  assert.strictEqual(await page.locator('.company-switch .env-production').count(), 1);
+
+  // Who gets into which: an administrator sees every company they look after, side by side.
+  await page.goto(BASE + '/#/companies');
+  await page.waitForSelector('.access-grid');
+  const heads = await page.locator('.access-grid thead th').allInnerTexts();
+  assert.ok(heads.some((t) => t.includes('Smoke Test Co')) && heads.some((t) => t.includes('Second Co')), heads.join(' | '));
+  await chooser.close();
+  console.log('test and production companies are kept apart');
+
   // Settings shows the connected-service panels without script errors.
   await page.goto(BASE + '/#/settings');
   // Running it yourself there is no plan to show, so only a hosted service has this panel.

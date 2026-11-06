@@ -66,6 +66,7 @@ pub async fn deliver_due(st: &AppState, owner: &PgPool) -> anyhow::Result<usize>
     let tenants: Vec<Uuid> = sqlx::query_scalar("select distinct tenant_id from webhook_deliveries where status = 'pending' and next_at <= now()").fetch_all(owner).await?;
     let mut sent = 0;
     for tenant in tenants {
+        let test = crate::tenants::is_test(st, tenant).await;
         let mut tx = crate::db::tenant_tx(&st.pool, tenant, Uuid::nil()).await.map_err(|e| anyhow::anyhow!("{e}"))?;
         // Claimed by pushing the next try forward, so a second server running this pass leaves them alone.
         let due = sqlx::query(
@@ -79,7 +80,7 @@ pub async fn deliver_due(st: &AppState, owner: &PgPool) -> anyhow::Result<usize>
         for d in due {
             let id: Uuid = d.get("id");
             let attempts: i32 = d.get("attempts");
-            let outcome = attempt(st, d.get("url"), d.get("secret_enc"), d.get("active"), &d.get::<Value, _>("payload")).await;
+            let outcome = if test { Err((None, crate::tenants::NOT_SENT.to_string())) } else { attempt(st, d.get("url"), d.get("secret_enc"), d.get("active"), &d.get::<Value, _>("payload")).await };
             let mut tx = crate::db::tenant_tx(&st.pool, tenant, Uuid::nil()).await.map_err(|e| anyhow::anyhow!("{e}"))?;
             match outcome {
                 Ok(code) => {

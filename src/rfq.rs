@@ -103,7 +103,7 @@ pub async fn email_quote(ctx: &Ctx, st: &crate::AppState, id: Uuid) -> Result<ax
     tx.commit().await?;
     crate::mailbox::send(st, ctx.tenant_id, &task, &to, &subject, body, None).await.map_err(|e| {
         tracing::error!("quote request email failed: {e:#}");
-        crate::error::AppError::Rule("The mail server did not accept this message.".into())
+        crate::error::AppError::Rule(crate::mailbox::refusal(&e))
     })?;
     Ok(axum::Json(json!({"record": row, "redirect": null})))
 }

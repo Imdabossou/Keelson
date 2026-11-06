@@ -484,7 +484,18 @@ async fn account_for(st: &AppState, tenant: Uuid, task: &str) -> anyhow::Result<
 
 /// Sends from the account for this kind of email, or the server's if the company has none. An account that can't send is an error:
 /// quietly using another address could put a company's invoices in the wrong hands or the customer's spam folder.
+/// What to tell someone when a message didn't go: a test company says so, and anything else stays general.
+pub fn refusal(e: &anyhow::Error) -> String {
+    if e.to_string() == crate::tenants::NOT_SENT { crate::tenants::NOT_SENT.to_string() } else { "The mail server did not accept this message. Check the address and try again.".to_string() }
+}
+
 pub async fn send(st: &AppState, tenant: Uuid, task: &str, to: &str, subject: &str, body: String, attachment: Option<(String, Vec<u8>)>) -> anyhow::Result<()> {
+    // Invitations and password resets are for the people using the company. Everything else would reach customers
+    // and suppliers, who must never hear from a test company.
+    if task != "notices" && crate::tenants::is_test(st, tenant).await {
+        log(st, tenant, task, None, to, subject, Some(crate::tenants::NOT_SENT.to_string())).await;
+        anyhow::bail!(crate::tenants::NOT_SENT);
+    }
     match account_for(st, tenant, task).await? {
         Some(id) => send_from(st, tenant, id, task, to, subject, body, attachment).await,
         None => {

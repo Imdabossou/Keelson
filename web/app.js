@@ -26,6 +26,8 @@ class ApiError extends Error { constructor(msg, status) { super(msg); this.statu
 
 async function api(method, path, body, raw) {
   const opts = { method, headers: {}, credentials: 'same-origin' };
+  // Says which company this tab is showing, so nothing lands in another one switched to elsewhere.
+  if (state.shownCompany && !path.startsWith('/auth/') && path !== '/me') opts.headers['X-Company'] = state.shownCompany;
   if (raw !== undefined) { opts.body = raw; opts.headers['Content-Type'] = 'text/csv'; }
   else if (body !== undefined) { opts.body = JSON.stringify(body); opts.headers['Content-Type'] = 'application/json'; }
   let res;
@@ -35,7 +37,14 @@ async function api(method, path, body, raw) {
   try { data = text ? JSON.parse(text) : null; } catch { data = text; }
   if (!res.ok) {
     if (res.status === 401 && !path.startsWith('/auth/') && path !== '/me') { state.me = null; go('#/login'); }
-    throw new ApiError((data && data.error) || 'The server could not do that.', res.status);
+    const why = (data && data.error) || 'The server could not do that.';
+    if (res.status === 409 && why.startsWith('This tab was showing')) {
+      state.shownCompany = null;
+      await loadSession();
+      await render();
+      setMsg(why, 'error');
+    }
+    throw new ApiError(why, res.status);
   }
   return data;
 }
@@ -585,7 +594,7 @@ function shell(content, { title, tag, actions, back }) {
       const rs = m.resources.filter((r) => shown.has(r.name) && r.module === mod.key && r.nav && (!term || r.title.toLowerCase().includes(term)));
       const reps = off.has(mod.key) ? [] : m.reports.filter((r) => r.module === mod.key && (!term || r.title.toLowerCase().includes(term)));
       if (!rs.length && !reps.length) continue;
-      const isCur = rs.some((r) => cur.startsWith(`#/r/${r.name}`)) || reps.some((r) => cur.startsWith(`#/report/${r.name}`)) || (mod.key === 'admin' && ['#/users', '#/email-accounts', '#/themes', '#/system'].some((p) => cur.startsWith(p)));
+      const isCur = rs.some((r) => cur.startsWith(`#/r/${r.name}`)) || reps.some((r) => cur.startsWith(`#/report/${r.name}`)) || (mod.key === 'admin' && ['#/users', '#/email-accounts', '#/themes', '#/companies', '#/system'].some((p) => cur.startsWith(p)));
       const key = 'ks-nav-' + mod.key;
       let saved = null; try { saved = localStorage.getItem(key); } catch { /* private mode */ }
       // A section that opened because you went there stays open for this visit: closing it as you move on would shift everything below.
@@ -602,7 +611,7 @@ function shell(content, { title, tag, actions, back }) {
       if (mod.key === 'inventory' && !off.has('inventory') && can('inventory.read')) { det.append(navLink('#/pick', 'Pick', cur)); det.append(navLink('#/put-away', 'Put away', cur)); }
       if (mod.key === 'service' && !off.has('service') && can('service.read')) det.append(navLink('#/board', 'Technicians\u2019 board', cur));
       if (mod.key === 'sales' && !off.has('sales') && can('sales.post')) det.append(navLink('#/pos', 'Till', cur));
-      if (mod.key === 'admin' && can('admin.read')) { det.append(navLink('#/users', 'Users', cur)); det.append(navLink('#/email-accounts', 'Email accounts', cur)); det.append(navLink('#/themes', 'Themes', cur)); det.append(navLink('#/system', 'System monitor', cur)); }
+      if (mod.key === 'admin' && can('admin.read')) { det.append(navLink('#/users', 'Users', cur)); det.append(navLink('#/email-accounts', 'Email accounts', cur)); det.append(navLink('#/themes', 'Themes', cur)); det.append(navLink('#/companies', 'Companies and access', cur)); det.append(navLink('#/system', 'System monitor', cur)); }
       if (mod.key === 'admin' && can('admin.write')) det.append(navLink('#/opening', 'Opening balances', cur));
       work.forEach((r) => det.append(link(r)));
       if (setup.length && work.length) det.append(h('div', { class: 'sub' }, 'Records and setup'));
@@ -633,20 +642,23 @@ function shell(content, { title, tag, actions, back }) {
     }), 220);
   });
   drawNav();
+  const kind = state.me.tenant ? state.me.tenant.kind : 'production';
   const company = state.me.companies.length > 1
-    ? h('select', { 'aria-label': 'Company', onchange: guard(async (e) => { await api('POST', '/auth/switch', { tenant_id: e.target.value }); await loadSession(); go('#/'); }) },
-        state.me.companies.map((c) => h('option', { value: c.id, selected: state.me.tenant && c.id === state.me.tenant.id }, c.name)))
-    : h('div', { class: 'who' }, state.me.tenant ? state.me.tenant.name : '');
+    ? h('select', { 'aria-label': 'Company', onchange: guard(async (e) => { await switchCompany(e.target.value); }) },
+        state.me.companies.map((c) => h('option', { value: c.id, selected: state.me.tenant && c.id === state.me.tenant.id }, `${c.name}${c.kind === 'test' ? ' (Test)' : ''}`)))
+    : h('div', { class: 'company-name', title: state.me.tenant ? state.me.tenant.name : '' }, state.me.tenant ? state.me.tenant.name : '');
   side.append(
     h('div', { class: 'side-head' }, h('a', { class: 'wordmark', href: '#/', 'aria-label': 'Keelson, home' }, logo())),
+    h('div', { class: 'company-switch' }, company, envBadge(kind)),
     h('div', { class: 'side-search' }, search),
     nav,
-    h('div', { class: 'side-foot' }, company,
+    h('div', { class: 'side-foot' },
       state.me.companies.length > 1 && can('gl.read') && !(m.hidden_modules || []).includes('gl') ? h('a', { class: 'btn', href: '#/group' }, 'Group reports') : null,
       h('div', { class: 'who', title: state.me.email }, state.me.name),
       h('div', { class: 'foot-row' }, h('a', { class: 'btn', href: '#/settings' }, 'Settings'),
         h('button', { onclick: guard(async () => { await api('POST', '/auth/logout', {}); state.me = null; go('#/login'); }) }, 'Sign out'))));
-  const bar = h('div', { class: 'bar' },
+  document.title = `${kind === 'test' ? 'TEST: ' : ''}${title || 'Keelson'}`;
+  const bar = h('div', { class: 'bar' }, envStrip(kind),
     h('div', { class: 'bar-row' },
       h('button', { class: 'menu-btn', 'aria-label': 'Menu', onclick: () => side.classList.toggle('open') }, 'Menu'),
       back ? h('a', { class: 'btn', href: back }, 'Back') : null,
@@ -2121,6 +2133,78 @@ function scanScreen() {
 }
 
 // The system monitor: is everything running, what is waiting, and who is signed in. One company's view only.
+// ---------- companies
+// Production and test always look different, whatever theme is on: these colours are a warning, not decoration.
+const envBadge = (kind) => h('span', { class: `env-badge env-${kind}` }, kind === 'test' ? 'Test' : 'Production');
+const envStrip = (kind) => (kind === 'test'
+  ? h('div', { class: 'env-strip', role: 'status' }, h('strong', {}, 'Test company'), ' Changes here stay here, and nothing is sent to customers or suppliers.')
+  : h('div', { class: 'env-line' }));
+async function switchCompany(id) {
+  await api('POST', '/auth/switch', { tenant_id: id });
+  await loadSession();
+  go('#/');
+}
+function chooseCompanyScreen() {
+  const msg = h('div', { class: 'msg', role: 'alert' });
+  const pick = (c) => async () => {
+    try { await switchCompany(c.id); } catch (err) { msg.textContent = err.message; msg.className = 'msg error'; }
+  };
+  const list = [...state.me.companies].sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === 'production' ? -1 : 1));
+  $app.replaceChildren(authPage(h('div', { class: 'auth-box' }, h('div', {}, h('span', { class: 'wordmark' }, logo())),
+    h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, h('h1', {}, 'Choose a company'),
+      h('div', { class: 'company-list' }, list.map((c) => h('button', { class: 'company-choice', type: 'button', onclick: pick(c) }, h('span', { class: 'company-choice-name' }, c.name), envBadge(c.kind)))), msg)),
+    h('div', { class: 'auth-alt' }, h('button', { class: 'link', type: 'button', onclick: guard(async () => { await api('POST', '/auth/logout', {}); state.me = null; go('#/login'); }) }, 'Sign out')))));
+}
+
+async function companiesScreen() {
+  const started = renderToken;
+  const d = can('admin.read') ? await api('GET', '/admin/access').catch(() => null) : null;
+  if (started !== renderToken) return;
+  const here = state.me.tenant;
+  const yours = h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Your companies')), h('div', { class: 'table-wrap' }, h('table', {}, h('tbody', {},
+    state.me.companies.map((c) => h('tr', {}, h('td', {}, c.name), h('td', {}, envBadge(c.kind)),
+      h('td', { class: 'n' }, h('button', { class: 'mini', disabled: c.id === here.id, onclick: guard(() => switchCompany(c.id)) }, c.id === here.id ? 'You are here' : 'Switch to this')))))))); 
+  const fresh = { kind: 'test', base_currency: here.base_currency };
+  const create = state.me.can_create_company ? h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Start a new company')), h('div', { class: 'panel-body' },
+    h('p', { class: 'doc-note' }, 'A company is completely separate: its own records, settings, people and numbering. You become its administrator. Make a test company to try things safely, or a production one for another part of the business.'),
+    h('div', { class: 'form-grid' },
+      h('div', { class: 'field' }, h('label', { for: 'new-company-name' }, 'Name'), h('input', { type: 'text', id: 'new-company-name', oninput: (e) => { fresh.company = e.target.value; } })),
+      h('div', { class: 'field' }, h('label', { for: 'new-company-kind' }, 'Type'), h('select', { id: 'new-company-kind', onchange: (e) => { fresh.kind = e.target.value; } }, h('option', { value: 'test', selected: true }, 'Test'), h('option', { value: 'production' }, 'Production'))),
+      h('div', { class: 'field' }, h('label', { for: 'new-company-currency' }, 'Base currency'), h('select', { id: 'new-company-currency', onchange: (e) => { fresh.base_currency = e.target.value; } }, CURRENCIES.map((c) => h('option', { value: c, selected: c === here.base_currency }, c)))),
+      h('div', { class: 'field' }, h('label', {}, ' '), h('button', { class: 'primary', onclick: guard(async () => { await api('POST', '/auth/company', fresh); await loadSession(); go('#/'); }) }, 'Start company'))))) : null;
+  const kindPanel = can('admin.write') && !state.meta.read_only ? h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'This company')), h('div', { class: 'panel-body' },
+    h('p', { class: 'doc-note' }, 'A test company is clearly marked on every screen and sends nothing outside Keelson: no email to customers or suppliers, no web shop updates, connections to other systems or tax filings.'),
+    h('div', { class: 'field' }, h('label', { for: 'company-kind' }, `${here.name} is`), h('select', { id: 'company-kind', onchange: guard(async (e) => {
+      const to = e.target.value;
+      const warn = to === 'production' ? 'Make this a production company? It will start sending email and updates to the outside world for real.' : 'Make this a test company? It will stop sending anything outside Keelson, including email to customers.';
+      if (!confirm(warn)) { e.target.value = here.kind; return; }
+      await api('POST', '/admin/company', { kind: to });
+      await loadSession();
+      await render();
+    }) }, h('option', { value: 'production', selected: here.kind === 'production' }, 'Production'), h('option', { value: 'test', selected: here.kind === 'test' }, 'Test'))))) : null;
+  const accessPanel2 = d && d.people.length ? (() => {
+    const cell = (p, c) => {
+      const has = p.access[c.id];
+      if (!c.can_edit) return h('td', {}, has ? has.role : 'No access');
+      const box = h('select', { 'aria-label': `${p.name}, ${c.name}`, onchange: guard(async (e) => {
+        try {
+          await api('PUT', '/admin/access', { user_id: p.id, tenant_id: c.id, role_id: e.target.value || null });
+          if (p.id === state.me.id) await loadSession();
+          await render();
+          setMsg('Access changed.', 'ok');
+        } catch (err) { e.target.value = has ? has.role_id : ''; throw err; }
+      }) }, h('option', { value: '', selected: !has }, 'No access'), c.roles.map((r) => h('option', { value: r.id, selected: has && has.role_id === r.id }, r.name)));
+      return h('td', {}, box);
+    };
+    return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Who can use which company')), h('div', { class: 'panel-body' },
+      h('p', { class: 'doc-note' }, 'Give someone a role in a company to let them in, with whatever that role allows there, or choose No access to keep them out. This lists people from the companies you administer. To add someone new, invite them on the Users page.')),
+    h('div', { class: 'table-wrap' }, h('table', { class: 'access-grid' },
+      h('thead', {}, h('tr', {}, h('th', {}, 'Person'), d.companies.map((c) => h('th', {}, h('div', { class: 'access-head' }, c.name, envBadge(c.kind)))))),
+      h('tbody', {}, d.people.map((p) => h('tr', {}, h('td', {}, h('div', {}, p.name), h('div', { class: 'when' }, p.email)), d.companies.map((c) => cell(p, c))))))));
+  })() : null;
+  shell([yours, kindPanel, accessPanel2, create].filter(Boolean), { title: 'Companies and access' });
+}
+
 // ---------- themes
 // Appearance only. A theme is colours and a font; every screen shows the same things whichever is chosen.
 const COLOUR_VARS = { bg: '--bg', surface: '--surface', ink: '--ink', muted: '--muted', line: '--line', side: '--side', side_ink: '--side-ink', side_on: '--side-on', link: '--link', primary: '--primary', on_primary: '--on-primary', good: '--good', info: '--info', warn: '--warn', bad: '--bad' };
@@ -2842,7 +2926,7 @@ function settingsScreen() {
       h('p', { class: 'muted' }, 'Untick what this company does not use. This only tidies the menus for everyone here. Nothing is deleted, rights do not change, and any screen another area needs stays available.'), box)));
   }
   const newCo = { company: '', base_currency: 'GBP' };
-  panels.push(h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Add another company')), h('div', { class: 'panel-body' }, h('div', { class: 'form-grid' },
+  if (state.me.can_create_company) panels.push(h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Add another company')), h('div', { class: 'panel-body' }, h('div', { class: 'form-grid' },
     field({ name: 'company', label: 'Company name', kind: 'text' }, newCo, false),
     field({ name: 'base_currency', label: 'Base currency', kind: 'ref', target: 'currencies' }, { ...newCo, base_currency__label: 'GBP' }, false, (f, v) => { newCo.base_currency = v; }),
     h('div', { class: 'field' }, h('label', {}, ' '), h('button', { onclick: guard(async () => { await api('POST', '/auth/company', newCo); await loadSession(); go('#/'); }) }, 'Create company'))))));
@@ -2939,10 +3023,11 @@ function loginScreen() {
     [h('a', { href: '#/signup' }, 'New here? Start a free trial'), ' or ', h('a', { href: '#/forgot' }, 'reset your password')]);
 }
 
+const CURRENCIES = ['GBP', 'USD', 'EUR', 'CAD', 'AUD', 'NZD', 'CHF', 'SEK', 'NOK', 'DKK', 'ZAR', 'INR', 'SGD', 'HKD', 'PLN', 'MXN', 'BRL', 'JPY', 'CNY', 'AED'];
 function signupScreen() {
   const v = { base_currency: 'GBP' };
   const cur = h('div', { class: 'field' }, h('label', {}, 'Base currency'), h('select', { onchange: (e) => { v.base_currency = e.target.value; } },
-    ['GBP', 'USD', 'EUR', 'CAD', 'AUD', 'NZD', 'CHF', 'SEK', 'NOK', 'DKK', 'ZAR', 'INR', 'SGD', 'HKD', 'PLN', 'MXN', 'BRL', 'JPY', 'CNY', 'AED'].map((c) => h('option', { value: c }, c))));
+    CURRENCIES.map((c) => h('option', { value: c }, c))));
   authBox('Start a free trial', [authField('Your name', 'text', v, 'name', { autocomplete: 'name' }), authField('Company name', 'text', v, 'company', { autocomplete: 'organization' }), cur,
     authField('Email', 'email', v, 'email', { autocomplete: 'username' }), authField('Password, at least 10 characters', 'password', v, 'password', { autocomplete: 'new-password', minlength: 10 })], 'Create company',
     async () => {
@@ -3013,6 +3098,7 @@ function loadSession() {
   if (!sessionLoad) {
     sessionLoad = (async () => {
       const me = await api('GET', '/me');
+      state.shownCompany = me.tenant ? me.tenant.id : null;
       const meta = me.tenant ? await api('GET', '/meta') : { modules: [], resources: [], reports: [] };
       // What a role may not see or change of a screen's fields never reaches its forms or lists.
       (meta.resources || []).forEach((r) => {
@@ -3023,6 +3109,7 @@ function loadSession() {
       state.me = me;
       state.meta = meta;
       applyCompanyLook(meta.theme);
+      if (me.tenant) document.documentElement.dataset.env = me.tenant.kind; else delete document.documentElement.dataset.env;
     })().finally(() => { sessionLoad = null; });
   }
   return sessionLoad;
@@ -3066,6 +3153,7 @@ async function render() {
     }
     if (seg[0] === 'login' || seg[0] === 'signup') { location.hash = '#/'; return; }
     if (token !== renderToken) return;
+    if (!state.me.tenant && state.me.companies.length) return chooseCompanyScreen();
     if (!state.me.tenant) return settingsScreen();
     if (state.me.portal) {
       if (seg[0] === 'portal' && seg[1] === 'invoice') return await portalInvoice(seg[2]);
@@ -3083,6 +3171,7 @@ async function render() {
     if (seg[0] === 'receipt' && seg[1]) return receiptScreen(seg[1]);
     if (seg[0] === 'configure' && seg[1]) return configureScreen(seg[1]);
     if (seg[0] === 'users') return await usersScreen();
+    if (seg[0] === 'companies') return await companiesScreen();
     if (seg[0] === 'themes') return await (seg[1] ? themeMaker(seg[1], seg[2]) : themesScreen());
     if (seg[0] === 'email-accounts') return await emailAccountsScreen();
     if (seg[0] === 'system') return await systemScreen();

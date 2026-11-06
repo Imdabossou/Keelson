@@ -8,6 +8,9 @@ use axum::http::{HeaderMap, Method, request::Parts};
 use sqlx::Row;
 use uuid::Uuid;
 
+/// Starts this way so the web app knows to refresh the page rather than simply showing it.
+pub const SWITCHED: &str = "This tab was showing another company. You switched in another tab, so it has been refreshed and nothing was changed.";
+
 #[derive(Clone, Debug)]
 pub struct Ctx {
     pub user_id: Uuid,
@@ -46,7 +49,7 @@ impl Ctx {
     }
 
     /// Out of hours or off site: refused, whatever the credential. Customers in the portal come from anywhere.
-    fn check_address(&self, state: &AppState, headers: &HeaderMap) -> Result<()> {
+    pub fn check_address(&self, state: &AppState, headers: &HeaderMap) -> Result<()> {
         if self.allowed_ips.is_empty() || self.party_id.is_some() {
             return Ok(());
         }
@@ -342,6 +345,12 @@ impl FromRequestParts<AppState> for Ctx {
         let tenant = su.active_tenant.ok_or_else(|| AppError::Forbidden("Choose a company first.".into()))?;
         let idle = su.idle_seconds;
         let token_hash = su.token_hash.clone();
+        // A tab says which company it is showing. If another tab has since moved this sign-in on, nothing here
+        // should land in a company the person isn't looking at.
+        let shown = parts.headers.get("x-company").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<Uuid>().ok());
+        if shown.is_some_and(|s| s != tenant) {
+            return Err(AppError::Conflict(SWITCHED.into()));
+        }
         let c = load_with(state, su.user_id, su.name, tenant, su.sso_tenant.is_some()).await?;
         c.check_address(state, &parts.headers)?;
         // Left alone too long, by this company's own limit: this sign-in is over.

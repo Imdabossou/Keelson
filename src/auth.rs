@@ -319,11 +319,13 @@ pub async fn login(State(state): State<AppState>, headers: HeaderMap, Json(b): J
 
 async fn finish_login(state: &AppState, user: Uuid) -> Result<Response> {
     let mut tx = db::user_tx(&state.pool, Some(user)).await?;
-    let tenant: Option<Uuid> = sqlx::query_scalar("select tenant_id from memberships where user_id = $1 and active order by created_at limit 1")
+    let tenants: Vec<Uuid> = sqlx::query_scalar("select tenant_id from memberships where user_id = $1 and active order by created_at limit 2")
         .bind(user)
-        .fetch_optional(&mut *tx)
+        .fetch_all(&mut *tx)
         .await?;
     tx.commit().await?;
+    // With a choice of companies, nothing can be done until one is chosen, so nobody lands in production by default.
+    let tenant = if tenants.len() == 1 { Some(tenants[0]) } else { None };
     let token = start_session(state, user, tenant).await?;
     Ok(with_cookie(state, &token, json!({"ok": true})))
 }
@@ -483,6 +485,7 @@ pub struct CompanySettings {
     pub working_days: Option<Vec<i32>>,
     pub timesheet_approval: Option<bool>,
     pub theme: Option<String>,
+    pub kind: Option<String>,
 }
 
 pub async fn company_settings(ctx: Ctx, State(state): State<AppState>, Json(b): Json<CompanySettings>) -> Result<Json<Value>> {
@@ -555,6 +558,13 @@ pub async fn company_settings(ctx: Ctx, State(state): State<AppState>, Json(b): 
         sqlx::query("update tenants set ownership_percent = $2 where id = $1").bind(ctx.tenant_id).bind(owned).execute(&mut *tx).await?;
         crate::gl::audit(&mut tx, &ctx, "tenants", Some(ctx.tenant_id), "ownership", None, Some(&json!({"ownership_percent": owned}))).await?;
     }
+    if let Some(kind) = &b.kind {
+        if kind != "production" && kind != "test" {
+            return rule("A company is either production or test.");
+        }
+        sqlx::query("update tenants set kind = $2 where id = $1").bind(ctx.tenant_id).bind(kind).execute(&mut *tx).await?;
+        crate::gl::audit(&mut tx, &ctx, "tenants", Some(ctx.tenant_id), "kind", None, Some(&json!({"kind": kind}))).await?;
+    }
     if let Some(theme) = &b.theme {
         crate::themes::choose(&mut tx, ctx.tenant_id, theme).await?;
         crate::gl::audit(&mut tx, &ctx, "tenants", Some(ctx.tenant_id), "theme", None, Some(&json!({"theme": theme}))).await?;
@@ -588,7 +598,7 @@ pub async fn me(State(state): State<AppState>, headers: HeaderMap) -> Result<Jso
     let su = ctx::session_user(&state, &headers).await?;
     let mut tx = db::user_tx(&state.pool, Some(su.user_id)).await?;
     let companies: Value = sqlx::query_scalar(
-        "select coalesce(jsonb_agg(jsonb_build_object('id', t.id, 'name', t.name) order by t.name), '[]'::jsonb)
+        "select coalesce(jsonb_agg(jsonb_build_object('id', t.id, 'name', t.name, 'kind', t.kind, 'portal', m.party_id is not null) order by t.name), '[]'::jsonb)
          from memberships m join tenants t on t.id = m.tenant_id where m.user_id = $1 and m.active and ($2::uuid is null or t.id = $2)",
     )
     .bind(su.user_id)
@@ -597,11 +607,11 @@ pub async fn me(State(state): State<AppState>, headers: HeaderMap) -> Result<Jso
     .await?;
     tx.commit().await?;
     let two_factor: bool = sqlx::query_scalar("select totp_enabled from users where id = $1").bind(su.user_id).fetch_one(&state.pool).await?;
-    let mut out = json!({"self_hosted": state.cfg.self_hosted, "id": su.user_id, "name": su.name, "email": su.email, "companies": companies, "tenant": null, "perms": [], "two_factor": two_factor, "sso": su.sso_tenant.is_some()});
+    let mut out = json!({"self_hosted": state.cfg.self_hosted, "id": su.user_id, "name": su.name, "email": su.email, "companies": companies, "tenant": null, "perms": [], "two_factor": two_factor, "sso": su.sso_tenant.is_some(), "can_create_company": crate::tenants::can_create_company(&state, su.user_id, su.sso_tenant).await?});
     if let Some(t) = su.active_tenant {
         let mut tx = db::tenant_tx(&state.pool, t, su.user_id).await?;
         let row = sqlx::query(
-            "select t.name, t.ownership_percent, t.base_currency, ks_dp(t.base_currency) as dp, t.plan_code, t.trial_ends_at, t.require_2fa, r.perms, r.name as role, m.party_id
+            "select t.name, t.kind, t.ownership_percent, t.base_currency, ks_dp(t.base_currency) as dp, t.plan_code, t.trial_ends_at, t.require_2fa, r.perms, r.name as role, m.party_id
              from tenants t join memberships m on m.tenant_id = t.id join roles r on r.id = m.role_id
              where t.id = $1 and m.user_id = $2 and m.active",
         )
@@ -612,7 +622,7 @@ pub async fn me(State(state): State<AppState>, headers: HeaderMap) -> Result<Jso
         tx.commit().await?;
         if let Some(r) = row {
             out["tenant"] = json!({
-                "id": t, "name": r.get::<String,_>("name"), "base_currency": r.get::<String,_>("base_currency"), "base_decimals": r.get::<i32,_>("dp"),
+                "id": t, "name": r.get::<String,_>("name"), "kind": r.get::<String,_>("kind"), "base_currency": r.get::<String,_>("base_currency"), "base_decimals": r.get::<i32,_>("dp"),
                 "ownership_percent": r.get::<rust_decimal::Decimal,_>("ownership_percent"), "plan": r.get::<String,_>("plan_code"), "require_2fa": r.get::<bool,_>("require_2fa"), "role": r.get::<String,_>("role"),
                 "trial_ends_at": r.get::<Option<chrono::DateTime<chrono::Utc>>,_>("trial_ends_at"),
             });
@@ -650,17 +660,27 @@ pub async fn switch(State(state): State<AppState>, headers: HeaderMap, Json(b): 
 pub struct NewCompany {
     pub company: String,
     pub base_currency: Option<String>,
+    pub kind: Option<String>,
 }
 
 pub async fn new_company(State(state): State<AppState>, headers: HeaderMap, Json(b): Json<NewCompany>) -> Result<Json<Value>> {
     ctx::check_origin(&state, &axum::http::Method::POST, &headers)?;
     let su = ctx::session_user(&state, &headers).await?;
     su.need_full_session()?;
+    if !crate::tenants::can_create_company(&state, su.user_id, su.sso_tenant).await? {
+        return Err(AppError::Forbidden("Your role does not allow starting a new company. Ask an administrator.".into()));
+    }
     if b.company.trim().is_empty() {
         return rule("Enter a company name.");
     }
+    let kind = b.kind.as_deref().unwrap_or("production");
+    if kind != "production" && kind != "test" {
+        return rule("A company is either production or test.");
+    }
     let mut tx = state.pool.begin().await?;
     let t = seed::create_tenant(&mut tx, su.user_id, b.company.trim(), b.base_currency.as_deref().unwrap_or("GBP")).await?;
+    sqlx::query("select set_config('app.tenant_id', $1, true)").bind(t.to_string()).execute(&mut *tx).await?;
+    sqlx::query("update tenants set kind = $2 where id = $1").bind(t).bind(kind).execute(&mut *tx).await?;
     tx.commit().await?;
     sqlx::query("update sessions set active_tenant_id = $1 where token_hash = $2").bind(t).bind(&su.token_hash).execute(&state.pool).await?;
     Ok(Json(json!({"id": t})))

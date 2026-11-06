@@ -39,6 +39,8 @@ pub struct Client {
     pub bearer: Option<String>,
     pub origin: Option<String>,
     pub forwarded: Option<String>,
+    /// The company a browser tab says it is showing.
+    pub shown_company: Option<String>,
 }
 
 pub type Reply = (StatusCode, Value);
@@ -69,6 +71,9 @@ impl Client {
         }
         if let Some(o) = &self.origin {
             b = b.header(header::ORIGIN, o);
+        }
+        if let Some(c) = &self.shown_company {
+            b = b.header("x-company", c);
         }
         let req = b.body(body.map(|v| Body::from(v.to_string())).unwrap_or(Body::empty())).unwrap();
         let res = self.app.clone().oneshot(req).await.unwrap();
@@ -139,7 +144,7 @@ pub async fn company(st: &AppState, currency: &str) -> Client {
 }
 
 pub fn anon(st: &AppState) -> Client {
-    Client { app: router(st.clone()), cookie: None, bearer: None, origin: None, forwarded: None }
+    Client { app: router(st.clone()), cookie: None, bearer: None, origin: None, forwarded: None, shown_company: None }
 }
 
 /// A company set up with everything a typical scenario needs.

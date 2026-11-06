@@ -877,7 +877,7 @@ pub async fn email_statement(ctx: &Ctx, st: &AppState, party: Uuid, p: &Value) -
     tx.commit().await?;
     crate::mailbox::send(st, ctx.tenant_id, &task, &to, &subject, body, Some((name, pdf))).await.map_err(|e| {
         tracing::error!("statement email failed: {e:#}");
-        AppError::Rule("The mail server did not accept this message.".into())
+        AppError::Rule(crate::mailbox::refusal(&e))
     })?;
     Ok(Json(json!({"message": format!("Statement sent to {to}.")})))
 }
@@ -924,7 +924,7 @@ pub async fn email_letter(ctx: &Ctx, st: &AppState, id: Uuid) -> Result<Json<Val
     tx.commit().await?;
     crate::mailbox::send(st, ctx.tenant_id, "reminders", &to, &subject, body, Some((name, pdf))).await.map_err(|e| {
         tracing::error!("reminder email failed: {e:#}");
-        AppError::Rule("The mail server did not accept this message.".into())
+        AppError::Rule(crate::mailbox::refusal(&e))
     })?;
     let mut tx = ctx.begin(st).await?;
     sqlx::query("update dunning_letters set emailed_to = $2, emailed_at = now(), version = version + 1 where id = $1").bind(id).bind(&to).execute(&mut *tx).await?;

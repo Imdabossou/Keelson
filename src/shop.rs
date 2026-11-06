@@ -244,7 +244,7 @@ pub async fn send_due(st: &AppState, owner: &sqlx::PgPool) -> anyhow::Result<usi
         for d in due {
             let id: Uuid = d.get("id");
             let attempts: i32 = d.get("attempts");
-            let outcome = tell_shop(st, &d).await;
+            let outcome = if crate::tenants::is_test(st, tenant).await { Err(crate::tenants::NOT_SENT.to_string()) } else { tell_shop(st, &d).await };
             let mut tx = crate::db::tenant_tx(&st.pool, tenant, Uuid::nil()).await.map_err(|e| anyhow::anyhow!("{e}"))?;
             match outcome {
                 Ok(()) => {

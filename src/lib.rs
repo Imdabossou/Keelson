@@ -65,6 +65,7 @@ pub mod routes;
 pub mod explore;
 pub mod opening;
 pub mod treasury;
+pub mod tenants;
 pub mod themes;
 pub mod users;
 pub mod web;
@@ -208,6 +209,7 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/users/{id}/reset-password", post(users::reset_password))
         .route("/admin/users/{id}/reset-two-factor", post(users::reset_two_factor))
         .route("/admin/invites/{id}", delete(users::cancel_invite))
+        .route("/admin/access", get(tenants::access).put(tenants::set_access))
         .route("/admin/login-link", axum::routing::put(themes::set_login_link))
         .route("/admin/themes", get(themes::list).post(themes::create))
         .route("/admin/themes/{id}", axum::routing::put(themes::update).delete(themes::remove))
