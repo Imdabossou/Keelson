@@ -1,6 +1,6 @@
 use crate::support::*;
 use axum::http::StatusCode;
-use serde_json::{Value, json};
+use serde_json::json;
 
 async fn invoices(w: &mut World) -> (String, String) {
     let cust = w.customer.clone();
