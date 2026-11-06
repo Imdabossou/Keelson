@@ -60,7 +60,7 @@ h2 { font-size: 15px; }
 .foot-row { display: flex; gap: 6px; }
 .foot-row > * { flex: 1; }
 
-.main { min-width: 0; overflow-y: auto; display: flex; flex-direction: column; }
+.main { min-width: 0; overflow-y: auto; overflow-anchor: none; display: flex; flex-direction: column; }
 .bar { position: sticky; top: 0; z-index: 5; background: var(--bg); padding: 12px 20px 0; }
 .bar-row { display: flex; align-items: center; gap: 10px; min-height: 34px; }
 .bar-title { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 10px; }
