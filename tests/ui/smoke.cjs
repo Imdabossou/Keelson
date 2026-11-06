@@ -146,6 +146,20 @@ async function act(page, label, { dialog = false } = {}) {
   }
   console.log(`opened ${meta.resources.filter((x) => x.nav).length} screens and ${meta.reports.length} reports`);
 
+  // The menu stays put when a link in it is clicked, however far down it is.
+  await page.goto(BASE + '/#/r/sales_orders');
+  await page.waitForSelector('.nav');
+  await page.waitForTimeout(400);
+  const adminMenu = page.locator('.nav details', { has: page.locator('summary', { hasText: 'Administration' }) });
+  if (await adminMenu.getAttribute('open') === null) await adminMenu.locator('summary').click();
+  await page.locator('.nav').evaluate((n) => { n.scrollTop = n.scrollHeight; });
+  await page.waitForTimeout(100);
+  const low = page.locator('.nav a', { hasText: 'Email templates' }).first();
+  const yBefore = (await low.boundingBox()).y;
+  await low.click();
+  await page.waitForTimeout(500);
+  assert.ok(Math.abs((await page.locator('.nav a', { hasText: 'Email templates' }).first().boundingBox()).y - yBefore) < 1, 'the menu stays where it was scrolled to');
+
   // Theme override is remembered and does not flash.
   await page.goto(BASE + '/#/settings');
   await page.waitForSelector('select[aria-label=Appearance]');

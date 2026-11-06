@@ -430,6 +430,7 @@ function favouriteStar(title) {
 }
 
 function shell(content, { title, tag, actions, back }) {
+  state.navOpen = state.navOpen || new Set();
   const cur = location.hash || '#/';
   const m = state.meta;
   const side = h('aside', { class: 'side', id: 'side' });
@@ -452,9 +453,11 @@ function shell(content, { title, tag, actions, back }) {
       const isCur = rs.some((r) => cur.startsWith(`#/r/${r.name}`)) || reps.some((r) => cur.startsWith(`#/report/${r.name}`));
       const key = 'ks-nav-' + mod.key;
       let saved = null; try { saved = localStorage.getItem(key); } catch { /* private mode */ }
-      const det = h('details', { open: !!term || isCur || saved === '1' });
-      // Remembered from clicks only: opening a section because you navigated there should not stick.
-      det.append(h('summary', { onclick: () => { try { localStorage.setItem(key, det.open ? '0' : '1'); } catch { /* private mode */ } } }, navTitle(mod.key, mod.title)));
+      // A section that opened because you went there stays open for this visit: closing it as you move on would shift everything below.
+      if (isCur) state.navOpen.add(key);
+      const det = h('details', { open: !!term || isCur || saved === '1' || state.navOpen.has(key) });
+      // Remembered from clicks only: opening a section because you navigated there should not stick after a reload.
+      det.append(h('summary', { onclick: () => { if (det.open) state.navOpen.delete(key); try { localStorage.setItem(key, det.open ? '0' : '1'); } catch { /* private mode */ } } }, navTitle(mod.key, mod.title)));
       // The day's work first, then the records and settings behind it.
       const link = (r) => h('a', { href: `#/r/${r.name}`, class: cur === `#/r/${r.name}` || cur.startsWith(`#/r/${r.name}/`) ? 'on' : '' }, r.title);
       const isWork = (r) => r.fields.some((x) => x.name === 'number');
@@ -517,7 +520,21 @@ function shell(content, { title, tag, actions, back }) {
     h('div', { id: 'msg', class: 'msg', role: 'status' }));
   const main = h('main', { class: 'main' }, bar, h('div', { class: 'content' }, content));
   main.addEventListener('click', (e) => { if (!e.target.closest('.menu-btn')) side.classList.remove('open'); });
+  // The page changes and the menu is drawn afresh, but it stays where it was scrolled to.
+  const oldNav = document.querySelector('.nav');
+  const navTop = oldNav ? oldNav.scrollTop : 0;
   $app.replaceChildren(h('div', { class: 'shell' }, side, main));
+  nav.scrollTop = navTop;
+  // Reaching a page some other way, the current link is brought into sight, moving the menu no further than that.
+  const here = [...nav.querySelectorAll('a.on')];
+  if (here.length) {
+    const box = nav.getBoundingClientRect();
+    const seen = (a) => { const r = a.getBoundingClientRect(); return r.top >= box.top && r.bottom <= box.bottom; };
+    if (!here.some(seen)) {
+      const r = here[here.length - 1].getBoundingClientRect();
+      nav.scrollTop += r.top < box.top ? r.top - box.top : r.bottom - box.bottom;
+    }
+  }
   if (m.read_only) setMsg('The trial for this company has ended, so it is read-only. Your data is safe and can still be exported.', 'error');
 }
 
