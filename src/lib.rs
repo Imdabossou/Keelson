@@ -51,6 +51,7 @@ pub mod processes;
 pub mod reports;
 pub mod rti;
 pub mod scenarios;
+pub mod scim;
 pub mod secrets;
 pub mod seed;
 pub mod shop;
@@ -97,6 +98,7 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/events", get(auth::events))
         .route("/auth/switch", post(auth::switch))
         .route("/auth/company", post(auth::new_company))
+        .route("/auth/company-order", axum::routing::put(auth::company_order))
         .route("/auth/password", post(auth::change_password))
         .route("/auth/accept-invite", post(auth::accept_invite))
         .route("/auth/verify-email", post(auth::verify_email))
@@ -181,6 +183,13 @@ pub fn router(state: AppState) -> Router {
         .route("/group/companies", get(group::companies))
         .route("/group/report", get(group::report))
         .route("/group/intercompany", post(group::post_intercompany))
+        .route("/scim/v2/ServiceProviderConfig", get(scim::service_config))
+        .route("/scim/v2/ResourceTypes", get(scim::resource_types))
+        .route("/scim/v2/Schemas", get(scim::schemas))
+        .route("/scim/v2/Users", get(scim::users_list).post(scim::users_create))
+        .route("/scim/v2/Users/{id}", get(scim::users_get).put(scim::users_replace).patch(scim::users_patch).delete(scim::users_delete))
+        .route("/scim/v2/Groups", get(scim::groups_list).post(scim::groups_create))
+        .route("/scim/v2/Groups/{id}", get(scim::groups_get).put(scim::groups_replace).patch(scim::groups_patch).delete(scim::groups_delete))
         .route("/login-look/{slug}", get(themes::login_look))
         .route("/login-image/{company}/{id}", get(themes::login_image))
         .route("/auth/forgot", post(auth::forgot))
@@ -214,6 +223,8 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/domains", get(identity::domains).post(identity::add_domain))
         .route("/admin/domains/{id}", delete(identity::remove_domain))
         .route("/admin/domains/{id}/verify", post(identity::verify_domain))
+        .route("/admin/scim", get(scim::settings_get).put(scim::settings_put))
+        .route("/admin/scim/token", post(scim::token_new).delete(scim::token_revoke))
         .route("/admin/ldap", get(identity::ldap_get).put(identity::ldap_put))
         .route("/admin/ldap/preview", post(identity::ldap_preview))
         .route("/admin/ldap/import", post(identity::ldap_import))

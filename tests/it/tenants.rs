@@ -565,3 +565,32 @@ async fn inside_a_company_you_only_ever_see_that_company() {
     let shared = c.get("/api/admin/users").await["people"].as_array().unwrap().iter().find(|p| p["you"] == true).unwrap()["shared"].clone();
     assert_eq!(shared, false);
 }
+
+#[tokio::test]
+async fn each_person_orders_their_own_companies() {
+    let st = state().await;
+    let (mut c, email) = signed_up(&st, "Beta").await;
+    let beta = tenant_id(&mut c).await;
+    let alpha = new_company(&mut c, "Alpha", "production").await;
+    let test = new_company(&mut c, "Aardvark test", "test").await;
+    let names = |me: &Value| me["companies"].as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(names(&c.get("/api/me").await), ["Alpha", "Beta", "Aardvark test"], "until someone chooses: production first, by name");
+
+    assert_eq!(c.call("PUT", "/api/auth/company-order", Some(json!({"order":[test,beta,alpha]}))).await.0, StatusCode::OK);
+    assert_eq!(names(&c.get("/api/me").await), ["Aardvark test", "Beta", "Alpha"]);
+    // It lasts, and is the same when signing in afresh with a choice to make.
+    let mut again = anon(&st);
+    again.post("/api/auth/login", json!({"email":email,"password":PASSWORD})).await;
+    assert_eq!(names(&again.get("/api/me").await), ["Aardvark test", "Beta", "Alpha"]);
+    // A company joined later simply goes at the end.
+    let later = new_company(&mut c, "Zed", "production").await;
+    assert_eq!(names(&c.get("/api/me").await).last().unwrap(), "Zed", "{later}");
+    // Someone else's company in the list gains nothing, and someone else's order is their own.
+    let (mut other, _) = signed_up(&st, "Other").await;
+    let theirs = tenant_id(&mut other).await;
+    assert_eq!(c.call("PUT", "/api/auth/company-order", Some(json!({"order":[theirs,alpha]}))).await.0, StatusCode::OK);
+    assert!(!names(&c.get("/api/me").await).contains(&"Other".to_string()));
+    assert_eq!(names(&c.get("/api/me").await)[0], "Alpha");
+    assert_eq!(names(&other.get("/api/me").await), ["Other"]);
+    assert_eq!(anon(&st).call("PUT", "/api/auth/company-order", Some(json!({"order":[]}))).await.0, StatusCode::UNAUTHORIZED);
+}

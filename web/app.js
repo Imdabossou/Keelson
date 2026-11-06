@@ -649,7 +649,7 @@ function shell(content, { title, tag, actions, back }) {
     : h('div', { class: 'company-name', title: state.me.tenant ? state.me.tenant.name : '' }, state.me.tenant ? state.me.tenant.name : '');
   side.append(
     h('div', { class: 'side-head' }, h('a', { class: 'wordmark', href: '#/', 'aria-label': 'Keelson, home' }, logo())),
-    h('div', { class: 'company-switch' }, company, envBadge(kind)),
+    h('div', { class: 'company-switch' }, company, h('div', { class: 'company-under' }, envBadge(kind), state.me.companies.length > 1 ? h('a', { class: 'company-arrange', href: '#/companies' }, 'Arrange') : null)),
     h('div', { class: 'side-search' }, search),
     nav,
     h('div', { class: 'side-foot' },
@@ -2148,7 +2148,7 @@ function chooseCompanyScreen() {
   const pick = (c) => async () => {
     try { await switchCompany(c.id); } catch (err) { msg.textContent = err.message; msg.className = 'msg error'; }
   };
-  const list = [...state.me.companies].sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === 'production' ? -1 : 1));
+  const list = state.me.companies;
   $app.replaceChildren(authPage(h('div', { class: 'auth-box' }, h('div', {}, h('span', { class: 'wordmark' }, logo())),
     h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, h('h1', {}, 'Choose a company'),
       h('div', { class: 'company-list' }, list.map((c) => h('button', { class: 'company-choice', type: 'button', onclick: pick(c) }, h('span', { class: 'company-choice-name' }, c.name), envBadge(c.kind)))), msg)),
@@ -2160,8 +2160,22 @@ async function companiesScreen() {
   const d = can('admin.read') ? await api('GET', '/admin/access').catch(() => null) : null;
   if (started !== renderToken) return;
   const here = state.me.tenant;
-  const yours = h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Your companies')), h('div', { class: 'table-wrap' }, h('table', {}, h('tbody', {},
-    state.me.companies.map((c) => h('tr', {}, h('td', {}, c.name), h('td', {}, envBadge(c.kind)),
+  const move = (i, by) => guard(async () => {
+    const order = state.me.companies.map((c) => c.id);
+    const [id] = order.splice(i, 1);
+    order.splice(i + by, 0, id);
+    await api('PUT', '/auth/company-order', { order });
+    await loadSession();
+    await render();
+    // Keep the keyboard on the company that moved, ready to move it again.
+    document.querySelector(`[data-move="${id}${by < 0 ? 'up' : 'down'}"]:not(:disabled)`)?.focus();
+  });
+  const many = state.me.companies.length > 1;
+  const yours = h('div', { class: 'panel', id: 'your-companies' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Your companies')), many ? h('p', { class: 'doc-note company-order-note' }, 'This is the order they appear in at the top of the menu and when you sign in. It is only your own order.') : null, h('div', { class: 'table-wrap' }, h('table', {}, h('tbody', {},
+    state.me.companies.map((c, i) => h('tr', {}, h('td', {}, c.name), h('td', {}, envBadge(c.kind)),
+      many ? h('td', { class: 'company-move' },
+        h('button', { class: 'mini', 'data-move': `${c.id}up`, 'aria-label': `Move ${c.name} up`, disabled: i === 0, onclick: move(i, -1) }, 'Up'),
+        h('button', { class: 'mini', 'data-move': `${c.id}down`, 'aria-label': `Move ${c.name} down`, disabled: i === state.me.companies.length - 1, onclick: move(i, 1) }, 'Down')) : null,
       h('td', { class: 'n' }, h('button', { class: 'mini', disabled: c.id === here.id, onclick: guard(() => switchCompany(c.id)) }, c.id === here.id ? 'You are here' : 'Switch to this')))))))); 
   const fresh = { kind: 'test', base_currency: here.base_currency };
   const create = state.me.can_create_company ? h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Start a new company')), h('div', { class: 'panel-body' },
@@ -2898,7 +2912,7 @@ async function importPeopleScreen() {
 
 async function identityScreen() {
   const started = renderToken;
-  const [dom, ldap, roles] = await Promise.all([api('GET', '/admin/domains'), api('GET', '/admin/ldap'), api('GET', '/r/roles?limit=200&sort=name')]);
+  const [dom, ldap, roles, scimState] = await Promise.all([api('GET', '/admin/domains'), api('GET', '/admin/ldap'), api('GET', '/r/roles?limit=200&sort=name'), api('GET', '/admin/scim')]);
   if (started !== renderToken) return;
   const write = can('admin.write') && !state.meta.read_only;
   const newDomain = { domain: '' };
@@ -2921,6 +2935,8 @@ async function identityScreen() {
     h('button', { class: 'mini', type: 'button', onclick: () => { maps.splice(i, 1); drawMaps(); } }, 'Remove'))),
     h('button', { class: 'mini', type: 'button', onclick: () => { maps.push({ group_dn: '', role_id: roles.rows[0].id }); drawMaps(); } }, 'Add a group'));
   drawMaps();
+  v.sync_hours = c.sync_hours || null;
+  v.sync_switch_off = !!c.sync_switch_off;
   const preview = h('div', {});
   const box = (name, label, type = 'text', hint) => h('div', { class: 'field' }, h('label', { for: `ldap-${name}` }, label), h('input', { type, id: `ldap-${name}`, value: v[name], placeholder: hint || '', autocomplete: 'off', oninput: (e) => { v[name] = e.target.value; } }));
   const savePanel = guard(async () => { await api('PUT', '/admin/ldap', { ...v, default_role_id: v.default_role_id || null, maps }); });
@@ -2951,9 +2967,44 @@ async function identityScreen() {
     h('div', { class: 'form-grid' }, box('url', 'Address', 'text', 'ldaps://directory.yourcompany.com'), box('bind_dn', 'Account to connect with'), box('bind_password', c.url ? 'Its password (saved, blank keeps it)' : 'Its password', 'password'), box('base_dn', 'Where to look for people', 'text', 'ou=people,dc=yourcompany,dc=com'), box('user_filter', 'Which entries are people'), box('attr_email', 'Field holding their email'), box('attr_name', 'Field holding their name'), box('attr_group', 'Field holding their groups'),
       h('div', { class: 'field' }, h('label', { for: 'ldap-default' }, 'Role for anyone not in a group below'), h('select', { id: 'ldap-default', onchange: (e) => { v.default_role_id = e.target.value; } }, roleOptions(v.default_role_id, 'No role: I\'ll choose')))),
     h('h3', { class: 'builder-head' }, 'Groups and the roles they give'), mapBox,
+    h('h3', { class: 'builder-head' }, 'Keeping up by itself'),
+    h('div', { class: 'form-grid' }, h('div', { class: 'field' }, h('label', { for: 'ldap-every' }, 'Bring the directory across'), h('select', { id: 'ldap-every', onchange: (e) => { v.sync_hours = e.target.value ? Number(e.target.value) : null; } },
+      [['', 'Only when I ask'], ['1', 'Every hour'], ['6', 'Every 6 hours'], ['24', 'Once a day']].map(([o, t]) => h('option', { value: o, selected: String(v.sync_hours || '') === o }, t)))),
+      h('div', { class: 'field check' }, h('input', { type: 'checkbox', id: 'ldap-off', checked: v.sync_switch_off, onchange: (e) => { v.sync_switch_off = e.target.checked; } }), h('label', { for: 'ldap-off' }, 'Switch off people who leave the directory'))),
+    h('p', { class: 'doc-note' }, 'New people need a role from a group or the default above, or they wait for you. Groups keep roles up to date. If many people vanish at once, nobody is switched off and you are told, since that usually means a settings problem.'),
+    c.last_sync_result ? h('p', { class: 'doc-note' }, `Last run ${fmtDateTime(c.last_sync_at)}: ${c.last_sync_result}`) : null,
     write ? h('div', { class: 'theme-tools ldap-actions' }, h('button', { onclick: guard(async () => { await savePanel(); setMsg('Saved.', 'ok'); }) }, 'Save'), h('button', { onclick: check }, 'Check who would come across')) : null,
     c.last_import_at ? h('p', { class: 'doc-note' }, `Last imported ${fmtDateTime(c.last_import_at)}.`) : null), preview);
-  shell([domains, sso, directory], { title: 'Sign-in and directory', actions: [] });
+  // An identity provider keeping people up to date by itself.
+  const sv = { default_role_id: scimState.default_role_id || '' };
+  let groupMaps = (scimState.maps || []).map((m) => ({ ...m }));
+  const groupBox = h('div', {});
+  const drawGroups = () => groupBox.replaceChildren(...groupMaps.map((m, i) => h('div', { class: 'map-row' },
+    h('input', { type: 'text', 'aria-label': 'Group in your identity provider', placeholder: 'Finance team', value: m.group_name, oninput: (e) => { m.group_name = e.target.value; } }),
+    h('select', { 'aria-label': 'Gets this role', onchange: (e) => { m.role_id = e.target.value; } }, roleOptions(m.role_id)),
+    h('button', { class: 'mini', type: 'button', onclick: () => { groupMaps.splice(i, 1); drawGroups(); } }, 'Remove'))),
+    h('button', { class: 'mini', type: 'button', onclick: () => { groupMaps.push({ group_name: '', role_id: roles.rows[0].id }); drawGroups(); } }, 'Add a group'));
+  drawGroups();
+  const tokenShown = h('div', { class: 'secret', hidden: true });
+  const scim = h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Automatic updates (SCIM)')), h('div', { class: 'panel-body' },
+    h('p', { class: 'doc-note' }, 'Connect your identity provider, such as Entra or Okta, and it adds, updates and removes people here by itself. They must be on a domain you have proved, and they sign in through single sign-on. Their role comes from their groups, or the usual role below, so they are ready when they arrive.'),
+    scimState.sso_ready ? null : h('p', { class: 'doc-note scim-warn' }, 'Single sign-on isn\'t set up yet, so people added this way couldn\'t sign in. Set it up under Settings first.'),
+    h('div', { class: 'field' }, h('label', {}, 'Address for your identity provider'), h('div', { class: 'secret' }, `${location.origin}${scimState.path}`)),
+    h('div', { class: 'field' }, h('label', { for: 'scim-role' }, 'Usual role for new people'), h('select', { id: 'scim-role', onchange: (e) => { sv.default_role_id = e.target.value; } }, roleOptions(sv.default_role_id, 'Choose a role'))),
+    h('h3', { class: 'builder-head' }, 'Groups and the roles they give'), groupBox,
+    scimState.groups.length ? h('p', { class: 'doc-note' }, `Groups your identity provider has sent: ${scimState.groups.join(', ')}.`) : null,
+    h('p', { class: 'doc-note' }, scimState.has_token ? `Token made ${fmtDateTime(scimState.created_at)}${scimState.last_used_at ? `, last used ${fmtDateTime(scimState.last_used_at)}` : ', not used yet'}.` : 'No token yet, so nothing can connect.'),
+    tokenShown,
+    write ? h('div', { class: 'theme-tools ldap-actions' },
+      h('button', { onclick: guard(async () => { await api('PUT', '/admin/scim', { default_role_id: sv.default_role_id || null, maps: groupMaps }); setMsg('Saved.', 'ok'); }) }, 'Save'),
+      h('button', { onclick: guard(async () => {
+        if (scimState.has_token && !confirm('Make a new token? The old one stops working straight away.')) return;
+        const r = await api('POST', '/admin/scim/token', {});
+        tokenShown.textContent = `Copy this now. It won't be shown again: ${r.token}`;
+        tokenShown.hidden = false;
+      }) }, scimState.has_token ? 'Make a new token' : 'Make a token'),
+      scimState.has_token ? h('button', { class: 'danger', onclick: guard(async () => { if (!confirm('Disconnect your identity provider? People already here stay.')) return; await api('DELETE', '/admin/scim/token'); await render(); }) }, 'Remove token') : null) : null));
+  shell([domains, sso, scim, directory], { title: 'Sign-in and directory', actions: [] });
 }
 
 async function usersScreen() {

@@ -34,3 +34,19 @@ dn: cn=sales,ou=groups,dc=acme,dc=test
 objectClass: groupOfUniqueNames
 cn: sales
 uniqueMember: uid=alice,ou=people,dc=acme,dc=test
+
+dn: uid=dave,ou=people,dc=acme,dc=test
+objectClass: inetOrgPerson
+uid: dave
+cn: Dave Directory
+sn: Directory
+mail: dave@acme.test
+userPassword: dave-directory-pass
+
+dn: uid=erin,ou=people,dc=acme,dc=test
+objectClass: inetOrgPerson
+uid: erin
+cn: Erin Directory
+sn: Directory
+mail: erin@acme.test
+userPassword: erin-directory-pass

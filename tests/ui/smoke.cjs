@@ -561,6 +561,20 @@ async function act(page, label, { dialog = false } = {}) {
   await page.waitForFunction(() => !document.querySelector('.env-strip'));
   assert.strictEqual(await page.locator('.company-switch .env-production').count(), 1);
 
+  // Each person puts their companies in their own order, and the menu follows.
+  await page.goto(BASE + '/#/companies');
+  await page.waitForSelector('[data-move]');
+  const menuOrder = () => page.locator('select[aria-label=Company] option').allInnerTexts();
+  const firstBefore = (await menuOrder())[0];
+  const secondBefore = (await menuOrder())[1];
+  await page.getByRole('button', { name: `Move ${firstBefore} down`, exact: true }).click();
+  await page.waitForFunction((n) => document.querySelector('select[aria-label=Company] option').textContent === n, secondBefore);
+  assert.strictEqual((await menuOrder())[1], firstBefore);
+  await page.reload();
+  await page.waitForSelector('select[aria-label=Company]');
+  assert.strictEqual((await menuOrder())[0], secondBefore, 'remembered');
+  assert.ok(await page.locator('.company-arrange').count(), 'and easy to find from the menu');
+
   // Who gets into which: an administrator sees every company they look after, side by side.
   await page.goto(BASE + '/#/companies');
   await page.waitForSelector('.access-grid');

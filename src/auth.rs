@@ -610,7 +610,8 @@ pub async fn me(State(state): State<AppState>, headers: HeaderMap) -> Result<Jso
     let su = ctx::session_user(&state, &headers).await?;
     let mut tx = db::user_tx(&state.pool, Some(su.user_id)).await?;
     let companies: Value = sqlx::query_scalar(
-        "select coalesce(jsonb_agg(jsonb_build_object('id', t.id, 'name', t.name, 'kind', t.kind, 'portal', m.party_id is not null) order by t.name), '[]'::jsonb)
+        "select coalesce(jsonb_agg(jsonb_build_object('id', t.id, 'name', t.name, 'kind', t.kind, 'portal', m.party_id is not null)
+           order by array_position((select u.company_order from users u where u.id = $1), t.id) nulls last, t.kind = 'test', t.name), '[]'::jsonb)
          from memberships m join tenants t on t.id = m.tenant_id where m.user_id = $1 and m.active and ($2::uuid is null or t.id = $2)",
     )
     .bind(su.user_id)
@@ -643,6 +644,23 @@ pub async fn me(State(state): State<AppState>, headers: HeaderMap) -> Result<Jso
         }
     }
     Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+pub struct CompanyOrder {
+    pub order: Vec<Uuid>,
+}
+
+/// The order someone likes their companies in. Only ever their own, and it can't reveal anything: ids that aren't
+/// theirs simply have no effect on what they see.
+pub async fn company_order(State(state): State<AppState>, headers: HeaderMap, Json(b): Json<CompanyOrder>) -> Result<Json<Value>> {
+    ctx::check_origin(&state, &axum::http::Method::POST, &headers)?;
+    let su = ctx::session_user(&state, &headers).await?;
+    if b.order.len() > 500 {
+        return rule("That is too many companies.");
+    }
+    sqlx::query("update users set company_order = $2 where id = $1").bind(su.user_id).bind(&b.order).execute(&state.pool).await?;
+    Ok(Json(json!({"ok": true})))
 }
 
 #[derive(Deserialize)]

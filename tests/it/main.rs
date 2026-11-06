@@ -37,6 +37,7 @@ mod platform2;
 mod processes;
 mod random_walk;
 mod rti;
+mod scim;
 mod security;
 mod settlement;
 mod support;

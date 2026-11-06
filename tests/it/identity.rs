@@ -381,3 +381,86 @@ async fn a_hosted_service_only_talks_to_a_directory_safely() {
         assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {v}");
     }
 }
+
+#[tokio::test]
+async fn a_scheduled_sync_keeps_up_and_never_does_anything_rash() {
+    let Some(url) = ldap_url() else { eprintln!("skipped: LDAP_TEST_URL isn't set"); return };
+    let _one = DIRECTORY.lock().await;
+    let st = state().await;
+    let st = keelson::AppState { vault: keelson::secrets::Vault::from_hex(Some(&"ab".repeat(32))).unwrap(), ..st };
+    let (mut w, st) = directory_company(&st).await;
+    let tenant: uuid::Uuid = w.c.get("/api/me").await["tenant"]["id"].as_str().unwrap().parse().unwrap();
+    let sales = role(&mut w.c, "Sales").await;
+    let staff = w.c.make("roles", json!({"name":"Staff","perms":["ar.read"]})).await;
+    let boss = w.c.make("roles", json!({"name":"Chosen by hand","perms":["ar.*"]})).await;
+    let config = |filter: &str, default: Option<&String>, off: bool, hours: Option<i32>| json!({"url":url,"bind_dn":"cn=admin,dc=acme,dc=test","bind_password":"ldap-admin-pass","base_dn":BASE_DN,"user_filter":filter,"default_role_id":default,"sync_hours":hours,"sync_switch_off":off,"maps":[{"group_dn":"cn=sales,ou=groups,dc=acme,dc=test","role_id":sales}]});
+    let everyone = "(objectClass=inetOrgPerson)";
+
+    // No default role: the group's person comes in, and the others wait rather than getting a guess.
+    w.c.call("PUT", "/api/admin/ldap", Some(config(everyone, None, false, None))).await;
+    let r = keelson::identity::sync_one(&st, tenant).await.unwrap();
+    assert!(r.contains("1 added") && r.contains("3 waiting"), "{r}");
+    assert_eq!(person(&mut w.c, "alice@acme.test").await["role"], "Sales");
+
+    // With a default, everyone is ready, and can sign in with their directory password.
+    w.c.call("PUT", "/api/admin/ldap", Some(config(everyone, Some(&staff), true, None))).await;
+    let r = keelson::identity::sync_one(&st, tenant).await.unwrap();
+    assert!(r.contains("3 added"), "{r}");
+    assert_eq!(login(&st, "dave@acme.test", "dave-directory-pass").await.1, StatusCode::OK);
+
+    // A role chosen by hand stands unless a group says otherwise.
+    let bob = person(&mut w.c, "bob@acme.test").await["id"].as_str().unwrap().to_string();
+    w.c.call("PUT", &format!("/api/admin/users/{bob}"), Some(json!({"role_id":boss}))).await;
+    let alice = person(&mut w.c, "alice@acme.test").await["id"].as_str().unwrap().to_string();
+    w.c.call("PUT", &format!("/api/admin/users/{alice}"), Some(json!({"role_id":boss}))).await;
+    keelson::identity::sync_one(&st, tenant).await.unwrap();
+    assert_eq!(person(&mut w.c, "bob@acme.test").await["role"], "Chosen by hand");
+    assert_eq!(person(&mut w.c, "alice@acme.test").await["role"], "Sales", "the group wins");
+
+    // A directory gone quiet, or most people vanishing, is a fault: nobody is switched off.
+    w.c.call("PUT", "/api/admin/ldap", Some(config("(uid=nobody-at-all)", Some(&staff), true, None))).await;
+    let e = keelson::identity::sync_one(&st, tenant).await.unwrap_err();
+    assert!(e.to_string().contains("returned nobody"), "{e}");
+    w.c.call("PUT", "/api/admin/ldap", Some(config("(uid=alice)", Some(&staff), true, None))).await;
+    let r = keelson::identity::sync_one(&st, tenant).await.unwrap();
+    assert!(r.contains("too many"), "{r}");
+    assert_eq!(person(&mut w.c, "dave@acme.test").await["active"], true);
+
+    // One person leaving is believable: they're out at once. Coming back, they're back. But not someone an administrator switched off.
+    w.c.call("PUT", "/api/admin/ldap", Some(config("(|(uid=alice)(uid=bob)(uid=dave))", Some(&staff), true, None))).await;
+    let (mut erin, s, _) = login(&st, "erin@acme.test", "erin-directory-pass").await;
+    assert_eq!(s, StatusCode::OK);
+    let r = keelson::identity::sync_one(&st, tenant).await.unwrap();
+    assert!(r.contains("1 switched off"), "{r}");
+    assert_eq!(person(&mut w.c, "erin@acme.test").await["active"], false);
+    assert_eq!(erin.call("GET", "/api/me", None).await.0, StatusCode::UNAUTHORIZED);
+    let dave = person(&mut w.c, "dave@acme.test").await["id"].as_str().unwrap().to_string();
+    w.c.call("PUT", &format!("/api/admin/users/{dave}"), Some(json!({"active":false}))).await;
+    w.c.call("PUT", "/api/admin/ldap", Some(config(everyone, Some(&staff), true, None))).await;
+    let r = keelson::identity::sync_one(&st, tenant).await.unwrap();
+    assert!(r.contains("1 switched back on"), "{r}");
+    assert_eq!(person(&mut w.c, "erin@acme.test").await["active"], true);
+    assert_eq!(person(&mut w.c, "dave@acme.test").await["active"], false, "an administrator's decision stands");
+
+    // Without being asked to, nobody is switched off.
+    w.c.call("PUT", "/api/admin/ldap", Some(config("(|(uid=alice)(uid=bob))", Some(&staff), false, None))).await;
+    assert!(keelson::identity::sync_one(&st, tenant).await.unwrap().contains("0 switched off"));
+    assert_eq!(person(&mut w.c, "erin@acme.test").await["active"], true);
+
+    // Someone with an account of their own is left alone, even with their address in the directory.
+    let owner = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&admin_url()).await.unwrap();
+    sqlx::query("update users set managed_by = null, auth_source = 'password', name = 'Erin Herself' where lower(email) = 'erin@acme.test'").execute(&owner).await.unwrap();
+    w.c.call("PUT", "/api/admin/ldap", Some(config(everyone, Some(&staff), false, None))).await;
+    keelson::identity::sync_one(&st, tenant).await.unwrap();
+    assert_eq!(person(&mut w.c, "erin@acme.test").await["name"], "Erin Herself");
+
+    // The server's own round: only what is due, and it remembers how it went.
+    assert_eq!(w.c.call("PUT", "/api/admin/ldap", Some(config(everyone, Some(&staff), false, Some(5)))).await.0, StatusCode::UNPROCESSABLE_ENTITY, "from the list");
+    w.c.call("PUT", "/api/admin/ldap", Some(config(everyone, Some(&staff), false, Some(6)))).await;
+    keelson::identity::sync_due(&st, &owner).await.unwrap();
+    let got = w.c.get("/api/admin/ldap").await;
+    assert!(got["config"]["last_sync_result"].as_str().unwrap().contains("added"), "{got}");
+    let first = got["config"]["last_sync_at"].clone();
+    keelson::identity::sync_due(&st, &owner).await.unwrap();
+    assert_eq!(w.c.get("/api/admin/ldap").await["config"]["last_sync_at"], first, "not due again yet");
+}

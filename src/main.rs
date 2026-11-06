@@ -100,6 +100,9 @@ async fn main() -> Result<()> {
                         if let Err(e) = keelson::rti::poll_due(&sender, &sender_owner).await {
                             tracing::error!("HMRC polling: {e:#}");
                         }
+                        if let Err(e) = keelson::identity::sync_due(&sender, &sender_owner).await {
+                            tracing::error!("directory sync: {e:#}");
+                        }
                         if let Err(e) = keelson::shop::send_due(&sender, &sender_owner).await {
                             tracing::error!("shop fulfilment: {e:#}");
                         }

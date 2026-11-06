@@ -642,3 +642,10 @@ table.sized td, table.sized th { max-width: none; overflow: hidden; text-overflo
 .bad-row td { color: var(--error); }
 .quiet-row td { color: var(--muted); }
 .gone-row { display: flex; margin: 4px 0; }
+
+.company-under { display: flex; align-items: center; justify-content: space-between; width: 100%; }
+.company-arrange { font-size: 12px; color: var(--side-muted); }
+.company-move { white-space: nowrap; width: 1%; }
+.company-move button + button { margin-left: 4px; }
+.company-order-note { margin: 10px 14px 0; }
+.scim-warn { color: var(--error); }

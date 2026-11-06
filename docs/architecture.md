@@ -198,9 +198,19 @@ An account belongs to one person across every company they join, so what an admi
 
 Changes to an account (`identity::controls_account`) are allowed only to someone who administers every company that person is in. Otherwise resetting a password in one company would open another. An existing account is never turned into a managed one by adding it; it has to be invited.
 
-`auth_source` says how someone signs in: `password`, `sso` or `ldap`. A directory person's password is checked by binding to the directory as them, and is never stored; an empty password is refused first, because directories treat that as an anonymous success. An import reads the directory again rather than trusting what the browser sent back, and the role comes from `ldap_role_maps`, the default, or what the administrator chose. Importing is on request, not on a schedule yet.
+`auth_source` says how someone signs in: `password`, `sso` or `ldap`. A directory person's password is checked by binding to the directory as them, and is never stored; an empty password is refused first, because directories treat that as an anonymous success. An import reads the directory again rather than trusting what the browser sent back, and the role comes from `ldap_role_maps`, the default, or what the administrator chose. Importing can be on request, or on a schedule (`identity::sync_due`).
 
 ## Roles
 
 A role is a list of rights: `sales.read`, `sales.*`, `screen:items=view`, `report:ar_aging=none`, `field:employees.annual_salary=none`, `companies.create`, or `*`. People never see this form: the roles screen chooses them and saves them together. The server refuses a right that doesn't exist (`crud::check_rights`). Standard roles can't be deleted, and the one with `*` can't be narrowed or renamed.
+
+## Keeping people up to date by themselves
+
+A scheduled directory sync (`identity::sync_one`) runs with the other background work. New people need a role from a group or the default, or they wait to be brought in by hand. Only a group changes an existing person's role, so the default never undoes a role an administrator chose. It only switches back on those it switched off itself. Switching people off is opt-in, and a directory that returns nobody, or more than a quarter of people vanishing at once, changes nothing and says so, because that usually means a settings fault rather than people leaving.
+
+SCIM 2.0 (`src/scim.rs`, at `/api/scim/v2`) lets an identity provider do the same. Its token is hashed, per company, and is what says which company a request is for, in a table with no `tenant_id` since it is read before any company is known. It acts through `ctx::system`, and only ever reaches people `managed_by` that company: not guests, not founders with their own accounts. People it adds sign in through single sign-on. A group mapped in `scim_role_maps` sets the role, and leaving the last mapped group drops someone to the usual role, so that removal from an administrators group takes the rights away; a role given by hand with no group involved stays. Handlers read the body as bytes, because providers send `application/scim+json`, and accept the differences between them, such as `Replace` with a capital and `"False"` as a word. Filters are `attribute eq "value"` only, which is what providers use.
+
+## The order of a person's companies
+
+`users.company_order` holds it, as it belongs to the person and not to any company. Ids in it that aren't theirs do nothing, because the list shown is still only their memberships.
 

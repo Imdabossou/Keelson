@@ -143,19 +143,19 @@ pub async fn controls_account(st: &AppState, ctx: &Ctx, user: Uuid) -> Result<bo
     Ok(true)
 }
 
-struct NewPerson<'a> {
-    email: &'a str,
-    name: &'a str,
-    role: Uuid,
-    branches: &'a [Uuid],
-    source: &'a str,
-    hash: &'a str,
-    must_change: bool,
-    dn: Option<&'a str>,
+pub struct NewPerson<'a> {
+    pub email: &'a str,
+    pub name: &'a str,
+    pub role: Uuid,
+    pub branches: &'a [Uuid],
+    pub source: &'a str,
+    pub hash: &'a str,
+    pub must_change: bool,
+    pub dn: Option<&'a str>,
 }
 
 /// Adds a person who already has their access decided. Everything checks out first, so nothing is left half done.
-async fn add_managed(c: &mut PgConnection, st: &AppState, ctx: &Ctx, p: NewPerson<'_>) -> Result<(Uuid, Uuid)> {
+pub async fn add_managed(c: &mut PgConnection, st: &AppState, ctx: &Ctx, p: NewPerson<'_>) -> Result<(Uuid, Uuid)> {
     let NewPerson { email, name, role, branches, source, hash, must_change, dn } = p;
     if holder(&mut *c, email).await? != Some(ctx.tenant_id) {
         return rule(format!("{email} isn't on a domain this company has proved it owns. Invite them as a guest instead."));
@@ -414,6 +414,10 @@ pub struct LdapBody {
     pub attr_name: Option<String>,
     pub attr_group: Option<String>,
     pub default_role_id: Option<Uuid>,
+    /// How often to bring the directory across by itself: 1, 6 or 24 hours, or never.
+    pub sync_hours: Option<i32>,
+    #[serde(default)]
+    pub sync_switch_off: bool,
     #[serde(default)]
     pub maps: Vec<RoleMap>,
 }
@@ -443,19 +447,24 @@ fn check_url(st: &AppState, url: &str) -> Result<()> {
 pub async fn ldap_get(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>> {
     ctx.need("admin.read")?;
     let mut tx = ctx.begin(&st).await?;
-    let row = sqlx::query("select url, bind_dn, base_dn, user_filter, attr_email, attr_name, attr_group, default_role_id, last_import_at from ldap_configs").fetch_optional(&mut *tx).await?;
+    let row = sqlx::query("select url, bind_dn, base_dn, user_filter, attr_email, attr_name, attr_group, default_role_id, last_import_at, sync_hours, sync_switch_off, last_sync_at, last_sync_result from ldap_configs").fetch_optional(&mut *tx).await?;
     let maps: Vec<Value> = sqlx::query_scalar("select jsonb_build_object('group_dn', group_dn, 'role_id', role_id) from ldap_role_maps order by group_dn").fetch_all(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(json!({"config": row.map(|r| json!({
         "url": r.get::<String, _>("url"), "bind_dn": r.get::<String, _>("bind_dn"), "base_dn": r.get::<String, _>("base_dn"), "user_filter": r.get::<String, _>("user_filter"),
         "attr_email": r.get::<String, _>("attr_email"), "attr_name": r.get::<String, _>("attr_name"), "attr_group": r.get::<String, _>("attr_group"),
         "default_role_id": r.get::<Option<Uuid>, _>("default_role_id"), "last_import_at": r.get::<Option<chrono::DateTime<chrono::Utc>>, _>("last_import_at"),
+        "sync_hours": r.get::<Option<i32>, _>("sync_hours"), "sync_switch_off": r.get::<bool, _>("sync_switch_off"),
+        "last_sync_at": r.get::<Option<chrono::DateTime<chrono::Utc>>, _>("last_sync_at"), "last_sync_result": r.get::<Option<String>, _>("last_sync_result"),
     })), "maps": maps})))
 }
 
 pub async fn ldap_put(ctx: Ctx, State(st): State<AppState>, Json(b): Json<LdapBody>) -> Result<Json<Value>> {
     ctx.need("admin.write")?;
     check_url(&st, b.url.trim())?;
+    if b.sync_hours.is_some_and(|h| ![1, 6, 24].contains(&h)) {
+        return rule("Choose how often from the list.");
+    }
     if b.bind_dn.trim().is_empty() || b.base_dn.trim().is_empty() {
         return rule("Enter the account to connect with and where to look for people.");
     }
@@ -469,8 +478,8 @@ pub async fn ldap_put(ctx: Ctx, State(st): State<AppState>, Json(b): Json<LdapBo
         },
     };
     sqlx::query(
-        "insert into ldap_configs (url, bind_dn, bind_password_enc, base_dn, user_filter, attr_email, attr_name, attr_group, default_role_id) values ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-         on conflict (tenant_id) do update set url = $1, bind_dn = $2, bind_password_enc = $3, base_dn = $4, user_filter = $5, attr_email = $6, attr_name = $7, attr_group = $8, default_role_id = $9",
+        "insert into ldap_configs (url, bind_dn, bind_password_enc, base_dn, user_filter, attr_email, attr_name, attr_group, default_role_id, sync_hours, sync_switch_off) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+         on conflict (tenant_id) do update set url = $1, bind_dn = $2, bind_password_enc = $3, base_dn = $4, user_filter = $5, attr_email = $6, attr_name = $7, attr_group = $8, default_role_id = $9, sync_hours = $10, sync_switch_off = $11",
     )
     .bind(b.url.trim())
     .bind(b.bind_dn.trim())
@@ -481,6 +490,8 @@ pub async fn ldap_put(ctx: Ctx, State(st): State<AppState>, Json(b): Json<LdapBo
     .bind(b.attr_name.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("cn"))
     .bind(b.attr_group.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("memberOf"))
     .bind(b.default_role_id)
+    .bind(b.sync_hours)
+    .bind(b.sync_switch_off)
     .execute(&mut *tx)
     .await?;
     sqlx::query("delete from ldap_role_maps").execute(&mut *tx).await?;
@@ -564,7 +575,7 @@ fn role_for(person: &Person, maps: &[(String, Uuid)], default: Option<Uuid>) -> 
 
 async fn load_config(st: &AppState, ctx: &Ctx) -> Result<(sqlx::postgres::PgRow, Vec<(String, Uuid)>)> {
     let mut tx = ctx.begin(st).await?;
-    let cfg = sqlx::query("select url, bind_dn, bind_password_enc, base_dn, user_filter, attr_email, attr_name, attr_group, default_role_id from ldap_configs").fetch_optional(&mut *tx).await?;
+    let cfg = sqlx::query("select url, bind_dn, bind_password_enc, base_dn, user_filter, attr_email, attr_name, attr_group, default_role_id, sync_switch_off from ldap_configs").fetch_optional(&mut *tx).await?;
     let maps = sqlx::query_as::<_, (String, Uuid)>("select group_dn, role_id from ldap_role_maps").fetch_all(&mut *tx).await?;
     tx.commit().await?;
     let Some(cfg) = cfg else { return rule("Set up the directory first.") };
@@ -667,6 +678,101 @@ pub async fn ldap_import(ctx: Ctx, State(st): State<AppState>, Json(b): Json<Lda
     gl::audit(&mut tx, &ctx, "ldap_configs", Some(ctx.tenant_id), "import", None, Some(&json!({"added": added, "updated": changed, "switched_off": off}))).await?;
     tx.commit().await?;
     Ok(Json(json!({"added": added, "updated": changed, "switched_off": off})))
+}
+
+// ---------- keeping up with the directory by itself
+
+/// Beyond this, something looks wrong with the directory or the settings, not the people, so nobody is switched off.
+const MOST_TO_SWITCH_OFF_PERCENT: usize = 25;
+
+/// Brings the directory across without being asked. People the directory has groups for follow those groups, and new
+/// people need a role from a group or the default, or they wait to be brought in by hand. Nobody is taken from an
+/// administrator's hands: it only switches back on those it switched off itself.
+pub async fn sync_one(st: &AppState, company: Uuid) -> Result<String> {
+    let ctx = crate::ctx::system(st, company, "Directory sync").await?;
+    let (cfg, maps) = load_config(st, &ctx).await?;
+    let default: Option<Uuid> = cfg.get("default_role_id");
+    let switch_off: bool = cfg.get("sync_switch_off");
+    let people = read_directory(st, &cfg).await.map_err(AppError::Rule)?;
+    let mut tx = ctx.begin(st).await?;
+    let current: Vec<(Uuid, String)> = sqlx::query_as("select u.id, lower(u.email) from users u join memberships m on m.user_id = u.id where u.managed_by = $1 and u.auth_source = 'ldap'").bind(company).fetch_all(&mut *tx).await?;
+    // A directory that suddenly has nobody in it is a fault, not everyone leaving at once.
+    if people.is_empty() && !current.is_empty() {
+        return rule("The directory returned nobody, so nothing was changed. Check its settings.");
+    }
+    let (mut added, mut changed, mut waiting, mut back) = (0, 0, 0, 0);
+    let mut here = vec![];
+    for p in &people {
+        if holder(&mut tx, &p.email).await? != Some(company) {
+            continue;
+        }
+        let existing: Option<(Uuid, Option<Uuid>, String, bool)> = sqlx::query_as("select id, managed_by, auth_source, directory_switched_off from users where lower(email) = $1").bind(&p.email).fetch_optional(&mut *tx).await?;
+        match existing {
+            None => {
+                let Some(role) = role_for(p, &maps, default) else {
+                    waiting += 1;
+                    continue;
+                };
+                add_managed(&mut tx, st, &ctx, NewPerson { email: &p.email, name: &p.name, role, branches: &[], source: "ldap", hash: "!directory", must_change: false, dn: Some(&p.dn) }).await?;
+                added += 1;
+            }
+            Some((id, managed, source, was_off)) if managed == Some(company) && source == "ldap" => {
+                here.push(id);
+                sqlx::query("update users set name = $2, ldap_dn = $3 where id = $1").bind(id).bind(&p.name).bind(&p.dn).execute(&mut *tx).await?;
+                // Only a group moves someone's role here, so a role an administrator chose isn't undone by the default.
+                if let Some(role) = role_for(p, &maps, None) {
+                    let moved = sqlx::query("update memberships set role_id = $2 where user_id = $1 and role_id <> $2").bind(id).bind(role).execute(&mut *tx).await?;
+                    changed += moved.rows_affected();
+                }
+                if was_off {
+                    sqlx::query("update memberships set active = true where user_id = $1").bind(id).execute(&mut *tx).await?;
+                    sqlx::query("update users set directory_switched_off = false where id = $1").bind(id).execute(&mut *tx).await?;
+                    back += 1;
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    let gone: Vec<Uuid> = sqlx::query_scalar("select u.id from users u join memberships m on m.user_id = u.id where u.managed_by = $1 and u.auth_source = 'ldap' and m.active and not (u.id = any($2))").bind(company).bind(&here).fetch_all(&mut *tx).await?;
+    let mut off = 0;
+    let mut held_back = 0;
+    if switch_off && !gone.is_empty() {
+        if gone.len() >= 3 && gone.len() * 100 > current.len() * MOST_TO_SWITCH_OFF_PERCENT {
+            held_back = gone.len();
+        } else {
+            for user in &gone {
+                sqlx::query("update memberships set active = false where user_id = $1").bind(user).execute(&mut *tx).await?;
+                sqlx::query("update users set directory_switched_off = true where id = $1").bind(user).execute(&mut *tx).await?;
+                sqlx::query("delete from sessions where user_id = $1").bind(user).execute(&mut *tx).await?;
+                off += 1;
+            }
+        }
+    }
+    crate::crud::ensure_admin_remains(&mut tx).await?;
+    gl::audit(&mut tx, &ctx, "ldap_configs", Some(company), "sync", None, Some(&json!({"added": added, "changed": changed, "switched_off": off, "back_on": back, "waiting_for_a_role": waiting, "held_back": held_back}))).await?;
+    tx.commit().await?;
+    let mut words = format!("{added} added, {changed} roles changed, {off} switched off, {back} switched back on.");
+    if waiting > 0 {
+        words.push_str(&format!(" {waiting} waiting for a role: bring them in by hand or set a default."));
+    }
+    if held_back > 0 {
+        words.push_str(&format!(" {held_back} people have gone from the directory, which is too many to be right, so nobody was switched off. Check the settings, or switch them off by hand."));
+    }
+    Ok(words)
+}
+
+/// Run by the server every so often: each company's directory, when it is due. One failing doesn't hold up the others.
+pub async fn sync_due(st: &AppState, owner: &sqlx::PgPool) -> anyhow::Result<usize> {
+    let due: Vec<Uuid> = sqlx::query_scalar(
+        "update ldap_configs set last_sync_at = now() where enabled and sync_hours is not null and (last_sync_at is null or last_sync_at + make_interval(hours => sync_hours) <= now()) returning tenant_id",
+    )
+    .fetch_all(owner)
+    .await?;
+    for company in &due {
+        let result = sync_one(st, *company).await.unwrap_or_else(|e| format!("Failed: {e}"));
+        sqlx::query("update ldap_configs set last_sync_result = $2 where tenant_id = $1").bind(company).bind(result).execute(owner).await?;
+    }
+    Ok(due.len())
 }
 
 #[cfg(test)]

@@ -149,6 +149,18 @@ async fn remove_membership(c: &mut PgConnection, id: Uuid, user: Uuid) -> Result
     crate::crud::ensure_admin_remains(&mut *c).await
 }
 
+/// Takes someone out of this company, closing their account if it was their only one.
+pub async fn leave_or_close(c: &mut PgConnection, ctx: &Ctx, id: Uuid, user: Uuid) -> Result<()> {
+    let last = companies_of(&mut *c, ctx, user).await? <= 1;
+    remove_membership(&mut *c, id, user).await?;
+    if last {
+        sqlx::query("delete from users where id = $1").bind(user).execute(&mut *c).await?;
+    } else {
+        sqlx::query("update sessions set active_tenant_id = null where user_id = $1 and active_tenant_id = $2").bind(user).bind(ctx.tenant_id).execute(&mut *c).await?;
+    }
+    Ok(())
+}
+
 /// Takes someone out of one company while they stay in others. Their only company goes through the Users page,
 /// which also closes the account.
 pub async fn leave_company(c: &mut PgConnection, ctx: &Ctx, id: Uuid, user: Uuid) -> Result<()> {
