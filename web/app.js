@@ -573,6 +573,98 @@ function favouriteStar(title) {
   }) }, on ? '\u2605' : '\u2606');
 }
 
+// The menu's areas and, in each, its pages: the day's work first, then the records and settings behind it, then reports.
+// Only what this person's role can reach is here at all, because the server leaves the rest out.
+function menuSections(m, term = '') {
+  const cur = location.hash || '#/';
+  const curPath = cur.split('?')[0];
+  const shown = shownScreens(m);
+  const off = new Set(m.hidden_modules || []);
+  const match = (t) => !term || t.toLowerCase().includes(term);
+  const out = [];
+  for (const mod of m.modules) {
+    if (mod.key === 'reports') continue;
+    const rs = m.resources.filter((r) => shown.has(r.name) && r.module === mod.key && r.nav && match(r.title));
+    const reps = off.has(mod.key) ? [] : m.reports.filter((r) => r.module === mod.key && match(r.title));
+    const tools = [];
+    const tool = (href, label) => { if (match(label)) tools.push({ href, label }); };
+    if (mod.key === 'inventory' && !off.has('inventory') && can('inventory.read')) { tool('#/scan', 'Scan'); tool('#/pick', 'Pick'); tool('#/put-away', 'Put away'); }
+    if (mod.key === 'service' && !off.has('service') && can('service.read')) tool('#/board', 'Technicians\u2019 board');
+    if (mod.key === 'sales' && !off.has('sales') && can('sales.post')) tool('#/pos', 'Till');
+    if (mod.key === 'admin' && can('admin.read')) { tool('#/users', 'Users'); tool('#/identity', 'Sign-in and directory'); tool('#/email-accounts', 'Email accounts'); tool('#/themes', 'Themes'); tool('#/companies', 'Companies and access'); tool('#/system', 'System monitor'); }
+    if (mod.key === 'admin' && can('admin.write')) tool('#/opening', 'Opening balances');
+    const isWork = (r) => r.fields.some((x) => x.name === 'number');
+    const page = (r) => ({ href: `#/r/${r.name}`, label: r.title });
+    const work = [...tools, ...rs.filter(isWork).map(page)];
+    const setup = rs.filter((r) => !isWork(r)).map(page);
+    const reports = reps.map((r) => ({ href: `#/report/${r.name}`, label: r.title }));
+    const groups = [
+      { label: 'Daily work', links: work },
+      { label: 'Records and setup', links: setup },
+      { label: 'Reports', links: reports },
+    ].filter((g) => g.links.length);
+    if (!groups.length) continue;
+    for (const g of groups) for (const l of g.links) l.on = curPath === l.href || (l.href.startsWith('#/r/') && curPath.startsWith(l.href + '/'));
+    const current = groups.some((g) => g.links.some((l) => l.on || (!l.href.startsWith('#/r/') && curPath.startsWith(l.href + '/'))));
+    out.push({ key: mod.key, title: mod.title, groups, current });
+  }
+  return out;
+}
+
+function customReportsSection(m, cur) {
+  const links = (m.custom_reports || []).map((x) => ({ href: `#/designer/${x.id}`, label: x.name, on: cur === `#/designer/${x.id}` }));
+  const groups = [...(links.length ? [{ label: 'Saved reports', links }] : []), { label: 'Make one', links: [{ href: '#/designer/new', label: 'New report', on: cur === '#/designer/new' }] }];
+  return { key: 'reports', title: 'Custom reports', groups, current: cur.startsWith('#/designer') };
+}
+
+// Tiles or the full list: a person's own choice, kept on this device.
+function menuStyle() {
+  try { return localStorage.getItem('ks-menu') === 'list' ? 'list' : 'tiles'; } catch { return 'tiles'; }
+}
+function menuControl() {
+  return h('select', { 'aria-label': 'Menu', onchange: (e) => {
+    try { localStorage.setItem('ks-menu', e.target.value); } catch { /* private mode */ }
+    render();
+  } }, [['tiles', 'Areas, opening as tiles'], ['list', 'Every page in one list']].map(([v, t]) => h('option', { value: v, selected: v === menuStyle() }, t)));
+}
+
+// An area's pages as tiles, over the page beside the menu. Esc, a click outside, or choosing a page closes it.
+function closeArea() {
+  const open = document.querySelector('.area-panel');
+  if (!open) return;
+  const row = document.querySelector('.nav-area[aria-expanded="true"]');
+  if (row) row.setAttribute('aria-expanded', 'false');
+  open.remove();
+  document.removeEventListener('keydown', areaKeys, true);
+  document.removeEventListener('pointerdown', areaOutside, true);
+}
+function areaKeys(e) {
+  if (e.key !== 'Escape') return;
+  const row = document.querySelector('.nav-area[aria-expanded="true"]');
+  e.stopPropagation();
+  closeArea();
+  if (row) row.focus();
+}
+function areaOutside(e) {
+  if (!e.target.closest('.area-panel, .nav-area, .crumb')) closeArea();
+}
+function openArea(sec, row) {
+  const wasOpen = row.getAttribute('aria-expanded') === 'true';
+  closeArea();
+  if (wasOpen) return;
+  row.setAttribute('aria-expanded', 'true');
+  const panel = h('section', { class: 'area-panel', role: 'dialog', 'aria-label': sec.title },
+    h('div', { class: 'area-head' }, h('h2', {}, navTitle(sec.key, sec.title)),
+      h('button', { type: 'button', class: 'mini', 'aria-label': 'Close', onclick: () => { closeArea(); row.focus(); } }, 'Close')),
+    h('div', { class: 'area-body' }, sec.groups.map((g) => h('div', { class: 'area-group' },
+      h('h3', {}, g.label),
+      h('div', { class: 'area-tiles' }, g.links.map((l) => h('a', { class: 'area-tile' + (l.on ? ' on' : ''), href: l.href, 'aria-current': l.on ? 'page' : null, onclick: () => closeArea() }, l.label)))))));
+  document.querySelector('.shell').append(panel);
+  document.addEventListener('keydown', areaKeys, true);
+  document.addEventListener('pointerdown', areaOutside, true);
+  (panel.querySelector('.area-tile.on') || panel.querySelector('.area-tile')).focus({ preventScroll: true });
+}
+
 function shell(content, { title, tag, actions, back }) {
   state.navOpen = state.navOpen || new Set();
   const cur = location.hash || '#/';
@@ -587,40 +679,35 @@ function shell(content, { title, tag, actions, back }) {
     if (!term) nav.lastChild.classList.add('home');
     const favs = (m.favourites || []).filter((f) => !term || f.label.toLowerCase().includes(term));
     if (favs.length) nav.append(h('div', { class: 'nav-favs' }, h('div', { class: 'nav-group' }, 'Favourites'), favs.map((f) => h('a', { href: f.path, class: cur === f.path ? 'on' : '' }, f.label))));
-    const shown = shownScreens(m);
     const off = new Set(m.hidden_modules || []);
-    for (const mod of m.modules) {
-      if (mod.key === 'reports') continue;
-      const rs = m.resources.filter((r) => shown.has(r.name) && r.module === mod.key && r.nav && (!term || r.title.toLowerCase().includes(term)));
-      const reps = off.has(mod.key) ? [] : m.reports.filter((r) => r.module === mod.key && (!term || r.title.toLowerCase().includes(term)));
-      if (!rs.length && !reps.length) continue;
-      const isCur = rs.some((r) => cur.startsWith(`#/r/${r.name}`)) || reps.some((r) => cur.startsWith(`#/report/${r.name}`)) || (mod.key === 'admin' && ['#/users', '#/identity', '#/email-accounts', '#/themes', '#/companies', '#/system'].some((p) => cur.startsWith(p)));
-      const key = 'ks-nav-' + mod.key;
-      let saved = null; try { saved = localStorage.getItem(key); } catch { /* private mode */ }
-      // A section that opened because you went there stays open for this visit: closing it as you move on would shift everything below.
-      if (isCur) state.navOpen.add(key);
-      const det = h('details', { open: !!term || isCur || saved === '1' || state.navOpen.has(key) });
-      // Remembered from clicks only: opening a section because you navigated there should not stick after a reload.
-      det.append(h('summary', { onclick: () => { if (det.open) state.navOpen.delete(key); try { localStorage.setItem(key, det.open ? '0' : '1'); } catch { /* private mode */ } } }, navTitle(mod.key, mod.title)));
-      // The day's work first, then the records and settings behind it.
-      const link = (r) => h('a', { href: `#/r/${r.name}`, class: cur === `#/r/${r.name}` || cur.startsWith(`#/r/${r.name}/`) ? 'on' : '' }, r.title);
-      const isWork = (r) => r.fields.some((x) => x.name === 'number');
-      const work = rs.filter(isWork);
-      const setup = rs.filter((r) => !isWork(r));
-      if (mod.key === 'inventory' && !off.has('inventory') && can('inventory.read')) det.append(navLink('#/scan', 'Scan', cur));
-      if (mod.key === 'inventory' && !off.has('inventory') && can('inventory.read')) { det.append(navLink('#/pick', 'Pick', cur)); det.append(navLink('#/put-away', 'Put away', cur)); }
-      if (mod.key === 'service' && !off.has('service') && can('service.read')) det.append(navLink('#/board', 'Technicians\u2019 board', cur));
-      if (mod.key === 'sales' && !off.has('sales') && can('sales.post')) det.append(navLink('#/pos', 'Till', cur));
-      if (mod.key === 'admin' && can('admin.read')) { det.append(navLink('#/users', 'Users', cur)); det.append(navLink('#/identity', 'Sign-in and directory', cur)); det.append(navLink('#/email-accounts', 'Email accounts', cur)); det.append(navLink('#/themes', 'Themes', cur)); det.append(navLink('#/companies', 'Companies and access', cur)); det.append(navLink('#/system', 'System monitor', cur)); }
-      if (mod.key === 'admin' && can('admin.write')) det.append(navLink('#/opening', 'Opening balances', cur));
-      work.forEach((r) => det.append(link(r)));
-      if (setup.length && work.length) det.append(h('div', { class: 'sub' }, 'Records and setup'));
-      setup.forEach((r) => det.append(link(r)));
-      if (reps.length) det.append(h('div', { class: 'sub' }, 'Reports'));
-      reps.forEach((r) => det.append(navLink(`#/report/${r.name}`, r.title, cur.split('?')[0])));
-      nav.append(det);
+    const sections = menuSections(m, term);
+    // Tiles: one line per area, its pages open as tiles beside the menu. Typing a search, or choosing the full list, shows pages in sections.
+    if (menuStyle() === 'tiles' && !term) {
+      for (const sec of sections) {
+        const row = h('button', { type: 'button', class: 'nav-area' + (sec.current ? ' on' : ''), 'data-area': sec.key, 'aria-haspopup': 'true', 'aria-expanded': 'false', 'aria-current': sec.current ? 'true' : null, onclick: () => openArea(sec, row) }, navTitle(sec.key, sec.title));
+        nav.append(row);
+      }
+    } else {
+      for (const sec of sections) {
+        const key = 'ks-nav-' + sec.key;
+        let saved = null; try { saved = localStorage.getItem(key); } catch { /* private mode */ }
+        // A section that opened because you went there stays open for this visit: closing it as you move on would shift everything below.
+        if (sec.current) state.navOpen.add(key);
+        const det = h('details', { open: !!term || sec.current || saved === '1' || state.navOpen.has(key) });
+        // Remembered from clicks only: opening a section because you navigated there should not stick after a reload.
+        det.append(h('summary', { onclick: () => { if (det.open) state.navOpen.delete(key); try { localStorage.setItem(key, det.open ? '0' : '1'); } catch { /* private mode */ } } }, navTitle(sec.key, sec.title)));
+        for (const g of sec.groups) {
+          if (g.label && (g !== sec.groups[0])) det.append(h('div', { class: 'sub' }, g.label));
+          g.links.forEach((l) => det.append(navLink(l.href, l.label, l.on ? l.href : null)));
+        }
+        nav.append(det);
+      }
     }
-    if (can('reports.read') && !term && !off.has('reports')) {
+    if (can('reports.read') && !term && !off.has('reports') && menuStyle() === 'tiles') {
+      const sec = customReportsSection(m, cur);
+      const row = h('button', { type: 'button', class: 'nav-area' + (sec.current ? ' on' : ''), 'data-area': sec.key, 'aria-haspopup': 'true', 'aria-expanded': 'false', 'aria-current': sec.current ? 'true' : null, onclick: () => openArea(sec, row) }, navTitle(sec.key, sec.title));
+      nav.append(row);
+    } else if (can('reports.read') && !term && !off.has('reports')) {
       const det = h('details', { open: cur.startsWith('#/designer') });
       det.append(h('summary', {}, navTitle('reports', 'Custom reports')));
       (m.custom_reports || []).forEach((x) => det.append(navLink(`#/designer/${x.id}`, x.name, cur)));
@@ -657,12 +744,15 @@ function shell(content, { title, tag, actions, back }) {
       h('div', { class: 'who', title: state.me.email }, state.me.name),
       h('div', { class: 'foot-row' }, h('a', { class: 'btn', href: '#/settings' }, 'Settings'),
         h('button', { onclick: guard(async () => { await api('POST', '/auth/logout', {}); state.me = null; go('#/login'); }) }, 'Sign out'))));
+  // Which area this page is in, and a way back to its other pages, without opening the menu.
+  const area = menuStyle() === 'tiles' && cur !== '#/' ? [...menuSections(m), customReportsSection(m, cur)].find((x) => x.current) : null;
+  const crumb = area ? h('button', { type: 'button', class: 'crumb', 'aria-haspopup': 'true', onclick: () => { const row = nav.querySelector(`.nav-area[data-area="${area.key}"]`); if (row) row.click(); } }, area.title) : null;
   document.title = `${kind === 'test' ? 'TEST: ' : ''}${title || 'Keelson'}`;
   const bar = h('div', { class: 'bar' }, envStrip(kind),
     h('div', { class: 'bar-row' },
       h('button', { class: 'menu-btn', 'aria-label': 'Menu', onclick: () => side.classList.toggle('open') }, 'Menu'),
       back ? h('a', { class: 'btn', href: back }, 'Back') : null,
-      h('div', { class: 'bar-title' }, h('h1', {}, title), tag || null, favouriteStar(title)),
+      h('div', { class: 'bar-title' }, crumb, h('h1', {}, title), tag || null, favouriteStar(title)),
       h('div', { class: 'bar-actions' }, actions || [])),
     h('div', { id: 'msg', class: 'msg', role: 'status' }));
   const main = h('main', { class: 'main' }, bar, h('div', { class: 'content' }, content));
@@ -682,6 +772,7 @@ function shell(content, { title, tag, actions, back }) {
   const heldHeight = oldContent ? oldContent.offsetHeight : 0;
   $app.replaceChildren(h('div', { class: 'shell' }, side, main));
   nav.scrollTop = navTop;
+  if (!samePage) main.querySelector('.content').classList.add('arrive');
   if (heldHeight) {
     const fresh = main.querySelector('.content');
     fresh.style.minHeight = `${heldHeight}px`;
@@ -2139,9 +2230,55 @@ const envStrip = (kind) => (kind === 'test'
   ? h('div', { class: 'env-strip', role: 'status' }, h('strong', {}, 'Test company'), ' Changes here stay here, and nothing is sent to customers or suppliers.')
   : h('div', { class: 'env-line' }));
 async function switchCompany(id) {
-  await api('POST', '/auth/switch', { tenant_id: id });
+  const to = state.me.companies.find((c) => c.id === id) || { name: 'the company', kind: 'production' };
+  // The switch is made while the sea comes in; the new company is only drawn, in its own theme, once the screen is covered.
+  await tideWash(to, () => api('POST', '/auth/switch', { tenant_id: id }), () => arriveIn(to));
+}
+async function arriveIn(to) {
   await loadSession();
-  go('#/');
+  state.dirty = false;
+  if (location.hash !== '#/') { history.pushState(null, '', '#/'); lastHash = '#/'; }
+  await render();
+  setMsg(`You are now in ${to.name}${to.kind === 'test' ? ', a test company' : ''}.`, 'ok');
+}
+
+// Changing company takes about a second, too quick for people to notice it happened. So a wave washes across,
+// the new company is drawn while the screen is covered, and the wave carries its name past as it goes.
+// It runs alongside the switch rather than before it, so it adds very little time. With reduced motion, there is no wave.
+// The tide, drawn 200% of the screen wide and 130% high: crests in the top 30%, solid sea below that.
+// Pointed crests over a slower swell, as on the sign-in screen; the back layers ride higher, so they arrive first.
+function tideLayer(base, a, k, p) {
+  const pts = [];
+  for (let x = 0; x <= 2000; x += 8) pts.push([x, base + a * (2 * Math.abs(Math.sin((Math.PI * k * x) / 1000 + p)) ** 0.8 - 1) + a * 0.7 * Math.sin((2 * Math.PI * x) / 1000 + p * 2)]);
+  const line = pts.map(([x, y], i) => `${i ? 'L' : 'M'}${x} ${y.toFixed(1)}`).join('');
+  return { fill: `${line}L2000 1300L0 1300Z`, line };
+}
+async function tideWash(to, work, redraw) {
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) { await work(); return redraw(); }
+  const back = tideLayer(110, 34, 5, 0.4), mid = tideLayer(170, 30, 4, 2.1), front = tideLayer(235, 28, 3, 1.2);
+  const sea = svg('0 0 2000 1300', [
+    [back.fill, { class: 'tide-1', stroke: 'none' }],
+    [mid.fill, { class: 'tide-2', stroke: 'none' }],
+    [front.fill, { class: 'tide-3', stroke: 'none' }],
+    [front.line, { class: 'tide-crest' }],
+  ], { preserveAspectRatio: 'none' });
+  const tide = h('div', { class: 'tide', 'aria-hidden': 'true' }, h('div', { class: 'tide-water' }, sea,
+    h('div', { class: 'tide-name' }, h('span', {}, to.name), to.kind === 'test' ? h('span', { class: 'tide-kind' }, 'Test company') : null)));
+  document.body.append(tide);
+  const water = tide.firstChild;
+  const rise = (from, toY, ms, easing) => water.animate([{ transform: `translateY(${from}vh)` }, { transform: `translateY(${toY}vh)` }], { duration: ms, easing, fill: 'forwards' }).finished;
+  // The swell drifts sideways the whole time, so the water never looks like a sliding panel.
+  sea.animate([{ transform: 'translateX(0)' }, { transform: 'translateX(-30vw)' }], { duration: 1300, easing: 'linear', fill: 'forwards' });
+  const out = () => rise(-30, 100, 480, 'cubic-bezier(.5,0,.75,.4)').finally(() => tide.remove());
+  try {
+    await Promise.all([rise(100, -30, 440, 'cubic-bezier(.2,.7,.3,1)'), work()]);
+    // Covered: draw the new company, held at least long enough to read its name on the water.
+    await Promise.all([redraw(), new Promise((r) => setTimeout(r, 170))]);
+  } catch (e) {
+    out();
+    throw e;
+  }
+  await out();
 }
 function chooseCompanyScreen() {
   const msg = h('div', { class: 'msg', role: 'alert' });
@@ -2184,7 +2321,7 @@ async function companiesScreen() {
       h('div', { class: 'field' }, h('label', { for: 'new-company-name' }, 'Name'), h('input', { type: 'text', id: 'new-company-name', oninput: (e) => { fresh.company = e.target.value; } })),
       h('div', { class: 'field' }, h('label', { for: 'new-company-kind' }, 'Type'), h('select', { id: 'new-company-kind', onchange: (e) => { fresh.kind = e.target.value; } }, h('option', { value: 'test', selected: true }, 'Test'), h('option', { value: 'production' }, 'Production'))),
       h('div', { class: 'field' }, h('label', { for: 'new-company-currency' }, 'Base currency'), h('select', { id: 'new-company-currency', onchange: (e) => { fresh.base_currency = e.target.value; } }, CURRENCIES.map((c) => h('option', { value: c, selected: c === here.base_currency }, c)))),
-      h('div', { class: 'field' }, h('label', {}, ' '), h('button', { class: 'primary', onclick: guard(async () => { await api('POST', '/auth/company', fresh); await loadSession(); go('#/'); }) }, 'Start company'))))) : null;
+      h('div', { class: 'field' }, h('label', {}, ' '), h('button', { class: 'primary', onclick: guard(async () => { if (!(fresh.company || '').trim()) { document.getElementById('new-company-name').focus(); setMsg('Give the new company a name.', 'error'); return; } const to = { name: fresh.company.trim(), kind: fresh.kind }; await tideWash(to, () => api('POST', '/auth/company', fresh), () => arriveIn(to)); }) }, 'Start company'))))) : null;
   const kindPanel = can('admin.write') && !state.meta.read_only ? h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'This company')), h('div', { class: 'panel-body' },
     h('p', { class: 'doc-note' }, 'A test company is clearly marked on every screen and sends nothing outside Keelson: no email to customers or suppliers, no web shop updates, connections to other systems or tax filings.'),
     h('div', { class: 'field' }, h('label', { for: 'company-kind' }, `${here.name} is`), h('select', { id: 'company-kind', onchange: guard(async (e) => {
@@ -3185,6 +3322,7 @@ function settingsScreen() {
   panels.push(h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Your account')), h('div', { class: 'panel-body' },
     h('div', { class: 'form-grid' },
       h('div', { class: 'field' }, h('label', {}, 'Appearance'), themeControl()),
+      h('div', { class: 'field' }, h('label', {}, 'Menu'), menuControl()),
       h('div', { class: 'field' }, h('label', {}, 'Email'), h('div', { class: 'value' }, state.me.email)),
       field({ name: 'current', label: 'Current password', kind: 'text' }, pw, false),
       field({ name: 'new', label: 'New password', kind: 'text' }, pw, false),
@@ -3451,6 +3589,7 @@ function notFound() {
 let renderToken = 0;
 async function render() {
   closePicker();
+  closeArea();
   const token = ++renderToken;
   const raw = location.hash.replace(/^#/, '') || '/';
   const [path, qstr] = raw.split('?');
