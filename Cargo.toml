@@ -1,6 +1,6 @@
 [package]
 name = "keelson"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 description = "Multi-tenant cloud ERP: general ledger, receivables, payables, cash, inventory, sales, purchasing, projects, CRM, manufacturing and fixed assets."
