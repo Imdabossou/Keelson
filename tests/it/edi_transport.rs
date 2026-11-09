@@ -363,7 +363,7 @@ async fn files_go_over_https_and_as2_and_a_refused_receipt_counts_as_refused() {
     *reply.lock().unwrap() = "ok".to_string();
     keelson::edi_transport::send_due(&st, &owner).await.unwrap();
     {
-        use hmac::{Hmac, Mac};
+        use hmac::{Hmac, KeyInit, Mac};
         let seen = log.lock().unwrap();
         let (h, body) = &seen[0];
         let mut mac = Hmac::<sha2::Sha256>::new_from_slice(b"shared").unwrap();
@@ -380,7 +380,7 @@ async fn files_go_over_https_and_as2_and_a_refused_receipt_counts_as_refused() {
 
 #[tokio::test]
 async fn a_partner_can_post_files_only_when_signed() {
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, KeyInit, Mac};
     use tower::ServiceExt;
     let st = state().await;
     let mut w = world(&st).await;

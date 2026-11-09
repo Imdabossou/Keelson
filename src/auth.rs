@@ -4,13 +4,14 @@ use crate::db;
 use crate::error::{AppError, Result, rule};
 use crate::seed;
 use crate::AppState;
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::password_hash::phc::PasswordHash;
+use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use argon2::Argon2;
 use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Response};
-use rand::RngCore;
+use rand::Rng;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -38,8 +39,8 @@ pub async fn hash_password(pw: String) -> Result<String> {
     tokio::task::spawn_blocking(move || {
         let mut bytes = [0u8; 16];
         rand::rng().fill_bytes(&mut bytes);
-        let salt = SaltString::encode_b64(&bytes).map_err(|e| anyhow::anyhow!("salt: {e}"))?;
-        Argon2::default().hash_password(pw.as_bytes(), &salt).map(|h| h.to_string()).map_err(|e| anyhow::anyhow!("hash: {e}"))
+        let hash: PasswordHash = Argon2::default().hash_password_with_salt(pw.as_bytes(), &bytes).map_err(|e| anyhow::anyhow!("hash: {e}"))?;
+        Ok(hash.to_string())
     })
     .await
     .map_err(|e| anyhow::anyhow!(e))?
@@ -950,4 +951,26 @@ pub async fn create_api_token(ctx: Ctx, State(state): State<AppState>, Json(b): 
     crate::gl::audit(&mut tx, &ctx, "api_tokens", None, "create", None, Some(&json!({"name": b.name}))).await?;
     tx.commit().await?;
     Ok(Json(json!({"token": token})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{hash_password, verify_password, DUMMY_HASH};
+    use argon2::password_hash::phc::PasswordHash;
+
+    // Made by argon2 0.5.3, before the 0.6 upgrade: stored hashes must keep verifying.
+    const OLD_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$BwcHBwcHBwcHBwcHBwcHBw$QtWokZVbIQJlAODo2b15JBLNoZn1gcHDxAmsVx7qNDs";
+
+    #[tokio::test]
+    async fn old_and_new_password_hashes_verify() {
+        assert!(verify_password("Old-Hash-Still-Works-1".into(), OLD_HASH.into()).await);
+        assert!(!verify_password("Old-Hash-Still-Works-2".into(), OLD_HASH.into()).await);
+        let h = hash_password("Fresh-Password-9".into()).await.unwrap();
+        assert!(h.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"), "{h}");
+        assert_ne!(h, hash_password("Fresh-Password-9".into()).await.unwrap(), "a fresh salt each time");
+        assert!(verify_password("Fresh-Password-9".into(), h.clone()).await);
+        assert!(!verify_password("fresh-password-9".into(), h).await);
+        // Unknown accounts are checked against this so timing does not reveal them: it must parse.
+        assert!(PasswordHash::new(DUMMY_HASH).is_ok());
+    }
 }

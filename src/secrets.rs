@@ -3,7 +3,7 @@
 use crate::error::{AppError, Result};
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
-use rand::RngCore;
+use rand::Rng;
 
 #[derive(Clone)]
 pub struct Vault(Option<[u8; 32]>);
@@ -28,22 +28,20 @@ impl Vault {
     }
 
     pub fn encrypt(&self, plain: &str) -> Result<String> {
-        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(self.key()?));
+        let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(*self.key()?));
         let mut nonce = [0u8; 12];
         rand::rng().fill_bytes(&mut nonce);
-        let ct = cipher.encrypt(Nonce::from_slice(&nonce), plain.as_bytes()).map_err(|_| anyhow::anyhow!("encrypt failed"))?;
+        let ct = cipher.encrypt(&Nonce::from(nonce), plain.as_bytes()).map_err(|_| anyhow::anyhow!("encrypt failed"))?;
         Ok(format!("{}:{}", hex::encode(nonce), hex::encode(ct)))
     }
 
     pub fn decrypt(&self, stored: &str) -> Result<String> {
-        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(self.key()?));
+        let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(*self.key()?));
         let (n, c) = stored.split_once(':').ok_or_else(|| anyhow::anyhow!("bad ciphertext"))?;
         let nonce = hex::decode(n).map_err(|_| anyhow::anyhow!("bad nonce"))?;
-        if nonce.len() != 12 {
-            return Err(AppError::Internal(anyhow::anyhow!("bad nonce length")));
-        }
+        let nonce: [u8; 12] = nonce.try_into().map_err(|_| AppError::Internal(anyhow::anyhow!("bad nonce length")))?;
         let ct = hex::decode(c).map_err(|_| anyhow::anyhow!("bad ciphertext"))?;
-        let plain = cipher.decrypt(Nonce::from_slice(&nonce), ct.as_ref()).map_err(|_| anyhow::anyhow!("decrypt failed: was ENCRYPTION_KEY changed?"))?;
+        let plain = cipher.decrypt(&Nonce::from(nonce), ct.as_ref()).map_err(|_| anyhow::anyhow!("decrypt failed: was ENCRYPTION_KEY changed?"))?;
         Ok(String::from_utf8(plain).map_err(|_| anyhow::anyhow!("bad plaintext"))?)
     }
 }
@@ -66,5 +64,14 @@ mod tests {
         assert!(other.decrypt(&a).is_err());
         assert!(Vault::from_hex(Some("short")).is_err());
         assert!(Vault::from_hex(None).unwrap().encrypt("x").is_err());
+    }
+
+    #[test]
+    fn values_stored_before_the_aes_gcm_upgrade_still_decrypt() {
+        // Made by aes-gcm 0.10.3 with key ab*32 and nonce 03*12.
+        let old = "030303030303030303030303:c4498310e51fa1ff37891d435eb7506008cb1cbb8702c567e5d05e14a1603ee2";
+        let v = Vault::from_hex(Some(&"ab".repeat(32))).unwrap();
+        assert_eq!(v.decrypt(old).unwrap(), "JBSWY3DPEHPK3PXP");
+        assert!(v.decrypt("0303:00").is_err(), "short nonce is refused");
     }
 }

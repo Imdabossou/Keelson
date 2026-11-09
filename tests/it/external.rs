@@ -4,7 +4,7 @@ use axum::Router;
 use axum::http::{Request, StatusCode, header};
 use axum::routing::{get, post};
 use base64::Engine;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Value, json};
 use sha2::Sha256;
 use std::collections::HashMap;
