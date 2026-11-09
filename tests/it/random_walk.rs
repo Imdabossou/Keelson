@@ -4,7 +4,7 @@
 use crate::support::*;
 use axum::http::StatusCode;
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 

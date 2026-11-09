@@ -3,7 +3,7 @@ use crate::AppState;
 use crate::ctx::Ctx;
 use crate::error::Result;
 use crate::net;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool, Row};
 use std::time::Duration;

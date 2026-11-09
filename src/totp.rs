@@ -1,5 +1,5 @@
 //! Time-based one-time passwords (RFC 6238), the codes authenticator apps show.
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha1::Sha1;
 
 const STEP: u64 = 30;
