@@ -44,7 +44,7 @@ async function act(page, label, { dialog = false } = {}) {
   await page.waitForSelector('.tiles');
   console.log('signed in, dashboard drawn');
   // Every section of the menu has a drawn icon, and the logo is there whatever fonts are installed.
-  const undrawn = await page.evaluate(() => [...document.querySelectorAll('.nav summary')].filter((s) => !s.querySelector('svg.nav-icon path')).map((s) => s.textContent));
+  const undrawn = await page.evaluate(() => [...document.querySelectorAll('.nav summary, .nav .nav-area')].filter((s) => !s.querySelector('svg.nav-icon path')).map((s) => s.textContent));
   assert.deepStrictEqual(undrawn, [], 'menu sections with no icon');
   assert.ok(await page.locator('.side-head svg.logo path').count() >= 3, 'the logo is drawn');
 
@@ -197,8 +197,25 @@ async function act(page, label, { dialog = false } = {}) {
   await page.waitForSelector('.doc-summary');
   assert.ok((await page.locator('.doc-top').boundingBox()).height < 270, 'the top of a document stays compact');
 
-  // The menu stays put when a link in it is clicked, however far down it is.
+  // The menu is one line per area; an area's pages open as tiles beside it, and choosing one closes them.
   await page.goto(BASE + '/#/r/sales_orders');
+  await page.waitForSelector('.nav .nav-area');
+  assert.ok((await page.locator('.nav').evaluate((n) => n.scrollHeight)) < 900, 'the whole menu fits on a screen');
+  assert.strictEqual(await page.locator('.crumb').innerText(), 'Sales', 'the page says which area it is in');
+  await page.locator('.nav-area[data-area=admin]').click();
+  await page.locator('.area-panel .area-tile', { hasText: 'Email templates' }).click();
+  await page.waitForFunction(() => location.hash === '#/r/email_templates' && !document.querySelector('.area-panel'));
+  await page.waitForSelector('.nav-area[data-area=admin].on'); // and the area you are in is marked
+  await page.locator('.crumb').click();
+  await page.waitForSelector('.area-panel .area-tile.on');
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => !document.querySelector('.area-panel') && document.activeElement.dataset.area === 'admin');
+  console.log('the menu opens areas as tiles');
+
+  // Every page in one list is still there for those who want it, and stays put when a link far down is clicked.
+  await page.evaluate(() => localStorage.setItem('ks-menu', 'list'));
+  await page.goto(BASE + '/#/r/sales_orders');
+  await page.reload();
   await page.waitForSelector('.nav');
   await page.waitForTimeout(400);
   const adminMenu = page.locator('.nav details', { has: page.locator('summary', { hasText: 'Administration' }) });
@@ -210,6 +227,7 @@ async function act(page, label, { dialog = false } = {}) {
   await low.click();
   await page.waitForTimeout(500);
   assert.ok(Math.abs((await page.locator('.nav a', { hasText: 'Email templates' }).first().boundingBox()).y - yBefore) < 1, 'the menu stays where it was scrolled to');
+  await page.evaluate(() => localStorage.removeItem('ks-menu'));
 
   // Theme override is remembered and does not flash.
   await page.goto(BASE + '/#/settings');
@@ -485,8 +503,8 @@ async function act(page, label, { dialog = false } = {}) {
   await moBoxes.nth(1).fill('mo-chose-this-one');
   await mo.locator('button.primary').click();
   await mo.waitForSelector('.nav');
-  assert.ok(await mo.locator('.nav summary', { hasText: 'Sales' }).count(), 'in, with the access decided in advance');
-  assert.strictEqual(await mo.locator('.nav summary', { hasText: 'Payroll' }).count(), 0);
+  assert.ok(await mo.locator('.nav .nav-area', { hasText: 'Sales' }).count(), 'in, with the access decided in advance');
+  assert.strictEqual(await mo.locator('.nav .nav-area', { hasText: 'Payroll' }).count(), 0);
   await moCtx.close();
   console.log('managed people are ready at once');
 
@@ -556,7 +574,12 @@ async function act(page, label, { dialog = false } = {}) {
   await page.waitForSelector('select[aria-label=Company]');
   const testCo = await page.locator('select[aria-label=Company] option', { hasText: 'Smoke Test Co' }).getAttribute('value');
   await page.selectOption('select[aria-label=Company]', testCo);
+  // A wave washes across carrying the company's name, so the change can't go unnoticed, and is soon gone.
+  await page.waitForSelector('.tide .tide-name');
+  assert.ok((await page.locator('.tide-name').innerText()).includes('Smoke Test Co'));
   await page.waitForSelector('.env-strip');
+  await page.waitForFunction(() => !document.querySelector('.tide'));
+  assert.ok((await page.locator('#msg').innerText()).includes('You are now in Smoke Test Co'));
   await page.selectOption('select[aria-label=Company]', main);
   await page.waitForFunction(() => !document.querySelector('.env-strip'));
   assert.strictEqual(await page.locator('.company-switch .env-production').count(), 1);
@@ -734,8 +757,12 @@ async function act(page, label, { dialog = false } = {}) {
   await page.waitForTimeout(300);
   assert.ok(!(await page.locator('#area-ap').isChecked()) && !(await page.locator('#area-payroll').isChecked()), 'both stayed unticked');
   assert.ok(Math.abs((await whereAmI()) - scrolledTo) < 5, 'saving does not send the page back to the top');
-  await page.evaluate(() => [...document.querySelectorAll('nav.nav details')].forEach((d) => { d.open = true; }));
-  const tidy = await page.evaluate(() => [...document.querySelectorAll('nav.nav a')].map((a) => a.textContent));
+  const tidy = await page.evaluate(async () => {
+    const out = [];
+    for (const row of document.querySelectorAll('nav.nav .nav-area')) { row.click(); out.push(...[...document.querySelectorAll('.area-panel .area-tile')].map((a) => a.textContent)); }
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    return out;
+  });
   assert.ok(tidy.includes('Vendors'), 'purchasing still needs vendors');
   assert.ok(!tidy.includes('Vendor payments'), 'but not vendor payments');
   assert.ok(!tidy.includes('Payslips'), 'nor payroll reports');

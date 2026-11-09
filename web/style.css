@@ -649,3 +649,62 @@ table.sized td, table.sized th { max-width: none; overflow: hidden; text-overflo
 .company-move button + button { margin-left: 4px; }
 .company-order-note { margin: 10px 14px 0; }
 .scim-warn { color: var(--error); }
+
+/* The menu as areas: one line each, with the area's pages opening as tiles beside it. */
+.nav-area { display: flex; width: 100%; align-items: center; background: none; border: 0; color: var(--ink); text-align: left; cursor: pointer; padding: 6px 8px; border-radius: 5px; font: inherit; font-weight: 600; font-size: 13px; }
+.nav-area::after { content: "\203A"; margin-left: auto; color: var(--faint); font-weight: 400; }
+.nav-area:hover, .nav-area[aria-expanded="true"] { background: var(--hover); }
+.nav-area.on { background: var(--select); color: var(--side-on-ink); }
+.nav-area.on .nav-icon, .nav-area:hover .nav-icon, .nav-area[aria-expanded="true"] .nav-icon { color: inherit; }
+.area-panel { position: fixed; top: 0; bottom: 0; left: var(--nav); width: min(820px, calc(100vw - var(--nav))); z-index: 40; background: var(--raised); color: var(--ink); border-right: 1px solid var(--line-strong); box-shadow: var(--shadow); display: flex; flex-direction: column; animation: area-in .14s ease-out; }
+.area-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 18px 10px; border-bottom: 1px solid var(--line); }
+.area-head h2 { font-size: 17px; margin: 0; }
+.area-head .nav-icon { width: 20px; height: 20px; color: var(--link); }
+.area-body { overflow-y: auto; padding: 6px 18px 22px; }
+.area-group h3 { font-size: 12px; font-weight: 600; color: var(--muted); margin: 14px 0 8px; }
+.area-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)); gap: 8px; }
+.area-tile { display: flex; align-items: flex-end; min-height: 64px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r2); background: var(--surface); color: var(--ink); text-decoration: none; font-size: 13.5px; font-weight: 550; line-height: 1.3; transition: background-color .12s, border-color .12s; }
+.area-group:first-child .area-tile { background: color-mix(in srgb, var(--link) 9%, var(--surface)); border-color: color-mix(in srgb, var(--link) 22%, var(--line)); }
+@media (hover: hover) { .area-tile:hover, .area-group:first-child .area-tile:hover { background: var(--hover); border-color: var(--link); } }
+.area-tile:focus-visible { outline: 2px solid var(--link); outline-offset: 1px; }
+.area-tile.on { border-color: var(--link); box-shadow: inset 0 0 0 1px var(--link); }
+@keyframes area-in { from { opacity: 0; transform: translateX(-8px); } }
+.crumb { background: none; border: 0; padding: 2px 4px; margin-right: 2px; font: inherit; font-size: 13px; color: var(--muted); cursor: pointer; border-radius: 4px; white-space: nowrap; }
+.crumb::after { content: "\00a0\203A"; color: var(--faint); }
+.crumb:hover { color: var(--ink); background: var(--hover); }
+@media (max-width: 860px) {
+  .area-panel { left: 0; width: 100vw; border-right: 0; }
+  /* Close within reach of a thumb, with the tiles above it. */
+  .area-head { order: 2; border-bottom: 0; border-top: 1px solid var(--line); padding: 10px 16px calc(10px + env(safe-area-inset-bottom)); }
+  .area-head .mini { min-height: 40px; padding: 0 18px; }
+  .area-body { flex: 1; }
+  .area-tiles { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); }
+  .crumb { display: none; }
+}
+
+/* The wave that washes across when you change company. Its colours come from the theme, as the sign-in sea's do. */
+.tide { position: fixed; inset: 0; z-index: 100; pointer-events: none; overflow: hidden;
+  --tide-back: color-mix(in srgb, var(--link) 35%, var(--bg)); --tide-mid: color-mix(in srgb, var(--side-on) 65%, var(--link)); --tide-front: var(--side); --tide-ink: var(--side-ink); }
+.tide-water { position: absolute; left: 0; top: 0; width: 100vw; height: 130vh; transform: translateY(100vh); will-change: transform; }
+.tide svg { position: absolute; top: 0; left: 0; width: 200vw; height: 130vh; will-change: transform; }
+.tide-1 { fill: var(--tide-back); }
+.tide-2 { fill: var(--tide-mid); }
+.tide-3 { fill: var(--tide-front); }
+.tide-crest { stroke: color-mix(in srgb, var(--tide-ink) 50%, transparent); stroke-width: 2; vector-effect: non-scaling-stroke; }
+.tide-name { position: absolute; top: 30vh; height: 100vh; left: 0; width: 100vw; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; color: var(--tide-ink); text-align: center; padding: 0 24px; }
+.tide-name span:first-child { font-size: clamp(22px, 4vw, 40px); font-weight: 650; letter-spacing: -.01em; }
+.tide-kind { font-size: 14px; font-weight: 700; padding: 4px 12px; border-radius: 999px; color: #1a1400; background: repeating-linear-gradient(135deg, #F5B700 0 8px, #FFD24D 8px 16px); }
+/* Basic stays black and white. */
+[data-skin="basic"] .tide { --tide-back: var(--line-strong); --tide-mid: var(--muted); --tide-front: var(--ink); --tide-ink: var(--bg); }
+[data-skin="basic"][data-theme="dark"] .tide { --tide-back: var(--line-strong); --tide-mid: #3a3a3a; --tide-front: #222222; --tide-ink: var(--ink); }
+
+/* Small movements that say something changed. Short, never in the way of a click, and none at all with reduced motion.
+   A new page settles in; the same page redrawn after a save does not move. */
+.content.arrive { animation: arrive .16s ease-out; }
+@keyframes arrive { from { opacity: .35; transform: translateY(4px); } }
+dialog[open] { animation: pop .13s ease-out; }
+dialog[open]::backdrop { animation: fade .13s ease-out; }
+@keyframes pop { from { opacity: 0; transform: scale(.98); } }
+@keyframes fade { from { opacity: 0; } }
+.msg.ok, .msg.error { animation: fade .18s ease-out; }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; } }
