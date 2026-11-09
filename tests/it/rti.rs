@@ -185,6 +185,9 @@ async fn submitting_follows_the_protocol_from_request_to_delete() {
     st.cfg = Arc::new(cfg);
     let mut w = world(&st).await;
     let owner = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&admin_url()).await.unwrap();
+    // The poller serves every company. Park what earlier test runs left in flight, so only
+    // this test's submission is due and only it talks to this test's stand-in for HMRC.
+    sqlx::query("update rti_submissions set next_at = 'infinity' where status = 'pending'").execute(&owner).await.unwrap();
     w.c.post("/api/r/payroll_rates/actions/load_uk", json!({})).await;
     w.c.call("PUT", "/api/payroll/settings", Some(json!({"paye_reference":"123/AB456","accounts_office_ref":"123PA00123456"}))).await;
     w.c.make("payroll_employees", staff()[0].clone()).await;
