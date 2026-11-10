@@ -230,7 +230,26 @@ pub fn retrieve<'a>(cat: &'a [Entry], question: &str, here: Option<&str>) -> Fou
         pages.push(h);
     }
     pages.truncate(24);
-    Found { pages, articles, here }
+    let mut found = Found { pages, articles, here };
+    fit(&mut found, question);
+    found
+}
+
+/// Drops the least likely pages until the prompt fits comfortably in the engine's context, whatever was asked.
+pub fn fit(found: &mut Found, question: &str) {
+    while found.pages.len() > 4 {
+        let (system, user) = prompt(found, question);
+        if system.len() + user.len() <= MAX_PROMPT_CHARS {
+            break;
+        }
+        let here = found.here.map(|h| h.id.clone());
+        // The page they are on stays; the last of the rest goes.
+        if let Some(at) = found.pages.iter().rposition(|p| Some(&p.id) != here.as_ref()) {
+            found.pages.remove(at);
+        } else {
+            break;
+        }
+    }
 }
 
 pub fn prompt(found: &Found, question: &str) -> (String, String) {
@@ -382,15 +401,18 @@ pub async fn answer(ctx: Ctx, State(st): State<AppState>, Json(b): Json<Question
 
 // ---------- the model engine and its files
 
-/// The models Keelson offers to download: a short list, each file pinned by its SHA-256 so nothing else can be put in its
-/// place. Chosen by scoring each against tests/ai/questions.json on an 8 GB graphics card.
+/// The models Keelson offers to download, each file pinned by its SHA-256 so nothing else can be put in its place.
+/// One for now: Qwen3.5 9B scored best of four against tests/ai/questions.json on an 8 GB graphics card, and the smaller
+/// ones were wrong too often for an ERP. It needs about 5.6 GB of graphics memory with an 8K context, all of it on the card.
 /// (key, name, file, url, sha256, bytes, what it needs)
 pub const MODELS: &[(&str, &str, &str, &str, &str, u64, &str)] = &[
     ("qwen3.5-9b", "Qwen3.5 9B", "Qwen3.5-9B-Q4_K_M.gguf", "https://huggingface.co/lmstudio-community/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-Q4_K_M.gguf",
-     "cd76ec205963b3b33350093e6904d9de16c4e666fd104e1f632d25c7f15f2a13", 5_627_044_256, "Best answers. Needs a graphics card with 8 GB of memory."),
-    ("qwen3.5-4b", "Qwen3.5 4B", "Qwen3.5-4B-Q4_K_M.gguf", "https://huggingface.co/lmstudio-community/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf",
-     "25082a7dd3776cc3c741c6347d3bd04523f05796607b3fbc32fa3a25dfa1418c", 2_707_513_696, "Quicker and smaller, a little less often right. For 4 to 6 GB graphics cards, or the processor."),
+     "cd76ec205963b3b33350093e6904d9de16c4e666fd104e1f632d25c7f15f2a13", 5_627_044_256, "Runs entirely on a graphics card with 8 GB of memory or more."),
 ];
+
+/// The engine's context is 8,192 tokens. The largest prompt in testing was 1,653, and the answer is held to 400, so the
+/// prompt is kept under about 4,500 tokens whatever is asked: the least likely pages go first if it ever gets near.
+const MAX_PROMPT_CHARS: usize = 16_000;
 
 #[derive(Clone, Default, serde::Serialize)]
 pub struct Download {
@@ -614,6 +636,19 @@ mod tests {
         assert!(ids.iter().all(|i| all.iter().any(|e| e.id == i.as_str().unwrap())));
         assert_eq!(plain("Go to [Bills](http://evil.example) or https://x.y/z <b>now</b>"), "Go to Bills or bnow/b");
         assert_eq!(plain("open sales_orders"), "open sales_orders", "ordinary characters stay");
+    }
+
+    #[test]
+    fn no_question_can_overflow_the_engine() {
+        let all = everything();
+        // The longest question allowed, made of words that match as many pages as possible.
+        let q = "account invoice payment report stock item vendor customer bank tax order ".repeat(7);
+        let q = &q[..500];
+        let found = retrieve(&all, q, Some("#/r/ar_invoices"));
+        let (system, user) = prompt(&found, q);
+        assert!(system.len() + user.len() <= MAX_PROMPT_CHARS, "{} characters", system.len() + user.len());
+        assert_eq!(found.here.map(|h| h.id.as_str()), Some("r:ar_invoices"), "the page they're on stays");
+        assert!(found.pages.iter().any(|p| p.id == "r:ar_invoices"));
     }
 
     #[test]

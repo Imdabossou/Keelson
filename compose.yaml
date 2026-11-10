@@ -1,4 +1,22 @@
 # One command to a running system: cp .env.example .env, edit it, then docker compose up -d
+# What both versions of the engine share.
+x-engine: &engine
+    restart: unless-stopped
+    command: ["--models-preset", "/presets.ini", "--models-max", "1", "--host", "0.0.0.0", "--port", "8080",
+              "-ngl", "99", "--fit", "off", "-c", "8192", "-np", "1", "--cache-ram", "0", "--load-mode", "none",
+              "--jinja", "-fa", "on", "--no-webui", "--sleep-idle-seconds", "900"]
+    environment:
+      LLAMA_API_KEY: ${AI_KEY:-}
+    volumes:
+      - models:/models:ro
+      - ./deploy/ai-models.ini:/presets.ini:ro
+    networks:
+      default:
+        aliases: [ai]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
 services:
   db:
     image: postgres:17-alpine
@@ -57,26 +75,30 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
 
-  # Optional: the model engine for Ask Keelson, llama.cpp on the graphics card through Vulkan. Only runs when asked for:
-  #   docker compose --profile ai up -d
-  # It has no port of its own: only Keelson, on this stack's network, can reach it, and it wants AI_KEY as well.
+  # Optional: the model engine for Ask Keelson, llama.cpp with the whole model on the graphics card. Two versions of the
+  # same thing; deploy/ai-setup.sh looks at the machine and picks one by setting COMPOSE_PROFILES in .env:
+  #   ai         AMD or Intel, through Vulkan
+  #   ai-nvidia  NVIDIA, through CUDA (needs the NVIDIA Container Toolkit)
+  # Either is reached as "ai" on this stack's own network. Neither has a port: only Keelson can reach it, with AI_KEY.
+  # --fit off: if the model doesn't fit on the card it fails to load, rather than quietly running on the processor.
   ai:
+    <<: *engine
     profiles: [ai]
     image: ghcr.io/ggml-org/llama.cpp:server-vulkan-b11429@sha256:cf254eed909277abed1d33d6342ead0fd945c0247671f0bd45934c64408306c0
-    restart: unless-stopped
-    command: ["--models-preset", "/presets.ini", "--models-max", "1", "--host", "0.0.0.0", "--port", "8080",
-              "-ngl", "99", "-c", "8192", "-np", "1", "--cache-ram", "0", "--load-mode", "none",
-              "--jinja", "-fa", "on", "--no-webui", "--sleep-idle-seconds", "900"]
-    environment:
-      LLAMA_API_KEY: ${AI_KEY:-}
     devices:
       - /dev/dri:/dev/dri
-    volumes:
-      - models:/models:ro
-      - ./deploy/ai-models.ini:/presets.ini:ro
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
+
+  ai-nvidia:
+    <<: *engine
+    profiles: [ai-nvidia]
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda12-b11429@sha256:883915ea20a4b350e98f7284098f4d400c21e9b366e248d397cd42d90602a84c
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
 
 volumes:
   db:
