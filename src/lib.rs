@@ -101,6 +101,7 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/company", post(auth::new_company))
         .route("/auth/company-order", axum::routing::put(auth::company_order))
         .route("/auth/menu-style", axum::routing::put(auth::menu_style))
+        .route("/auth/motion", axum::routing::put(auth::motion))
         .route("/read/{res}", post(reader::read_bill))
         .route("/auth/password", post(auth::change_password))
         .route("/auth/accept-invite", post(auth::accept_invite))

@@ -162,8 +162,8 @@ async fn copy_themes(c: &mut PgConnection, source: Uuid, target: Uuid) -> Result
     let themes: Vec<Uuid> = sqlx::query_scalar("select id from custom_themes where tenant_id = $1").bind(source).fetch_all(&mut *c).await?;
     for old in themes {
         let new: Uuid = sqlx::query_scalar(
-            "insert into custom_themes (tenant_id, name, font, light, dark, login_style, login_heading, login_message, login_image, login_image_type)
-             select $2, name, font, light, dark, login_style, login_heading, login_message, login_image, login_image_type from custom_themes where id = $1 returning id",
+            "insert into custom_themes (tenant_id, name, font, light, dark, login_style, login_heading, login_message, login_image, login_image_type, motion)
+             select $2, name, font, light, dark, login_style, login_heading, login_message, login_image, login_image_type, motion from custom_themes where id = $1 returning id",
         )
         .bind(old)
         .bind(target)
