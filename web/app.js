@@ -3500,7 +3500,7 @@ function settingsScreen() {
 // ---------- sign-in screens
 // ---------- the sign-in screen
 // A long swell, made of waves that repeat exactly so it can drift forever without a seam. Crests are rounded peaks over
-// broad troughs, as real water has, each layer lighter towards its crest, and the front ones carry soft foam on their tops.
+// broad troughs, as real water has, and each layer lighter towards its crest and deeper below.
 // Colours come from the theme in the style sheet.
 function seaWaves() {
   const W = 1440;
@@ -3517,36 +3517,23 @@ function seaWaves() {
     return pts;
   };
   const line = (pts) => pts.map(([x, y], i) => `${i ? 'L' : 'M'}${x} ${y.toFixed(1)}`).join('');
-  // Foam only where the water peaks, a little under the very top, so it sits on the crest rather than outlining it.
-  const caps = (pts) => {
-    let d = '';
-    let on = false;
-    for (const [x, y, peak] of pts) {
-      if (peak > 0.8) { d += `${on ? 'L' : 'M'}${x} ${(y + 2).toFixed(1)}`; on = true; } else on = false;
-    }
-    return d;
-  };
-  const layer = (n, seconds, bob, base, a, k, p, swell, sp, foam) => {
+  const layer = (n, seconds, base, a, k, p, swell, sp) => {
     const pts = wave(base, a, k, p, swell, sp);
     const g = el('linearGradient', { id: `ks-sea-${n}`, x1: '0', y1: '0', x2: '0', y2: '1' });
-    g.append(el('stop', { offset: '0', class: 'sea-top' }), el('stop', { offset: '0.55', class: 'sea-deep' }));
+    g.append(el('stop', { offset: '0', class: 'sea-top' }), el('stop', { offset: '0.45', class: 'sea-mid' }), el('stop', { offset: '1', class: 'sea-deep' }));
     const s = el('svg', { viewBox: `0 0 ${W * 2} 400`, preserveAspectRatio: 'none', class: `sea-layer sea-${n}`, 'aria-hidden': 'true' });
     const defs = el('defs', {});
     defs.append(g);
     s.append(defs, el('path', { d: `${line(pts)}L${W * 2} 400L0 400Z`, fill: `url(#ks-sea-${n})` }));
-    if (foam) s.append(el('path', { d: caps(pts), class: 'wave-foam', fill: 'none' }), el('path', { d: caps(pts), class: 'wave-glint', fill: 'none' }));
     // Set by the clock rather than from when it was drawn, so the sea carries on from screen to screen.
     s.style.animationDelay = `${-((Date.now() / 1000) % seconds)}s`;
-    const rise = h('div', { class: 'sea-bob' }, s);
-    rise.style.animationDuration = `${bob}s`;
-    rise.style.animationDelay = `${-((Date.now() / 1000) % (bob * 2))}s`;
-    return rise;
+    return s;
   };
   return h('div', { class: 'sea', 'aria-hidden': 'true' },
-    layer(1, 70, 9, 110, 8, 9, 0.4, 12, 1.1, false),
-    layer(2, 52, 7.5, 175, 11, 7, 2.1, 14, 0.3, false),
-    layer(3, 40, 6.5, 245, 15, 5, 1.2, 11, 2.6, true),
-    layer(4, 30, 5.5, 320, 19, 4, 0.7, 8, 0.9, true));
+    layer(1, 70, 110, 8, 9, 0.4, 12, 1.1),
+    layer(2, 52, 175, 11, 7, 2.1, 14, 0.3),
+    layer(3, 40, 245, 15, 5, 1.2, 11, 2.6),
+    layer(4, 30, 320, 19, 4, 0.7, 8, 0.9));
 }
 function loginLook() {
   let skin = null;
