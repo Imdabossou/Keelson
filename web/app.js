@@ -3499,32 +3499,54 @@ function settingsScreen() {
 
 // ---------- sign-in screens
 // ---------- the sign-in screen
-// A long swell, made of waves that repeat exactly so it can drift forever without a seam. Each layer takes its
-// colour from the theme in the style sheet, and the front crests echo the double rule under the name.
+// A long swell, made of waves that repeat exactly so it can drift forever without a seam. Crests are rounded peaks over
+// broad troughs, as real water has, each layer lighter towards its crest, and the front ones carry soft foam on their tops.
+// Colours come from the theme in the style sheet.
 function seaWaves() {
   const W = 1440;
-  const wave = (base, parts) => {
+  const el = (tag, attrs) => { const n = document.createElementNS(SVG_NS, tag); for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v); return n; };
+  const wave = (base, a, k, p, swell, sp) => {
     const pts = [];
-    // Pointed crests and rounded troughs, as real waves have, over a slower swell.
-    const [[a, k, p], [sa, sk, sp]] = parts;
-    for (let x = 0; x <= W * 2; x += 4) pts.push([x, base + a * (2 * Math.abs(Math.sin((Math.PI * k * x) / W + p)) ** 0.8 - 1) + sa * Math.sin((2 * Math.PI * sk * x) / W + sp)]);
-    return pts.map(([x, y], i) => `${i ? 'L' : 'M'}${x} ${y.toFixed(1)}`).join('');
+    for (let x = 0; x <= W * 2; x += 4) {
+      const t = (2 * Math.PI * k * x) / W + p;
+      const peak = ((1 + Math.cos(t)) / 2) ** 1.7;
+      // Some crests stand taller than others, as in a real sea, and the pattern still repeats exactly.
+      const height = a * (1 + 0.4 * Math.sin((2 * Math.PI * 2 * x) / W + p * 3) + 0.2 * Math.sin((2 * Math.PI * 3 * x) / W + sp));
+      pts.push([x, base + height * (1 - 2 * peak) + swell * Math.sin((2 * Math.PI * x) / W + sp), peak * (height / a)]);
+    }
+    return pts;
   };
-  const layer = (n, seconds, base, parts, crests) => {
-    const line = wave(base, parts);
-    const el = svg(`0 0 ${W * 2} 400`, [
-      [`${line}L${W * 2} 400L0 400Z`, { class: 'wave-fill', stroke: 'none' }],
-      ...(crests ? [[line, { class: 'wave-crest' }], [wave(base + 9, parts), { class: 'wave-crest thin' }]] : []),
-    ], { class: `sea-layer sea-${n}`, preserveAspectRatio: 'none', 'aria-hidden': 'true' });
+  const line = (pts) => pts.map(([x, y], i) => `${i ? 'L' : 'M'}${x} ${y.toFixed(1)}`).join('');
+  // Foam only where the water peaks, a little under the very top, so it sits on the crest rather than outlining it.
+  const caps = (pts) => {
+    let d = '';
+    let on = false;
+    for (const [x, y, peak] of pts) {
+      if (peak > 0.8) { d += `${on ? 'L' : 'M'}${x} ${(y + 2).toFixed(1)}`; on = true; } else on = false;
+    }
+    return d;
+  };
+  const layer = (n, seconds, bob, base, a, k, p, swell, sp, foam) => {
+    const pts = wave(base, a, k, p, swell, sp);
+    const g = el('linearGradient', { id: `ks-sea-${n}`, x1: '0', y1: '0', x2: '0', y2: '1' });
+    g.append(el('stop', { offset: '0', class: 'sea-top' }), el('stop', { offset: '0.55', class: 'sea-deep' }));
+    const s = el('svg', { viewBox: `0 0 ${W * 2} 400`, preserveAspectRatio: 'none', class: `sea-layer sea-${n}`, 'aria-hidden': 'true' });
+    const defs = el('defs', {});
+    defs.append(g);
+    s.append(defs, el('path', { d: `${line(pts)}L${W * 2} 400L0 400Z`, fill: `url(#ks-sea-${n})` }));
+    if (foam) s.append(el('path', { d: caps(pts), class: 'wave-foam', fill: 'none' }), el('path', { d: caps(pts), class: 'wave-glint', fill: 'none' }));
     // Set by the clock rather than from when it was drawn, so the sea carries on from screen to screen.
-    el.style.animationDelay = `${-((Date.now() / 1000) % seconds)}s`;
-    return el;
+    s.style.animationDelay = `${-((Date.now() / 1000) % seconds)}s`;
+    const rise = h('div', { class: 'sea-bob' }, s);
+    rise.style.animationDuration = `${bob}s`;
+    rise.style.animationDelay = `${-((Date.now() / 1000) % (bob * 2))}s`;
+    return rise;
   };
   return h('div', { class: 'sea', 'aria-hidden': 'true' },
-    layer(1, 70, 110, [[9, 9, 0.4], [14, 2, 1.1]]),
-    layer(2, 52, 175, [[12, 7, 2.1], [16, 2, 0.3]]),
-    layer(3, 40, 245, [[16, 5, 1.2], [12, 1, 2.6]], true),
-    layer(4, 30, 320, [[20, 4, 0.7], [9, 1, 0.9]], true));
+    layer(1, 70, 9, 110, 8, 9, 0.4, 12, 1.1, false),
+    layer(2, 52, 7.5, 175, 11, 7, 2.1, 14, 0.3, false),
+    layer(3, 40, 6.5, 245, 15, 5, 1.2, 11, 2.6, true),
+    layer(4, 30, 5.5, 320, 19, 4, 0.7, 8, 0.9, true));
 }
 function loginLook() {
   let skin = null;

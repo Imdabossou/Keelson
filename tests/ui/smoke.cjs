@@ -411,7 +411,7 @@ async function act(page, label, { dialog = false } = {}) {
   {
     const { p, away } = await signInPage();
     assert.strictEqual(await p.locator('.sea .sea-layer').count(), 4, 'Harbour has the sea');
-    const fills = await p.locator('.sea .wave-fill').evaluateAll((els) => els.map((e) => getComputedStyle(e).fill));
+    const fills = await p.locator('.sea .sea-top').evaluateAll((els) => els.map((e) => getComputedStyle(e).stopColor));
     assert.strictEqual(new Set(fills).size, 4, 'each layer its own shade');
     await away.close();
   }
