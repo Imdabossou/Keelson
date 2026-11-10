@@ -220,18 +220,31 @@ th.n { text-align: right; }
 .auth-picture ~ .auth-front .wordmark, .auth-picture ~ .auth-front .auth-welcome, .auth-picture ~ .auth-front .auth-alt { background: var(--surface); border-radius: var(--r); padding: 8px 12px; }
 /* The sea at the foot of the sign-in screen, in the theme's own colours. */
 .sea { position: absolute; left: 0; right: 0; bottom: 0; height: 56vh; pointer-events: none; overflow: hidden; }
+.sea-bob { position: absolute; inset: 0; animation: bob 7s ease-in-out infinite alternate; }
+@keyframes bob { from { transform: translateY(0); } to { transform: translateY(-7px); } }
 .sea-layer { position: absolute; left: 0; top: 0; width: max(200%, 1800px); height: 100%; animation: swell 70s linear infinite; }
 .sea-2 { animation-duration: 52s; animation-direction: reverse; }
 .sea-3 { animation-duration: 40s; }
 .sea-4 { animation-duration: 30s; animation-direction: reverse; }
 @keyframes swell { to { transform: translateX(-50%); } }
-@media (prefers-reduced-motion: reduce) { .sea-layer { animation: none; } }
-.sea-1 .wave-fill { fill: color-mix(in srgb, var(--link) 14%, var(--bg)); }
-.sea-2 .wave-fill { fill: color-mix(in srgb, var(--link) 30%, var(--bg)); }
-.sea-3 .wave-fill { fill: color-mix(in srgb, var(--side-on) 68%, var(--link)); }
-.sea-4 .wave-fill { fill: var(--side-on); }
-.wave-crest { stroke: color-mix(in srgb, var(--side-ink) 45%, transparent); stroke-width: 1.6; vector-effect: non-scaling-stroke; }
-.wave-crest.thin { stroke-width: .8; stroke: color-mix(in srgb, var(--side-ink) 25%, transparent); }
+@media (prefers-reduced-motion: reduce) { .sea-layer, .sea-bob { animation: none; } }
+/* Each layer is lighter where it catches the light near its crest, deeper below. The back ones fade into the sky. */
+.sea-1 { --top: color-mix(in srgb, var(--link) 10%, var(--bg)); --deep: color-mix(in srgb, var(--link) 18%, var(--bg)); }
+.sea-2 { --top: color-mix(in srgb, var(--link) 26%, var(--bg)); --deep: color-mix(in srgb, var(--link) 36%, var(--bg)); }
+.sea-3 { --top: color-mix(in srgb, var(--link) 58%, var(--side-on)); --deep: color-mix(in srgb, var(--side-on) 75%, var(--link)); }
+.sea-4 { --top: color-mix(in srgb, var(--side-on) 70%, var(--link)); --deep: var(--side); }
+.sea-top { stop-color: var(--top); }
+.sea-deep { stop-color: var(--deep); }
+.wave-foam { stroke: color-mix(in srgb, #fff 40%, transparent); stroke-width: 7; stroke-linecap: round; stroke-linejoin: round; vector-effect: non-scaling-stroke; filter: blur(4px); opacity: .55; }
+/* Broken flecks, not a line: foam breaks up as it rides the crest. */
+.wave-glint { stroke: color-mix(in srgb, #fff 40%, transparent); stroke-width: 1.1; stroke-linecap: round; stroke-dasharray: 22 6 4 9 30 5 7 14; vector-effect: non-scaling-stroke; filter: blur(.7px); opacity: .7; }
+.sea-3 .wave-foam { opacity: .45; }
+.sea-3 .wave-glint { opacity: .6; }
+[data-theme="dark"] .wave-foam { opacity: .35; }
+[data-theme="dark"] .wave-glint { opacity: .5; }
+/* A faint light where the sea meets the sky. */
+.auth-waves { background: radial-gradient(ellipse 90% 45% at 50% 62%, color-mix(in srgb, var(--link) 13%, var(--bg)), var(--bg) 70%); }
+.auth-waves .auth-box .panel { background: color-mix(in srgb, var(--surface) 88%, transparent); backdrop-filter: blur(8px); box-shadow: 0 10px 40px color-mix(in srgb, var(--side) 22%, transparent); }
 .auth-box { width: 380px; max-width: 100%; }
 .auth-box .wordmark { margin-bottom: 18px; }
 .auth-box .logo { height: 60px; }
