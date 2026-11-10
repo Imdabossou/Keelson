@@ -24,19 +24,20 @@ async fn limited(st: &keelson::AppState, w: &mut World, perms: Vec<&str>) -> Cli
 async fn a_company_starts_on_harbour_and_can_choose_or_make_its_own() {
     let st = state().await;
     let mut w = world(&st).await;
-    assert_eq!(w.c.get("/api/meta").await["theme"], json!({"key":"harbour"}));
+    assert_eq!(w.c.get("/api/meta").await["theme"], json!({"key":"harbour","motion":true}));
     assert_eq!(w.c.get("/api/admin/themes").await["current"], "harbour");
 
     w.c.post("/api/admin/company", json!({"theme":"basic"})).await;
-    assert_eq!(w.c.get("/api/meta").await["theme"], json!({"key":"basic"}));
+    assert_eq!(w.c.get("/api/meta").await["theme"], json!({"key":"basic","motion":false}));
 
     let id = w.c.post("/api/admin/themes", theme("Our colours")).await["id"].as_str().unwrap().to_string();
-    assert_eq!(w.c.get("/api/meta").await["theme"], json!({"key":"basic"}), "making a theme doesn't switch to it");
+    assert_eq!(w.c.get("/api/meta").await["theme"], json!({"key":"basic","motion":false}), "making a theme doesn't switch to it");
     w.c.post("/api/admin/company", json!({"theme":id})).await;
     let meta = w.c.get("/api/meta").await;
     assert_eq!(meta["theme"]["key"], json!(id));
     assert_eq!(meta["theme"]["custom"]["name"], "Our colours");
     assert_eq!(meta["theme"]["custom"]["dark"]["primary"], "#d9b24c");
+    assert_eq!(meta["theme"]["custom"]["motion"], true, "a theme moves unless told not to");
 
     // Colours are stored tidily, and a change takes effect straight away.
     let mut changed = theme("Our colours");
@@ -44,6 +45,10 @@ async fn a_company_starts_on_harbour_and_can_choose_or_make_its_own() {
     let (s, v) = w.c.call("PUT", &format!("/api/admin/themes/{id}"), Some(changed)).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(w.c.get("/api/meta").await["theme"]["custom"]["light"]["link"], "#0a5f8a");
+    let mut still = theme("Our colours");
+    still["motion"] = json!(false);
+    w.c.call("PUT", &format!("/api/admin/themes/{id}"), Some(still)).await;
+    assert_eq!(w.c.get("/api/meta").await["theme"]["custom"]["motion"], false);
 
     // The theme in use can't be deleted from under everyone.
     let (s, v) = w.c.call("DELETE", &format!("/api/admin/themes/{id}"), None).await;
@@ -277,7 +282,7 @@ async fn a_sign_in_link_shows_a_company_look_and_nothing_else() {
     assert_eq!(w.c.call("PUT", "/api/admin/login-link", Some(json!({"slug":slug.to_uppercase()}))).await.0, StatusCode::OK);
     assert_eq!(w.c.get("/api/admin/themes").await["login_link"], json!(slug));
     let look = nobody.get(&format!("/api/login-look/{slug}")).await;
-    assert_eq!(look, json!({"theme":{"key":"harbour"}}), "a look, with no names or figures");
+    assert_eq!(look, json!({"theme":{"key":"harbour","motion":true}}), "a look, with no names or figures");
 
     w.c.post("/api/admin/company", json!({"theme":"basic"})).await;
     assert_eq!(nobody.get(&format!("/api/login-look/{slug}")).await["theme"]["key"], "basic");

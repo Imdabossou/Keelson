@@ -753,3 +753,6 @@ dialog[open]::backdrop { animation: fade .13s ease-out; }
 ::view-transition-new(auth-card) { animation: auth-step-in .3s .08s cubic-bezier(.2, .7, .3, 1) both; }
 @keyframes auth-step-out { to { opacity: 0; transform: translateX(-28px); } }
 @keyframes auth-step-in { from { opacity: 0; transform: translateX(28px); } }
+
+/* Animations off, by the person or by the theme: nothing moves, the same as asking the device for reduced motion. */
+[data-motion="off"] *, [data-motion="off"] *::before, [data-motion="off"] *::after { animation: none !important; transition: none !important; }

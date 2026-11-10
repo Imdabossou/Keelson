@@ -627,6 +627,21 @@ function menuStyle() {
   if (rule !== 'choice') return rule;
   return state.me && state.me.menu_style === 'list' ? 'list' : 'tiles';
 }
+// Animations follow the company's theme unless this person has said otherwise. Kept on their account, and on this
+// device too, so the sign-in screen knows before they have signed in.
+function motionControl() {
+  const cur = (state.me && state.me.motion) || 'theme';
+  return h('select', { 'aria-label': 'Animations', onchange: guard(async (e) => {
+    const motion = e.target.value === 'theme' ? null : e.target.value;
+    await api('PUT', '/auth/motion', { motion });
+    state.me.motion = motion;
+    rememberMotion();
+  }) }, [['theme', 'As the theme has them'], ['on', 'On'], ['off', 'Off']].map(([v, t]) => h('option', { value: v, selected: v === cur }, t)));
+}
+function rememberMotion() {
+  try { if (state.me && state.me.motion) localStorage.setItem('ks-motion', state.me.motion); else localStorage.removeItem('ks-motion'); } catch { /* private mode */ }
+  if (window.ksApplyLook) window.ksApplyLook();
+}
 const MENU_STYLES = [['tiles', 'Areas, opening as tiles'], ['list', 'Every page in one list']];
 function menuControl() {
   const set = companyMenu() !== 'choice';
@@ -2342,11 +2357,15 @@ function breaker() {
     [foam, { class: 'tide-froth', stroke: 'none' }],
   ], { preserveAspectRatio: 'none' });
 }
-async function tideWash(to, work, redraw) {
+async function tideWash(to, work, redraw, opts = {}) {
+  // With animations turned off, by the person or by their theme, the change simply happens and the message says so.
+  if (!opts.force && document.documentElement.dataset.motion === 'off') { await work(); return redraw(); }
   const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
   const name = h('div', { class: 'tide-card' }, h('div', { class: 'tide-now' }, to.label || 'Now in'), h('div', { class: 'tide-company' }, to.name), to.kind === 'test' ? h('span', { class: 'tide-kind' }, 'Test company') : null);
   const water = calm ? h('div', { class: 'tide-still' }) : h('div', { class: 'tide-water' }, breaker());
   const tide = h('div', { class: 'tide', 'aria-hidden': 'true' }, water, name);
+  // A theme being made shows its own colours, before it is saved.
+  for (const [k, v] of Object.entries(opts.vars || {})) tide.style.setProperty(k, v);
   document.body.append(tide);
   // Units of the drawing: 1000 is the screen's width. Covered when the solid water lines up with the screen.
   const slide = (from, toX, ms, easing) => water.animate([{ transform: `translateX(${from}vw)` }, { transform: `translateX(${toX}vw)` }], { duration: ms, easing, fill: 'forwards' }).finished;
@@ -2502,7 +2521,8 @@ function applyCompanyLook(theme) {
   const c = theme.custom;
   const login = c ? { style: c.login_style, heading: c.login_heading, message: c.login_message, image: c.login_image_url } : { style: theme.key === 'basic' ? 'plain' : 'waves' };
   state.loginLook = login;
-  window.ksHoldSkin(c ? { base: 'harbour', light: lookVars(c.light, c.font), dark: lookVars(c.dark, c.font), login } : { base: theme.key, login });
+  const motion = c ? c.motion !== false : theme.key !== 'basic';
+  window.ksHoldSkin(c ? { base: 'harbour', light: lookVars(c.light, c.font), dark: lookVars(c.dark, c.font), login, motion } : { base: theme.key, login, motion });
 }
 // The included themes' colours live in one place, the style sheet, and are read from it here.
 function includedColours(key, mode) {
@@ -2610,8 +2630,8 @@ async function themeMaker(which, from) {
   if (!isNew && !source) return shell(h('div', { class: 'panel panel-body' }, 'That theme no longer exists.'), { title: 'Themes', back: '#/themes' });
   const included = !source && ['harbour', 'basic'].includes(from) ? from : !source ? 'harbour' : null;
   const theme = source
-    ? { name: isNew ? `${source.name} copy` : source.name, font: source.font, light: { ...source.light }, dark: { ...source.dark }, login_style: source.login_style, login_heading: source.login_heading, login_message: source.login_message }
-    : { name: '', font: included === 'basic' ? 'system' : 'plex', light: includedColours(included, 'light'), dark: includedColours(included, 'dark'), login_style: included === 'basic' ? 'plain' : 'waves', login_heading: '', login_message: '' };
+    ? { name: isNew ? `${source.name} copy` : source.name, font: source.font, light: { ...source.light }, dark: { ...source.dark }, login_style: source.login_style, login_heading: source.login_heading, login_message: source.login_message, motion: source.motion !== false }
+    : { name: '', font: included === 'basic' ? 'system' : 'plex', light: includedColours(included, 'light'), dark: includedColours(included, 'dark'), login_style: included === 'basic' ? 'plain' : 'waves', login_heading: '', login_message: '', motion: included !== 'basic' };
   // A copy starts without the original's picture, which belongs to that theme, unless one is chosen.
   let pictureUrl = source && !isNew ? source.login_image_url : null;
   let mode = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
@@ -2673,7 +2693,14 @@ async function themeMaker(which, from) {
         h('div', { class: 'field' }, h('label', { for: 'login-style' }, 'Background'), h('select', { id: 'login-style', onchange: (e) => { theme.login_style = e.target.value; refresh(); } },
           [['waves', 'Waves in the theme\'s colours'], ['plain', 'Plain'], ['picture', 'A picture']].map(([v, label]) => h('option', { value: v, selected: theme.login_style === v }, label)))),
         h('div', { class: 'field' }, h('label', { for: 'login-picture' }, 'Picture: PNG, JPEG or WebP, under 1.5 MB. Anyone can see it, as it shows before signing in.'), pictureInput),
-        loginText('login-heading', 'login_heading', 'Heading', 60), loginText('login-message', 'login_message', 'Message', 200, 'textarea'))),
+        loginText('login-heading', 'login_heading', 'Heading', 60), loginText('login-message', 'login_message', 'Message', 200, 'textarea')),
+      h('div', { class: 'colour-group' }, h('h3', {}, 'Movement'),
+        h('div', { class: 'field' }, h('label', { for: 'theme-motion' }, 'Animations'), h('select', { id: 'theme-motion', onchange: (e) => { theme.motion = e.target.value === 'on'; } },
+          [['on', 'On: waves and slides between screens'], ['off', 'Off: everything changes at once']].map(([v, label]) => h('option', { value: v, selected: (theme.motion ? 'on' : 'off') === v }, label)))),
+        h('p', { class: 'when' }, 'The wave takes its colours from the menu and links above. Anyone can still turn animations off for themselves in Settings.'),
+        h('button', { type: 'button', onclick: guard(async () => {
+          await tideWash({ name: theme.name || 'Your company', label: 'Now in' }, async () => {}, async () => {}, { vars: lookVars(theme[mode], theme.font), force: true });
+        }) }, 'Preview the company switch'))),
     h('div', { class: 'maker-side' },
       h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Preview'), h('div', { class: 'mode-switch', role: 'group', 'aria-label': 'Which colours to edit' }, switchBtns)), h('div', { class: 'panel-body maker-previews' }, preview, loginHolder)),
       h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Easy to read?')), h('div', { class: 'panel-body' }, legible))))];
@@ -3410,6 +3437,7 @@ function settingsScreen() {
     h('div', { class: 'form-grid' },
       h('div', { class: 'field' }, h('label', {}, 'Appearance'), themeControl()),
       h('div', { class: 'field' }, h('label', {}, 'Menu'), menuControl()),
+      h('div', { class: 'field' }, h('label', {}, 'Animations'), motionControl()),
       h('div', { class: 'field' }, h('label', {}, 'Email'), h('div', { class: 'value' }, state.me.email)),
       field({ name: 'current', label: 'Current password', kind: 'text' }, pw, false),
       field({ name: 'new', label: 'New password', kind: 'text' }, pw, false),
@@ -3547,7 +3575,7 @@ function showAuth(node) {
   const from = $app.querySelector('.auth');
   const swap = () => $app.replaceChildren(node);
   // Under the wave the screen is covered already, and a transition would be drawn over the top of it.
-  if (!from || document.querySelector('.tide') || !document.startViewTransition || matchMedia('(prefers-reduced-motion: reduce)').matches) { swap(); return; }
+  if (!from || document.querySelector('.tide') || document.documentElement.dataset.motion === 'off' || !document.startViewTransition || matchMedia('(prefers-reduced-motion: reduce)').matches) { swap(); return; }
   document.startViewTransition(swap);
 }
 function authPage(...children) {
@@ -3675,6 +3703,7 @@ async function fetchSession() {
   });
   state.me = me;
   state.meta = meta;
+  try { if (me.motion) localStorage.setItem('ks-motion', me.motion); else localStorage.removeItem('ks-motion'); } catch { /* private mode */ }
   applyCompanyLook(meta.theme);
   if (me.tenant) document.documentElement.dataset.env = me.tenant.kind; else delete document.documentElement.dataset.env;
 }

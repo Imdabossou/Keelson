@@ -15,6 +15,9 @@
     if (!skin) { try { skin = JSON.parse(read('ks-skin')); } catch (e) { skin = null; } }
     root.dataset.theme = mode;
     root.dataset.skin = skin && skin.base === 'basic' ? 'basic' : 'harbour';
+    // Moving or still: the person's own choice first, then their company's theme. Basic is still.
+    var own = read('ks-motion');
+    root.dataset.motion = own === 'on' || own === 'off' ? own : skin && (skin.motion === false || (skin.motion === undefined && skin.base === 'basic')) ? 'off' : 'on';
     set.forEach(function (name) { root.style.removeProperty(name); });
     set = [];
     var vars = skin && skin[mode];

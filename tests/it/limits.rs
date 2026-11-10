@@ -681,3 +681,18 @@ async fn the_menu_is_each_persons_choice_unless_the_company_decides() {
     assert_eq!(c.get("/api/meta").await["menu_style"], "tiles", "the company's rule, which the app follows over the person's");
     assert_eq!(c.call("POST", "/api/admin/company", Some(json!({"menu_style":"sideways"}))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
 }
+
+#[tokio::test]
+async fn animations_follow_the_theme_unless_the_person_says_otherwise() {
+    let st = state().await;
+    let mut c = company(&st, "GBP").await;
+    assert_eq!(c.get("/api/meta").await["theme"]["motion"], true, "Harbour moves");
+    c.post("/api/admin/company", json!({"theme":"basic"})).await;
+    assert_eq!(c.get("/api/meta").await["theme"]["motion"], false, "Basic is still");
+    assert!(c.get("/api/me").await["motion"].is_null());
+    assert_eq!(c.call("PUT", "/api/auth/motion", Some(json!({"motion":"on"}))).await.0, StatusCode::OK);
+    assert_eq!(c.get("/api/me").await["motion"], "on");
+    assert_eq!(c.call("PUT", "/api/auth/motion", Some(json!({"motion":"sometimes"}))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(c.call("PUT", "/api/auth/motion", Some(json!({"motion":null}))).await.0, StatusCode::OK);
+    assert!(c.get("/api/me").await["motion"].is_null(), "back to the theme's choice");
+}

@@ -633,9 +633,9 @@ pub async fn me(State(state): State<AppState>, headers: HeaderMap) -> Result<Jso
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
-    let own = sqlx::query("select totp_enabled, menu_style from users where id = $1").bind(su.user_id).fetch_one(&state.pool).await?;
+    let own = sqlx::query("select totp_enabled, menu_style, motion from users where id = $1").bind(su.user_id).fetch_one(&state.pool).await?;
     let two_factor: bool = own.get("totp_enabled");
-    let mut out = json!({"self_hosted": state.cfg.self_hosted, "id": su.user_id, "name": su.name, "email": su.email, "companies": companies, "tenant": null, "perms": [], "two_factor": two_factor, "menu_style": own.get::<Option<String>, _>("menu_style"), "sso": su.sso_tenant.is_some(), "must_change_password": su.must_change_password, "can_create_company": crate::tenants::can_create_company(&state, su.user_id, su.sso_tenant).await?});
+    let mut out = json!({"self_hosted": state.cfg.self_hosted, "id": su.user_id, "name": su.name, "email": su.email, "companies": companies, "tenant": null, "perms": [], "two_factor": two_factor, "menu_style": own.get::<Option<String>, _>("menu_style"), "motion": own.get::<Option<String>, _>("motion"), "sso": su.sso_tenant.is_some(), "must_change_password": su.must_change_password, "can_create_company": crate::tenants::can_create_company(&state, su.user_id, su.sso_tenant).await?});
     if let Some(t) = su.active_tenant {
         let mut tx = db::tenant_tx(&state.pool, t, su.user_id).await?;
         let row = sqlx::query(
@@ -674,6 +674,22 @@ pub async fn menu_style(State(state): State<AppState>, headers: HeaderMap, Json(
         return rule("The menu can show areas as tiles, or every page in one list.");
     }
     sqlx::query("update users set menu_style = $2 where id = $1").bind(su.user_id).bind(&b.style).execute(&state.pool).await?;
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+pub struct Motion {
+    pub motion: Option<String>,
+}
+
+/// Animations on or off for this person, whatever their company's theme does. Left unset, the theme decides.
+pub async fn motion(State(state): State<AppState>, headers: HeaderMap, Json(b): Json<Motion>) -> Result<Json<Value>> {
+    ctx::check_origin(&state, &axum::http::Method::POST, &headers)?;
+    let su = ctx::session_user(&state, &headers).await?;
+    if b.motion.as_deref().is_some_and(|s| s != "on" && s != "off") {
+        return rule("Animations are either on or off.");
+    }
+    sqlx::query("update users set motion = $2 where id = $1").bind(su.user_id).bind(&b.motion).execute(&state.pool).await?;
     Ok(Json(json!({"ok": true})))
 }
 

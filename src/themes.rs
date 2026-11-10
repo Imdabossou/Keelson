@@ -92,6 +92,8 @@ pub struct ThemeBody {
     pub login_message: Option<String>,
     /// A picture as a data URL. Left out keeps the one there; empty removes it.
     pub login_image: Option<String>,
+    /// Whether the theme moves: the waves and the slides between screens. On unless turned off.
+    pub motion: Option<bool>,
 }
 
 /// The sign-in screen's choices, checked.
@@ -101,6 +103,7 @@ struct Login {
     message: String,
     /// None keeps what is there, Some(None) removes it.
     image: Option<Option<(Vec<u8>, String)>>,
+    motion: bool,
 }
 
 const MAX_PICTURE: usize = 1536 * 1024;
@@ -143,12 +146,12 @@ fn check_login(b: &ThemeBody) -> Result<Login> {
         Some("") => Some(None),
         Some(url) => Some(Some(check_picture(url)?)),
     };
-    Ok(Login { style, heading, message, image })
+    Ok(Login { style, heading, message, image, motion: b.motion.unwrap_or(true) })
 }
 
 /// Saves the sign-in screen after the theme itself, and makes sure a picture screen has a picture.
 async fn save_login(c: &mut PgConnection, id: Uuid, l: &Login) -> Result<()> {
-    sqlx::query("update custom_themes set login_style = $2, login_heading = $3, login_message = $4 where id = $1").bind(id).bind(&l.style).bind(&l.heading).bind(&l.message).execute(&mut *c).await?;
+    sqlx::query("update custom_themes set login_style = $2, login_heading = $3, login_message = $4, motion = $5 where id = $1").bind(id).bind(&l.style).bind(&l.heading).bind(&l.message).bind(l.motion).execute(&mut *c).await?;
     match &l.image {
         Some(Some((bytes, kind))) => {
             sqlx::query("update custom_themes set login_image = $2, login_image_type = $3 where id = $1").bind(id).bind(bytes).bind(kind).execute(&mut *c).await?;
@@ -181,20 +184,21 @@ fn checked(b: &ThemeBody) -> Result<(String, String, Value, Value)> {
 }
 
 /// Everything but the picture itself, which is fetched on its own and only by the sign-in screen.
-const COLUMNS: &str = "id, tenant_id, name, font, light, dark, login_style, login_heading, login_message, login_image is not null as has_image, extract(epoch from updated_at)::bigint as version";
+const COLUMNS: &str = "id, tenant_id, name, font, light, dark, login_style, login_heading, login_message, login_image is not null as has_image, motion, extract(epoch from updated_at)::bigint as version";
 
 fn to_json(r: &sqlx::postgres::PgRow) -> Value {
     let (id, tenant): (Uuid, Uuid) = (r.get("id"), r.get("tenant_id"));
     let image = r.get::<bool, _>("has_image").then(|| format!("/api/login-image/{tenant}/{id}?v={}", r.get::<i64, _>("version")));
     json!({"id": id, "name": r.get::<String, _>("name"), "font": r.get::<String, _>("font"), "light": r.get::<Value, _>("light"), "dark": r.get::<Value, _>("dark"),
-        "login_style": r.get::<String, _>("login_style"), "login_heading": r.get::<String, _>("login_heading"), "login_message": r.get::<String, _>("login_message"), "login_image_url": image})
+        "login_style": r.get::<String, _>("login_style"), "login_heading": r.get::<String, _>("login_heading"), "login_message": r.get::<String, _>("login_message"), "login_image_url": image, "motion": r.get::<bool, _>("motion")})
 }
 
 /// What this company's people see: an included theme, or the colours of one of its own.
 /// A theme that can't be found falls back to Harbour rather than leaving anyone without a look.
 pub async fn active(c: &mut PgConnection, key: &str) -> Result<Value> {
     if INCLUDED.contains(&key) {
-        return Ok(json!({"key": key}));
+        // Basic is meant to be plain, so it never moves.
+        return Ok(json!({"key": key, "motion": key != "basic"}));
     }
     let Ok(id) = key.parse::<Uuid>() else { return Ok(json!({"key": "harbour"})) };
     let row = sqlx::query(AssertSqlSafe(format!("select {COLUMNS} from custom_themes where id = $1"))).bind(id).fetch_optional(&mut *c).await?;
