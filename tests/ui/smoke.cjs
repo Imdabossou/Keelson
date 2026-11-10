@@ -416,11 +416,14 @@ async function act(page, label, { dialog = false } = {}) {
     await away.close();
   }
 
-  // Group reports need two companies, so add one, look, and go back.
+  // Group accounts need two companies, so add one, look, and go back.
   await page.evaluate(() => fetch('/api/auth/company', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ company: 'Second Co', base_currency: 'GBP' }) }));
   await page.reload();
   await page.waitForSelector('.tiles, .panel');
-  await page.goto(BASE + '/#/group');
+  // Found in the ledger's area, with the ledger's reports, not on its own.
+  await page.locator('.nav-area[data-area=gl]').click();
+  await page.locator('.area-panel .area-tile', { hasText: 'Group accounts and intercompany' }).click();
+  await page.waitForFunction(() => location.hash === '#/group');
   await page.waitForSelector('.report table');
   assert.match(await page.locator('.report').innerText(), /Total assets/);
   const firstCo = await page.evaluate(() => fetch('/api/me').then((r) => r.json()).then((m) => m.companies.find((c) => c.name !== 'Second Co').id));

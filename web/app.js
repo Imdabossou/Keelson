@@ -591,6 +591,8 @@ function menuSections(m, term = '') {
     const reps = off.has(mod.key) ? [] : m.reports.filter((r) => r.module === mod.key && match(r.title));
     const tools = [];
     const tool = (href, label) => { if (match(label)) tools.push({ href, label }); };
+    // Figures across every company someone belongs to, and payments between them: only once there is more than one.
+    if (mod.key === 'gl' && !off.has('gl') && can('gl.read') && state.me && state.me.companies.length > 1) tool('#/group', 'Group accounts and intercompany');
     if (mod.key === 'inventory' && !off.has('inventory') && can('inventory.read')) { tool('#/scan', 'Scan'); tool('#/pick', 'Pick'); tool('#/put-away', 'Put away'); }
     if (mod.key === 'service' && !off.has('service') && can('service.read')) tool('#/board', 'Technicians\u2019 board');
     if (mod.key === 'sales' && !off.has('sales') && can('sales.post')) tool('#/pos', 'Till');
@@ -770,7 +772,6 @@ function shell(content, { title, tag, actions, back }) {
     h('div', { class: 'side-search' }, search),
     nav,
     h('div', { class: 'side-foot' },
-      state.me.companies.length > 1 && can('gl.read') && !(m.hidden_modules || []).includes('gl') ? h('a', { class: 'btn', href: '#/group' }, 'Group reports') : null,
       h('div', { class: 'who', title: state.me.email }, state.me.name),
       h('div', { class: 'foot-row' }, h('a', { class: 'btn', href: '#/settings' }, 'Settings'),
         h('button', { onclick: guard(async () => { await signOut(); }) }, 'Sign out'))));
@@ -2901,7 +2902,7 @@ async function groupScreen() {
     field({ name: 'rate', label: 'Their currency per one of ours', kind: 'decimal' }, ic, false),
     h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('button', { onclick: guard(async () => { await api('POST', '/group/intercompany', { ...ic, rate: ic.rate || null }); setMsg('Posted in both companies.', 'ok'); run(); }) }, 'Post in both'))))) : null;
   shell([h('form', { class: 'params', onsubmit: (e) => { e.preventDefault(); run(); } }, reportField,
-    field({ name: 'from', label: 'From (income statement)', kind: 'date' }, vals, false), field({ name: 'to', label: 'To', kind: 'date' }, vals, false), picks, h('button', { class: 'primary', type: 'submit' }, 'Run')), holder, icPanel], { title: 'Group reports' });
+    field({ name: 'from', label: 'From (income statement)', kind: 'date' }, vals, false), field({ name: 'to', label: 'To', kind: 'date' }, vals, false), picks, h('button', { class: 'primary', type: 'submit' }, 'Run')), holder, icPanel], { title: 'Group accounts and intercompany' });
   run();
 }
 
@@ -3475,7 +3476,7 @@ function settingsScreen() {
   }
   if (t && can('admin.write') && state.me.companies.length > 1) {
     const own = { ownership_percent: t.ownership_percent == null ? '100' : String(t.ownership_percent) };
-    panels.push(h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'In group reports')), h('div', { class: 'panel-body form-grid' },
+    panels.push(h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'In group accounts')), h('div', { class: 'panel-body form-grid' },
       field({ name: 'ownership_percent', label: 'Share of this company the group owns, %', kind: 'decimal' }, own, false),
       h('div', { class: 'field' }, h('label', {}, ' '), h('button', { onclick: guard(async () => { await api('POST', '/admin/company', { ownership_percent: own.ownership_percent }); await loadSession(); setMsg('Saved.', 'ok'); }) }, 'Save share')))));
   }
