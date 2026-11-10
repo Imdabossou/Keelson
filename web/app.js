@@ -2373,7 +2373,7 @@ function chooseCompanyScreen() {
     try { await switchCompany(c.id); } catch (err) { msg.textContent = err.message; msg.className = 'msg error'; }
   };
   const list = state.me.companies;
-  $app.replaceChildren(authPage(h('div', { class: 'auth-box' }, h('div', {}, h('span', { class: 'wordmark' }, logo())),
+  showAuth(authPage(h('div', { class: 'auth-box' }, h('div', {}, h('span', { class: 'wordmark' }, logo())),
     h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, h('h1', {}, 'Choose a company'),
       h('div', { class: 'company-list' }, list.map((c) => h('button', { class: 'company-choice', type: 'button', onclick: pick(c) }, h('span', { class: 'company-choice-name' }, c.name), envBadge(c.kind)))), msg)),
     h('div', { class: 'auth-alt' }, h('button', { class: 'link', type: 'button', onclick: guard(async () => { await signOut(); }) }, 'Sign out')))));
@@ -3541,6 +3541,14 @@ function loginLook() {
   return (skin && skin.login) || state.loginLook || { style: skin && skin.base === 'basic' ? 'plain' : 'waves' };
 }
 const loginBackdrop = (look) => (look.style === 'waves' ? seaWaves() : look.style === 'picture' && look.image ? h('img', { class: 'auth-picture', src: look.image, alt: '' }) : null);
+// Moving between sign-in steps, the card changes in place: it resizes to fit, the old step slides away and the new one
+// slides in, while the name and the sea stay still. Where the browser can't, or motion is reduced, it simply changes.
+function showAuth(node) {
+  const from = $app.querySelector('.auth');
+  const swap = () => $app.replaceChildren(node);
+  if (!from || !document.startViewTransition || matchMedia('(prefers-reduced-motion: reduce)').matches) { swap(); return; }
+  document.startViewTransition(swap);
+}
 function authPage(...children) {
   const look = loginLook();
   return h('div', { class: `auth auth-${look.style}` }, loginBackdrop(look), h('div', { class: 'auth-front' },
@@ -3555,7 +3563,7 @@ function authBox(title, fields, submit, onSubmit, alt) {
     msg.textContent = ''; msg.className = 'msg';
     try { await onSubmit(); } catch (err) { msg.textContent = err.message; msg.className = 'msg error'; }
   } }, h('div', { class: 'panel-body' }, h('h1', {}, title), fields, msg, h('button', { class: 'primary', type: 'submit' }, submit)));
-  $app.replaceChildren(authPage(h('div', { class: 'auth-box' }, h('div', {}, h('span', { class: 'wordmark' }, logo())), form, alt ? h('div', { class: 'auth-alt' }, alt) : null)));
+  showAuth(authPage(h('div', { class: 'auth-box' }, h('div', {}, h('span', { class: 'wordmark' }, logo())), form, alt ? h('div', { class: 'auth-alt' }, alt) : null)));
 }
 
 function authField(label, type, vals, key, extra = {}) {
@@ -3593,7 +3601,7 @@ function signupScreen() {
     async () => {
       const d = await api('POST', '/auth/signup', v);
       if (d.verify_email) {
-        $app.replaceChildren(authPage(h('div', { class: 'auth-box' }, h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, h('h1', {}, 'Check your email'), h('p', {}, `We sent a link to ${v.email}. Open it to confirm your address, then sign in.`), h('a', { href: '#/login' }, 'Back to sign in'))))));
+        showAuth(authPage(h('div', { class: 'auth-box' }, h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, h('h1', {}, 'Check your email'), h('p', {}, `We sent a link to ${v.email}. Open it to confirm your address, then sign in.`), h('a', { href: '#/login' }, 'Back to sign in'))))));
         return;
       }
       await afterAuth();
@@ -3606,7 +3614,7 @@ function forgotScreen() {
   authBox('Reset your password', [authField('Email', 'email', v, 'email', { autocomplete: 'username' })], 'Send reset link', async () => {
     const d = await api('POST', '/auth/forgot', v);
     if (!d.email_enabled) throw new Error('Email is not set up on this server. Ask your administrator to reset your password.');
-    $app.replaceChildren(authPage(h('div', { class: 'auth-box' }, h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, h('h1', {}, 'Check your email'), h('p', {}, 'If that address has an account, a reset link is on its way. It works for one hour.'), h('a', { href: '#/login' }, 'Back to sign in'))))));
+    showAuth(authPage(h('div', { class: 'auth-box' }, h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, h('h1', {}, 'Check your email'), h('p', {}, 'If that address has an account, a reset link is on its way. It works for one hour.'), h('a', { href: '#/login' }, 'Back to sign in'))))));
   }, h('a', { href: '#/login' }, 'Back to sign in'));
 }
 
@@ -3617,12 +3625,12 @@ function unsubscribeScreen(token) {
     await api('POST', '/unsubscribe', { token });
     form.replaceChildren(h('p', {}, 'Done. You will not get these emails again.'));
   }) }, h('p', {}, 'Stop these marketing emails?'), h('button', { type: 'submit', class: 'primary' }, 'Unsubscribe'));
-  $app.replaceChildren(authPage(h('div', { class: 'auth-box' }, h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, h('h1', {}, 'Unsubscribe'), form)))));
+  showAuth(authPage(h('div', { class: 'auth-box' }, h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, h('h1', {}, 'Unsubscribe'), form)))));
 }
 
 async function verifyScreen(token) {
   const box = h('div', { class: 'panel-body' }, h('h1', {}, 'Confirming your email'));
-  $app.replaceChildren(authPage(h('div', { class: 'auth-box' }, h('div', { class: 'panel' }, box))));
+  showAuth(authPage(h('div', { class: 'auth-box' }, h('div', { class: 'panel' }, box))));
   try {
     await api('POST', '/auth/verify-email', { token });
     box.replaceChildren(h('h1', {}, 'Email confirmed'), h('a', { class: 'btn', href: '#/login' }, 'Sign in'));
@@ -3701,7 +3709,7 @@ async function render() {
     if (seg[0] === 'unsubscribe') return unsubscribeScreen(seg[1]);
     if (seg[0] === 'sso-error') {
       const why = seg[1] === 'not-invited' ? 'You have not been given access to this company yet. Ask its administrator to invite you.' : 'Single sign-on did not finish. Try again, or ask your administrator to check the setup.';
-      $app.replaceChildren(authPage(h('div', { class: 'auth-box' }, h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, h('h1', {}, 'Could not sign you in'), h('p', {}, why), h('a', { href: '#/login' }, 'Back to sign in'))))));
+      showAuth(authPage(h('div', { class: 'auth-box' }, h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, h('h1', {}, 'Could not sign you in'), h('p', {}, why), h('a', { href: '#/login' }, 'Back to sign in'))))));
       return;
     }
     // A company's sign-in link shows its look, even on a browser that has never been here.
@@ -3759,7 +3767,7 @@ async function render() {
     if (e.status === 404 || e.status === 403) return notFound();
     if (e.status === 401) return;
     console.error(e);
-    $app.replaceChildren(authPage(h('div', { class: 'panel auth-box' }, h('div', { class: 'panel-body' }, h('h1', {}, 'That did not load'), h('p', {}, e.message), h('button', { class: 'primary', onclick: () => render() }, 'Try again')))));
+    showAuth(authPage(h('div', { class: 'panel auth-box' }, h('div', { class: 'panel-body' }, h('h1', {}, 'That did not load'), h('p', {}, e.message), h('button', { class: 'primary', onclick: () => render() }, 'Try again')))));
   }
 }
 
