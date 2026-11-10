@@ -1,0 +1,5 @@
+# Getting paid by customers
+pages: r:ar_payments r:ar_invoices r:dunning_levels r:dunning_letters report:ar_aging report:customer_statement
+
+Record money received in Customer payments and apply it to the invoices it pays. Money not yet applied stays on the customer's account.
+Receivables aging shows who owes what and how late. Send a customer statement from the report. Reminder levels set when overdue reminders go out, and Reminder letters lists them. An invoice can also send a card payment link if online payments are set up.

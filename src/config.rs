@@ -20,6 +20,11 @@ pub struct Config {
     pub allow_private_urls: bool,
     /// Where to look up proof that a company owns a domain. Only changed by tests.
     pub dns_api_base: Option<String>,
+    /// The assistant's model server, an OpenAI-compatible API such as the optional `ai` service. Unset, there is no assistant.
+    pub ai_url: Option<String>,
+    pub ai_model: Option<String>,
+    /// The folder the engine reads models from, shared with this app so it can put downloaded ones there.
+    pub ai_models_dir: Option<String>,
     pub stripe_secret_key: Option<String>,
     /// For tests only: where the mailbox providers are. Never read from the environment.
     pub mail_api_base: Option<String>,
@@ -65,6 +70,9 @@ impl Config {
             encryption_key: opt("ENCRYPTION_KEY"),
             allow_private_urls: flag("ALLOW_PRIVATE_URLS", false),
             dns_api_base: None,
+            ai_url: opt("AI_URL"),
+            ai_model: opt("AI_MODEL"),
+            ai_models_dir: opt("AI_MODELS_DIR"),
             stripe_secret_key: opt("STRIPE_SECRET_KEY"),
             mail_api_base: None,
             stripe_webhook_secret: opt("STRIPE_WEBHOOK_SECRET"),

@@ -72,7 +72,7 @@ pub async fn meta(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>> {
     let custom: Vec<Value> = sqlx::query_scalar("select jsonb_build_object('resource', resource, 'name', name, 'label', label, 'kind', kind, 'options', options, 'required', required, 'show_in_list', show_in_list) from custom_fields where $1 order by name").bind(ctx.party_id.is_none()).fetch_all(&mut *tx).await?;
     let staged: Vec<String> = if ctx.party_id.is_none() { sqlx::query_scalar("select resource from workflows where active").fetch_all(&mut *tx).await? } else { vec![] };
     let saved: Vec<Value> = if ctx.can("reports.read") { sqlx::query_scalar("select jsonb_build_object('id', c.id, 'name', c.name) from custom_reports c order by c.name").fetch_all(&mut *tx).await? } else { vec![] };
-    let settings = sqlx::query("select hidden_modules, menu_style, default_tax_code_id, year_start_month, vat_scheme, holiday_year_month, working_days, timesheet_approval, retention_years, portal_auto_confirm, balance_branches, theme from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
+    let settings = sqlx::query("select hidden_modules, menu_style, assistant, default_tax_code_id, year_start_month, vat_scheme, holiday_year_month, working_days, timesheet_approval, retention_years, portal_auto_confirm, balance_branches, theme from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
     let hidden_modules: Vec<String> = settings.get("hidden_modules");
     let has_edi: bool = sqlx::query_scalar("select exists(select 1 from edi_partners)").fetch_one(&mut *tx).await?;
     let houses: Vec<uuid::Uuid> = sqlx::query_scalar("select id from warehouses limit 2").fetch_all(&mut *tx).await?;
@@ -83,7 +83,7 @@ pub async fn meta(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>> {
     let has_printers: bool = sqlx::query_scalar("select exists(select 1 from printers where active)").fetch_one(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(json!({
-        "features": {"email": crate::mailbox::enabled(&st, ctx.tenant_id).await, "card_payments": st.cfg.stripe_secret_key.is_some(), "edi": has_edi, "printers": has_printers},
+        "features": {"email": crate::mailbox::enabled(&st, ctx.tenant_id).await, "card_payments": st.cfg.stripe_secret_key.is_some(), "edi": has_edi, "printers": has_printers, "assistant": st.cfg.ai_url.is_some() && ctx.party_id.is_none() && settings.get::<bool, _>("assistant")},
         "year_start_month": settings.get::<i32, _>("year_start_month"),
         "vat_scheme": settings.get::<String, _>("vat_scheme"),
         "holiday_year_month": settings.get::<i32, _>("holiday_year_month"),

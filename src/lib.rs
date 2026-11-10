@@ -1,5 +1,6 @@
 //! Keelson: a multi-tenant cloud ERP.
 pub mod actions;
+pub mod assistant;
 pub mod bank_holidays;
 pub mod people;
 pub mod print_agent;
@@ -103,6 +104,11 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/menu-style", axum::routing::put(auth::menu_style))
         .route("/auth/motion", axum::routing::put(auth::motion))
         .route("/read/{res}", post(reader::read_bill))
+        .route("/assistant", post(assistant::answer))
+        .route("/admin/assistant", get(assistant::status).put(assistant::switch))
+        .route("/admin/assistant/download", post(assistant::download))
+        .route("/admin/assistant/choose", post(assistant::choose))
+        .route("/admin/assistant/models/{key}", axum::routing::delete(assistant::remove))
         .route("/auth/password", post(auth::change_password))
         .route("/auth/accept-invite", post(auth::accept_invite))
         .route("/auth/verify-email", post(auth::verify_email))

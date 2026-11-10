@@ -1,0 +1,638 @@
+//! Ask Keelson: a helper that answers "where do I..." and "how do I..." with links to the right pages.
+//!
+//! It never acts. It can't save, post, approve or delete anything, and it never sees a record. What it is given is the
+//! list of screens this person's role can open, the screen they are on, and short how-to articles kept with the code.
+//! The model has to answer in a fixed shape whose links can only be ids from that list, and the server checks them again
+//! before anything is shown. So the worst a wrong answer can do is send someone to a page they could open anyway.
+//!
+//! The model runs on the company's own server, behind an OpenAI-compatible API (llama.cpp in the optional `ai` service).
+use crate::AppState;
+use crate::ctx::Ctx;
+use crate::error::{AppError, Result, rule};
+use crate::meta;
+use axum::Json;
+use axum::extract::State;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
+
+/// One place the assistant can send someone.
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub id: String,
+    pub href: String,
+    pub title: String,
+    pub area: String,
+    /// What the model reads about it: short, plain facts drawn from the screen's own definition.
+    pub about: String,
+    /// What the search looks through.
+    words: Vec<String>,
+}
+
+#[derive(Debug)]
+pub struct Article {
+    pub key: &'static str,
+    pub title: String,
+    pub pages: Vec<String>,
+    pub body: String,
+    words: Vec<String>,
+}
+
+/// Pages that aren't a list of records. The same ones the menu shows, with what each is for.
+/// (id, path, title, area key, right needed, what it's for)
+const TOOLS: &[(&str, &str, &str, &str, &str, &str)] = &[
+    ("page:scan", "#/scan", "Scan", "inventory", "inventory.read", "scan a barcode to look up an item, where it is and how much is in stock"),
+    ("page:pick", "#/pick", "Pick", "inventory", "inventory.read", "pick the items for shipments in the warehouse, shipment by shipment"),
+    ("page:put-away", "#/put-away", "Put away", "inventory", "inventory.read", "put received stock away into bins"),
+    ("page:board", "#/board", "Technicians' board", "service", "service.read", "who is booked where each day: service appointments by technician"),
+    ("page:pos", "#/pos", "Till", "sales", "sales.post", "the till, for shop and counter sales paid on the spot by cash or card"),
+    ("page:users", "#/users", "Users", "admin", "admin.read", "add people, invite staff, choose their role, reset a password, switch someone off"),
+    ("page:identity", "#/identity", "Sign-in and directory", "admin", "admin.read", "single sign-on, proving an email domain, LDAP and Active Directory sync, SCIM"),
+    ("page:email-accounts", "#/email-accounts", "Email accounts", "admin", "admin.read", "connect Microsoft 365, Google or SMTP to send email, and choose what sends from where"),
+    ("page:themes", "#/themes", "Themes", "admin", "admin.read", "the company's colours, a custom theme, the sign-in screen, animations"),
+    ("page:companies", "#/companies", "Companies and access", "admin", "admin.read", "your companies, start a new company, test companies, copy to a test company, who can get into which"),
+    ("page:system", "#/system", "System monitor", "admin", "admin.read", "is everything running, what is waiting to go out, background work, who is signed in"),
+    ("page:opening", "#/opening", "Opening balances", "admin", "admin.write", "bring balances across from an old system: what customers owe, what you owe vendors, stock, the ledger"),
+    ("page:group", "#/group", "Group accounts and intercompany", "gl", "gl.read", "combined balance sheet and income statement across several companies, and payments between them"),
+    ("page:designer", "#/designer/new", "New custom report", "reports", "reports.read", "build your own report with groups, subtotals, charts and pivots"),
+    ("page:assistant", "#/assistant", "Assistant", "admin", "admin.read", "switch Ask Keelson on or off for the company, and download or remove the model it uses"),
+    ("page:settings", "#/settings", "Settings", "", "", "your password, two-factor sign-in, light or dark, the menu layout, animations; and the company's details for documents, VAT scheme, financial year, usual tax code and which areas are in the menu"),
+];
+
+/// Words people use that the screens don't. Each maps to words the screens do use.
+const SAME: &[(&str, &str)] = &[
+    ("supplier", "vendor"), ("suppliers", "vendor"), ("purchase invoice", "bill"), ("supplier invoice", "bill"), ("sales invoice", "invoice"),
+    ("po", "purchase order"), ("quotation", "quote"), ("estimate", "quote"), ("inventory", "stock"), ("wages", "payroll pay run"),
+    ("salary", "payroll pay run"), ("salaries", "payroll pay run"), ("payslip", "payslips"), ("holiday", "holiday"), ("leave", "holiday"),
+    ("vacation", "holiday"), ("vat", "tax"), ("goods in", "receipt"), ("delivery", "shipment"), ("dispatch", "shipment"),
+    ("profit and loss", "income statement"), ("p&l", "income statement"), ("pnl", "income statement"), ("money owed", "aging"),
+    ("debtors", "receivables aging customer"), ("creditors", "payables aging vendor"), ("reconcile", "reconciliation"),
+    ("staff", "employee user"), ("login", "sign-in user"), ("password", "settings password"), ("dark mode", "settings"),
+    ("logo", "settings branding"), ("csv", "export"), ("excel", "export csv"), ("spreadsheet", "export csv"), ("pivot", "export csv custom report"),
+    ("barcode", "scan"), ("receive payment", "customer payment"), ("chase", "reminder"), ("overdue", "aging reminder"),
+    ("refund", "credit"), ("write off", "write off"), ("stocktake", "stock count"), ("cheque", "payment"),
+    ("what goes into", "bill material component"), ("recipe", "bill material"), ("components", "bill material"), ("parts list", "bill material"),
+    ("we make", "production order bill material"), ("making", "production order"), ("manufacture", "production order"), ("batch of", "production order"),
+    ("special price", "price list"), ("customer price", "price list"), ("prices for", "price list"),
+    ("posting", "general ledger"), ("transactions on", "general ledger"), ("one account", "general ledger"),
+    ("statement", "customer statement"), ("in one go", "payment run"), ("all the bills", "payment run"), ("technician", "appointment service"),
+];
+
+static ARTICLES: LazyLock<Vec<Article>> = LazyLock::new(|| {
+    HELP.iter()
+        .map(|(key, text)| {
+            let mut lines = text.lines();
+            let title = lines.next().unwrap_or("").trim_start_matches("# ").to_string();
+            let pages = lines.next().unwrap_or("").trim_start_matches("pages:").split_whitespace().map(str::to_string).collect();
+            let body = lines.collect::<Vec<_>>().join("\n").trim().to_string();
+            let words = tokens(&format!("{title} {title} {body}"));
+            Article { key, title, pages, body, words }
+        })
+        .collect()
+});
+
+macro_rules! help {
+    ($($k:literal),*) => { &[$(($k, include_str!(concat!("../docs/help/", $k, ".md")))),*] };
+}
+const HELP: &[(&str, &str)] = help!(
+    "getting-started", "selling", "quotes", "buying", "paying-vendors", "getting-paid", "bank", "vat", "month-end", "stock", "payroll",
+    "people-and-access", "reports-and-exports", "companies-and-look", "reading-bills", "expenses-and-approvals", "projects-and-service", "customers-and-crm"
+);
+
+fn stem(w: &str) -> String {
+    let w = w.trim_matches(|c: char| !c.is_alphanumeric());
+    for end in ["ings", "ing", "ies", "es", "ed", "s"] {
+        if w.len() > end.len() + 3 && w.ends_with(end) {
+            let root = &w[..w.len() - end.len()];
+            return if end == "ies" { format!("{root}y") } else { root.to_string() };
+        }
+    }
+    w.to_string()
+}
+
+const STOP: &[&str] = &[
+    "the", "a", "an", "to", "of", "and", "or", "in", "on", "for", "is", "are", "i", "my", "we", "our", "do", "does", "how", "where", "what", "can",
+    "you", "it", "this", "that", "with", "from", "by", "be", "me", "want", "need", "find", "see", "get", "make", "should", "which", "there",
+    "keelson", "page", "screen", "go", "at", "up", "into", "as", "if", "would", "like", "please", "help", "show",
+];
+
+fn tokens(text: &str) -> Vec<String> {
+    let mut low = text.to_lowercase();
+    for (from, to) in SAME {
+        if low.contains(from) {
+            low.push(' ');
+            low.push_str(to);
+        }
+    }
+    low.split(|c: char| !c.is_alphanumeric() && c != '&').filter(|w| !w.is_empty() && !STOP.contains(w)).map(stem).filter(|w| !w.is_empty()).collect()
+}
+
+/// The places this person can go: the screens and reports their role reaches and their company hasn't hidden, and the
+/// other pages they have the right for. Built from the same definitions as the menu, so it can't drift from it.
+pub fn catalogue(can: &dyn Fn(&str) -> bool, can_res: &dyn Fn(&meta::Res) -> bool, can_report: &dyn Fn(&meta::Report) -> bool, hidden: &[String]) -> Vec<Entry> {
+    let area = |key: &str| meta::MODULES.iter().find(|(k, _)| *k == key).map_or(String::new(), |(_, t)| t.to_string());
+    let shown = |m: &str| !hidden.iter().any(|h| h == m);
+    let mut out = vec![];
+    for r in meta::RESOURCES.iter().filter(|r| r.nav && shown(r.module) && can_res(r)) {
+        let doc = r.fields.iter().any(|f| f.name == "number");
+        let fields: Vec<&str> = r.fields.iter().filter(|f| !matches!(f.name, "status" | "number" | "version")).take(8).map(|f| f.label).collect();
+        let actions: Vec<&str> = r.actions.iter().chain(r.collection_actions.iter()).map(|a| a.label).collect();
+        let mut about = if doc { format!("A list of {}; open or create one", r.title.to_lowercase()) } else { format!("Records and setup: {}", r.title.to_lowercase()) };
+        if !fields.is_empty() {
+            about.push_str(&format!(". Holds {}", fields.join(", ").to_lowercase()));
+        }
+        if !actions.is_empty() {
+            about.push_str(&format!(". You can: {}", actions.join(", ").to_lowercase()));
+        }
+        if r.importable {
+            about.push_str(". Can be imported from CSV");
+        }
+        let text = format!("{0} {0} {0} {1} {2} {3} {4}", r.title, r.singular, area(r.module), fields.join(" "), actions.join(" "));
+        out.push(Entry { id: format!("r:{}", r.name), href: format!("#/r/{}", r.name), title: r.title.to_string(), area: area(r.module), about, words: tokens(&text) });
+    }
+    for r in meta::REPORTS.iter().filter(|r| shown(r.module) && can_report(r)) {
+        let text = format!("{0} {0} {0} report {1}", r.title, area(r.module));
+        out.push(Entry { id: format!("report:{}", r.name), href: format!("#/report/{}", r.name), title: r.title.to_string(), area: area(r.module), about: "A report; it can be exported to CSV".into(), words: tokens(&text) });
+    }
+    for (id, href, title, module, right, what) in TOOLS {
+        if (!module.is_empty() && !shown(module)) || (!right.is_empty() && !can(right)) {
+            continue;
+        }
+        let text = format!("{title} {title} {title} {what} {}", area(module));
+        out.push(Entry { id: id.to_string(), href: href.to_string(), title: title.to_string(), area: if module.is_empty() { "Your account".into() } else { area(module) }, about: what.to_string(), words: tokens(&text) });
+    }
+    out
+}
+
+/// Plain keyword search with rarer words counting for more, which is plenty for a few hundred short entries.
+fn rank<'a, T>(items: &'a [T], words_of: impl Fn(&T) -> &[String], question: &[String]) -> Vec<(f64, &'a T)> {
+    let n = items.len() as f64;
+    let mut df: HashMap<&str, f64> = HashMap::new();
+    for it in items {
+        for w in words_of(it).iter().collect::<HashSet<_>>() {
+            *df.entry(w.as_str()).or_default() += 1.0;
+        }
+    }
+    let avg = items.iter().map(|i| words_of(i).len() as f64).sum::<f64>() / n.max(1.0);
+    let mut scored: Vec<(f64, &T)> = items
+        .iter()
+        .map(|it| {
+            let ws = words_of(it);
+            let len = ws.len() as f64;
+            let score = question
+                .iter()
+                .collect::<HashSet<_>>()
+                .iter()
+                .map(|q| {
+                    let tf = ws.iter().filter(|w| *w == *q).count() as f64;
+                    if tf == 0.0 {
+                        return 0.0;
+                    }
+                    let idf = ((n - df.get(q.as_str()).copied().unwrap_or(0.0) + 0.5) / (df.get(q.as_str()).copied().unwrap_or(0.0) + 0.5) + 1.0).ln();
+                    idf * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * len / avg.max(1.0)))
+                })
+                .sum();
+            (score, it)
+        })
+        .filter(|(s, _)| *s > 0.0)
+        .collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    scored
+}
+
+/// What the model is shown: the best matching places, the screen they're on, and the articles that fit.
+pub struct Found<'a> {
+    pub pages: Vec<&'a Entry>,
+    pub articles: Vec<&'a Article>,
+    pub here: Option<&'a Entry>,
+}
+
+pub fn retrieve<'a>(cat: &'a [Entry], question: &str, here: Option<&str>) -> Found<'a> {
+    let q = tokens(question);
+    let here = here.and_then(|h| cat.iter().find(|e| e.href == h || h.starts_with(&format!("{}/", e.href)) || h.starts_with(&format!("{}?", e.href))));
+    let articles: Vec<&Article> = rank(&ARTICLES, |a| &a.words, &q).into_iter().take(2).map(|(_, a)| a).collect();
+    let mut pages: Vec<&Entry> = rank(cat, |e| &e.words, &q).into_iter().take(14).map(|(_, e)| e).collect();
+    // The pages an article names come along too, if this person can open them.
+    for a in &articles {
+        for id in &a.pages {
+            if let Some(e) = cat.iter().find(|e| &e.id == id)
+                && !pages.iter().any(|p| p.id == e.id)
+            {
+                pages.push(e);
+            }
+        }
+    }
+    if let Some(h) = here
+        && !pages.iter().any(|p| p.id == h.id)
+    {
+        pages.push(h);
+    }
+    pages.truncate(24);
+    Found { pages, articles, here }
+}
+
+pub fn prompt(found: &Found, question: &str) -> (String, String) {
+    let mut system = String::from(
+        "You help people find their way around Keelson, a business system for accounts, sales, buying, stock and payroll. \
+         Answer in two or three short, plain sentences, in British English. If the question isn't about using Keelson, say so in one sentence, set sure to false and give no pages. Use only the pages and guides given below: if they don't cover \
+         the question, say you aren't sure and set sure to false. Never invent pages, buttons or steps. In the answer, call pages by their title, never by their id. You cannot do anything in the system \
+         yourself, so never say you have done something; tell the person where to go and what to press. Put the ids of up to three pages \
+         that help most in pages, most useful first. Give no accounting, tax or legal advice: point to the page and suggest checking with \
+         their accountant.\n\n",
+    );
+    if let Some(h) = found.here {
+        system.push_str(&format!("They are on: {} ({}). {}.\n\n", h.title, h.area, h.about));
+    }
+    for a in &found.articles {
+        system.push_str(&format!("Guide, {}:\n{}\n\n", a.title, a.body));
+    }
+    system.push_str("Pages they can open (id: title, area: what it is):\n");
+    for p in &found.pages {
+        system.push_str(&format!("{}: {}, {}: {}\n", p.id, p.title, p.area, p.about));
+    }
+    (system, question.trim().to_string())
+}
+
+/// The only shape the model may answer in. Its page ids are limited to the ones it was shown.
+pub fn schema(found: &Found) -> Value {
+    let ids: Vec<&str> = found.pages.iter().map(|p| p.id.as_str()).collect();
+    json!({
+        "type": "object",
+        "properties": {
+            "answer": {"type": "string", "maxLength": 700},
+            "pages": {"type": "array", "items": {"type": "string", "enum": ids}, "maxItems": 3},
+            "sure": {"type": "boolean"}
+        },
+        "required": ["answer", "pages", "sure"]
+    })
+}
+
+/// Text only: anything that looks like a link or markup is taken out, so an answer can't carry one of its own.
+fn plain(answer: &str) -> String {
+    static LINK: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\bhttps?://\S+|\bwww\.\S+|\[([^\]]*)\]\([^)]*\)|[<>`*#]").unwrap());
+    LINK.replace_all(answer, |c: &regex::Captures| c.get(1).map_or(String::new(), |m| m.as_str().to_string())).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Reply {
+    pub answer: String,
+    pub links: Vec<Value>,
+    pub sure: bool,
+    pub ms: u128,
+}
+
+/// Asks the model and checks what comes back. Only ids from what it was shown survive, so its links are always real pages
+/// this person can open.
+pub async fn ask(base: &str, model: &str, found: &Found<'_>, question: &str) -> Result<Reply> {
+    let (system, user) = prompt(found, question);
+    let started = Instant::now();
+    let body = json!({
+        "model": model,
+        "temperature": 0.2,
+        "max_tokens": 400,
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        "response_format": {"type": "json_schema", "json_schema": {"name": "reply", "strict": true, "schema": schema(found)}},
+        // Small models answer faster and no worse here without a long think first.
+        "chat_template_kwargs": {"enable_thinking": false},
+    });
+    let mut req = HTTP.post(format!("{}/v1/chat/completions", base.trim_end_matches('/'))).json(&body);
+    // The engine on the stack's own network still asks for its key, in case anything else ever reaches it.
+    if let Ok(key) = std::env::var("AI_KEY")
+        && !key.is_empty()
+    {
+        req = req.bearer_auth(key);
+    }
+    let res = req
+        .send()
+        .await
+        .map_err(|_| AppError::Rule("The assistant isn't answering. Ask your administrator to check it is running.".into()))?;
+    if !res.status().is_success() {
+        tracing::warn!("assistant: model server said {}", res.status());
+        return rule("The assistant couldn't answer just now. Try again in a moment.");
+    }
+    let v: Value = res.json().await.map_err(|_| AppError::Rule("The assistant's answer couldn't be read.".into()))?;
+    let content = v["choices"][0]["message"]["content"].as_str().unwrap_or("");
+    let parsed: Value = serde_json::from_str(content).unwrap_or(Value::Null);
+    let shown: HashMap<&str, &Entry> = found.pages.iter().map(|p| (p.id.as_str(), *p)).collect();
+    let raw = parsed["answer"].as_str().unwrap_or("").to_lowercase();
+    // Its own picks first, most useful first, then any other page its words send people to, so the words and the links agree.
+    // Either way only pages it was shown.
+    let mut named: Vec<(usize, &Entry)> = found.pages.iter().filter_map(|p| raw.find(&p.title.to_lowercase()).map(|at| (at, *p))).collect();
+    named.sort_by_key(|(at, p)| (*at, std::cmp::Reverse(p.title.len())));
+    let picked = parsed["pages"].as_array().into_iter().flatten().filter_map(Value::as_str).filter_map(|id| shown.get(id).copied());
+    let mut links: Vec<Value> = vec![];
+    for e in picked.chain(named.into_iter().map(|(_, e)| e)) {
+        if links.len() < 3 && !links.iter().any(|l| l["id"] == e.id.as_str()) {
+            links.push(json!({"id": e.id, "href": e.href, "title": e.title, "area": e.area}));
+        }
+    }
+    // A page named by its id reads as its title instead.
+    let mut answer = parsed["answer"].as_str().unwrap_or("").to_string();
+    for p in &found.pages {
+        answer = answer.replace(&format!("({})", p.id), "").replace(&format!("'{}'", p.id), &p.title).replace(&p.id, &p.title);
+        // Its internal name on its own, like ap_payments, quoted or not.
+        let bare = p.id.split_once(':').map_or(p.id.as_str(), |(_, n)| n);
+        if bare.contains('_') || bare.contains('-') {
+            answer = answer.replace(&format!("'{bare}'"), &p.title).replace(bare, &p.title);
+        }
+    }
+    let answer = plain(&answer);
+    if answer.is_empty() {
+        return rule("The assistant couldn't answer that. Try asking another way.");
+    }
+    Ok(Reply { answer, links, sure: parsed["sure"].as_bool().unwrap_or(false), ms: started.elapsed().as_millis() })
+}
+
+static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| reqwest::Client::builder().timeout(Duration::from_secs(90)).redirect(reqwest::redirect::Policy::none()).build().expect("client"));
+
+#[derive(Deserialize)]
+pub struct Question {
+    pub question: String,
+    /// The page they are on, as the app's address, so the answer can start from there.
+    pub page: Option<String>,
+}
+
+pub async fn answer(ctx: Ctx, State(st): State<AppState>, Json(b): Json<Question>) -> Result<Json<Value>> {
+    let Some(base) = st.cfg.ai_url.clone() else { return Err(AppError::NotFound) };
+    if ctx.party_id.is_some() {
+        return Err(AppError::Forbidden("The assistant is for staff.".into()));
+    }
+    let q = b.question.trim();
+    if q.is_empty() || q.chars().count() > 500 {
+        return rule("Ask a question of up to 500 characters.");
+    }
+    st.limiter.hit(&format!("assistant:{}", ctx.user_id), 40, Duration::from_secs(600))?;
+    let mut tx = ctx.begin(&st).await?;
+    let (hidden, on): (Vec<String>, bool) = sqlx::query_as("select hidden_modules, assistant from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
+    if !on {
+        return rule("The assistant isn't switched on for this company.");
+    }
+    // Only that it was used, never what was asked or answered.
+    crate::gl::audit(&mut tx, &ctx, "assistant", None, "asked", None, None).await?;
+    tx.commit().await?;
+    let cat = catalogue(&|p| ctx.can(p), &|r| ctx.can_res(r, "read"), &|r| ctx.can_report(r.name, r.module), &hidden);
+    let found = retrieve(&cat, q, b.page.as_deref());
+    // A model named for the server wins; otherwise the one downloaded and chosen here.
+    let model = st.cfg.ai_model.clone().or_else(|| chosen(&st).map(engine_name)).unwrap_or_else(|| "keelson".into());
+    let reply = ask(&base, &model, &found, q).await?;
+    Ok(Json(json!({"answer": reply.answer, "links": reply.links, "sure": reply.sure})))
+}
+
+// ---------- the model engine and its files
+
+/// The models Keelson offers to download: a short list, each file pinned by its SHA-256 so nothing else can be put in its
+/// place. Chosen by scoring each against tests/ai/questions.json on an 8 GB graphics card.
+/// (key, name, file, url, sha256, bytes, what it needs)
+pub const MODELS: &[(&str, &str, &str, &str, &str, u64, &str)] = &[
+    ("qwen3.5-9b", "Qwen3.5 9B", "Qwen3.5-9B-Q4_K_M.gguf", "https://huggingface.co/lmstudio-community/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-Q4_K_M.gguf",
+     "cd76ec205963b3b33350093e6904d9de16c4e666fd104e1f632d25c7f15f2a13", 5_627_044_256, "Best answers. Needs a graphics card with 8 GB of memory."),
+    ("qwen3.5-4b", "Qwen3.5 4B", "Qwen3.5-4B-Q4_K_M.gguf", "https://huggingface.co/lmstudio-community/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf",
+     "25082a7dd3776cc3c741c6347d3bd04523f05796607b3fbc32fa3a25dfa1418c", 2_707_513_696, "Quicker and smaller, a little less often right. For 4 to 6 GB graphics cards, or the processor."),
+];
+
+#[derive(Clone, Default, serde::Serialize)]
+pub struct Download {
+    pub done: u64,
+    pub total: u64,
+    pub error: Option<String>,
+}
+static DOWNLOADS: LazyLock<std::sync::Mutex<HashMap<String, Download>>> = LazyLock::new(Default::default);
+
+fn models_dir(st: &AppState) -> Result<std::path::PathBuf> {
+    st.cfg.ai_models_dir.clone().map(std::path::PathBuf::from).ok_or_else(|| AppError::Rule("This server has no folder for model files. See the README on the ai service.".into()))
+}
+
+/// Which model the engine answers with, kept beside the files so it belongs to the server, not to one company.
+fn chosen(st: &AppState) -> Option<&'static str> {
+    let dir = st.cfg.ai_models_dir.as_ref()?;
+    let key = std::fs::read_to_string(std::path::Path::new(dir).join("keelson-model.txt")).ok()?;
+    let key = key.trim();
+    let m = MODELS.iter().find(|m| m.0 == key)?;
+    std::path::Path::new(dir).join(m.2).exists().then_some(m.0)
+}
+
+/// The engine's own name for a model: in router mode, the file's name without .gguf.
+fn engine_name(key: &str) -> String {
+    MODELS.iter().find(|m| m.0 == key).map_or(key.to_string(), |m| m.2.trim_end_matches(".gguf").to_string())
+}
+
+/// Managing model files changes the whole server, so it's only for someone running their own.
+fn need_own_server(ctx: &Ctx, st: &AppState) -> Result<()> {
+    ctx.need("admin.write")?;
+    if !st.cfg.self_hosted {
+        return Err(AppError::Forbidden("Model files are managed by whoever runs this server.".into()));
+    }
+    Ok(())
+}
+
+pub async fn status(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>> {
+    ctx.need("admin.read")?;
+    let mut tx = ctx.begin(&st).await?;
+    let on: bool = sqlx::query_scalar("select assistant from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    let engine = match &st.cfg.ai_url {
+        Some(u) => HTTP.get(format!("{}/health", u.trim_end_matches('/'))).timeout(Duration::from_secs(3)).send().await.is_ok_and(|r| r.status().is_success()),
+        None => false,
+    };
+    let dir = st.cfg.ai_models_dir.clone();
+    let downloads = DOWNLOADS.lock().map(|d| d.clone()).unwrap_or_default();
+    let models: Vec<Value> = MODELS
+        .iter()
+        .map(|(key, name, file, _, _, bytes, needs)| {
+            let present = dir.as_ref().is_some_and(|d| std::path::Path::new(d).join(file).exists());
+            json!({"key": key, "name": name, "bytes": bytes, "needs": needs, "present": present, "download": downloads.get(*key)})
+        })
+        .collect();
+    Ok(Json(json!({
+        "configured": st.cfg.ai_url.is_some(),
+        "engine": engine,
+        "manage": st.cfg.self_hosted && dir.is_some() && ctx.can("admin.write"),
+        "chosen": chosen(&st),
+        "keyed": std::env::var("AI_KEY").is_ok_and(|k| !k.is_empty()),
+        "models": models,
+        "on": on,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct Switch {
+    pub on: bool,
+}
+
+pub async fn switch(ctx: Ctx, State(st): State<AppState>, Json(b): Json<Switch>) -> Result<Json<Value>> {
+    ctx.need("admin.write")?;
+    if b.on && (st.cfg.ai_url.is_none() || (st.cfg.ai_model.is_none() && chosen(&st).is_none())) {
+        return rule("Download a model first: there is nothing for the assistant to answer with yet.");
+    }
+    let mut tx = ctx.begin(&st).await?;
+    sqlx::query("update tenants set assistant = $2 where id = $1").bind(ctx.tenant_id).bind(b.on).execute(&mut *tx).await?;
+    crate::gl::audit(&mut tx, &ctx, "tenants", Some(ctx.tenant_id), "assistant", None, Some(&json!({"on": b.on}))).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+pub struct Pick {
+    pub model: String,
+}
+
+/// Starts fetching a model, checks it against its pinned SHA-256, and only then puts it where the engine looks.
+pub async fn download(ctx: Ctx, State(st): State<AppState>, Json(b): Json<Pick>) -> Result<Json<Value>> {
+    need_own_server(&ctx, &st)?;
+    let Some(&(key, _, file, url, sha, bytes, _)) = MODELS.iter().find(|m| m.0 == b.model) else { return rule("Choose one of the models offered.") };
+    let dir = models_dir(&st)?;
+    {
+        let mut d = DOWNLOADS.lock().map_err(|_| AppError::Internal(anyhow::anyhow!("downloads lock")))?;
+        if d.get(key).is_some_and(|x| x.error.is_none() && x.done < x.total) {
+            return Ok(Json(json!({"ok": true})));
+        }
+        d.insert(key.to_string(), Download { done: 0, total: bytes, error: None });
+    }
+    tokio::spawn(async move {
+        let result = fetch(&dir, key, file, url, sha).await;
+        if let Ok(mut d) = DOWNLOADS.lock() {
+            match result {
+                Ok(()) => {
+                    d.remove(key);
+                }
+                Err(e) => {
+                    tracing::warn!("model download failed: {e:#}");
+                    d.insert(key.to_string(), Download { done: 0, total: bytes, error: Some(e.to_string()) });
+                }
+            }
+        }
+    });
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn fetch(dir: &std::path::Path, key: &str, file: &str, url: &str, sha: &str) -> anyhow::Result<()> {
+    use sha2::Digest;
+    use tokio::io::AsyncWriteExt;
+    let part = dir.join(format!("{file}.part"));
+    let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(20)).build()?;
+    let mut res = client.get(url).send().await?.error_for_status().map_err(|e| anyhow::anyhow!("The download was refused: {e}"))?;
+    let mut out = tokio::fs::File::create(&part).await?;
+    let mut hash = sha2::Sha256::new();
+    let mut done = 0u64;
+    while let Some(chunk) = res.chunk().await? {
+        hash.update(&chunk);
+        out.write_all(&chunk).await?;
+        done += chunk.len() as u64;
+        if let Ok(mut d) = DOWNLOADS.lock()
+            && let Some(x) = d.get_mut(key)
+        {
+            x.done = done;
+        }
+    }
+    out.flush().await?;
+    drop(out);
+    let got = hash.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>();
+    if got != sha {
+        let _ = tokio::fs::remove_file(&part).await;
+        anyhow::bail!("The file didn't match the one Keelson expects, so it was thrown away. Try again later.");
+    }
+    tokio::fs::rename(&part, dir.join(file)).await?;
+    // The first model downloaded becomes the one the assistant uses.
+    let marker = dir.join("keelson-model.txt");
+    if !marker.exists() {
+        tokio::fs::write(&marker, key).await?;
+    }
+    Ok(())
+}
+
+pub async fn choose(ctx: Ctx, State(st): State<AppState>, Json(b): Json<Pick>) -> Result<Json<Value>> {
+    need_own_server(&ctx, &st)?;
+    let Some(m) = MODELS.iter().find(|m| m.0 == b.model) else { return rule("Choose one of the models offered.") };
+    let dir = models_dir(&st)?;
+    if !dir.join(m.2).exists() {
+        return rule("Download that model first.");
+    }
+    std::fs::write(dir.join("keelson-model.txt"), m.0).map_err(|e| AppError::Internal(e.into()))?;
+    Ok(Json(json!({"ok": true})))
+}
+
+/// Takes a model's file off the disk. If it was the one in use, the assistant waits until another is chosen.
+pub async fn remove(ctx: Ctx, State(st): State<AppState>, axum::extract::Path(key): axum::extract::Path<String>) -> Result<Json<Value>> {
+    need_own_server(&ctx, &st)?;
+    let Some(m) = MODELS.iter().find(|m| m.0 == key) else { return Err(AppError::NotFound) };
+    let dir = models_dir(&st)?;
+    let _ = std::fs::remove_file(dir.join(m.2));
+    let _ = std::fs::remove_file(dir.join(format!("{}.part", m.2)));
+    if std::fs::read_to_string(dir.join("keelson-model.txt")).is_ok_and(|k| k.trim() == m.0) {
+        let next = MODELS.iter().find(|o| dir.join(o.2).exists());
+        match next {
+            Some(o) => std::fs::write(dir.join("keelson-model.txt"), o.0).map_err(|e| AppError::Internal(e.into()))?,
+            None => {
+                let _ = std::fs::remove_file(dir.join("keelson-model.txt"));
+            }
+        }
+    }
+    if let Ok(mut d) = DOWNLOADS.lock() {
+        d.remove(m.0);
+    }
+    Ok(Json(json!({"ok": true})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn everything() -> Vec<Entry> {
+        catalogue(&|_| true, &|_| true, &|_| true, &[])
+    }
+
+    #[test]
+    fn the_catalogue_only_holds_what_a_role_reaches() {
+        let all = everything();
+        assert!(all.iter().any(|e| e.id == "r:payroll_employees"));
+        let sales_only = catalogue(&|p| p.starts_with("sales."), &|r| r.module == "sales", &|r| r.module == "sales", &[]);
+        assert!(sales_only.iter().all(|e| e.area == "Sales" || e.area == "Your account"), "nothing from other areas");
+        assert!(!sales_only.iter().any(|e| e.id == "r:payroll_employees"));
+        let hidden = catalogue(&|_| true, &|_| true, &|_| true, &["payroll".to_string()]);
+        assert!(!hidden.iter().any(|e| e.area == "Payroll"), "a hidden area isn't offered");
+    }
+
+    #[test]
+    fn everyday_words_find_the_right_screens() {
+        let all = everything();
+        let ids = |q: &str| retrieve(&all, q, None).pages.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
+        assert!(ids("how do I pay a supplier").contains(&"r:ap_payments".to_string()));
+        assert!(ids("where do I enter a purchase invoice").contains(&"r:ap_bills".to_string()));
+        assert!(ids("run the wages").contains(&"r:pay_runs".to_string()));
+        assert!(ids("export sales by customer to excel").contains(&"report:sales_by_customer".to_string()));
+    }
+
+    #[test]
+    fn the_model_can_only_name_pages_it_was_shown() {
+        let all = everything();
+        let found = retrieve(&all, "send a quote", Some("#/r/sales_quotes/new"));
+        assert_eq!(found.here.map(|h| h.id.as_str()), Some("r:sales_quotes"));
+        let s = schema(&found);
+        let ids = s["properties"]["pages"]["items"]["enum"].as_array().unwrap();
+        assert!(ids.iter().all(|i| all.iter().any(|e| e.id == i.as_str().unwrap())));
+        assert_eq!(plain("Go to [Bills](http://evil.example) or https://x.y/z <b>now</b>"), "Go to Bills or bnow/b");
+        assert_eq!(plain("open sales_orders"), "open sales_orders", "ordinary characters stay");
+    }
+
+    #[test]
+    fn the_engine_knows_every_model_keelson_offers() {
+        let presets = include_str!("../deploy/ai-models.ini");
+        for (_, _, file, ..) in MODELS {
+            let name = file.trim_end_matches(".gguf");
+            assert!(presets.contains(&format!("[{name}]")) && presets.contains(&format!("model = /models/{file}")), "{file} is missing from deploy/ai-models.ini");
+        }
+    }
+
+    #[test]
+    fn every_guide_points_at_real_pages() {
+        let all = everything();
+        for a in ARTICLES.iter() {
+            assert!(!a.pages.is_empty(), "{}", a.key);
+            for p in &a.pages {
+                assert!(all.iter().any(|e| &e.id == p), "{} names {p}, which doesn't exist", a.key);
+            }
+        }
+    }
+}
