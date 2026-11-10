@@ -37,6 +37,59 @@ async fn needs_a_warehouse(c: &mut PgConnection, lines: &str, direct: &str, head
     Ok(())
 }
 
+/// Moves a quote on, but only from where it can be.
+pub async fn quote_status(c: &mut PgConnection, id: Uuid, from: &[&str], to: &str) -> Result<()> {
+    let status: String = sqlx::query_scalar("select status from sales_orders where id = $1 and order_type = 'quote' for update").bind(id).fetch_one(&mut *c).await?;
+    if !from.contains(&status.as_str()) {
+        return rule(format!("A quote that is {status} can't be marked {to}."));
+    }
+    if to == "sent" {
+        let n: i64 = sqlx::query_scalar("select count(*) from sales_order_lines where order_id = $1").bind(id).fetch_one(&mut *c).await?;
+        if n == 0 {
+            return rule("Add at least one line before sending the quote.");
+        }
+    }
+    sqlx::query("update sales_orders set status = $2, version = version + 1 where id = $1").bind(id).bind(to).execute(&mut *c).await?;
+    Ok(())
+}
+
+/// The customer said yes: a new draft order with the quote's customer, prices and lines, dated today. The quote stays as it
+/// was sent, marked accepted, and each points at the other. Prices are copied as quoted, not looked up again.
+pub async fn accept_quote(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<Uuid> {
+    let quotes = meta::find("sales_quotes").expect("defined");
+    let orders = meta::find("sales_orders").expect("defined");
+    let row = crud::read_row(c, quotes, id).await?;
+    let status = row["status"].as_str().unwrap_or("");
+    if !["draft", "sent"].contains(&status) {
+        return rule(format!("This quote is {status}, so it can't be accepted."));
+    }
+    let lines = row["lines"].as_array().cloned().unwrap_or_default();
+    if lines.is_empty() {
+        return rule("Add at least one line first.");
+    }
+    let mut body = serde_json::Map::new();
+    for f in orders.fields.iter().filter(|f| !f.readonly && f.name != "status") {
+        if let Some(v) = row.get(f.name).filter(|v| !v.is_null()) {
+            body.insert(f.name.to_string(), v.clone());
+        }
+    }
+    let today: chrono::NaiveDate = sqlx::query_scalar("select current_date").fetch_one(&mut *c).await?;
+    body.insert("date".into(), serde_json::json!(today));
+    if body.get("reference").is_none_or(|v| v.as_str().is_none_or(str::is_empty)) {
+        body.insert("reference".into(), serde_json::json!(row["number"]));
+    }
+    let l = orders.lines.as_ref().expect("orders have lines");
+    let copied: Vec<serde_json::Value> = lines
+        .iter()
+        .map(|line| serde_json::Value::Object(l.fields.iter().filter(|f| !f.readonly).filter_map(|f| line.get(f.name).filter(|v| !v.is_null()).map(|v| (f.name.to_string(), v.clone()))).collect()))
+        .collect();
+    body.insert("lines".into(), serde_json::Value::Array(copied));
+    let order = crud::create_record(c, ctx, orders, body).await?;
+    sqlx::query("update sales_orders set quote_id = $2 where id = $1").bind(order).bind(id).execute(&mut *c).await?;
+    sqlx::query("update sales_orders set status = 'accepted', order_id = $2, version = version + 1 where id = $1").bind(id).bind(order).execute(&mut *c).await?;
+    Ok(order)
+}
+
 pub async fn confirm_sales(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
     let r = sqlx::query("select status, party_id, currency, date from sales_orders where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
     if r.get::<String, _>("status") != "draft" {

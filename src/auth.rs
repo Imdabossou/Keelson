@@ -488,6 +488,7 @@ pub async fn totp_disable(State(state): State<AppState>, headers: HeaderMap, Jso
 pub struct CompanySettings {
     pub require_2fa: Option<bool>,
     pub hidden_modules: Option<Vec<String>>,
+    pub menu_style: Option<String>,
     pub ownership_percent: Option<Decimal>,
     pub default_tax_code_id: Option<Uuid>,
     pub year_start_month: Option<i32>,
@@ -587,6 +588,13 @@ pub async fn company_settings(ctx: Ctx, State(state): State<AppState>, Json(b): 
         crate::themes::choose(&mut tx, ctx.tenant_id, theme).await?;
         crate::gl::audit(&mut tx, &ctx, "tenants", Some(ctx.tenant_id), "theme", None, Some(&json!({"theme": theme}))).await?;
     }
+    if let Some(style) = &b.menu_style {
+        if !["choice", "tiles", "list"].contains(&style.as_str()) {
+            return rule("The menu is either each person's choice, areas as tiles, or every page in one list.");
+        }
+        sqlx::query("update tenants set menu_style = $2 where id = $1").bind(ctx.tenant_id).bind(style).execute(&mut *tx).await?;
+        crate::gl::audit(&mut tx, &ctx, "tenants", Some(ctx.tenant_id), "menu", None, Some(&json!({"menu_style": style}))).await?;
+    }
     if let Some(hidden) = &b.hidden_modules {
         if let Some(bad) = hidden.iter().find(|h| !crate::meta::MODULES.iter().any(|(k, _)| k == h)) {
             return rule(format!("There is no area called {bad}."));
@@ -625,8 +633,9 @@ pub async fn me(State(state): State<AppState>, headers: HeaderMap) -> Result<Jso
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
-    let two_factor: bool = sqlx::query_scalar("select totp_enabled from users where id = $1").bind(su.user_id).fetch_one(&state.pool).await?;
-    let mut out = json!({"self_hosted": state.cfg.self_hosted, "id": su.user_id, "name": su.name, "email": su.email, "companies": companies, "tenant": null, "perms": [], "two_factor": two_factor, "sso": su.sso_tenant.is_some(), "must_change_password": su.must_change_password, "can_create_company": crate::tenants::can_create_company(&state, su.user_id, su.sso_tenant).await?});
+    let own = sqlx::query("select totp_enabled, menu_style from users where id = $1").bind(su.user_id).fetch_one(&state.pool).await?;
+    let two_factor: bool = own.get("totp_enabled");
+    let mut out = json!({"self_hosted": state.cfg.self_hosted, "id": su.user_id, "name": su.name, "email": su.email, "companies": companies, "tenant": null, "perms": [], "two_factor": two_factor, "menu_style": own.get::<Option<String>, _>("menu_style"), "sso": su.sso_tenant.is_some(), "must_change_password": su.must_change_password, "can_create_company": crate::tenants::can_create_company(&state, su.user_id, su.sso_tenant).await?});
     if let Some(t) = su.active_tenant {
         let mut tx = db::tenant_tx(&state.pool, t, su.user_id).await?;
         let row = sqlx::query(
@@ -650,6 +659,22 @@ pub async fn me(State(state): State<AppState>, headers: HeaderMap) -> Result<Jso
         }
     }
     Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+pub struct MenuStyle {
+    pub style: Option<String>,
+}
+
+/// How this person likes the menu laid out, on every device. A company can still decide for everyone in it.
+pub async fn menu_style(State(state): State<AppState>, headers: HeaderMap, Json(b): Json<MenuStyle>) -> Result<Json<Value>> {
+    ctx::check_origin(&state, &axum::http::Method::POST, &headers)?;
+    let su = ctx::session_user(&state, &headers).await?;
+    if b.style.as_deref().is_some_and(|s| s != "tiles" && s != "list") {
+        return rule("The menu can show areas as tiles, or every page in one list.");
+    }
+    sqlx::query("update users set menu_style = $2 where id = $1").bind(su.user_id).bind(&b.style).execute(&state.pool).await?;
+    Ok(Json(json!({"ok": true})))
 }
 
 #[derive(Deserialize)]

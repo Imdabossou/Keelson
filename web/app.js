@@ -28,7 +28,8 @@ async function api(method, path, body, raw) {
   const opts = { method, headers: {}, credentials: 'same-origin' };
   // Says which company this tab is showing, so nothing lands in another one switched to elsewhere.
   if (state.shownCompany && !path.startsWith('/auth/') && path !== '/me') opts.headers['X-Company'] = state.shownCompany;
-  if (raw !== undefined) { opts.body = raw; opts.headers['Content-Type'] = 'text/csv'; }
+  if (raw instanceof Blob) { opts.body = raw; opts.headers['Content-Type'] = raw.type || 'application/octet-stream'; }
+  else if (raw !== undefined) { opts.body = raw; opts.headers['Content-Type'] = 'text/csv'; }
   else if (body !== undefined) { opts.body = JSON.stringify(body); opts.headers['Content-Type'] = 'application/json'; }
   let res;
   try { res = await fetch('/api' + path, opts); } catch { throw new ApiError('Could not reach the server. Check your connection and try again.', 0); }
@@ -130,6 +131,8 @@ function canAct(r, a) {
 function defaultValue(f) {
   if (f.name === 'warehouse_id' && state.meta && state.meta.only_warehouse) return state.meta.only_warehouse;
   if (f.default === 'today') return today();
+  // A quote is usually good for thirty days.
+  if (f.default === 'in_30_days') { const d = new Date(); d.setDate(d.getDate() + 30); return new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10); }
   if (f.default === 'company_tax') return (state.meta && state.meta.default_tax_code) || '';
   if (f.default === 'base') return (state.me && state.me.tenant && state.me.tenant.base_currency) || '';
   if (f.default === 'year_start') {
@@ -617,15 +620,23 @@ function customReportsSection(m, cur) {
   return { key: 'reports', title: 'Custom reports', groups, current: cur.startsWith('#/designer') };
 }
 
-// Tiles or the full list: a person's own choice, kept on this device.
+// Tiles or the full list. A company can decide for everyone in it; otherwise it is each person's choice, kept on their account.
+const companyMenu = () => (state.meta && state.meta.menu_style) || 'choice';
 function menuStyle() {
-  try { return localStorage.getItem('ks-menu') === 'list' ? 'list' : 'tiles'; } catch { return 'tiles'; }
+  const rule = companyMenu();
+  if (rule !== 'choice') return rule;
+  return state.me && state.me.menu_style === 'list' ? 'list' : 'tiles';
 }
+const MENU_STYLES = [['tiles', 'Areas, opening as tiles'], ['list', 'Every page in one list']];
 function menuControl() {
-  return h('select', { 'aria-label': 'Menu', onchange: (e) => {
-    try { localStorage.setItem('ks-menu', e.target.value); } catch { /* private mode */ }
-    render();
-  } }, [['tiles', 'Areas, opening as tiles'], ['list', 'Every page in one list']].map(([v, t]) => h('option', { value: v, selected: v === menuStyle() }, t)));
+  const set = companyMenu() !== 'choice';
+  const pick = h('select', { 'aria-label': 'Menu', disabled: set, onchange: guard(async (e) => {
+    const style = e.target.value;
+    await api('PUT', '/auth/menu-style', { style });
+    state.me.menu_style = style;
+    await render();
+  }) }, MENU_STYLES.map(([v, t]) => h('option', { value: v, selected: v === menuStyle() }, t)));
+  return set ? h('div', {}, pick, h('div', { class: 'when' }, 'Set for everyone by your administrator.')) : pick;
 }
 
 // An area's pages as tiles, over the page beside the menu. Esc, a click outside, or choosing a page closes it.
@@ -635,6 +646,7 @@ function closeArea() {
   const row = document.querySelector('.nav-area[aria-expanded="true"]');
   if (row) row.setAttribute('aria-expanded', 'false');
   open.remove();
+  document.querySelectorAll('.area-scrim').forEach((x) => x.remove());
   document.removeEventListener('keydown', areaKeys, true);
   document.removeEventListener('pointerdown', areaOutside, true);
 }
@@ -653,13 +665,16 @@ function openArea(sec, row) {
   closeArea();
   if (wasOpen) return;
   row.setAttribute('aria-expanded', 'true');
+  const count = sec.groups.reduce((n, g) => n + g.links.length, 0);
   const panel = h('section', { class: 'area-panel', role: 'dialog', 'aria-label': sec.title },
-    h('div', { class: 'area-head' }, h('h2', {}, navTitle(sec.key, sec.title)),
-      h('button', { type: 'button', class: 'mini', 'aria-label': 'Close', onclick: () => { closeArea(); row.focus(); } }, 'Close')),
-    h('div', { class: 'area-body' }, sec.groups.map((g) => h('div', { class: 'area-group' },
-      h('h3', {}, g.label),
-      h('div', { class: 'area-tiles' }, g.links.map((l) => h('a', { class: 'area-tile' + (l.on ? ' on' : ''), href: l.href, 'aria-current': l.on ? 'page' : null, onclick: () => closeArea() }, l.label)))))));
-  document.querySelector('.shell').append(panel);
+    h('div', { class: 'area-head' },
+      h('span', { class: 'area-mark' }, icon(sec.key)),
+      h('div', { class: 'area-name' }, h('h2', {}, sec.title), h('div', { class: 'when' }, `${count} page${count === 1 ? '' : 's'}`)),
+      h('button', { type: 'button', class: 'mini', onclick: () => { closeArea(); row.focus(); } }, 'Close')),
+    h('div', { class: 'area-body' }, sec.groups.map((g, i) => h('div', { class: 'area-group' + (i === 0 ? ' first' : '') },
+      h('h3', {}, g.label, h('span', { class: 'area-count' }, g.links.length)),
+      h('div', { class: 'area-tiles' }, g.links.map((l) => h('a', { class: 'area-tile' + (l.on ? ' on' : ''), href: l.href, 'aria-current': l.on ? 'page' : null, onclick: () => closeArea() }, h('span', {}, l.label))))))));
+  document.querySelector('.shell').append(h('div', { class: 'area-scrim', 'aria-hidden': 'true' }), panel);
   document.addEventListener('keydown', areaKeys, true);
   document.addEventListener('pointerdown', areaOutside, true);
   (panel.querySelector('.area-tile.on') || panel.querySelector('.area-tile')).focus({ preventScroll: true });
@@ -773,6 +788,8 @@ function shell(content, { title, tag, actions, back }) {
   $app.replaceChildren(h('div', { class: 'shell' }, side, main));
   nav.scrollTop = navTop;
   if (!samePage) main.querySelector('.content').classList.add('arrive');
+  // A message that belongs to the page just arrived at, from the step that led here.
+  if (state.flash) { const [text, kind] = state.flash; state.flash = null; setMsg(text, kind); }
   if (heldHeight) {
     const fresh = main.querySelector('.content');
     fresh.style.minHeight = `${heldHeight}px`;
@@ -1014,7 +1031,7 @@ async function listScreen(r, query) {
   drawReset();
   const toolbar = h('div', { class: 'toolbar' }, search, phoneFilters, clearFilters, resetWidths, h('div', { class: 'grow' }), collection,
     r.importable && canRes(r, 'write') ? [importFile, h('button', { onclick: () => importFile.click(), title: 'Import from a CSV file with a heading row' }, 'Import')] : null,
-    h('button', { onclick: () => { location.href = `/api/r/${r.name}/export.csv` + qs({ q: params.q, ...filtersOnly() }); } }, 'Export'));
+    h('button', { onclick: () => { location.href = `/api/r/${r.name}/export.csv` + qs({ q: params.q, ...filtersOnly() }); }, title: 'Download this list, with its filters, to open in a spreadsheet' }, 'Export CSV'));
   const actions = [r.can_create && canRes(r, 'write') ? h('button', { class: 'primary', onclick: () => go(`#/r/${r.name}/new`) }, 'New') : null];
   // Fetched before the page is drawn, so the list never moves down to make room for it.
   const owedToken = renderToken;
@@ -1175,6 +1192,14 @@ async function recordScreen(r, id) {
     await Promise.all(r.fields.filter((f) => f.kind === 'ref' && rec[f.name] && f.target !== 'currencies').map(async (f) => { rec[`${f.name}__label`] = await resolveLabel(f.target, rec[f.name]); }));
     if (r.lines) rec.lines = [];
   }
+  // A bill read from a document: what was found goes in, to be checked, and the document is attached when it is created.
+  const fromDoc = isNew && state.prefill && state.prefill.res === r.name ? state.prefill : null;
+  state.prefill = null;
+  if (fromDoc) {
+    Object.assign(rec, fromDoc.read.fields);
+    if (r.lines) rec.lines = fromDoc.read.lines.map((l) => ({ ...l }));
+  }
+  const readNames = new Set(fromDoc ? fromDoc.read.found.map((x) => x.field) : []);
   const writable = canRes(r, 'write');
   const statusOk = !rec.status || !r.edit_when.length || r.edit_when.includes(rec.status);
   const editable = writable && statusOk && (isNew ? r.can_create : r.can_edit);
@@ -1223,7 +1248,9 @@ async function recordScreen(r, id) {
     if (isDoc && !editable && f.name === 'doc_type' && rec.doc_type === 'invoice') return;
     const quiet = isDoc && !isSet(rec[f.name]) && (f.kind === 'longtext' || !editable);
     const target = quiet || (f.more && !(f.name !== 'rate' && isSet(rec[f.name]))) ? extraGrid : grid;
-    target.append(field(f, rec, !editable || f.readonly, onHeaderChange, { pickerParams: pickerFor(f) }));
+    const box = field(f, rec, !editable || f.readonly, onHeaderChange, { pickerParams: pickerFor(f) });
+    if (readNames.has(f.name)) box.classList.add('was-read');
+    target.append(box);
   });
   const moreDetails = extraGrid.children.length ? h('details', { class: 'more-details' }, h('summary', {}, 'More details'), extraGrid) : null;
 
@@ -1314,6 +1341,14 @@ async function recordScreen(r, id) {
     if (isNew) {
       const d = await api('POST', `/r/${r.name}`, payload());
       if (r.name === 'workflows') await loadSession();
+      if (fromDoc) {
+        await api('POST', `/r/${r.name}/${d.id}/attachments` + qs({ name: fromDoc.file.name }), undefined, fromDoc.file);
+        const saved = await api('GET', `/r/${r.name}/${d.id}`);
+        const want = fromDoc.read.total;
+        state.flash = want != null && Number(saved.total) !== Number(want)
+          ? [`Created, with the document attached. The bill comes to ${money(saved.total, saved.currency)} but the document says ${money(want, saved.currency)}: check the lines and tax.`, 'error']
+          : ['Created, with the document attached.', 'ok'];
+      }
       state.dirty = false;
       location.hash = `#/r/${r.name}/${d.id}`;
       return d;
@@ -1355,6 +1390,24 @@ async function recordScreen(r, id) {
     primary ? h('button', { class: 'primary', onclick: act(primary) }, primary.label) : null,
   ];
   if (isNew && saveBtn) saveBtn.classList.add('primary');
+  // Bills can be read from a photo or PDF of the paper one.
+  const readable = isNew && editable && r.name === 'ap_bills';
+  if (readable) {
+    const pick = h('input', { type: 'file', accept: 'application/pdf,image/*', hidden: true, onchange: guard(async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      readBtn.disabled = true;
+      readBtn.textContent = 'Reading\u2026';
+      try {
+        const read = await api('POST', `/read/${r.name}`, undefined, file);
+        state.prefill = { res: r.name, file, read };
+        state.dirty = false;
+        await render();
+      } finally { readBtn.disabled = false; readBtn.textContent = 'Read a document'; }
+    }) });
+    var readBtn = h('button', { type: 'button', title: 'Fill this bill in from a photo, scan or PDF of it', onclick: () => pick.click() }, 'Read a document');
+    actions.unshift(pick, readBtn);
+  }
 
   // What matters most about a document, at the top where it's seen without scrolling past the lines.
   const settled = isNew ? null : settlement(r, rec);
@@ -1376,8 +1429,10 @@ async function recordScreen(r, id) {
   const staged = (state.meta.staged || []).includes(r.name);
   const steps = isDoc && !isNew && !staged ? docSteps(r, rec, related) : null;
   const headerPanel = h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, grid, similarNote, moreDetails), steps);
+  const readPanel = fromDoc ? readNotice(fromDoc) : null;
   const headerTitle = isNew ? `New ${r.singular.toLowerCase()}` : (rec.number || rec.code || rec.sku || rec.name || rec.subject || r.singular);
   const parts = [
+    readPanel,
     docSummary ? h('div', { class: 'doc-top' }, headerPanel, docSummary) : headerPanel,
     related.length ? connectedPanel(related) : null,
     helper ? helper.panel : null,
@@ -1388,6 +1443,18 @@ async function recordScreen(r, id) {
   if (!isNew) parts.push(isDoc ? null : relatedPanel(r, id), activityPanel(r, id), h('div', { class: 'files-gap' }, filesPanel(r, id)));
   if (!isNew && staged) parts.unshift(stagePanel(r, id));
   shell(parts, { title: headerTitle, tag: statusTag(settled ? settled.word : rec.status || rec.stage), back: `#/r/${r.name}`, actions });
+}
+
+// What the reader found, laid out to check against the document. It never saves anything by itself.
+function readNotice({ file, read }) {
+  const url = URL.createObjectURL(file);
+  window.addEventListener('hashchange', () => URL.revokeObjectURL(url), { once: true });
+  return h('div', { class: 'panel read-note', role: 'status' },
+    h('div', { class: 'panel-head' }, h('h2', {}, `Read from ${file.name}`), h('a', { class: 'btn', href: url, target: '_blank', rel: 'noopener' }, 'Open the document')),
+    h('div', { class: 'panel-body' },
+      h('p', { class: 'read-warn' }, h('strong', {}, 'Check every value against the document before you create the bill.'), ' Reading gets most bills right, but not all of them, and a wrong figure is easy to miss. What was filled in is marked.'),
+      read.found.length ? h('dl', { class: 'read-found' }, read.found.flatMap((x) => [h('dt', {}, x.label), h('dd', {}, x.value)])) : null,
+      read.missing.length ? h('p', { class: 'when' }, `Not found, so fill these in yourself: ${read.missing.join(', ').toLowerCase()}.`) : null));
 }
 
 const labelCache = {};
@@ -1503,7 +1570,7 @@ function reportScreen(name, query) {
     h('button', { onclick: () => window.print() }, 'Print'),
     h('button', { onclick: () => { location.href = `/api/reports/${name}/export.pdf` + qs(vals); } }, 'PDF'),
     h('button', { onclick: () => { location.href = `/api/reports/${name}/export.xlsx` + qs(vals); } }, 'Excel'),
-    h('button', { onclick: () => { location.href = `/api/reports/${name}/export.csv` + qs(vals); } }, 'CSV'),
+    h('button', { onclick: () => { location.href = `/api/reports/${name}/export.csv` + qs(vals); }, title: 'Download this report to open in a spreadsheet, for pivot tables and charts' }, 'Export CSV'),
   ] });
   if (canRunNow) run();
 }
@@ -1855,7 +1922,7 @@ async function designerScreen(id) {
   const actions = [
     saved ? h('button', { onclick: () => { location.href = `/api/designer/${id}/export.pdf` + qs(answers()); } }, 'PDF') : null,
     saved ? h('button', { onclick: () => { location.href = `/api/designer/${id}/export.xlsx` + qs(answers()); } }, 'Excel') : null,
-    saved ? h('button', { onclick: () => { location.href = `/api/designer/${id}/export.csv` + qs(answers()); } }, 'CSV') : null,
+    saved ? h('button', { onclick: () => { location.href = `/api/designer/${id}/export.csv` + qs(answers()); }, title: 'Download this report to open in a spreadsheet' }, 'Export CSV') : null,
     saved && writable ? h('button', { class: 'danger', onclick: guard(async () => { await api('DELETE', `/r/custom_reports/${id}`); await loadSession(); go('#/designer/new'); }) }, 'Delete') : null,
     writable ? h('button', { onclick: save }, 'Save') : null,
     h('button', { class: 'primary', onclick: run }, 'Run'),
@@ -2245,40 +2312,48 @@ async function arriveIn(to) {
 // Changing company takes about a second, too quick for people to notice it happened. So a wave washes across,
 // the new company is drawn while the screen is covered, and the wave carries its name past as it goes.
 // It runs alongside the switch rather than before it, so it adds very little time. With reduced motion, there is no wave.
-// The tide, drawn 200% of the screen wide and 130% high: crests in the top 30%, solid sea below that.
-// Pointed crests over a slower swell, as on the sign-in screen; the back layers ride higher, so they arrive first.
-function tideLayer(base, a, k, p) {
-  const pts = [];
-  for (let x = 0; x <= 2000; x += 8) pts.push([x, base + a * (2 * Math.abs(Math.sin((Math.PI * k * x) / 1000 + p)) ** 0.8 - 1) + a * 0.7 * Math.sin((2 * Math.PI * x) / 1000 + p * 2)]);
-  const line = pts.map(([x, y], i) => `${i ? 'L' : 'M'}${x} ${y.toFixed(1)}`).join('');
-  return { fill: `${line}L2000 1300L0 1300Z`, line };
+// One breaking wave, seen from the side, that rolls in from the left. Drawn 300% of the screen wide: the gentle back of
+// the wave, then 100% of solid water that covers the screen, then the steep face with its lip curling over ahead of it.
+function breaker() {
+  const body = 'M0 1000C380 1000 560 -40 900 -40L1880 -40C1990 -40 2090 10 2150 110C2185 170 2170 235 2110 250C2060 262 2010 228 1990 190'
+    + 'C1955 300 1925 430 1925 600C1925 760 1950 900 1985 1000Z';
+  const face = 'M1880 -40C1990 -40 2090 10 2150 110C2185 170 2170 235 2110 250C2060 262 2010 228 1990 190C1960 290 1945 400 1945 520'
+    + 'C1905 420 1880 300 1870 160C1862 70 1860 10 1880 -40Z';
+  const lip = 'M1890 -30C2000 -25 2095 30 2140 115C2166 165 2152 220 2108 236';
+  const froth = 'M1890 1000C1900 940 1930 900 1975 905C2010 860 2060 870 2075 915C2110 905 2140 940 2130 1000Z';
+  const streaks = [180, 330, 470, 640, 790, 900].map((y, i) => [`M${300 + i * 40} ${y}L${1700 - i * 30} ${y}`, { class: 'tide-streak' }]);
+  return svg('0 0 3000 1000', [
+    [body, { class: 'tide-body', stroke: 'none' }],
+    [face, { class: 'tide-face', stroke: 'none' }],
+    ...streaks,
+    [lip, { class: 'tide-lip' }],
+    [froth, { class: 'tide-froth', stroke: 'none' }],
+  ], { preserveAspectRatio: 'none' });
 }
 async function tideWash(to, work, redraw) {
-  if (matchMedia('(prefers-reduced-motion: reduce)').matches) { await work(); return redraw(); }
-  const back = tideLayer(110, 34, 5, 0.4), mid = tideLayer(170, 30, 4, 2.1), front = tideLayer(235, 28, 3, 1.2);
-  const sea = svg('0 0 2000 1300', [
-    [back.fill, { class: 'tide-1', stroke: 'none' }],
-    [mid.fill, { class: 'tide-2', stroke: 'none' }],
-    [front.fill, { class: 'tide-3', stroke: 'none' }],
-    [front.line, { class: 'tide-crest' }],
-  ], { preserveAspectRatio: 'none' });
-  const tide = h('div', { class: 'tide', 'aria-hidden': 'true' }, h('div', { class: 'tide-water' }, sea,
-    h('div', { class: 'tide-name' }, h('span', {}, to.name), to.kind === 'test' ? h('span', { class: 'tide-kind' }, 'Test company') : null)));
+  const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const name = h('div', { class: 'tide-card' }, h('div', { class: 'tide-now' }, 'Now in'), h('div', { class: 'tide-company' }, to.name), to.kind === 'test' ? h('span', { class: 'tide-kind' }, 'Test company') : null);
+  const water = calm ? h('div', { class: 'tide-still' }) : h('div', { class: 'tide-water' }, breaker());
+  const tide = h('div', { class: 'tide', 'aria-hidden': 'true' }, water, name);
   document.body.append(tide);
-  const water = tide.firstChild;
-  const rise = (from, toY, ms, easing) => water.animate([{ transform: `translateY(${from}vh)` }, { transform: `translateY(${toY}vh)` }], { duration: ms, easing, fill: 'forwards' }).finished;
-  // The swell drifts sideways the whole time, so the water never looks like a sliding panel.
-  sea.animate([{ transform: 'translateX(0)' }, { transform: 'translateX(-30vw)' }], { duration: 1300, easing: 'linear', fill: 'forwards' });
-  const out = () => rise(-30, 100, 480, 'cubic-bezier(.5,0,.75,.4)').finally(() => tide.remove());
+  // Units of the drawing: 1000 is the screen's width. Covered when the solid water lines up with the screen.
+  const slide = (from, toX, ms, easing) => water.animate([{ transform: `translateX(${from}vw)` }, { transform: `translateX(${toX}vw)` }], { duration: ms, easing, fill: 'forwards' }).finished;
+  const fade = (el, a, b, ms) => el.animate([{ opacity: a }, { opacity: b }], { duration: ms, easing: 'ease-out', fill: 'forwards' }).finished;
+  const arrive = calm ? fade(water, 0, 1, 160) : slide(-215, -90, 620, 'cubic-bezier(.25,.75,.35,1)');
+  const leave = () => (calm ? fade(water, 1, 0, 160) : slide(-90, 100, 620, 'cubic-bezier(.55,0,.75,.35)'));
+  const nameIn = new Promise((r) => setTimeout(r, calm ? 80 : 420)).then(() => fade(name, 0, 1, 200));
   try {
-    await Promise.all([rise(100, -30, 440, 'cubic-bezier(.2,.7,.3,1)'), work()]);
-    // Covered: draw the new company, held at least long enough to read its name on the water.
-    await Promise.all([redraw(), new Promise((r) => setTimeout(r, 170))]);
+    await Promise.all([arrive, work()]);
+    // Covered: the new company is drawn underneath, and its name stays long enough to read.
+    await Promise.all([redraw(), nameIn, new Promise((r) => setTimeout(r, 850))]);
   } catch (e) {
-    out();
+    fade(name, 1, 0, 120);
+    leave().finally(() => tide.remove());
     throw e;
   }
-  await out();
+  await fade(name, 1, 0, 160);
+  await leave();
+  tide.remove();
 }
 function chooseCompanyScreen() {
   const msg = h('div', { class: 'msg', role: 'alert' });
@@ -3379,14 +3454,17 @@ function settingsScreen() {
         if (areaSaves === 0) { await loadSession(); render(); }
       }) }), h('label', { for: id }, mod.title)));
     }));
+    const layout = h('select', { id: 'company-menu', onchange: guard(async (e) => { await api('POST', '/admin/company', { menu_style: e.target.value }); await loadSession(); await render(); setMsg('Saved.', 'ok'); }) },
+      [['choice', 'Each person chooses'], ...MENU_STYLES.map(([v, t]) => [v, `${t}, for everyone`])].map(([v, t]) => h('option', { value: v, selected: v === companyMenu() }, t)));
     panels.push(h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Areas in the menu')), h('div', { class: 'panel-body' },
+      h('div', { class: 'form-grid' }, h('div', { class: 'field' }, h('label', { for: 'company-menu' }, 'Menu layout'), layout)),
       h('p', { class: 'muted' }, 'Untick what this company does not use. This only tidies the menus for everyone here. Nothing is deleted, rights do not change, and any screen another area needs stays available.'), box)));
   }
   const newCo = { company: '', base_currency: 'GBP' };
   if (state.me.can_create_company) panels.push(h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Add another company')), h('div', { class: 'panel-body' }, h('div', { class: 'form-grid' },
     field({ name: 'company', label: 'Company name', kind: 'text' }, newCo, false),
     field({ name: 'base_currency', label: 'Base currency', kind: 'ref', target: 'currencies' }, { ...newCo, base_currency__label: 'GBP' }, false, (f, v) => { newCo.base_currency = v; }),
-    h('div', { class: 'field' }, h('label', {}, ' '), h('button', { onclick: guard(async () => { await api('POST', '/auth/company', newCo); await loadSession(); go('#/'); }) }, 'Create company'))))));
+    h('div', { class: 'field' }, h('label', {}, ' '), h('button', { onclick: guard(async () => { if (!newCo.company.trim()) { setMsg('Give the new company a name.', 'error'); return; } const to = { name: newCo.company.trim(), kind: 'production' }; await tideWash(to, () => api('POST', '/auth/company', newCo), () => arriveIn(to)); }) }, 'Create company'))))));
   if (can('admin.read') && t && !state.me.self_hosted) panels.push(billingPanel());
   if (can('gl.read') && t) panels.push(hmrcPanel());
   if (can('payroll.read') && t) panels.push(payrollPanel());

@@ -312,8 +312,8 @@ async fn lead_becomes_customer_opportunity_quote_and_order() {
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
     let opp = w.c.get("/api/r/opportunities").await["rows"][0]["id"].as_str().unwrap().to_string();
     let so = w.c.act("opportunities", &opp, "create_quote", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
-    let row = w.c.read("sales_orders", &so).await;
-    assert_eq!(row["order_type"], "quote");
+    let row = w.c.read("sales_quotes", &so).await;
+    assert!(row["number"].as_str().unwrap().starts_with("Q-"), "a quote, with its own number");
     assert_eq!(w.c.read("opportunities", &opp).await["stage"], "proposal");
     let pipe = w.c.report("pipeline", "").await;
     assert_eq!(pipe[0]["stage"], "proposal");
@@ -999,4 +999,44 @@ async fn fps_file_needs_complete_records_and_escapes_what_is_in_them() {
     assert!(xml.contains("<RelatedTaxYear>26-27</RelatedTaxYear>"));
     assert!(xml.contains("<TaxDeductedOrRefunded>390.20</TaxDeductedOrRefunded>"), "{xml}");
     assert!(xml.contains("<EmpeeContribnsInPd>156.16</EmpeeContribnsInPd>"));
+}
+
+#[tokio::test]
+async fn a_quote_becomes_its_own_order_and_stays_as_sent() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let q = w.c.make("sales_quotes", json!({"party_id":w.customer,"warehouse_id":w.wh,"valid_until":"2100-01-31","lines":[{"item_id":w.widget,"qty":"3","unit_price":"95"}]})).await;
+    let quote = w.c.read("sales_quotes", &q).await;
+    assert!(quote["number"].as_str().unwrap().starts_with("Q-"), "{}", quote["number"]);
+    assert_eq!(num(&quote["subtotal"]), d("285"), "priced like an order");
+    // Quotes and orders each see only their own.
+    assert_eq!(w.c.call("GET", &format!("/api/r/sales_orders/{q}"), None).await.0, StatusCode::NOT_FOUND);
+    let empty = w.c.make("sales_quotes", json!({"party_id":w.customer})).await;
+    assert_eq!(w.c.act_raw("sales_quotes", &empty, "mark_sent", json!({})).await.0, StatusCode::UNPROCESSABLE_ENTITY, "nothing to send");
+    assert_eq!(w.c.act_raw("sales_quotes", &empty, "accept", json!({})).await.0, StatusCode::UNPROCESSABLE_ENTITY, "nothing to accept");
+
+    w.c.act("sales_quotes", &q, "mark_sent", json!({})).await;
+    let (s, _) = w.c.call("GET", &format!("/api/pdf/sales_quotes/{q}"), None).await;
+    assert_eq!(s, StatusCode::OK);
+    let so = w.c.act("sales_quotes", &q, "accept", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    let order = w.c.read("sales_orders", &so).await;
+    assert!(order["number"].as_str().unwrap().starts_with("SO-"));
+    assert_eq!(order["status"], "draft");
+    assert_eq!(order["quote_id"], q.as_str());
+    assert_eq!(num(&order["subtotal"]), d("285"), "the price as quoted, not looked up again");
+    assert_eq!(num(&order["lines"][0]["qty"]), d("3"));
+    let after = w.c.read("sales_quotes", &q).await;
+    assert_eq!(after["status"], "accepted");
+    assert_eq!(after["order_id"], so.as_str());
+    assert_eq!(w.c.act_raw("sales_quotes", &q, "accept", json!({})).await.0, StatusCode::UNPROCESSABLE_ENTITY, "not twice");
+    assert_eq!(w.c.call("PUT", &format!("/api/r/sales_quotes/{q}"), Some(json!({"notes":"changed"}))).await.0, StatusCode::UNPROCESSABLE_ENTITY, "what was accepted stays");
+    w.c.act("sales_orders", &so, "confirm", json!({})).await;
+
+    // Turned down, and brought back to try again.
+    let q2 = w.c.make("sales_quotes", json!({"party_id":w.customer,"lines":[{"item_id":w.service,"qty":"1"}]})).await;
+    w.c.act("sales_quotes", &q2, "decline", json!({})).await;
+    assert_eq!(w.c.act_raw("sales_quotes", &q2, "accept", json!({})).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    w.c.act("sales_quotes", &q2, "reopen", json!({})).await;
+    assert_eq!(w.c.read("sales_quotes", &q2).await["status"], "draft");
+    assert_books_balance(&mut w.c).await;
 }

@@ -707,7 +707,7 @@ fn all() -> Vec<Res> {
             money("overhead_total", "Overhead").ro(),
             money("price_total", "Price, whole quantity").ro().ls(),
             dec("price_each", "Price each").ro().ls(),
-            rf("sales_order_id", "Quote", "sales_orders").ro(),
+            rf("sales_order_id", "Quote", "sales_quotes").ro(),
             rf("bom_id", "Bill of material", "boms").ro(),
             status(&["draft", "quoted", "lost"]),
         ],
@@ -973,7 +973,7 @@ fn all() -> Vec<Res> {
         importable: false,
         fields: vec![
             text("name", "Name").req().ls(),
-            en("resource", "For", &["ar_invoices", "customers", "sales_orders", "shipments", "purchase_orders", "requisitions", "vendor_quotes", "service_orders", "service_appointments", "cases", "holiday_requests"]).req().ls(),
+            en("resource", "For", &["ar_invoices", "customers", "sales_orders", "sales_quotes", "shipments", "purchase_orders", "requisitions", "vendor_quotes", "service_orders", "service_appointments", "cases", "holiday_requests"]).req().ls(),
             en("task", "Sends from the account for, blank for the usual", &["invoices", "statements", "reminders", "sales", "purchasing", "service", "support", "people", "campaigns", "reports", "notices"]).ls(),
             text("to_expr", "Send to, blank for the usual. Can use {{customer.email}}"),
             text("subject", "Subject").req().ls(),
@@ -1977,15 +1977,55 @@ fn all() -> Vec<Res> {
         ..base("vendor_returns", "Vendor returns", "Vendor return", "inventory", "vendor_returns", "number", "date desc, number desc")
     }));
     // ---------- Sales
+    // Quotes share the order's table, so a price, its lines and its tax are worked out exactly the same way, with their own Q numbers.
+    // Accepting one makes a separate order and keeps the quote as it was sent.
+    v.push(doc_status_only(Res {
+        search: vec!["number", "reference"],
+        fixed: vec![("order_type", "quote")],
+        number: Some(("sales_quote", "Q-")),
+        recalc: Some("so"),
+        printable: true,
+        fields: vec![
+            text("number", "Number").ro().ls(),
+            rf("party_id", "Customer", "customers").req().ls(),
+            date("date", "Date").req().def("today").ls(),
+            date("valid_until", "Valid until").def("in_30_days").ls(),
+            rf("currency", "Currency", "currencies"),
+            rf("ship_to_id", "Deliver to site", "customer_sites"),
+            rf("warehouse_id", "Ship from", "warehouses"),
+            rf("branch_id", "Branch", "branches"),
+            rf("project_id", "Project", "projects"),
+            rf("salesperson_id", "Salesperson", "employees"),
+            text("reference", "Customer reference"),
+            long("notes", "Notes"),
+            money("subtotal", "Subtotal").ro(),
+            money("tax_total", "Tax").ro(),
+            money("total", "Total").ro().ls(),
+            rf("order_id", "Became order", "sales_orders").ro(),
+            status(&["draft", "sent", "accepted", "declined", "cancelled"]),
+        ],
+        lines: Some(order_lines(true)),
+        links: vec![Link { label: "PDF", path: "/api/pdf/sales_quotes/{id}", when: vec!["draft", "sent", "accepted", "declined"] }],
+        actions: vec![
+            act("mark_sent", "Mark as sent", &["draft"], "sales.write").primary(),
+            act("accept", "Accept and make order", &["draft", "sent"], "sales.post").primary().confirm("The customer has accepted? This makes a sales order from the quote."),
+            act("send_email", "Email", &["draft", "sent", "accepted"], "sales.write").params(vec![rf("template_id", "Template, blank for the usual", "email_templates"), text("to", "Send to, blank for the usual")]),
+            act("decline", "Mark as declined", &["draft", "sent"], "sales.write").confirm("The customer turned this quote down?"),
+            act("reopen", "Reopen", &["declined", "cancelled"], "sales.write"),
+            act("cancel", "Cancel quote", &["draft", "sent"], "sales.write").confirm("Cancel this quote?"),
+            act("duplicate", "Duplicate", &[], "sales.write"),
+        ],
+        ..base("sales_quotes", "Quotes", "Quote", "sales", "sales_orders", "number", "date desc, number desc")
+    }, &["draft", "sent"]));
     v.push(doc_status_rules(Res {
         search: vec!["number", "reference"],
+        fixed: vec![("order_type", "order")],
         number: Some(("sales_order", "SO-")),
         recalc: Some("so"),
         printable: true,
         fields: vec![
             f("from_portal", "Ordered online", "bool").ro(),
             text("number", "Number").ro().ls(),
-            en("order_type", "Type", &["quote", "order"]).def("order").ls(),
             rf("party_id", "Customer", "customers").req().ls(),
             date("date", "Date").req().def("today").ls(),
             rf("currency", "Currency", "currencies"),
@@ -1996,6 +2036,7 @@ fn all() -> Vec<Res> {
             rf("project_id", "Project", "projects"),
             rf("salesperson_id", "Salesperson", "employees"),
             text("reference", "Customer reference"),
+            rf("quote_id", "From quote", "sales_quotes").ro(),
             long("notes", "Notes"),
             money("subtotal", "Subtotal").ro(),
             money("tax_total", "Tax").ro(),

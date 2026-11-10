@@ -346,9 +346,9 @@ async fn invoice_sheet(c: &mut PgConnection, tenant: Uuid, id: Uuid, pro_forma: 
 
 async fn order_pdf(c: &mut PgConnection, tenant: Uuid, id: Uuid, sales: bool) -> Result<(String, Vec<u8>)> {
     let (hdr, lines_table) = if sales { ("sales_orders", "sales_order_lines") } else { ("purchase_orders", "purchase_order_lines") };
-    let kind = if sales { "o.order_type" } else { "'order'" };
+    let (kind, valid) = if sales { ("o.order_type", "o.valid_until") } else { ("'order'", "null::date") };
     let h = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "select o.number, o.date, o.currency, o.reference, o.notes, o.subtotal, o.tax_total, o.total, {kind} as kind, b.name as party, b.address, ks_dp(o.currency) as dp
+        "select o.number, o.date, o.currency, o.reference, o.notes, o.subtotal, o.tax_total, o.total, {kind} as kind, {valid} as valid_until, b.name as party, b.address, ks_dp(o.currency) as dp
          from {hdr} o join business_accounts b on b.id = o.party_id where o.id = $1"
     )))
     .bind(id)
@@ -360,6 +360,9 @@ async fn order_pdf(c: &mut PgConnection, tenant: Uuid, id: Uuid, sales: bool) ->
     let number: String = h.get("number");
     let mut s = Sheet::new(brand, title, &number);
     let mut facts = vec![("Date".to_string(), fmt_date(h.get("date"))), ("Currency".to_string(), h.get::<String, _>("currency"))];
+    if let Some(v) = h.get::<Option<NaiveDate>, _>("valid_until") {
+        facts.push(("Valid until".to_string(), fmt_date(v)));
+    }
     if let Some(r) = h.get::<Option<String>, _>("reference").filter(|r| !r.is_empty()) {
         facts.push(("Reference".to_string(), r));
     }
@@ -704,7 +707,7 @@ async fn pick_list_pdf(c: &mut PgConnection, tenant: Uuid, id: Uuid) -> Result<(
 pub async fn pdf_for(c: &mut PgConnection, ctx: &Ctx, res: &str, id: Uuid) -> Result<Option<(String, Vec<u8>)>> {
     Ok(match res {
         "ar_invoices" => Some(invoice_pdf(c, ctx.tenant_id, id).await?),
-        "sales_orders" => Some(order_pdf(c, ctx.tenant_id, id, true).await?),
+        "sales_orders" | "sales_quotes" => Some(order_pdf(c, ctx.tenant_id, id, true).await?),
         "purchase_orders" => Some(order_pdf(c, ctx.tenant_id, id, false).await?),
         "shipments" => Some(shipment_pdf(c, ctx.tenant_id, id).await?),
         _ => None,
@@ -723,7 +726,7 @@ pub async fn document(ctx: Ctx, State(st): State<AppState>, Path((res, id)): Pat
     crud::read_row(&mut tx, r, id).await?;
     let (name, body) = match res.as_str() {
         "ar_invoices" | "ap_bills" => invoice_pdf(&mut tx, ctx.tenant_id, id).await?,
-        "sales_orders" => order_pdf(&mut tx, ctx.tenant_id, id, true).await?,
+        "sales_orders" | "sales_quotes" => order_pdf(&mut tx, ctx.tenant_id, id, true).await?,
         "purchase_orders" => order_pdf(&mut tx, ctx.tenant_id, id, false).await?,
         "shipments" => shipment_pdf(&mut tx, ctx.tenant_id, id).await?,
         "pick_waves" => wave_pdf(&mut tx, ctx.tenant_id, id).await?,

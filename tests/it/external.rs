@@ -744,9 +744,9 @@ async fn documents_come_out_as_pdfs_for_those_allowed_to_see_them() {
     assert_eq!(h["content-type"], "application/pdf");
     assert_valid_pdf(&b);
     w.c.act("ar_invoices", &inv, "release", json!({})).await;
-    let so = w.c.make("sales_orders", json!({"party_id":w.customer,"order_type":"quote","warehouse_id":w.wh,"lines":[{"item_id":w.widget,"qty":"1"}]})).await;
+    let so = w.c.make("sales_quotes", json!({"party_id":w.customer,"warehouse_id":w.wh,"lines":[{"item_id":w.widget,"qty":"1"}]})).await;
     let po = w.c.make("purchase_orders", json!({"party_id":w.vendor,"warehouse_id":w.wh,"lines":[{"item_id":w.widget,"qty":"1","unit_price":"1"}]})).await;
-    for path in [format!("/api/pdf/sales_orders/{so}"), format!("/api/pdf/purchase_orders/{po}"), format!("/api/pdf/statement/{}", w.customer)] {
+    for path in [format!("/api/pdf/sales_quotes/{so}"), format!("/api/pdf/purchase_orders/{po}"), format!("/api/pdf/statement/{}", w.customer)] {
         let (s, _, b) = get_bytes(&w.c, &path).await;
         assert_eq!(s, StatusCode::OK, "{path}");
         assert_valid_pdf(&b);

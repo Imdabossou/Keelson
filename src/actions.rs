@@ -239,7 +239,7 @@ pub async fn dispatch(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action
         }
         ("vendor_quotes", "mark_received") => crate::rfq::mark_received(c, id).await?,
         ("vendor_quotes", "accept") => return Ok(go("purchase_orders", crate::rfq::accept(c, ctx, id).await?)),
-        ("mfg_estimates", "to_quote") => return Ok(go("sales_orders", crate::factory::estimate_to_quote(c, ctx, id).await?)),
+        ("mfg_estimates", "to_quote") => return Ok(go("sales_quotes", crate::factory::estimate_to_quote(c, ctx, id).await?)),
         ("mfg_estimates", "to_bom") => return Ok(go("boms", crate::factory::estimate_to_bom(c, ctx, id).await?)),
         ("mfg_estimates", "lost") => {
             sqlx::query("update mfg_estimates set status = 'lost', version = version + 1 where id = $1 and status <> 'lost'").bind(id).execute(&mut *c).await?;
@@ -390,6 +390,11 @@ pub async fn dispatch(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action
         }
         ("stock_docs", "release") => release_stock_doc(c, ctx, id).await?,
         ("sales_orders", "confirm") => orders::confirm_sales(c, ctx, id).await?,
+        ("sales_quotes", "mark_sent") => orders::quote_status(c, id, &["draft"], "sent").await?,
+        ("sales_quotes", "decline") => orders::quote_status(c, id, &["draft", "sent"], "declined").await?,
+        ("sales_quotes", "cancel") => orders::quote_status(c, id, &["draft", "sent"], "cancelled").await?,
+        ("sales_quotes", "reopen") => orders::quote_status(c, id, &["declined", "cancelled"], "draft").await?,
+        ("sales_quotes", "accept") => return Ok(go("sales_orders", orders::accept_quote(c, ctx, id).await?)),
         ("sales_orders", "create_shipment") => return Ok(go("shipments", orders::create_shipment(c, id).await?)),
         ("sales_orders", "create_invoice") => return Ok(go("ar_invoices", orders::create_sales_invoice(c, id).await?)),
         ("sales_orders", "close") => orders::close_order(c, "sales_orders", id).await?,
@@ -443,7 +448,7 @@ pub async fn dispatch(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action
         ("holiday_requests", "cancel") => crate::people::cancel_holiday(c, id).await?,
         ("projects", "bill_time") => return Ok(go("ar_invoices", bill_time(c, ctx, id).await?)),
         ("leads", "convert") => return Ok(go("customers", convert_lead(c, id, p_dec(p, "amount")?).await?)),
-        ("opportunities", "create_quote") => return Ok(go("sales_orders", create_quote(c, ctx, id).await?)),
+        ("opportunities", "create_quote") => return Ok(go("sales_quotes", create_quote(c, ctx, id).await?)),
         ("production_orders", "complete") => complete_production(c, ctx, id, p_dec(p, "good_qty")?).await?,
         ("production_orders", "bill_subcontract") => return Ok(go("ap_bills", bill_subcontract(c, ctx, id).await?)),
         ("shop_floor_logs", "clock_out") => clock_out(c, id, p_dec(p, "hours")?, p_dec(p, "scrap_qty")?).await?,
@@ -920,8 +925,8 @@ async fn create_quote(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<Uuid>
     let acct: Option<Uuid> = o.get("account_id");
     let Some(acct) = acct else { return rule("Set a customer on the opportunity first.") };
     let currency: Option<String> = sqlx::query_scalar("select currency from business_accounts where id = $1").bind(acct).fetch_one(&mut *c).await?;
-    let number = gl::next_number(c, "sales_order", "SO-").await?;
-    let so: Uuid = sqlx::query_scalar("insert into sales_orders (number, order_type, party_id, date, currency, opportunity_id, notes) values ($1,'quote',$2,current_date,$3,$4,$5) returning id")
+    let number = gl::next_number(c, "sales_quote", "Q-").await?;
+    let so: Uuid = sqlx::query_scalar("insert into sales_orders (number, order_type, party_id, date, valid_until, currency, opportunity_id, notes) values ($1,'quote',$2,current_date,current_date + 30,$3,$4,$5) returning id")
         .bind(number)
         .bind(acct)
         .bind(currency.unwrap_or_else(|| ctx.base_currency.clone()))

@@ -49,11 +49,10 @@ pub async fn estimate_to_quote(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Res
     let qty: Decimal = e.get("qty");
     let mut body = Map::new();
     body.insert("party_id".into(), json!(party));
-    body.insert("order_type".into(), json!("quote"));
     body.insert("date".into(), json!(chrono::Local::now().date_naive()));
     body.insert("reference".into(), json!(e.get::<String, _>("number")));
     body.insert("lines".into(), json!([{"item_id": e.get::<Uuid, _>("item_id"), "qty": qty, "unit_price": (p.price / qty).round_dp(4)}]));
-    let so = crud::create_record(c, ctx, crud::res("sales_orders")?, body).await?;
+    let so = crud::create_record(c, ctx, crud::res("sales_quotes")?, body).await?;
     sqlx::query("update mfg_estimates set status = 'quoted', sales_order_id = $2, version = version + 1 where id = $1").bind(id).bind(so).execute(&mut *c).await?;
     Ok(so)
 }

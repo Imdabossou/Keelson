@@ -162,7 +162,7 @@ pub async fn seed(state: &AppState, email: &str, password: &str) -> Result<()> {
     // Open orders waiting on the warehouse and vendor.
     let so = mk(c,&ctx,"sales_orders",json!({"party_id":cust[1].0,"date":today - Duration::days(3),"warehouse_id":main,"reference":"Lobby refit","lines":[{"item_id":cabinet,"qty":"6"},{"item_id":fitting,"qty":"3"}]})).await?;
     act(c,&ctx,"sales_orders",so,"confirm",Value::Null).await?;
-    mk(c,&ctx,"sales_orders",json!({"party_id":cust[3].0,"date":today - Duration::days(1),"order_type":"quote","warehouse_id":main,"lines":[{"item_id":table,"qty":"2"}]})).await?;
+    mk(c,&ctx,"sales_quotes",json!({"party_id":cust[3].0,"date":today - Duration::days(1),"valid_until":today + Duration::days(29),"warehouse_id":main,"lines":[{"item_id":table,"qty":"2"}]})).await?;
     let po = mk(c,&ctx,"purchase_orders",json!({"party_id":vend[1],"date":today - Duration::days(2),"warehouse_id":main,"lines":[{"item_id":hinge,"qty":"400","unit_price":"3.05"}]})).await?;
     act(c,&ctx,"purchase_orders",po,"approve",Value::Null).await?;
 
