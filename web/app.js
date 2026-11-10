@@ -758,7 +758,7 @@ function shell(content, { title, tag, actions, back }) {
       state.me.companies.length > 1 && can('gl.read') && !(m.hidden_modules || []).includes('gl') ? h('a', { class: 'btn', href: '#/group' }, 'Group reports') : null,
       h('div', { class: 'who', title: state.me.email }, state.me.name),
       h('div', { class: 'foot-row' }, h('a', { class: 'btn', href: '#/settings' }, 'Settings'),
-        h('button', { onclick: guard(async () => { await api('POST', '/auth/logout', {}); state.me = null; go('#/login'); }) }, 'Sign out'))));
+        h('button', { onclick: guard(async () => { await signOut(); }) }, 'Sign out'))));
   // Which area this page is in, and a way back to its other pages, without opening the menu.
   const area = menuStyle() === 'tiles' && cur !== '#/' ? [...menuSections(m), customReportsSection(m, cur)].find((x) => x.current) : null;
   const crumb = area ? h('button', { type: 'button', class: 'crumb', 'aria-haspopup': 'true', onclick: () => { const row = nav.querySelector(`.nav-area[data-area="${area.key}"]`); if (row) row.click(); } }, area.title) : null;
@@ -1763,7 +1763,7 @@ function signInsPanel() {
     body.replaceChildren(...(d.rows.length ? d.rows.slice(0, 10).map((e) => h('div', {}, WORDS[e.kind] || nice(e.kind), h('div', { class: 'when' }, `${fmtDateTime(e.at)}${e.ip && e.ip !== 'direct' ? ', from ' + e.ip : ''}`))) : [h('div', { class: 'when' }, 'Nothing yet.')]));
   })();
   return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Recent sign-ins'),
-    h('button', { class: 'mini', onclick: guard(async () => { await api('POST', '/auth/logout-all', {}); state.me = null; go('#/login'); }) }, 'Sign out everywhere')), h('div', { class: 'panel-body' }, body));
+    h('button', { class: 'mini', onclick: guard(async () => { await signOut('/auth/logout-all'); }) }, 'Sign out everywhere')), h('div', { class: 'panel-body' }, body));
 }
 
 function twoFactorPanel() {
@@ -2301,6 +2301,17 @@ async function switchCompany(id) {
   // The switch is made while the sea comes in; the new company is only drawn, in its own theme, once the screen is covered.
   await tideWash(to, () => api('POST', '/auth/switch', { tenant_id: id }), () => arriveIn(to));
 }
+// Signing out gets the same wave, so it is as clear as arriving: it drains away to the sign-in screen.
+async function signOut(path = '/auth/logout') {
+  const first = ((state.me && state.me.name) || '').trim().split(/\s+/)[0];
+  await tideWash({ label: 'Signed out', name: first ? `See you soon, ${first}` : 'See you soon' }, () => api('POST', path, {}), async () => {
+    state.me = null;
+    state.dirty = false;
+    history.pushState(null, '', '#/login');
+    lastHash = '#/login';
+    await render();
+  });
+}
 async function arriveIn(to) {
   await loadSession();
   state.dirty = false;
@@ -2333,7 +2344,7 @@ function breaker() {
 }
 async function tideWash(to, work, redraw) {
   const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
-  const name = h('div', { class: 'tide-card' }, h('div', { class: 'tide-now' }, 'Now in'), h('div', { class: 'tide-company' }, to.name), to.kind === 'test' ? h('span', { class: 'tide-kind' }, 'Test company') : null);
+  const name = h('div', { class: 'tide-card' }, h('div', { class: 'tide-now' }, to.label || 'Now in'), h('div', { class: 'tide-company' }, to.name), to.kind === 'test' ? h('span', { class: 'tide-kind' }, 'Test company') : null);
   const water = calm ? h('div', { class: 'tide-still' }) : h('div', { class: 'tide-water' }, breaker());
   const tide = h('div', { class: 'tide', 'aria-hidden': 'true' }, water, name);
   document.body.append(tide);
@@ -2365,7 +2376,7 @@ function chooseCompanyScreen() {
   $app.replaceChildren(authPage(h('div', { class: 'auth-box' }, h('div', {}, h('span', { class: 'wordmark' }, logo())),
     h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, h('h1', {}, 'Choose a company'),
       h('div', { class: 'company-list' }, list.map((c) => h('button', { class: 'company-choice', type: 'button', onclick: pick(c) }, h('span', { class: 'company-choice-name' }, c.name), envBadge(c.kind)))), msg)),
-    h('div', { class: 'auth-alt' }, h('button', { class: 'link', type: 'button', onclick: guard(async () => { await api('POST', '/auth/logout', {}); state.me = null; go('#/login'); }) }, 'Sign out')))));
+    h('div', { class: 'auth-alt' }, h('button', { class: 'link', type: 'button', onclick: guard(async () => { await signOut(); }) }, 'Sign out')))));
 }
 
 async function companiesScreen() {
@@ -2930,7 +2941,7 @@ async function portalInvoice(id) {
 
 function portalShell(content, title, back) {
   $app.replaceChildren(h('main', { class: 'main' }, h('div', { class: 'bar' }, h('div', { class: 'bar-row' }, back ? h('a', { class: 'btn', href: back }, 'Back') : h('span', { class: 'wordmark' }, logo()),
-    h('div', { class: 'bar-title' }, h('h1', {}, title)), h('div', { class: 'bar-actions' }, h('button', { onclick: guard(async () => { await api('POST', '/auth/logout', {}); state.me = null; go('#/login'); }) }, 'Sign out'))),
+    h('div', { class: 'bar-title' }, h('h1', {}, title)), h('div', { class: 'bar-actions' }, h('button', { onclick: guard(async () => { await signOut(); }) }, 'Sign out'))),
     h('div', { id: 'msg', class: 'msg', role: 'status' })), h('div', { class: 'content' }, content)));
 }
 
@@ -3090,7 +3101,7 @@ function ownPasswordScreen() {
     authField('The password you were given', 'password', v, 'current', { autocomplete: 'current-password' }),
     authField('New password, at least 10 characters', 'password', v, 'new', { autocomplete: 'new-password', minlength: 10 }),
   ], 'Save and carry on', async () => { await api('POST', '/auth/password', v); await loadSession(); await render(); },
-  h('button', { class: 'link', type: 'button', onclick: guard(async () => { await api('POST', '/auth/logout', {}); state.me = null; go('#/login'); }) }, 'Sign out'));
+  h('button', { class: 'link', type: 'button', onclick: guard(async () => { await signOut(); }) }, 'Sign out'));
 }
 
 async function importPeopleScreen() {
