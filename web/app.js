@@ -3546,7 +3546,8 @@ const loginBackdrop = (look) => (look.style === 'waves' ? seaWaves() : look.styl
 function showAuth(node) {
   const from = $app.querySelector('.auth');
   const swap = () => $app.replaceChildren(node);
-  if (!from || !document.startViewTransition || matchMedia('(prefers-reduced-motion: reduce)').matches) { swap(); return; }
+  // Under the wave the screen is covered already, and a transition would be drawn over the top of it.
+  if (!from || document.querySelector('.tide') || !document.startViewTransition || matchMedia('(prefers-reduced-motion: reduce)').matches) { swap(); return; }
   document.startViewTransition(swap);
 }
 function authPage(...children) {
