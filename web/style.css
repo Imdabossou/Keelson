@@ -656,24 +656,37 @@ table.sized td, table.sized th { max-width: none; overflow: hidden; text-overflo
 .nav-area:hover, .nav-area[aria-expanded="true"] { background: var(--hover); }
 .nav-area.on { background: var(--select); color: var(--side-on-ink); }
 .nav-area.on .nav-icon, .nav-area:hover .nav-icon, .nav-area[aria-expanded="true"] .nav-icon { color: inherit; }
-.area-panel { position: fixed; top: 0; bottom: 0; left: var(--nav); width: min(820px, calc(100vw - var(--nav))); z-index: 40; background: var(--raised); color: var(--ink); border-right: 1px solid var(--line-strong); box-shadow: var(--shadow); display: flex; flex-direction: column; animation: area-in .14s ease-out; }
-.area-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 18px 10px; border-bottom: 1px solid var(--line); }
-.area-head h2 { font-size: 17px; margin: 0; }
-.area-head .nav-icon { width: 20px; height: 20px; color: var(--link); }
-.area-body { overflow-y: auto; padding: 6px 18px 22px; }
-.area-group h3 { font-size: 12px; font-weight: 600; color: var(--muted); margin: 14px 0 8px; }
-.area-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)); gap: 8px; }
-.area-tile { display: flex; align-items: flex-end; min-height: 64px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r2); background: var(--surface); color: var(--ink); text-decoration: none; font-size: 13.5px; font-weight: 550; line-height: 1.3; transition: background-color .12s, border-color .12s; }
-.area-group:first-child .area-tile { background: color-mix(in srgb, var(--link) 9%, var(--surface)); border-color: color-mix(in srgb, var(--link) 22%, var(--line)); }
-@media (hover: hover) { .area-tile:hover, .area-group:first-child .area-tile:hover { background: var(--hover); border-color: var(--link); } }
+.area-scrim { position: fixed; top: 0; bottom: 0; left: var(--nav); right: 0; z-index: 39; background: color-mix(in srgb, var(--side) 34%, transparent); backdrop-filter: blur(2px); animation: fade .14s ease-out; }
+.area-panel { position: fixed; top: 12px; left: calc(var(--nav) + 12px); width: min(780px, calc(100vw - var(--nav) - 24px)); max-height: calc(100vh - 24px); z-index: 40; background: var(--surface); color: var(--ink); border: 1px solid var(--line-strong); border-radius: 10px; box-shadow: var(--shadow); display: flex; flex-direction: column; overflow: hidden; animation: area-in .16s ease-out; }
+.area-head { display: flex; align-items: center; gap: 12px; padding: 14px 16px; border-bottom: 1px solid var(--line); background: var(--raised); }
+.area-mark { display: grid; place-items: center; width: 38px; height: 38px; border-radius: 9px; background: color-mix(in srgb, var(--link) 14%, var(--surface)); color: var(--link); flex: none; }
+.area-mark .nav-icon { width: 21px; height: 21px; color: inherit; }
+.area-name { flex: 1; min-width: 0; }
+.area-name h2 { font-size: 16px; margin: 0; line-height: 1.2; }
+.area-body { overflow-y: auto; }
+.area-group { padding: 12px 16px 16px; }
+.area-group + .area-group { border-top: 1px solid var(--line); }
+.area-group h3 { display: flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 600; color: var(--muted); margin: 0 0 10px; text-transform: uppercase; letter-spacing: .04em; }
+.area-count { font-size: 11px; font-weight: 600; color: var(--faint); letter-spacing: 0; }
+.area-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 8px; }
+.area-tile { position: relative; display: block; min-height: 52px; padding: 10px 30px 10px 12px; border: 1px solid var(--line); border-radius: var(--r2); background: var(--bg); color: var(--ink); text-decoration: none; font-size: 13.5px; font-weight: 600; line-height: 1.3; transition: background-color .12s, border-color .12s, transform .12s; }
+.area-tile::after { content: "\2192"; position: absolute; right: 11px; top: 10px; color: var(--faint); opacity: 0; transform: translateX(-3px); transition: opacity .12s, transform .12s; }
+.area-group.first .area-tile { border-left: 3px solid var(--link); padding-left: 10px; }
+@media (hover: hover) {
+  .area-tile:hover { background: color-mix(in srgb, var(--link) 8%, var(--surface)); border-color: color-mix(in srgb, var(--link) 45%, var(--line)); }
+  .area-group.first .area-tile:hover { border-left-color: var(--link); }
+  .area-tile:hover::after { opacity: 1; transform: none; color: var(--link); }
+}
 .area-tile:focus-visible { outline: 2px solid var(--link); outline-offset: 1px; }
-.area-tile.on { border-color: var(--link); box-shadow: inset 0 0 0 1px var(--link); }
+.area-tile.on { border-color: var(--link); background: color-mix(in srgb, var(--link) 10%, var(--surface)); }
+.area-tile.on::after { content: "\2022"; opacity: 1; transform: none; color: var(--link); }
 @keyframes area-in { from { opacity: 0; transform: translateX(-8px); } }
 .crumb { background: none; border: 0; padding: 2px 4px; margin-right: 2px; font: inherit; font-size: 13px; color: var(--muted); cursor: pointer; border-radius: 4px; white-space: nowrap; }
 .crumb::after { content: "\00a0\203A"; color: var(--faint); }
 .crumb:hover { color: var(--ink); background: var(--hover); }
 @media (max-width: 860px) {
-  .area-panel { left: 0; width: 100vw; border-right: 0; }
+  .area-scrim { left: 0; }
+  .area-panel { top: 0; left: 0; width: 100vw; max-height: none; height: 100%; border: 0; border-radius: 0; }
   /* Close within reach of a thumb, with the tiles above it. */
   .area-head { order: 2; border-bottom: 0; border-top: 1px solid var(--line); padding: 10px 16px calc(10px + env(safe-area-inset-bottom)); }
   .area-head .mini { min-height: 40px; padding: 0 18px; }
@@ -682,21 +695,24 @@ table.sized td, table.sized th { max-width: none; overflow: hidden; text-overflo
   .crumb { display: none; }
 }
 
-/* The wave that washes across when you change company. Its colours come from the theme, as the sign-in sea's do. */
+/* The wave that rolls across when you change company. Its colours come from the theme. */
 .tide { position: fixed; inset: 0; z-index: 100; pointer-events: none; overflow: hidden;
-  --tide-back: color-mix(in srgb, var(--link) 35%, var(--bg)); --tide-mid: color-mix(in srgb, var(--side-on) 65%, var(--link)); --tide-front: var(--side); --tide-ink: var(--side-ink); }
-.tide-water { position: absolute; left: 0; top: 0; width: 100vw; height: 130vh; transform: translateY(100vh); will-change: transform; }
-.tide svg { position: absolute; top: 0; left: 0; width: 200vw; height: 130vh; will-change: transform; }
-.tide-1 { fill: var(--tide-back); }
-.tide-2 { fill: var(--tide-mid); }
-.tide-3 { fill: var(--tide-front); }
-.tide-crest { stroke: color-mix(in srgb, var(--tide-ink) 50%, transparent); stroke-width: 2; vector-effect: non-scaling-stroke; }
-.tide-name { position: absolute; top: 30vh; height: 100vh; left: 0; width: 100vw; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; color: var(--tide-ink); text-align: center; padding: 0 24px; }
-.tide-name span:first-child { font-size: clamp(22px, 4vw, 40px); font-weight: 650; letter-spacing: -.01em; }
-.tide-kind { font-size: 14px; font-weight: 700; padding: 4px 12px; border-radius: 999px; color: #1a1400; background: repeating-linear-gradient(135deg, #F5B700 0 8px, #FFD24D 8px 16px); }
+  --tide-body: var(--side); --tide-face: color-mix(in srgb, var(--side-on) 80%, var(--link)); --tide-foam: color-mix(in srgb, var(--side-ink) 85%, transparent); --tide-froth: color-mix(in srgb, var(--link) 30%, var(--bg)); --tide-ink: var(--side-ink); }
+.tide-water { position: absolute; top: 0; left: 0; width: 300vw; height: 100vh; transform: translateX(-215vw); will-change: transform; }
+.tide-water svg { width: 100%; height: 100%; display: block; }
+.tide-still { position: absolute; inset: 0; background: var(--tide-body); opacity: 0; }
+.tide-body { fill: var(--tide-body); }
+.tide-face { fill: var(--tide-face); }
+.tide-froth { fill: var(--tide-froth); }
+.tide-lip { stroke: var(--tide-foam); stroke-width: 3; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+.tide-streak { stroke: color-mix(in srgb, var(--tide-ink) 10%, transparent); stroke-width: 1.5; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+.tide-card { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; color: var(--tide-ink); text-align: center; padding: 0 24px; opacity: 0; }
+.tide-now { font-size: 13px; font-weight: 600; letter-spacing: .12em; text-transform: uppercase; opacity: .75; }
+.tide-company { font-size: clamp(24px, 4.2vw, 44px); font-weight: 650; letter-spacing: -.01em; line-height: 1.15; }
+.tide-kind { margin-top: 4px; font-size: 14px; font-weight: 700; padding: 4px 12px; border-radius: 999px; color: #1a1400; background: repeating-linear-gradient(135deg, #F5B700 0 8px, #FFD24D 8px 16px); }
 /* Basic stays black and white. */
-[data-skin="basic"] .tide { --tide-back: var(--line-strong); --tide-mid: var(--muted); --tide-front: var(--ink); --tide-ink: var(--bg); }
-[data-skin="basic"][data-theme="dark"] .tide { --tide-back: var(--line-strong); --tide-mid: #3a3a3a; --tide-front: #222222; --tide-ink: var(--ink); }
+[data-skin="basic"] .tide { --tide-body: var(--ink); --tide-face: var(--muted); --tide-foam: var(--bg); --tide-froth: var(--line-strong); --tide-ink: var(--bg); }
+[data-skin="basic"][data-theme="dark"] .tide { --tide-body: #222222; --tide-face: #3a3a3a; --tide-foam: var(--ink); --tide-froth: #555555; --tide-ink: var(--ink); }
 
 /* Small movements that say something changed. Short, never in the way of a click, and none at all with reduced motion.
    A new page settles in; the same page redrawn after a save does not move. */
@@ -708,3 +724,13 @@ dialog[open]::backdrop { animation: fade .13s ease-out; }
 @keyframes fade { from { opacity: 0; } }
 .msg.ok, .msg.error { animation: fade .18s ease-out; }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; } }
+
+/* A bill read from a document: what was filled in is marked until it is created, and the notice says to check it. */
+.read-note { border-color: color-mix(in srgb, var(--link) 45%, var(--line)); }
+.read-note .panel-head { gap: 12px; }
+.read-warn { margin: 0 0 10px; }
+.read-found { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 16px; margin: 0 0 8px; font-size: 13px; }
+.read-found dt { color: var(--muted); }
+.read-found dd { margin: 0; font-variant-numeric: tabular-nums; }
+.field.was-read input, .field.was-read select, .field.was-read .picker-box input { background: color-mix(in srgb, var(--link) 9%, var(--surface)); border-color: color-mix(in srgb, var(--link) 50%, var(--line-strong)); }
+.field.was-read > label::after { content: " \00b7 read"; color: var(--link); font-weight: 600; }

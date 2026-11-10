@@ -35,7 +35,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: psql -h 127.0.0.1 -U ks_owner -d keelson -c "create role ks_app login password 'ci-app' nosuperuser nobypassrls"
-      - run: sudo apt-get update -q && sudo apt-get install -yq libxml2-utils xsltproc
+      - run: sudo apt-get update -q && sudo apt-get install -yq libxml2-utils xsltproc tesseract-ocr tesseract-ocr-eng poppler-utils
       - run: cargo clippy --all-targets --locked -- -D warnings
       # A real directory, so bringing people in from LDAP is tested against the real thing.
       - name: Start a directory

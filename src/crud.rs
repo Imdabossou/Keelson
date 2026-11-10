@@ -486,6 +486,9 @@ fn apply_defaults(r: &Res, ctx: &Ctx, obj: &mut Map<String, Value>) {
             Some("base") => {
                 obj.insert(fld.name.to_string(), json!(ctx.base_currency));
             }
+            Some("in_30_days") => {
+                obj.insert(fld.name.to_string(), json!((chrono::Local::now().date_naive() + chrono::Duration::days(30)).to_string()));
+            }
             // A screen's default holds for API callers too, not just people using the form.
             Some(d) if !matches!(d, "base" | "year_start" | "this_year" | "company_tax" | "tax_year_now" | "tax_month_now") => {
                 let v = match d {

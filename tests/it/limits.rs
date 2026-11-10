@@ -667,3 +667,17 @@ async fn running_it_yourself_has_no_trial_and_no_limit_on_users() {
     assert_eq!(paid.get("/api/me").await["self_hosted"], false);
     assert_eq!(paid.call("POST", "/api/r/customers", Some(json!({"code":"C2","name":"Read only now"}))).await.0, StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn the_menu_is_each_persons_choice_unless_the_company_decides() {
+    let st = state().await;
+    let mut c = company(&st, "GBP").await;
+    assert!(c.get("/api/me").await["menu_style"].is_null(), "tiles until chosen");
+    assert_eq!(c.call("PUT", "/api/auth/menu-style", Some(json!({"style":"list"}))).await.0, StatusCode::OK);
+    assert_eq!(c.get("/api/me").await["menu_style"], "list");
+    assert_eq!(c.call("PUT", "/api/auth/menu-style", Some(json!({"style":"sideways"}))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(c.get("/api/meta").await["menu_style"], "choice");
+    c.post("/api/admin/company", json!({"menu_style":"tiles"})).await;
+    assert_eq!(c.get("/api/meta").await["menu_style"], "tiles", "the company's rule, which the app follows over the person's");
+    assert_eq!(c.call("POST", "/api/admin/company", Some(json!({"menu_style":"sideways"}))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+}

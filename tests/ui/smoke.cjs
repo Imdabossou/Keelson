@@ -213,7 +213,7 @@ async function act(page, label, { dialog = false } = {}) {
   console.log('the menu opens areas as tiles');
 
   // Every page in one list is still there for those who want it, and stays put when a link far down is clicked.
-  await page.evaluate(() => localStorage.setItem('ks-menu', 'list'));
+  await page.evaluate(() => fetch('/api/auth/menu-style', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ style: 'list' }) }));
   await page.goto(BASE + '/#/r/sales_orders');
   await page.reload();
   await page.waitForSelector('.nav');
@@ -227,7 +227,7 @@ async function act(page, label, { dialog = false } = {}) {
   await low.click();
   await page.waitForTimeout(500);
   assert.ok(Math.abs((await page.locator('.nav a', { hasText: 'Email templates' }).first().boundingBox()).y - yBefore) < 1, 'the menu stays where it was scrolled to');
-  await page.evaluate(() => localStorage.removeItem('ks-menu'));
+  await page.evaluate(() => fetch('/api/auth/menu-style', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ style: null }) }));
 
   // Theme override is remembered and does not flash.
   await page.goto(BASE + '/#/settings');
@@ -575,8 +575,8 @@ async function act(page, label, { dialog = false } = {}) {
   const testCo = await page.locator('select[aria-label=Company] option', { hasText: 'Smoke Test Co' }).getAttribute('value');
   await page.selectOption('select[aria-label=Company]', testCo);
   // A wave washes across carrying the company's name, so the change can't go unnoticed, and is soon gone.
-  await page.waitForSelector('.tide .tide-name');
-  assert.ok((await page.locator('.tide-name').innerText()).includes('Smoke Test Co'));
+  await page.waitForSelector('.tide .tide-company');
+  assert.ok((await page.locator('.tide-company').innerText()).includes('Smoke Test Co'));
   await page.waitForSelector('.env-strip');
   await page.waitForFunction(() => !document.querySelector('.tide'));
   assert.ok((await page.locator('#msg').innerText()).includes('You are now in Smoke Test Co'));

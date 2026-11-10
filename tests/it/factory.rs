@@ -34,8 +34,8 @@ async fn an_estimate_prices_as_worked_by_hand_and_becomes_a_quote_and_a_bom() {
     assert_eq!(w.c.act_raw("mfg_estimates", &e, "to_quote", json!({})).await.0, StatusCode::UNPROCESSABLE_ENTITY, "no customer yet");
     w.c.call("PUT", &format!("/api/r/mfg_estimates/{e}"), Some(json!({"party_id":w.customer}))).await;
     let so = w.c.act("mfg_estimates", &e, "to_quote", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
-    let quote = w.c.get(&format!("/api/r/sales_orders/{so}")).await;
-    assert_eq!(quote["order_type"], "quote");
+    let quote = w.c.get(&format!("/api/r/sales_quotes/{so}")).await;
+    assert!(quote["number"].as_str().unwrap().starts_with("Q-"));
     assert_eq!(num(&quote["subtotal"]), d("412.50"), "and the quote agrees");
     assert_eq!(w.c.act_raw("mfg_estimates", &e, "to_quote", json!({})).await.0, StatusCode::UNPROCESSABLE_ENTITY, "not twice");
     assert_eq!(w.c.call("PUT", &format!("/api/r/mfg_estimates/{e}"), Some(json!({"qty":"1"}))).await.0, StatusCode::UNPROCESSABLE_ENTITY, "what was quoted stays");

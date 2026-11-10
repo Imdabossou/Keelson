@@ -32,6 +32,7 @@ mod plan_ahead;
 mod platform;
 mod printing;
 mod privacy;
+mod reader;
 mod tidy;
 mod platform2;
 mod processes;

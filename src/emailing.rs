@@ -34,6 +34,7 @@ pub const RESOURCES: &[(&str, &str)] = &[
     ("ar_invoices", "invoices"),
     ("customers", "statements"),
     ("sales_orders", "sales"),
+    ("sales_quotes", "sales"),
     ("shipments", "sales"),
     ("purchase_orders", "purchasing"),
     ("requisitions", "purchasing"),
