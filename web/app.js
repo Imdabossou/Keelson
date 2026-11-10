@@ -2722,7 +2722,7 @@ function askKeelson() {
   const draw = () => {
     wrap.replaceChildren();
     if (!a.open) {
-      wrap.append(h('button', { type: 'button', class: 'ask-open', 'aria-label': 'Ask Keelson', title: 'Ask Keelson where to find something', onclick: () => { a.open = true; draw(); wrap.querySelector('textarea').focus(); } }, icon('ask'), h('span', {}, 'Ask')));
+      wrap.append(h('button', { type: 'button', class: 'ask-open', 'aria-label': 'Ask Keelson', title: 'Ask Keelson where to find something', onclick: () => { a.open = true; a.opening = true; draw(); wrap.querySelector('textarea').focus(); } }, icon('ask'), h('span', {}, 'Ask')));
       return;
     }
     const box = h('textarea', { rows: 2, maxlength: 500, placeholder: 'Where do I…? How do I…?', 'aria-label': 'Your question', onkeydown: (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } } });
@@ -2753,7 +2753,10 @@ function askKeelson() {
       // Only redrawn if it is still the panel on screen: a page change meanwhile draws it afresh with the answer.
       if (document.body.contains(wrap) && a.open) { draw(); const l = wrap.querySelector('.ask-log'); l.scrollTop = l.scrollHeight; wrap.querySelector('textarea').focus(); }
     };
-    wrap.append(h('section', { class: 'ask-panel', role: 'dialog', 'aria-label': 'Ask Keelson', onkeydown: (e) => { if (e.key === 'Escape') { a.open = false; draw(); wrap.querySelector('.ask-open').focus(); } } },
+    // It slides in when opened, and holds still when it redraws with an answer or on another page.
+    const opening = a.opening;
+    a.opening = false;
+    wrap.append(h('section', { class: 'ask-panel' + (opening ? ' opening' : ''), role: 'dialog', 'aria-label': 'Ask Keelson', onkeydown: (e) => { if (e.key === 'Escape') { a.open = false; draw(); wrap.querySelector('.ask-open').focus(); } } },
       h('div', { class: 'ask-head' }, h('span', { class: 'area-mark' }, icon('ask')), h('div', { class: 'area-name' }, h('h2', {}, 'Ask Keelson'), h('div', { class: 'when' }, 'Suggests pages. It never changes anything.')),
         h('button', { type: 'button', class: 'mini', onclick: () => { a.open = false; draw(); } }, 'Close')),
       log,
