@@ -703,7 +703,13 @@ function shell(content, { title, tag, actions, back }) {
   const cur = location.hash || '#/';
   const m = state.meta;
   const side = h('aside', { class: 'side', id: 'side' });
-  const search = h('input', { type: 'search', placeholder: 'Find a screen', 'aria-label': 'Find a screen' });
+  // Never a login field, whatever a browser or password manager guesses from a password box elsewhere on the page.
+  const search = h('input', { type: 'search', name: 'find-a-screen', autocomplete: 'off', placeholder: 'Find a screen', 'aria-label': 'Find a screen', 'data-1p-ignore': 'true', 'data-lpignore': 'true', 'data-form-type': 'other' });
+  // Only what the person puts in counts: typing, pasting, dictating or dropping text all come with beforeinput, which a
+  // browser filling the box by itself doesn't send. Its text is cleared before it can hide the menu.
+  let typed = false;
+  search.addEventListener('beforeinput', () => { typed = true; });
+  search.addEventListener('keydown', () => { typed = true; });
   const nav = h('nav', { class: 'nav', 'aria-label': 'Main' });
   const drawNav = () => {
     nav.replaceChildren();
@@ -751,6 +757,7 @@ function shell(content, { title, tag, actions, back }) {
   // Typing also finds records: an invoice number or a customer's name goes straight there.
   let finding;
   search.addEventListener('input', () => {
+    if (!typed) { search.value = ''; return; }
     drawNav();
     clearTimeout(finding);
     const term = search.value.trim();
@@ -3532,16 +3539,18 @@ function settingsScreen() {
   const panels = [];
   const pw = { current: '', new: '' };
   panels.push(h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Your account')), h('div', { class: 'panel-body' },
-    h('div', { class: 'form-grid' },
+    // A form with its own username field, so a browser's password manager fills that, never the menu's search box.
+    h('form', { class: 'form-grid', autocomplete: 'on', onsubmit: (e) => e.preventDefault() },
+      h('input', { type: 'text', name: 'username', autocomplete: 'username', value: state.me.email, readonly: true, hidden: true, tabindex: '-1', 'aria-hidden': 'true' }),
       h('div', { class: 'field' }, h('label', {}, 'Appearance'), themeControl()),
       h('div', { class: 'field' }, h('label', {}, 'Menu'), menuControl()),
       h('div', { class: 'field' }, h('label', {}, 'Animations'), motionControl()),
       h('div', { class: 'field' }, h('label', {}, 'Email'), h('div', { class: 'value' }, state.me.email)),
       field({ name: 'current', label: 'Current password', kind: 'text' }, pw, false),
       field({ name: 'new', label: 'New password', kind: 'text' }, pw, false),
-      h('div', { class: 'field' }, h('label', {}, ' '), h('button', { onclick: guard(async () => { await api('POST', '/auth/password', pw); setMsg('Password changed. Other devices are signed out.', 'ok'); }) }, 'Change password')))
+      h('div', { class: 'field' }, h('label', {}, ' '), h('button', { type: 'button', onclick: guard(async () => { await api('POST', '/auth/password', pw); setMsg('Password changed. Other devices are signed out.', 'ok'); }) }, 'Change password')))
   )));
-  panels[0].querySelectorAll('input[aria-label$="password"]').forEach((i) => { i.type = 'password'; i.autocomplete = 'off'; });
+  panels[0].querySelectorAll('input[aria-label$="password"]').forEach((i) => { i.type = 'password'; i.autocomplete = i.getAttribute('aria-label') === 'Current password' ? 'current-password' : 'new-password'; });
   if (!state.me.sso) panels.push(twoFactorPanel(), signInsPanel());
   if (t) {
     panels.push(h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Company')), h('div', { class: 'panel-body' }, h('div', { class: 'form-grid' },

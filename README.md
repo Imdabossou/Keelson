@@ -132,26 +132,34 @@ do it. It is off unless you add it, and it runs on your own machine: nothing is 
   so a wrong answer costs a click, never data.
 - **Nothing is stored.** The audit trail notes that it was used, never what was asked.
 
-To add it, set `AI_URL=http://ai:8080` and `AI_KEY` (make one with `openssl rand -hex 32`) in `.env`, then start with
-the `ai` profile:
+To add it, run the setup script from the Keelson folder, then start as usual:
 
 ```sh
-docker compose --profile ai up -d
+sh deploy/ai-setup.sh
+docker compose up -d
 ```
 
-That adds llama.cpp, running on the graphics card through Vulkan (AMD and Intel; for NVIDIA, use its CUDA image
-instead). It has no port of its own: only Keelson can reach it, and it wants the key too. No model is downloaded yet.
-In Keelson, go to Administration, Assistant, download a model and switch it on for the company. Each file is checked
-against the one Keelson was tested with before it is used.
+The script finds the graphics card and picks the engine to match: llama.cpp with CUDA for NVIDIA (which needs the
+[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)),
+or with Vulkan for AMD and Intel. It checks the card has 8 GB of memory, because the whole model has to sit on it:
+Keelson never runs it on the processor, and the engine is set to refuse to load rather than spill over. It then writes
+`COMPOSE_PROFILES`, `AI_URL` and a new `AI_KEY` into `.env`. The engine has no port of its own: only Keelson can reach
+it, and it wants the key too. No model is downloaded yet. In Keelson, go to Administration, Assistant, download the
+model and switch it on for the company. The file is checked against the one Keelson was tested with before it is used.
 
-| Model | Download | Right page among its links | Right page first | Median answer |
+The model is Qwen3.5 9B, 5.6 GB, chosen against Qwen3.5 4B, Granite 4.2 8B and Ministral 3 8B on the 100 questions in
+`tests/ai/questions.json`, run on an RX 7600M XT with `cargo run --bin ai-eval`:
+
+| | Right page among its links | Right page first | Out of scope handled | Median answer |
 |---|---|---|---|---|
-| Qwen3.5 9B, for an 8 GB graphics card | 5.6 GB | 99% | 93% | 3.7 s |
-| Qwen3.5 4B, for 4 to 6 GB, or the processor | 2.7 GB | 92% | 87% | 2.1 s |
+| Qwen3.5 9B | 99% | 93% | 10 of 10 | 3.7 s |
 
-Measured against the 100 questions in `tests/ai/questions.json` on an RX 7600M XT. Run them yourself with
-`cargo run --bin ai-eval`. The engine frees the graphics card after 15 minutes without a question and loads the model
-again on the next, which takes a few seconds. Remove a model's file from the same page to get the space back.
+All 33 of its layers, the context and the working space are on the card: 5.6 GB with an 8,192-token context, against
+1,653 tokens for the largest prompt in testing; Keelson keeps prompts well under that whatever is asked. Only the
+model's word table, used to read in the question, sits in system memory, as llama.cpp does for every model. The engine
+frees the card after 15 minutes without a question and loads the model again on the next, which takes a few seconds.
+Remove the model's file from the same page to get the space back. CUDA has been set up from llama.cpp's own image but
+not yet tried on an NVIDIA card.
 
 ## Running it as a service
 

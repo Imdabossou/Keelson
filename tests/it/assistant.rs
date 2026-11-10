@@ -75,7 +75,7 @@ async fn the_assistant_only_ever_links_pages_the_person_can_open() {
     // Only staff, and nothing about the model files unless this is someone's own server.
     let s = w.c.get("/api/admin/assistant").await;
     assert_eq!(s["manage"], false);
-    assert_eq!(w.c.call("POST", "/api/admin/assistant/download", Some(json!({"model":"qwen3.5-4b"}))).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(w.c.call("POST", "/api/admin/assistant/download", Some(json!({"model":"qwen3.5-9b"}))).await.0, StatusCode::FORBIDDEN);
     assert_eq!(seller.call("PUT", "/api/admin/assistant", Some(json!({"on":false}))).await.0, StatusCode::FORBIDDEN);
     assert_eq!(w.c.call("POST", "/api/assistant", Some(json!({"question":"x".repeat(600)}))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
 
