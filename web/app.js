@@ -534,6 +534,7 @@ const ICONS = {
   reports: ['M4 20h16', 'M7 20v-6', 'M12 20V5', 'M17 20v-9'],
   approvals: ['M12 3l7 3v5.5c0 4.5-3 7.5-7 9.5-4-2-7-5-7-9.5V6z', 'M8.8 12l2.3 2.3 4.2-4.6'],
   expenses: ['M6 3v18l2-1.3 2 1.3 2-1.3 2 1.3 2-1.3 2 1.3V3l-2 1.3L14 3l-2 1.3L10 3 8 4.3z', 'M9.5 9h5', 'M9.5 13h5'],
+  ask: ['M5 5h14a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-8l-4 3.5V16H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z', 'M9.5 9a2.5 2.5 0 1 1 3.2 2.4c-.5.2-.7.6-.7 1.1', 'M12 14.2h.01'],
   admin: ['M4 7h9', 'M17 7h3', 'M15 5a2 2 0 1 1 0 4 2 2 0 0 1 0-4', 'M4 17h3', 'M11 17h9', 'M9 15a2 2 0 1 1 0 4 2 2 0 0 1 0-4'],
 };
 const icon = (name) => svg('0 0 24 24', (ICONS[name] || []).map((d) => [d]), { class: 'nav-icon', 'aria-hidden': 'true', 'stroke-width': '1.7', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' });
@@ -596,7 +597,7 @@ function menuSections(m, term = '') {
     if (mod.key === 'inventory' && !off.has('inventory') && can('inventory.read')) { tool('#/scan', 'Scan'); tool('#/pick', 'Pick'); tool('#/put-away', 'Put away'); }
     if (mod.key === 'service' && !off.has('service') && can('service.read')) tool('#/board', 'Technicians\u2019 board');
     if (mod.key === 'sales' && !off.has('sales') && can('sales.post')) tool('#/pos', 'Till');
-    if (mod.key === 'admin' && can('admin.read')) { tool('#/users', 'Users'); tool('#/identity', 'Sign-in and directory'); tool('#/email-accounts', 'Email accounts'); tool('#/themes', 'Themes'); tool('#/companies', 'Companies and access'); tool('#/system', 'System monitor'); }
+    if (mod.key === 'admin' && can('admin.read')) { tool('#/users', 'Users'); tool('#/identity', 'Sign-in and directory'); tool('#/email-accounts', 'Email accounts'); tool('#/themes', 'Themes'); tool('#/companies', 'Companies and access'); tool('#/assistant', 'Assistant'); tool('#/system', 'System monitor'); }
     if (mod.key === 'admin' && can('admin.write')) tool('#/opening', 'Opening balances');
     const isWork = (r) => r.fields.some((x) => x.name === 'number');
     const page = (r) => ({ href: `#/r/${r.name}`, label: r.title });
@@ -787,6 +788,7 @@ function shell(content, { title, tag, actions, back }) {
       h('div', { class: 'bar-actions' }, actions || [])),
     h('div', { id: 'msg', class: 'msg', role: 'status' }));
   const main = h('main', { class: 'main' }, bar, h('div', { class: 'content' }, content));
+  const ask = askKeelson();
   main.addEventListener('click', (e) => { if (!e.target.closest('.menu-btn')) side.classList.remove('open'); });
   // The page changes and the menu is drawn afresh, but it stays where it was scrolled to.
   const oldNav = document.querySelector('.nav');
@@ -801,7 +803,7 @@ function shell(content, { title, tag, actions, back }) {
   // Some panels fill in a moment later, so the page holds its height until they have, and stays put.
   const oldContent = samePage ? document.querySelector('.main .content') : null;
   const heldHeight = oldContent ? oldContent.offsetHeight : 0;
-  $app.replaceChildren(h('div', { class: 'shell' }, side, main));
+  $app.replaceChildren(h('div', { class: 'shell' }, side, main, ask));
   nav.scrollTop = navTop;
   if (!samePage) main.querySelector('.content').classList.add('arrive');
   // A message that belongs to the page just arrived at, from the step that led here.
@@ -2709,6 +2711,98 @@ async function themeMaker(which, from) {
   shell(body, { title: isNew ? 'New theme' : theme.name, back: '#/themes', actions: [save] });
 }
 
+// ---------- Ask Keelson
+// A side panel that answers "where do I..." with links to pages this person can open. It can't change anything, and it
+// stays open, with what was asked, while they follow its links. Nothing is kept once they sign out or close the tab.
+function askKeelson() {
+  if (!state.meta || !(state.meta.features || {}).assistant) return null;
+  state.ask ??= { open: false, log: [] };
+  const a = state.ask;
+  const wrap = h('div', { class: 'ask' });
+  const draw = () => {
+    wrap.replaceChildren();
+    if (!a.open) {
+      wrap.append(h('button', { type: 'button', class: 'ask-open', 'aria-label': 'Ask Keelson', title: 'Ask Keelson where to find something', onclick: () => { a.open = true; draw(); wrap.querySelector('textarea').focus(); } }, icon('ask'), h('span', {}, 'Ask')));
+      return;
+    }
+    const box = h('textarea', { rows: 2, maxlength: 500, placeholder: 'Where do I…? How do I…?', 'aria-label': 'Your question', onkeydown: (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } } });
+    const log = h('div', { class: 'ask-log', 'aria-live': 'polite' });
+    const entry = (x) => h('div', { class: 'ask-turn' },
+      h('div', { class: 'ask-q' }, x.q),
+      x.waiting ? h('div', { class: 'ask-a ask-wait' }, 'Looking…')
+        : x.error ? h('div', { class: 'ask-a ask-error' }, x.error)
+        : h('div', { class: 'ask-a' }, h('p', {}, x.answer),
+          x.links.length ? h('div', { class: 'ask-links' }, x.links.map((l) => h('a', { class: 'btn', href: l.href, onclick: () => { if (matchMedia('(max-width: 860px)').matches) { a.open = false; } } }, l.title, h('span', { class: 'ask-area' }, l.area)))) : null,
+          x.sure ? null : h('p', { class: 'when' }, 'Not sure about this one. Check it, or ask your administrator.')));
+    if (!a.log.length) {
+      log.append(h('div', { class: 'ask-empty' }, h('p', {}, 'Ask where to find something or how to do it, in your own words.'),
+        ['How do I pay a supplier?', 'Where do I see who owes us money?', 'How do I do a stocktake?'].map((q) => h('button', { type: 'button', class: 'link', onclick: () => { box.value = q; send(); } }, q))));
+    } else a.log.forEach((x) => log.append(entry(x)));
+    const send = async () => {
+      const q = box.value.trim();
+      if (!q || a.log.some((x) => x.waiting)) return;
+      const x = { q, waiting: true };
+      a.log.push(x);
+      if (a.log.length > 20) a.log.shift();
+      box.value = '';
+      draw();
+      try {
+        Object.assign(x, await api('POST', '/assistant', { question: q, page: (location.hash || '#/').split('?')[0] }));
+      } catch (e) { x.error = e.message; }
+      x.waiting = false;
+      // Only redrawn if it is still the panel on screen: a page change meanwhile draws it afresh with the answer.
+      if (document.body.contains(wrap) && a.open) { draw(); const l = wrap.querySelector('.ask-log'); l.scrollTop = l.scrollHeight; wrap.querySelector('textarea').focus(); }
+    };
+    wrap.append(h('section', { class: 'ask-panel', role: 'dialog', 'aria-label': 'Ask Keelson', onkeydown: (e) => { if (e.key === 'Escape') { a.open = false; draw(); wrap.querySelector('.ask-open').focus(); } } },
+      h('div', { class: 'ask-head' }, h('span', { class: 'area-mark' }, icon('ask')), h('div', { class: 'area-name' }, h('h2', {}, 'Ask Keelson'), h('div', { class: 'when' }, 'Suggests pages. It never changes anything.')),
+        h('button', { type: 'button', class: 'mini', onclick: () => { a.open = false; draw(); } }, 'Close')),
+      log,
+      h('div', { class: 'ask-foot' }, box, h('button', { type: 'button', class: 'primary', onclick: send }, 'Ask'))));
+    requestAnimationFrame(() => { log.scrollTop = log.scrollHeight; });
+  };
+  draw();
+  return wrap;
+}
+
+// The assistant's settings: the engine on this server, the model it uses, and whether this company has it on.
+async function assistantScreen() {
+  const started = renderToken;
+  const d = await api('GET', '/admin/assistant');
+  if (started !== renderToken) return;
+  const gb = (b) => `${(b / 1e9).toFixed(1)} GB`;
+  const write = can('admin.write');
+  const panels = [h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Ask Keelson')), h('div', { class: 'panel-body' },
+    h('p', {}, 'An assistant that answers questions like “how do I pay a supplier?” with links to the right pages. It runs on this server, so questions never leave it. It only knows the pages each person’s role can open, it never sees records, and it can’t change anything.'),
+    d.configured ? h('div', { class: 'col-pick' }, h('span', { class: 'col-name' }, h('input', { type: 'checkbox', id: 'assistant-on', checked: d.on, disabled: !write || (!d.chosen && !d.on), onchange: guard(async (e) => {
+      await api('PUT', '/admin/assistant', { on: e.target.checked });
+      await loadSession();
+      await render();
+      setMsg(e.target.checked ? 'Ask Keelson is on for everyone here.' : 'Ask Keelson is off.', 'ok');
+    }) }), h('label', { for: 'assistant-on' }, 'On for everyone in this company'))) : null,
+    !d.configured ? h('p', { class: 'when' }, 'This server has no model engine yet. Whoever runs it can add one: see “The assistant” in the README.') :
+      h('p', { class: 'when' }, d.engine ? 'The engine on this server is running.' : 'The engine isn’t answering. Check the ai service is running.'),
+    d.configured && !d.keyed ? h('p', { class: 'read-warn' }, 'The engine has no key, so anything that can reach it could use it. Set AI_KEY in .env and restart.') : null))];
+  if (d.configured) {
+    const busy = d.models.some((m) => m.download && !m.download.error);
+    panels.push(h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Model')), h('div', { class: 'table-wrap' }, h('table', {},
+      h('thead', {}, h('tr', {}, h('th', {}, 'Model'), h('th', {}, 'Good for'), h('th', { class: 'n' }, 'Size'), h('th', {}, 'Here'), d.manage ? h('th', {}) : null)),
+      h('tbody', {}, d.models.map((m) => {
+        const dl = m.download;
+        const here = dl && !dl.error ? `Downloading, ${Math.floor((100 * dl.done) / dl.total)}%` : dl && dl.error ? dl.error : m.present ? (d.chosen === m.key ? 'In use' : 'Downloaded') : 'Not downloaded';
+        return h('tr', {}, h('td', {}, m.name), h('td', {}, m.needs), h('td', { class: 'n' }, gb(m.bytes)), h('td', {}, here),
+          d.manage ? h('td', { class: 'n' },
+            !m.present && !(dl && !dl.error) ? h('button', { class: 'mini', onclick: guard(async () => { await api('POST', '/admin/assistant/download', { model: m.key }); await render(); }) }, 'Download') : null,
+            m.present && d.chosen !== m.key ? h('button', { class: 'mini', onclick: guard(async () => { await api('POST', '/admin/assistant/choose', { model: m.key }); await render(); }) }, 'Use this') : null,
+            m.present ? h('button', { class: 'mini', onclick: guard(async () => {
+              if (!confirm(`Remove ${m.name}? Its ${gb(m.bytes)} file is deleted; it can be downloaded again.`)) return;
+              await api('DELETE', `/admin/assistant/models/${m.key}`); await render();
+            }) }, 'Remove') : null) : null);
+      })))), h('p', { class: 'doc-note' }, d.manage ? 'Each file is checked against the one Keelson was tested with before it is used. Nothing is downloaded until you choose to.' : 'Models are managed by whoever runs this server.')));
+    if (busy) setTimeout(() => { if (location.hash === '#/assistant') render(); }, 2000);
+  }
+  shell(panels, { title: 'Assistant' });
+}
+
 async function systemScreen() {
   const started = renderToken;
   const [d, signIns] = await Promise.all([api('GET', '/system/status'), api('GET', '/system/sessions')]);
@@ -3783,6 +3877,7 @@ async function render() {
     if (seg[0] === 'themes') return await (seg[1] ? themeMaker(seg[1], seg[2]) : themesScreen());
     if (seg[0] === 'email-accounts') return await emailAccountsScreen();
     if (seg[0] === 'system') return await systemScreen();
+    if (seg[0] === 'assistant') return await assistantScreen();
     if (seg[0] === 'designer') return await designerScreen(seg[1]);
     if (seg[0] === 'report') return reportScreen(seg[1], query);
     if (seg[0] === 'print') return await printView(seg[1], seg[2]);

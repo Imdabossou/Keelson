@@ -33,6 +33,7 @@ mod platform;
 mod printing;
 mod privacy;
 mod reader;
+mod assistant;
 mod tidy;
 mod platform2;
 mod processes;

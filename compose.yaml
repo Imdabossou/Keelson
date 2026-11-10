@@ -44,11 +44,40 @@ services:
       GOCARDLESS_SECRET_ID: ${GOCARDLESS_SECRET_ID:-}
       GOCARDLESS_SECRET_KEY: ${GOCARDLESS_SECRET_KEY:-}
       MAIL_FROM: ${MAIL_FROM:-}
+      # Ask Keelson. Left empty, there is no assistant. See "The assistant" in the README.
+      AI_URL: ${AI_URL:-}
+      AI_KEY: ${AI_KEY:-}
+      AI_MODELS_DIR: /models
     ports:
       - "127.0.0.1:${PORT:-8080}:8080"
+    volumes:
+      # Empty unless a model is downloaded from Administration, Assistant.
+      - models:/models
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  # Optional: the model engine for Ask Keelson, llama.cpp on the graphics card through Vulkan. Only runs when asked for:
+  #   docker compose --profile ai up -d
+  # It has no port of its own: only Keelson, on this stack's network, can reach it, and it wants AI_KEY as well.
+  ai:
+    profiles: [ai]
+    image: ghcr.io/ggml-org/llama.cpp:server-vulkan-b11429@sha256:cf254eed909277abed1d33d6342ead0fd945c0247671f0bd45934c64408306c0
+    restart: unless-stopped
+    command: ["--models-preset", "/presets.ini", "--models-max", "1", "--host", "0.0.0.0", "--port", "8080",
+              "-ngl", "99", "-c", "8192", "-np", "1", "--cache-ram", "0", "--load-mode", "none",
+              "--jinja", "-fa", "on", "--no-webui", "--sleep-idle-seconds", "900"]
+    environment:
+      LLAMA_API_KEY: ${AI_KEY:-}
+    devices:
+      - /dev/dri:/dev/dri
+    volumes:
+      - models:/models:ro
+      - ./deploy/ai-models.ini:/presets.ini:ro
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
 
 volumes:
   db:
+  models:

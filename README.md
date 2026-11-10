@@ -115,10 +115,43 @@ set `SECURE_COOKIES=true`, and set `PUBLIC_ORIGIN` to that address.
 | `HMRC_*` | Optional VAT filing: client id and secret. Uses HMRC's sandbox unless `HMRC_API_BASE` is set |
 | `GOCARDLESS_*` | Optional bank feeds. Statement files and the feed API work without it |
 | `ALLOW_PRIVATE_URLS` | Default `false`. Lets single sign-on reach private network addresses. Only for closed deployments |
+| `AI_URL`, `AI_KEY` | Optional Ask Keelson: the model engine's address and the key it wants. See below |
 
 ## Running it for yourself
 
 The compose file sets `SELF_HOSTED=true`, so there are no plans, trial or limit on users, and no billing screens. It is small: the server used about 25 MB of memory in testing, and PostgreSQL is the larger part. To stop strangers creating companies on your server, set `ALLOW_SIGNUP=false` once yours exists.
+
+## The assistant
+
+Ask Keelson answers questions like "how do I pay a supplier?" in a panel beside any page, with links to the pages that
+do it. It is off unless you add it, and it runs on your own machine: nothing is sent anywhere.
+
+- **It can't change anything.** It never saves, posts, approves or deletes. It only suggests pages.
+- **It only knows what each person may see.** It is told about the screens that person's role can open, and nothing
+  else. It never sees records. The model has to answer with page ids from that list, and the server checks them again,
+  so a wrong answer costs a click, never data.
+- **Nothing is stored.** The audit trail notes that it was used, never what was asked.
+
+To add it, set `AI_URL=http://ai:8080` and `AI_KEY` (make one with `openssl rand -hex 32`) in `.env`, then start with
+the `ai` profile:
+
+```sh
+docker compose --profile ai up -d
+```
+
+That adds llama.cpp, running on the graphics card through Vulkan (AMD and Intel; for NVIDIA, use its CUDA image
+instead). It has no port of its own: only Keelson can reach it, and it wants the key too. No model is downloaded yet.
+In Keelson, go to Administration, Assistant, download a model and switch it on for the company. Each file is checked
+against the one Keelson was tested with before it is used.
+
+| Model | Download | Right page among its links | Right page first | Median answer |
+|---|---|---|---|---|
+| Qwen3.5 9B, for an 8 GB graphics card | 5.6 GB | 99% | 93% | 3.7 s |
+| Qwen3.5 4B, for 4 to 6 GB, or the processor | 2.7 GB | 92% | 87% | 2.1 s |
+
+Measured against the 100 questions in `tests/ai/questions.json` on an RX 7600M XT. Run them yourself with
+`cargo run --bin ai-eval`. The engine frees the graphics card after 15 minutes without a question and loads the model
+again on the next, which takes a few seconds. Remove a model's file from the same page to get the space back.
 
 ## Running it as a service
 
@@ -193,6 +226,7 @@ What a business moving from a mature ERP would still miss:
 - **Construction Industry Scheme.** Deductions, return figures and statements are built. The return is not filed electronically: it has to be keyed into HMRC's service. Rates are 20% and 30% in the code, and deductions round to the penny because HMRC's guide states no other rule. An accountant should check this, and tax received as a subcontractor is not handled.
 - **VAT cash accounting.** VAT follows payments, and retentions wait until the retained money is paid. HMRC's other scheme rules, such as the turnover limits, are not checked.
 - **Holiday and hours.** Holiday pay for anyone paid by the hour uses their average over the latest year of pay, including all overtime, and a request is paid whole in the run its first day falls in. Whether overtime is regular is a judgement left to the company. Part-year shares follow GOV.UK's starter examples, and a leaver's final figure is a starting point to check. Overtime has to be marked on the time entry or keyed on the run: no weekly threshold works it out.
+- **Ask Keelson.** Only answers where to go and how: it can't look up figures or records yet, and it only knows Keelson's own pages and the short guides in `docs/help`. Scored on 100 written questions, not on real people's questions. Answers on the processor are slow.
 - **Reading bills.** Done on the server with Tesseract and Poppler, so documents never leave it. It reads English and UK layouts, puts the whole amount before tax on one line rather than copying each line of the bill, and reads only the first two pages of a scan. It was tested on drawn sample bills, a clean scan and a blurred photo, not on a pile of real ones. Everything it fills in is marked for checking, and nothing is saved until a person creates the bill.
 - **Printing.** The print agent has been tested with stand-in print commands, not real printers. Its PC needs a print command that takes a PDF: `lp` on Linux and macOS, and something like SumatraPDF on Windows.
 - **Email accounts.** Sending from Microsoft 365 or Google follows their published API documents and has been tested against a stand-in, never a real account, and SMTP against a stand-in server without encryption. Live SMTP requires TLS and hasn't been tried. A company needs its own app registered with Microsoft or Google. Attachment size limits are the provider's, and a refusal shows as an error. Emails are plain text. Someone asking for their own password reset gets it from the server's address, because the app doesn't yet know which company they're in.

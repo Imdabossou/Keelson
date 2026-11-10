@@ -1,0 +1,5 @@
+# Companies, test companies and the look
+pages: page:companies page:themes page:settings page:group
+
+Companies and access lists your companies: start a new one, make a test company, or copy this company into a test one to try changes on real figures. Test companies say so on every screen and send nothing out.
+Themes sets the company's colours and sign-in screen. In Settings each person chooses light or dark, the menu layout and whether there are animations. Group accounts and intercompany combines several companies' figures.
