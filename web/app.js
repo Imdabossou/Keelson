@@ -2315,19 +2315,20 @@ async function arriveIn(to) {
 // One breaking wave, seen from the side, that rolls in from the left. Drawn 300% of the screen wide: the gentle back of
 // the wave, then 100% of solid water that covers the screen, then the steep face with its lip curling over ahead of it.
 function breaker() {
-  const body = 'M0 1000C380 1000 560 -40 900 -40L1880 -40C1990 -40 2090 10 2150 110C2185 170 2170 235 2110 250C2060 262 2010 228 1990 190'
-    + 'C1955 300 1925 430 1925 600C1925 760 1950 900 1985 1000Z';
-  const face = 'M1880 -40C1990 -40 2090 10 2150 110C2185 170 2170 235 2110 250C2060 262 2010 228 1990 190C1960 290 1945 400 1945 520'
-    + 'C1905 420 1880 300 1870 160C1862 70 1860 10 1880 -40Z';
-  const lip = 'M1890 -30C2000 -25 2095 30 2140 115C2166 165 2152 220 2108 236';
-  const froth = 'M1890 1000C1900 940 1930 900 1975 905C2010 860 2060 870 2075 915C2110 905 2140 940 2130 1000Z';
-  const streaks = [180, 330, 470, 640, 790, 900].map((y, i) => [`M${300 + i * 40} ${y}L${1700 - i * 30} ${y}`, { class: 'tide-streak' }]);
+  // The water, with the crest curling forward over a solid face, and nothing showing through underneath it.
+  const body = 'M0 1000C380 1000 560 -40 900 -40L1850 -40C1990 -40 2100 20 2150 120C2175 170 2160 215 2120 228'
+    + 'C2070 245 2030 300 2005 400C1985 500 1978 640 1985 780C1990 880 2000 950 2010 1000Z';
+  // A lighter band down the face, where the light comes through the water.
+  const face = 'M1880 -38C1995 -30 2095 30 2140 120C2160 165 2148 205 2118 214C2068 232 2024 290 1998 392C1978 492 1970 640 1977 780'
+    + 'C1981 870 1990 945 2000 1000L1945 1000C1932 900 1925 780 1930 640C1936 470 1975 330 2040 250C2075 205 2080 160 2050 110C2010 45 1950 -10 1880 -38Z';
+  const crest = 'M1860 -36C1995 -30 2100 25 2146 120C2168 168 2152 212 2116 224';
+  const foamAt = [1918, 1956, 1994, 2032, 2068];
+  const foam = 'M1890 1000' + foamAt.map((x, i) => `Q${x} ${958 - (i % 2) * 14} ${x + 38} ${975 - (i % 3) * 6}`).join('') + 'L2106 1000Z';
   return svg('0 0 3000 1000', [
     [body, { class: 'tide-body', stroke: 'none' }],
     [face, { class: 'tide-face', stroke: 'none' }],
-    ...streaks,
-    [lip, { class: 'tide-lip' }],
-    [froth, { class: 'tide-froth', stroke: 'none' }],
+    [crest, { class: 'tide-lip' }],
+    [foam, { class: 'tide-froth', stroke: 'none' }],
   ], { preserveAspectRatio: 'none' });
 }
 async function tideWash(to, work, redraw) {
