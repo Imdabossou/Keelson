@@ -738,3 +738,18 @@ dialog[open]::backdrop { animation: fade .13s ease-out; }
 .read-found dd { margin: 0; font-variant-numeric: tabular-nums; }
 .field.was-read input, .field.was-read select, .field.was-read .picker-box input { background: color-mix(in srgb, var(--link) 9%, var(--surface)); border-color: color-mix(in srgb, var(--link) 50%, var(--line-strong)); }
 .field.was-read > label::after { content: " \00b7 read"; color: var(--link); font-weight: 600; }
+
+/* Between sign-in steps: the card resizes in place, its old step slides out and the new one in. The name and the sea
+   are held still, and the page around them changes at once. */
+.auth-box .wordmark { view-transition-name: auth-mark; }
+.auth-box .panel { view-transition-name: auth-card; }
+.auth-box .auth-alt { view-transition-name: auth-alt; }
+::view-transition-old(root) { display: none; }
+::view-transition-new(root) { animation: none; }
+::view-transition-group(auth-card), ::view-transition-group(auth-alt) { animation-duration: .36s; animation-timing-function: cubic-bezier(.3, .7, .3, 1); }
+::view-transition-image-pair(auth-card) { overflow: clip; border-radius: var(--r2); }
+::view-transition-old(auth-card), ::view-transition-new(auth-card) { height: 100%; width: 100%; object-fit: none; object-position: top center; }
+::view-transition-old(auth-card) { animation: auth-step-out .2s ease-in both; }
+::view-transition-new(auth-card) { animation: auth-step-in .3s .08s cubic-bezier(.2, .7, .3, 1) both; }
+@keyframes auth-step-out { to { opacity: 0; transform: translateX(-28px); } }
+@keyframes auth-step-in { from { opacity: 0; transform: translateX(28px); } }
