@@ -721,7 +721,8 @@ table.sized td, table.sized th { max-width: none; overflow: hidden; text-overflo
 /* Small movements that say something changed. Short, never in the way of a click, and none at all with reduced motion.
    A new page settles in; the same page redrawn after a save does not move. */
 .content.arrive { animation: arrive .16s ease-out; }
-@keyframes arrive { from { opacity: .35; transform: translateY(4px); } }
+/* A fade only: nothing moves, so nothing on the page is ever somewhere else for a moment. */
+@keyframes arrive { from { opacity: .35; } }
 dialog[open] { animation: pop .13s ease-out; }
 dialog[open]::backdrop { animation: fade .13s ease-out; }
 @keyframes pop { from { opacity: 0; transform: scale(.98); } }
