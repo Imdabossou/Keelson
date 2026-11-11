@@ -218,6 +218,109 @@ pub async fn record_job(c: &mut PgConnection, kind: &str, name: &str, outcome: s
     Ok(())
 }
 
+// ---------- the machine itself
+
+fn read(path: &str) -> Option<String> {
+    std::fs::read_to_string(path).ok()
+}
+
+fn number(path: &str) -> Option<u64> {
+    read(path)?.trim().parse().ok()
+}
+
+/// The machine's CPU, as busy and idle time since it started.
+fn cpu_times() -> Option<(u64, u64)> {
+    let line = read("/proc/stat")?.lines().next()?.to_string();
+    let v: Vec<u64> = line.split_whitespace().skip(1).filter_map(|x| x.parse().ok()).collect();
+    let idle = v.get(3)? + v.get(4).unwrap_or(&0);
+    Some((v.iter().take(8).sum(), idle))
+}
+
+fn meminfo(key: &str, text: &str) -> Option<u64> {
+    text.lines().find(|l| l.starts_with(key))?.split_whitespace().nth(1)?.parse::<u64>().ok().map(|kb| kb * 1024)
+}
+
+fn disk(path: &str) -> Option<(u64, u64)> {
+    let c = std::ffi::CString::new(path).ok()?;
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid C string and a zeroed struct for the kernel to fill.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
+        return None;
+    }
+    let block = s.f_frsize as u64;
+    Some((s.f_blocks as u64 * block, s.f_bavail as u64 * block))
+}
+
+/// Each graphics card the kernel describes. AMD cards report their memory, how busy they are, heat and power; NVIDIA's
+/// driver keeps those to its own tools, so an NVIDIA card is listed without them.
+fn cards() -> Vec<Value> {
+    let mut out = vec![];
+    let Ok(dir) = std::fs::read_dir("/sys/class/drm") else { return out };
+    let mut names: Vec<String> = dir.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("card") && n[4..].chars().all(|c| c.is_ascii_digit())).collect();
+    names.sort();
+    for n in names {
+        let d = format!("/sys/class/drm/{n}/device");
+        let vendor = read(&format!("{d}/vendor")).unwrap_or_default();
+        let maker = match vendor.trim() {
+            "0x1002" => "AMD",
+            "0x10de" => "NVIDIA",
+            "0x8086" => "Intel",
+            _ => continue,
+        };
+        let total = number(&format!("{d}/mem_info_vram_total"));
+        let hwmon = std::fs::read_dir(format!("{d}/hwmon")).ok().and_then(|mut r| r.next()).and_then(|e| e.ok()).map(|e| e.path().to_string_lossy().into_owned());
+        let hw = |f: &str| hwmon.as_ref().and_then(|h| number(&format!("{h}/{f}")));
+        out.push(json!({
+            "maker": maker,
+            // A card with under 2 GB of its own is the processor's built-in graphics, borrowing system memory.
+            "built_in": total.is_some_and(|t| t < 2 << 30),
+            "memory_total": total,
+            "memory_used": number(&format!("{d}/mem_info_vram_used")),
+            "busy": number(&format!("{d}/gpu_busy_percent")),
+            "temperature": hw("temp1_input").map(|m| m / 1000),
+            "watts": hw("power1_average").or_else(|| hw("power1_input")).map(|u| (u as f64 / 1e6 * 10.0).round() / 10.0),
+        }));
+    }
+    out
+}
+
+/// The machine Keelson runs on: processor, memory, disk and graphics cards. Only on someone's own server: on a shared
+/// one, a company has no business seeing the host.
+pub async fn machine(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>> {
+    ctx.need("admin.read")?;
+    if !st.cfg.self_hosted {
+        return Err(AppError::NotFound);
+    }
+    let before = cpu_times();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let after = cpu_times();
+    let cpu = match (before, after) {
+        (Some((t0, i0)), Some((t1, i1))) if t1 > t0 => Some(((1.0 - (i1 - i0) as f64 / (t1 - t0) as f64) * 1000.0).round() / 10.0),
+        _ => None,
+    };
+    let cores = read("/proc/stat").map(|s| s.lines().filter(|l| l.starts_with("cpu") && l.as_bytes().get(3).is_some_and(u8::is_ascii_digit)).count());
+    let load: Vec<f64> = read("/proc/loadavg").map(|s| s.split_whitespace().take(3).filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
+    let mem = read("/proc/meminfo").unwrap_or_default();
+    let total = meminfo("MemTotal:", &mem);
+    let available = meminfo("MemAvailable:", &mem);
+    let own = read("/proc/self/status").and_then(|s| meminfo("VmRSS:", &s));
+    // Where the models go if there is a folder for them, otherwise the disk Keelson itself is on.
+    let disk = st.cfg.ai_models_dir.as_deref().and_then(disk).or_else(|| disk("/"));
+    let mut tx = ctx.begin(&st).await?;
+    let database: i64 = sqlx::query_scalar("select pg_database_size(current_database())").fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    // Whether the assistant's model is on the card now, or asleep until the next question.
+    let model = crate::assistant::engine_state(&st).await;
+    Ok(Json(json!({
+        "cpu": {"percent": cpu, "cores": cores, "load": load},
+        "memory": {"total": total, "used": total.zip(available).map(|(t, a)| t - a), "keelson": own},
+        "disk": disk.map(|(t, f)| json!({"total": t, "free": f})),
+        "database": database,
+        "cards": cards(),
+        "assistant": model,
+    })))
+}
+
 #[cfg(test)]
 mod address_tests {
     use super::*;

@@ -1552,6 +1552,7 @@ dependencies = [
  "http-body-util",
  "ldap3",
  "lettre",
+ "libc",
  "mime_guess",
  "rand 0.10.3",
  "regex",

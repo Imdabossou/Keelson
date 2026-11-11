@@ -696,3 +696,20 @@ async fn animations_follow_the_theme_unless_the_person_says_otherwise() {
     assert_eq!(c.call("PUT", "/api/auth/motion", Some(json!({"motion":null}))).await.0, StatusCode::OK);
     assert!(c.get("/api/me").await["motion"].is_null(), "back to the theme's choice");
 }
+
+#[tokio::test]
+async fn only_someone_running_their_own_server_sees_the_machine() {
+    let st = state().await;
+    let mut shared = company(&st, "GBP").await;
+    assert_eq!(shared.call("GET", "/api/system/machine", None).await.0, StatusCode::NOT_FOUND, "a company on a shared server never sees the host");
+    let mut own = st.clone();
+    let mut c = (*own.cfg).clone();
+    c.self_hosted = true;
+    own.cfg = Arc::new(c);
+    let mut mine = company(&own, "GBP").await;
+    let m = mine.get("/api/system/machine").await;
+    assert!(m["memory"]["total"].as_u64().unwrap_or(0) > 0, "{m}");
+    assert!(m["cpu"]["cores"].as_u64().unwrap_or(0) > 0);
+    assert!(m["disk"]["total"].as_u64().unwrap_or(0) > 0);
+    assert!(m["database"].as_i64().unwrap_or(0) > 0);
+}

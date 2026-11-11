@@ -2813,6 +2813,38 @@ async function assistantScreen() {
   shell(panels, { title: 'Assistant' });
 }
 
+// The machine Keelson runs on, refreshed every few seconds while this page is open. Only on someone's own server.
+function machinePanel() {
+  // In the 1,024s that memory and system tools use, so an 8 GB card reads as 8 GB.
+  const gb = (b) => (b >= 2 ** 30 ? `${(b / 2 ** 30).toFixed(1)} GB` : `${Math.round(b / 2 ** 20)} MB`);
+  const body = h('div', { class: 'tiles machine-tiles' }, ['Processor', 'Memory', 'Disk', 'Graphics'].map((k) => h('div', { class: 'tile' }, h('div', { class: 'k' }, k), h('div', { class: 'v' }, '–'))));
+  const gauge = (k, v, share, note, alert) => h('div', { class: 'tile' + (alert ? ' alert' : '') }, h('div', { class: 'k' }, k), h('div', { class: 'v' }, v),
+    share == null ? null : meter(Math.min(1, Math.max(0, share)), share > 0.9 ? 'meter-high' : ''), note ? h('div', { class: 'machine-note' }, note) : null);
+  const fill = (m) => {
+    const t = [];
+    const c = m.cpu;
+    t.push(gauge('Processor', c.percent == null ? '–' : `${Math.round(c.percent)}%`, c.percent == null ? null : c.percent / 100, [c.cores ? `${c.cores} cores` : null, c.load.length ? `load ${c.load[0].toFixed(2)}` : null].filter(Boolean).join(' · ')));
+    if (m.memory.total) t.push(gauge('Memory', `${gb(m.memory.used)} of ${gb(m.memory.total)}`, m.memory.used / m.memory.total, m.memory.keelson ? `Keelson itself ${gb(m.memory.keelson)}` : null, m.memory.used / m.memory.total > 0.9));
+    if (m.disk) t.push(gauge('Disk', `${gb(m.disk.free)} free`, (m.disk.total - m.disk.free) / m.disk.total, `of ${gb(m.disk.total)} · database ${gb(m.database)}`, m.disk.free / m.disk.total < 0.1));
+    for (const card of m.cards) {
+      const name = `Graphics, ${card.maker}${card.built_in ? ' built-in' : ''}`;
+      if (card.memory_total == null) { t.push(gauge(name, 'Present', null, `${card.maker}’s driver doesn’t share its figures here yet`)); continue; }
+      const extra = [card.busy != null ? `busy ${card.busy}%` : null, card.temperature != null ? `${card.temperature}°C` : null, card.watts != null ? `${card.watts} W` : null].filter(Boolean).join(' · ');
+      t.push(gauge(name, `${gb(card.memory_used)} of ${gb(card.memory_total)}`, card.memory_used / card.memory_total, extra));
+    }
+    if (m.assistant) t.push(gauge('Assistant', m.assistant === 'loaded' ? 'On the card' : 'Asleep', null, m.assistant === 'loaded' ? 'Answering straight away' : 'Loads on the next question, in a few seconds'));
+    body.replaceChildren(...t);
+  };
+  const panel = h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'This machine'), h('span', { class: 'when' }, 'Updates every 5 seconds')), h('div', { class: 'panel-body' }, body));
+  const tick = guard(async () => {
+    if (!document.body.contains(panel)) return;
+    fill(await api('GET', '/system/machine'));
+    setTimeout(() => { if (document.body.contains(panel) && location.hash.startsWith('#/system')) tick(); }, 5000);
+  });
+  setTimeout(tick, 0);
+  return panel;
+}
+
 async function systemScreen() {
   const started = renderToken;
   const [d, signIns] = await Promise.all([api('GET', '/system/status'), api('GET', '/system/sessions')]);
@@ -2844,7 +2876,8 @@ async function systemScreen() {
       h('div', { class: 'field' }, h('label', {}, ' '), h('p', { class: 'muted' }, allowed.you === 'direct' ? 'This server cannot see addresses yet.' : `You are on ${allowed.you}.`),
         can('admin.write') ? h('button', { onclick: guard(async () => { await api('PUT', '/system/allowed-addresses', { ranges: (list.ranges || '').split('\n') }); setMsg('Saved.', 'ok'); }) }, 'Save addresses') : null)));
   if (started !== renderToken) return;
-  shell([tiles, h('div', { class: 'two' }, queues, held), jobs, sessions, addresses], { title: 'System monitor', tag: failing ? statusTag('failed') : null });
+  const machine = state.me.self_hosted ? machinePanel() : null;
+  shell([machine, tiles, h('div', { class: 'two' }, queues, held), jobs, sessions, addresses], { title: 'System monitor', tag: failing ? statusTag('failed') : null });
 }
 
 // Rights screen by screen. A right set here beats the module's, and an administration screen can only be narrowed.
