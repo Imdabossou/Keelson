@@ -178,6 +178,7 @@ pub fn router(state: AppState) -> Router {
         .route("/export-scenarios/{id}/download", get(scenarios::download))
         .route("/reports/{name}/export.xlsx", get(reports::export_xlsx))
         .route("/system/status", get(system::status))
+        .route("/system/machine", get(system::machine))
         .route("/system/sessions", get(system::sessions))
         .route("/system/sessions/{id}", delete(system::end_session))
         .route("/system/idle", axum::routing::put(system::set_idle))

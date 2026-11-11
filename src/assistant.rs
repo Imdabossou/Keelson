@@ -440,6 +440,20 @@ fn engine_name(key: &str) -> String {
     MODELS.iter().find(|m| m.0 == key).map_or(key.to_string(), |m| m.2.trim_end_matches(".gguf").to_string())
 }
 
+/// The chosen model's state in the engine: "loaded" while it is on the graphics card, otherwise unloaded or asleep.
+pub async fn engine_state(st: &AppState) -> Option<String> {
+    let base = st.cfg.ai_url.as_ref()?;
+    let name = st.cfg.ai_model.clone().or_else(|| chosen(st).map(engine_name))?;
+    let mut req = HTTP.get(format!("{}/v1/models", base.trim_end_matches('/'))).timeout(Duration::from_secs(3));
+    if let Ok(key) = std::env::var("AI_KEY")
+        && !key.is_empty()
+    {
+        req = req.bearer_auth(key);
+    }
+    let v: Value = req.send().await.ok()?.json().await.ok()?;
+    v["data"].as_array()?.iter().find(|m| m["id"] == name.as_str()).and_then(|m| m["status"]["value"].as_str().map(str::to_string))
+}
+
 /// Managing model files changes the whole server, so it's only for someone running their own.
 fn need_own_server(ctx: &Ctx, st: &AppState) -> Result<()> {
     ctx.need("admin.write")?;

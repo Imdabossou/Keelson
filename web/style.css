@@ -758,6 +758,8 @@ dialog[open]::backdrop { animation: fade .13s ease-out; }
 [data-motion="off"] *, [data-motion="off"] *::before, [data-motion="off"] *::after { animation: none !important; transition: none !important; }
 
 /* Ask Keelson: a button within reach of a thumb, opening a panel down the right that stays while its links are followed. */
+/* Its wrapper takes no part in the page's layout: the button and panel are fixed, and it must never add a row to the grid. */
+.ask { display: contents; }
 .ask-open { position: fixed; right: 18px; bottom: 18px; z-index: 35; display: inline-flex; align-items: center; gap: 8px; padding: 10px 16px; border-radius: 999px; border: 1px solid var(--line-strong); background: var(--btn); color: var(--on-btn); font: inherit; font-weight: 600; box-shadow: var(--shadow); cursor: pointer; }
 .ask-open .nav-icon { color: inherit; width: 18px; height: 18px; }
 .ask-panel { position: fixed; top: 12px; right: 12px; bottom: 12px; width: min(400px, calc(100vw - 24px)); z-index: 38; display: flex; flex-direction: column; background: var(--surface); color: var(--ink); border: 1px solid var(--line-strong); border-radius: 10px; box-shadow: var(--shadow); overflow: hidden; }
@@ -785,3 +787,9 @@ dialog[open]::backdrop { animation: fade .13s ease-out; }
   .ask-panel { inset: 0; width: 100vw; border-radius: 0; border: 0; }
 }
 @media print { .ask { display: none !important; } }
+
+/* The machine on the system monitor: the same tiles as the figures below it, each with a bar. */
+.machine-tiles .tile { display: grid; gap: 6px; align-content: start; }
+.machine-tiles .meter { width: 100%; }
+.machine-note { font-size: 12px; color: var(--muted); }
+.meter-high > span { background: var(--error); }
