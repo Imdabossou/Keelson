@@ -1981,6 +1981,8 @@ fn all() -> Vec<Res> {
     // Accepting one makes a separate order and keeps the quote as it was sent.
     v.push(doc_status_only(Res {
         search: vec!["number", "reference"],
+        // The order's own columns on the shared table, which mean nothing on a quote.
+        hidden: vec!["order_type", "priority", "from_portal", "quote_id"],
         fixed: vec![("order_type", "quote")],
         number: Some(("sales_quote", "Q-")),
         recalc: Some("so"),
@@ -2019,6 +2021,8 @@ fn all() -> Vec<Res> {
     }, &["draft", "sent"]));
     v.push(doc_status_rules(Res {
         search: vec!["number", "reference"],
+        // The quote's own columns on the shared table.
+        hidden: vec!["order_type", "valid_until", "order_id"],
         fixed: vec![("order_type", "order")],
         number: Some(("sales_order", "SO-")),
         recalc: Some("so"),
