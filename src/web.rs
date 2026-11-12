@@ -72,6 +72,7 @@ pub async fn meta(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>> {
     let custom: Vec<Value> = sqlx::query_scalar("select jsonb_build_object('resource', resource, 'name', name, 'label', label, 'kind', kind, 'options', options, 'required', required, 'show_in_list', show_in_list) from custom_fields where $1 order by name").bind(ctx.party_id.is_none()).fetch_all(&mut *tx).await?;
     let staged: Vec<String> = if ctx.party_id.is_none() { sqlx::query_scalar("select resource from workflows where active").fetch_all(&mut *tx).await? } else { vec![] };
     let saved: Vec<Value> = if ctx.can("reports.read") { sqlx::query_scalar("select jsonb_build_object('id', c.id, 'name', c.name) from custom_reports c order by c.name").fetch_all(&mut *tx).await? } else { vec![] };
+    let dashboards: Vec<Value> = if ctx.can("reports.read") { sqlx::query_scalar("select jsonb_build_object('id', d.id, 'name', d.name) from dashboards d order by d.name").fetch_all(&mut *tx).await? } else { vec![] };
     let settings = sqlx::query("select hidden_modules, menu_style, assistant, default_tax_code_id, year_start_month, vat_scheme, holiday_year_month, working_days, timesheet_approval, retention_years, portal_auto_confirm, balance_branches, theme from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
     let hidden_modules: Vec<String> = settings.get("hidden_modules");
     let has_edi: bool = sqlx::query_scalar("select exists(select 1 from edi_partners)").fetch_one(&mut *tx).await?;
@@ -102,6 +103,7 @@ pub async fn meta(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>> {
         "currencies": currencies,
         "custom_fields": custom,
         "custom_reports": saved,
+        "dashboards": dashboards,
         "maker": crate::meta::MAKER.iter().map(|g| json!([g.0, g.1])).collect::<Vec<_>>(),
         "field_rules": ctx.perms.iter().filter_map(|p| p.strip_prefix("field:")?.split_once('=')).map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
         "staged": staged,

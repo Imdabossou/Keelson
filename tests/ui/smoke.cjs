@@ -809,6 +809,32 @@ async function act(page, label, { dialog = false } = {}) {
   assert.strictEqual(laidPdf.status(), 200);
   const laidText = (await laidPdf.body()).toString('latin1');
   assert.ok(laidText.startsWith('%PDF') && laidText.includes(Buffer.from('Checked by the smoke test').toString('hex').toUpperCase()), 'and the page prints what was put on it');
+  // A dashboard is made from saved reports: a figure, a chart and a table, and it is then in the menu.
+  await page.goto(BASE + `/#/designer/${built[0]}`);
+  await page.waitForSelector('.report table');
+  await page.locator('.bar-actions button', { hasText: 'Add to a dashboard' }).click();
+  await page.fill('dialog input[aria-label="New dashboard name"]', 'Smoke overview');
+  await page.selectOption('dialog select[aria-label="Shown as"]', 'chart');
+  await page.locator('dialog button[type=submit]').click();
+  await page.waitForFunction(() => /#\/dash\/[0-9a-f-]{36}/.test(location.hash));
+  await page.waitForSelector('.dash-edit-row');
+  await page.getByRole('button', { name: 'Add a panel' }).click();
+  await page.selectOption('select[aria-label="Panel 2 report"]', built[0]);
+  await page.waitForTimeout(500);
+  const figureChoices = await page.locator('select[aria-label="Panel 2 figure"] option').allInnerTexts();
+  assert.ok(figureChoices.length > 1 && figureChoices[0] === 'Number of rows', `${figureChoices}`);
+  await page.selectOption('select[aria-label="Panel 2 figure"]', { index: 1 });
+  await page.fill('input[aria-label="Panel 2 title"]', 'Sales so far');
+  await page.getByRole('button', { name: 'Add a panel' }).click();
+  await page.selectOption('select[aria-label="Panel 3 shown as"]', 'table');
+  await page.selectOption('select[aria-label="Panel 3 width"]', 'full');
+  assert.strictEqual(await page.locator('.dash-grid .dash-w').count(), 3, 'it shows how it will look as it is put together');
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await page.waitForFunction(() => !document.querySelector('.dash-edit-row') && document.querySelectorAll('.dash-grid .dash-w').length === 3);
+  assert.ok(/\d/.test(await page.locator('.dash-figure strong').innerText()), 'the figure is drawn');
+  assert.ok(await page.locator('.dash-chart svg').count() === 1 && await page.locator('.dash-table table').count() === 1);
+  assert.ok(!(await page.locator('.content').innerText()).includes('[object'));
+  assert.strictEqual(await page.locator('.nav-favs a', { hasText: 'Smoke overview' }).count(), 1, 'and it is in the menu');
   // The monitor opens, and a role can be narrowed screen by screen.
   await page.goto(BASE + '/#/system');
   await page.waitForSelector('text=Signed in');

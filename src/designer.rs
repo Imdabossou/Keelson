@@ -899,6 +899,77 @@ pub async fn preview_pdf(ctx: Ctx, State(st): State<AppState>, Json(def): Json<D
     Ok(axum::response::IntoResponse::into_response(([(axum::http::header::CONTENT_TYPE, "application/pdf".to_string()), (axum::http::header::CONTENT_DISPOSITION, "inline; filename=\"preview.pdf\"".to_string())], bytes)))
 }
 
+/// A dashboard's panels are checked on saving: each names a saved report and how to show it, and nothing else.
+pub fn validate_dashboard(body: &serde_json::Map<String, Value>) -> Result<()> {
+    let Some(widgets) = body.get("widgets") else { return Ok(()) };
+    let Some(list) = widgets.as_array() else { return rule("A dashboard's panels are a list.") };
+    if list.len() > 40 {
+        return rule("A dashboard holds up to 40 panels.");
+    }
+    for w in list {
+        let Some(o) = w.as_object() else { return rule("That panel cannot be read.") };
+        if o.keys().any(|k| !matches!(k.as_str(), "kind" | "report_id" | "title" | "width" | "column" | "rows")) {
+            return rule("That panel cannot be read.");
+        }
+        if !matches!(w["kind"].as_str(), Some("figure" | "chart" | "table")) {
+            return rule("A panel is a figure, a chart or a table.");
+        }
+        if !matches!(w["width"].as_str(), None | Some("quarter" | "third" | "half" | "full")) {
+            return rule("A panel is a quarter, a third, a half or the full width.");
+        }
+        if w["report_id"].as_str().and_then(|s| Uuid::parse_str(s).ok()).is_none() {
+            return rule("Choose a saved report for each panel.");
+        }
+        if [&w["title"], &w["column"]].iter().any(|v| !(v.is_null() || v.as_str().is_some_and(|s| s.chars().count() <= 80))) {
+            return rule("A panel's title is up to 80 characters.");
+        }
+        if !(w["rows"].is_null() || w["rows"].as_i64().is_some_and(|n| (1..=100).contains(&n))) {
+            return rule("A table panel shows between 1 and 100 rows.");
+        }
+    }
+    Ok(())
+}
+
+/// Everything a dashboard's panels need, run for whoever is looking. Each saved report runs once, as them, through
+/// the same checks as opening it: a report their role can't see, or built on data closed to them, gives that panel
+/// a reason in place of figures, and the rest of the dashboard still draws.
+pub async fn dashboard_data(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>) -> Result<Json<Value>> {
+    ctx.need("reports.read")?;
+    let mut tx = ctx.begin(&st).await?;
+    let row = sqlx::query("select name, role_id, widgets, version from dashboards where id = $1").bind(id).fetch_optional(&mut *tx).await?.ok_or(AppError::NotFound)?;
+    let widgets: Value = row.get("widgets");
+    let mut reports = serde_json::Map::new();
+    let ids: Vec<Uuid> = widgets.as_array().into_iter().flatten().filter_map(|w| w["report_id"].as_str().and_then(|s| Uuid::parse_str(s).ok())).collect();
+    for rid in ids {
+        if reports.contains_key(&rid.to_string()) {
+            continue;
+        }
+        // Each in a step of its own, so one that fails leaves the others standing.
+        let mut step = sqlx::Acquire::begin(&mut *tx).await?;
+        let name: Option<String> = sqlx::query_scalar("select name from custom_reports where id = $1").bind(rid).fetch_optional(&mut *step).await?;
+        let out = run_definition(&mut step, &ctx, rid).await;
+        let entry = match out {
+            Ok(mut v) => {
+                step.commit().await?;
+                v["name"] = json!(name);
+                v
+            }
+            Err(e) => {
+                step.rollback().await?;
+                json!({"error": match e {
+                    AppError::Forbidden(_) => "Your role can't see the data this panel shows.".to_string(),
+                    AppError::NotFound => "This panel's report has been removed, or is kept for another role.".to_string(),
+                    AppError::Rule(m) => m,
+                    _ => "This panel couldn't be drawn.".to_string(),
+                }})
+            }
+        };
+        reports.insert(rid.to_string(), entry);
+    }
+    tx.commit().await?;
+    Ok(Json(json!({"id": id, "name": row.get::<String, _>("name"), "role_id": row.get::<Option<Uuid>, _>("role_id"), "version": row.get::<i32, _>("version"), "widgets": widgets, "reports": reports})))
+}
+
 /// Checked on saving, so a broken report shows at once and only people who can see a dataset can save over it.
 pub fn validate_saved(ctx: &Ctx, body: &serde_json::Map<String, Value>) -> Result<()> {
     let Some(def) = body.get("definition") else { return Ok(()) };

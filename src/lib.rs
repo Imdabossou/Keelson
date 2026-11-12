@@ -155,6 +155,7 @@ pub fn router(state: AppState) -> Router {
         .route("/payroll/eps.xml", get(rti::eps))
         .route("/designer/datasets", get(designer::datasets))
         .route("/designer/run", post(designer::run_adhoc))
+        .route("/dashboards/{id}/data", get(designer::dashboard_data))
         .route("/designer/preview.pdf", post(designer::preview_pdf))
         .route("/designer/{id}/run", get(designer::run_saved))
         .route("/designer/{id}/export.csv", get(designer::export_saved))

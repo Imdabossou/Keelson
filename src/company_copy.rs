@@ -31,7 +31,7 @@ pub const COPIED: &[&str] = &[
     "cash_txns", "commission_entries", "configurator_options", "configurator_rules", "configurators", "contacts", "contract_bill_lines",
     "contract_bills", "contract_lines", "contract_usage", "contracts", "cost_centers", "cost_codes", "credit_refunds",
     "custom_fields", "custom_reports", "custom_values", "customer_classes", "customer_return_lines", "customer_returns", "customer_sites",
-    "daily_reports", "dashboard_layouts", "deferral_entries", "deferrals", "demand_forecasts", "depreciation_entries", "disassemblies",
+    "daily_reports", "dashboard_layouts", "dashboards", "deferral_entries", "deferrals", "demand_forecasts", "depreciation_entries", "disassemblies",
     "dunning_letters", "dunning_levels", "email_templates", "employee_skills", "employees", "engineering_change_lines", "engineering_changes",
     "equipment", "exchange_rates", "expense_claim_lines", "expense_claims", "fiscal_periods", "fx_revaluation_lines", "fx_revaluations",
     "holiday_requests", "import_mappings", "import_scenarios", "invoice_adjustments", "invoice_interest", "invoice_lines", "invoice_tax_lines",
