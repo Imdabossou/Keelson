@@ -343,3 +343,52 @@ async fn combining_data_never_lends_rights() {
     assert_ne!(s, StatusCode::OK);
     assert_ne!(s, StatusCode::CREATED);
 }
+
+fn hex(s: &str) -> String {
+    s.bytes().map(|b| format!("{b:02X}")).collect()
+}
+
+#[tokio::test]
+async fn a_report_prints_on_a_page_laid_out_by_hand() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    stock_of_invoices(&mut w).await;
+    let layout = json!({"margin": 36, "bands": {
+        "page_header": {"height": 30, "items": [{"kind":"field","key":"@title","x":0,"y":0,"w":300,"h":16,"size":14,"bold":true}, {"kind":"text","text":"Hand made heading","x":0,"y":18,"w":200,"h":10}]},
+        "group_header": {"height": 16, "items": [{"kind":"field","key":"customer","x":0,"y":2,"w":200,"h":12,"bold":true}]},
+        "detail": {"height": 14, "items": [{"kind":"field","key":"number","x":10,"y":1,"w":120,"h":12}, {"kind":"field","key":"net_base","x":400,"y":1,"w":100,"h":12,"align":"right"}]},
+        "group_footer": {"height": 16, "items": [{"kind":"field","key":"net_base","x":400,"y":1,"w":100,"h":12,"align":"right","bold":true}]},
+        "report_footer": {"height": 20, "items": [{"kind":"line","x":0,"y":2,"w":500,"h":0}, {"kind":"field","key":"net_base","x":400,"y":6,"w":100,"h":12,"align":"right","bold":true}]},
+        "page_footer": {"height": 16, "items": [{"kind":"field","key":"@page","x":0,"y":2,"w":200,"h":12}]}}});
+    let def = json!({"dataset":"sales_invoices","title":"Sales by hand","columns":[{"key":"customer"},{"key":"number"},{"key":"net_base"}],"group_by":["customer"],"filters":[{"key":"customer","op":"starts","value":"Cust"}],"layout":layout});
+    let id = w.c.make("custom_reports", json!({"name":"Laid out","dataset":"sales_invoices","definition":def})).await;
+    let (s, _, pdf) = crate::external::get_bytes(&w.c, &format!("/api/designer/{id}/export.pdf")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(pdf.starts_with(b"%PDF"));
+    let text = String::from_utf8_lossy(&pdf).to_string();
+    for want in ["Sales by hand", "Hand made heading", "CustA", "CustB", "200.00", "30.00", "230.00", "Page 1 of 1"] {
+        assert!(text.contains(&hex(want)), "the page says {want}");
+    }
+    assert!(!text.contains(&hex("Total CustA")), "the page adds up its own totals, where its design says");
+    // The same page before it is saved, to look at while laying it out.
+    let (s, body) = w.c.call("POST", "/api/designer/preview.pdf", Some(def.clone())).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    // A page can't show a column the report doesn't have, or anything that isn't a column at all.
+    for (band, item) in [("detail", json!({"kind":"field","key":"tax_base","x":0,"y":0,"w":50,"h":10})), ("detail", json!({"kind":"field","key":"l.amount","x":0,"y":0,"w":50,"h":10})),
+        ("detail", json!({"kind":"field","key":"c0; drop","x":0,"y":0,"w":50,"h":10})), ("detail", json!({"kind":"text","text":"x","x":9000,"y":0,"w":50,"h":10}))] {
+        let mut bad = def.clone();
+        bad["layout"]["bands"][band]["items"].as_array_mut().unwrap().push(item.clone());
+        let (s, _) = w.c.call("POST", "/api/r/custom_reports", Some(json!({"name":"Bad page","dataset":"sales_invoices","definition":bad.clone()}))).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{item}");
+        assert_eq!(w.c.call("POST", "/api/designer/preview.pdf", Some(bad)).await.0, StatusCode::UNPROCESSABLE_ENTITY, "{item}");
+    }
+    // A page lends no rights either: it is drawn from the rows its report gives whoever asks.
+    let (mut buyer, _) = join(&st, &mut w.c, "Purchasing").await;
+    assert_eq!(buyer.call("POST", "/api/designer/preview.pdf", Some(def.clone())).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(buyer.call("GET", &format!("/api/designer/{id}/export.pdf"), None).await.0, StatusCode::FORBIDDEN);
+    // Without a layout a report still prints as a plain table.
+    let plain = w.c.make("custom_reports", json!({"name":"Plain","dataset":"sales_invoices","definition":{"dataset":"sales_invoices","columns":[{"key":"customer"},{"key":"net_base","agg":"sum"}]}})).await;
+    let (s, _, pdf) = crate::external::get_bytes(&w.c, &format!("/api/designer/{plain}/export.pdf")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(pdf.starts_with(b"%PDF"));
+}

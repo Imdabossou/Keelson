@@ -102,6 +102,10 @@ pub struct Pdf {
     pages: Vec<Vec<u8>>,
     logo: Option<Jpeg>,
     title: String,
+    /// The page's width and height, when it isn't an upright A4 sheet.
+    size: Option<(f32, f32)>,
+    /// A page that numbers itself where its own design says, so none is added.
+    plain: bool,
 }
 
 pub const PAGE_W: f32 = 595.0;
@@ -109,7 +113,16 @@ pub const PAGE_H: f32 = 842.0;
 
 impl Pdf {
     pub fn new(title: &str) -> Self {
-        Pdf { pages: vec![vec![]], logo: None, title: title.to_string() }
+        Pdf { pages: vec![vec![]], logo: None, title: title.to_string(), size: None, plain: false }
+    }
+
+    /// A page of a given size with nothing on it but what is drawn: no page numbers are added.
+    pub fn sized(title: &str, width: f32, height: f32) -> Self {
+        Pdf { pages: vec![vec![]], logo: None, title: title.to_string(), size: Some((width, height)), plain: true }
+    }
+
+    fn height(&self) -> f32 {
+        self.size.map_or(PAGE_H, |s| s.1)
     }
 
     pub fn set_logo(&mut self, j: Jpeg) {
@@ -128,7 +141,7 @@ impl Pdf {
     pub fn text(&mut self, x: f32, y: f32, s: &str, size: f32, bold: bool) {
         let hex: String = winansi(s).iter().map(|b| format!("{b:02X}")).collect();
         let f = if bold { "F2" } else { "F1" };
-        let cmd = format!("BT /{f} {size} Tf {x:.2} {:.2} Td <{hex}> Tj ET\n", PAGE_H - y);
+        let cmd = format!("BT /{f} {size} Tf {x:.2} {:.2} Td <{hex}> Tj ET\n", self.height() - y);
         self.out().extend_from_slice(cmd.as_bytes());
     }
 
@@ -137,7 +150,7 @@ impl Pdf {
     }
 
     pub fn line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, weight: f32) {
-        let cmd = format!("{weight} w {x1:.2} {:.2} m {x2:.2} {:.2} l S\n", PAGE_H - y1, PAGE_H - y2);
+        let cmd = format!("{weight} w {x1:.2} {:.2} m {x2:.2} {:.2} l S\n", self.height() - y1, self.height() - y2);
         self.out().extend_from_slice(cmd.as_bytes());
     }
 
@@ -146,7 +159,7 @@ impl Pdf {
         let Some(j) = &self.logo else { return 0.0 };
         let scale = (max_w / j.width as f32).min(max_h / j.height as f32);
         let (w, h) = (j.width as f32 * scale, j.height as f32 * scale);
-        let cmd = format!("q {w:.2} 0 0 {h:.2} {x:.2} {:.2} cm /Im1 Do Q\n", PAGE_H - y - h);
+        let cmd = format!("q {w:.2} 0 0 {h:.2} {x:.2} {:.2} cm /Im1 Do Q\n", self.height() - y - h);
         self.out().extend_from_slice(cmd.as_bytes());
         h
     }
@@ -158,7 +171,8 @@ impl Pdf {
     /// Writes the file. Page numbers go on last, once the total is known.
     pub fn finish(mut self) -> Vec<u8> {
         let total = self.pages.len();
-        for i in 0..total {
+        let (page_w, page_h) = self.size.unwrap_or((PAGE_W, PAGE_H));
+        for i in 0..if self.plain { 0 } else { total } {
             let label = format!("Page {} of {total}", i + 1);
             let x = PAGE_W - 40.0 - width(&label, 8.0, false);
             let hex: String = winansi(&label).iter().map(|b| format!("{b:02X}")).collect();
@@ -185,7 +199,7 @@ impl Pdf {
         }
         for (i, page) in self.pages.iter().enumerate() {
             let content_id = first_page + i * 2 + 1;
-            objects.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {PAGE_W} {PAGE_H}] /Contents {content_id} 0 R /Resources << {xobject}/Font << /F1 3 0 R /F2 4 0 R >> >> >>").into_bytes());
+            objects.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_w} {page_h}] /Contents {content_id} 0 R /Resources << {xobject}/Font << /F1 3 0 R /F2 4 0 R >> >> >>").into_bytes());
             let mut c = format!("<< /Length {} >>\nstream\n", page.len()).into_bytes();
             c.extend_from_slice(page);
             c.extend_from_slice(b"\nendstream");
