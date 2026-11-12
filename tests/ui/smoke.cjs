@@ -283,14 +283,25 @@ async function act(page, label, { dialog = false } = {}) {
   await page.waitForSelector('.nav .nav-area');
   assert.ok((await page.locator('.nav').evaluate((n) => n.scrollHeight)) < 900, 'the whole menu fits on a screen');
   assert.strictEqual(await page.locator('.crumb').innerText(), 'Sales', 'the page says which area it is in');
+  // Everything a company makes for itself is in one area, and no longer scattered through Administration.
   await page.locator('.nav-area[data-area=admin]').click();
+  await page.waitForSelector('.area-panel .area-tile');
+  const adminTiles = await page.locator('.area-panel .area-tile').allInnerTexts();
+  assert.ok(adminTiles.some((t) => t.includes('Users')) && !adminTiles.some((t) => /Email templates|Workflows|Custom fields|Themes/.test(t)), `${adminTiles}`);
+  await page.keyboard.press('Escape');
+  assert.strictEqual((await page.locator('.nav-area[data-area=reports]').innerText()).trim(), 'Customise');
+  await page.locator('.nav-area[data-area=reports]').click();
+  await page.waitForSelector('.area-panel .area-tile');
+  const makerTiles = await page.locator('.area-panel .area-tile').allInnerTexts();
+  for (const want of ['New report', 'Home screen', 'Themes', 'Custom fields', 'Email templates', 'Workflows', 'Approval rules', 'Business events', 'Data imports']) assert.ok(makerTiles.some((t) => t.includes(want)), `${want} is under Customise: ${makerTiles}`);
   await page.locator('.area-panel .area-tile', { hasText: 'Email templates' }).click();
   await page.waitForFunction(() => location.hash === '#/r/email_templates' && !document.querySelector('.area-panel'));
-  await page.waitForSelector('.nav-area[data-area=admin].on'); // and the area you are in is marked
+  await page.waitForSelector('.nav-area[data-area=reports].on'); // and the area you are in is marked
+  assert.strictEqual(await page.locator('.crumb').innerText(), 'Customise');
   await page.locator('.crumb').click();
   await page.waitForSelector('.area-panel .area-tile.on');
   await page.keyboard.press('Escape');
-  await page.waitForFunction(() => !document.querySelector('.area-panel') && document.activeElement.dataset.area === 'admin');
+  await page.waitForFunction(() => !document.querySelector('.area-panel') && document.activeElement.dataset.area === 'reports');
   console.log('the menu opens areas as tiles');
 
   // Every page in one list is still there for those who want it, and stays put when a link far down is clicked.
@@ -299,7 +310,7 @@ async function act(page, label, { dialog = false } = {}) {
   await page.reload();
   await page.waitForSelector('.nav');
   await page.waitForTimeout(400);
-  const adminMenu = page.locator('.nav details', { has: page.locator('summary', { hasText: 'Administration' }) });
+  const adminMenu = page.locator('.nav details', { has: page.locator('summary', { hasText: 'Customise' }) });
   if (await adminMenu.getAttribute('open') === null) await adminMenu.locator('summary').click();
   await page.locator('.nav').evaluate((n) => { n.scrollTop = n.scrollHeight; });
   await page.waitForTimeout(100);

@@ -56,7 +56,8 @@ const TOOLS: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("page:system", "#/system", "System monitor", "admin", "admin.read", "is everything running, what is waiting to go out, background work, who is signed in"),
     ("page:opening", "#/opening", "Opening balances", "admin", "admin.write", "bring balances across from an old system: what customers owe, what you owe vendors, stock, the ledger"),
     ("page:group", "#/group", "Group accounts and intercompany", "gl", "gl.read", "combined balance sheet and income statement across several companies, and payments between them"),
-    ("page:designer", "#/designer/new", "New custom report", "reports", "reports.read", "build your own report with groups, subtotals, charts and pivots"),
+    ("page:designer", "#/designer/new", "New custom report", "reports", "reports.read", "build your own report: combine data from several places, groups, subtotals, charts, pivots, and a printed page laid out by hand"),
+    ("page:arrange", "#/arrange", "Home screen", "", "", "arrange your home screen dashboard: choose and order its panels, tiles, charts and saved reports"),
     ("page:assistant", "#/assistant", "Assistant", "admin", "admin.read", "switch Ask Keelson on or off for the company, and download or remove the model it uses"),
     ("page:settings", "#/settings", "Settings", "", "", "your password, two-factor sign-in, light or dark, the menu layout, animations; and the company's details for documents, VAT scheme, financial year, usual tax code and which areas are in the menu"),
 ];
@@ -132,7 +133,8 @@ pub(crate) fn tokens(text: &str) -> Vec<String> {
 /// The places this person can go: the screens and reports their role reaches and their company hasn't hidden, and the
 /// other pages they have the right for. Built from the same definitions as the menu, so it can't drift from it.
 pub fn catalogue(can: &dyn Fn(&str) -> bool, can_res: &dyn Fn(&meta::Res) -> bool, can_report: &dyn Fn(&meta::Report) -> bool, hidden: &[String]) -> Vec<Entry> {
-    let area = |key: &str| meta::MODULES.iter().find(|(k, _)| *k == key).map_or(String::new(), |(_, t)| t.to_string());
+    // Where the menu shows it, so the area named in an answer is the one the person will find it under.
+    let area = |key: &str| if key == "reports" { meta::MAKER_TITLE.to_string() } else { meta::MODULES.iter().find(|(k, _)| *k == key).map_or(String::new(), |(_, t)| t.to_string()) };
     let shown = |m: &str| !hidden.iter().any(|h| h == m);
     let mut out = vec![];
     for r in meta::RESOURCES.iter().filter(|r| r.nav && shown(r.module) && can_res(r)) {
@@ -150,7 +152,7 @@ pub fn catalogue(can: &dyn Fn(&str) -> bool, can_res: &dyn Fn(&meta::Res) -> boo
             about.push_str(". Can be imported from CSV");
         }
         let text = format!("{0} {0} {0} {1} {2} {3} {4}", r.title, r.singular, area(r.module), fields.join(" "), actions.join(" "));
-        out.push(Entry { id: format!("r:{}", r.name), href: format!("#/r/{}", r.name), title: r.title.to_string(), area: area(r.module), about, words: tokens(&text) });
+        out.push(Entry { id: format!("r:{}", r.name), href: format!("#/r/{}", r.name), title: r.title.to_string(), area: meta::menu_area(r), about, words: tokens(&text) });
     }
     for r in meta::REPORTS.iter().filter(|r| shown(r.module) && can_report(r)) {
         let text = format!("{0} {0} {0} report {1}", r.title, area(r.module));
@@ -161,7 +163,8 @@ pub fn catalogue(can: &dyn Fn(&str) -> bool, can_res: &dyn Fn(&meta::Res) -> boo
             continue;
         }
         let text = format!("{title} {title} {title} {what} {}", area(module));
-        out.push(Entry { id: id.to_string(), href: href.to_string(), title: title.to_string(), area: if module.is_empty() { "Your account".into() } else { area(module) }, about: what.to_string(), words: tokens(&text) });
+        let found_under = if matches!(*id, "page:themes" | "page:arrange") { meta::MAKER_TITLE.to_string() } else if module.is_empty() { "Your account".into() } else { area(module) };
+        out.push(Entry { id: id.to_string(), href: href.to_string(), title: title.to_string(), area: found_under, about: what.to_string(), words: tokens(&text) });
     }
     out
 }

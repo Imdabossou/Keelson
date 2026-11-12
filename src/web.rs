@@ -102,6 +102,7 @@ pub async fn meta(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>> {
         "currencies": currencies,
         "custom_fields": custom,
         "custom_reports": saved,
+        "maker": crate::meta::MAKER.iter().map(|g| json!([g.0, g.1])).collect::<Vec<_>>(),
         "field_rules": ctx.perms.iter().filter_map(|p| p.strip_prefix("field:")?.split_once('=')).map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
         "staged": staged,
         "modules": meta::MODULES.iter().map(|(k, v)| json!({"key": k, "title": v})).collect::<Vec<_>>(),
