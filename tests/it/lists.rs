@@ -73,6 +73,68 @@ async fn figures_worked_out_can_be_filtered_and_hidden_ones_cant() {
     let plain = w.c.get("/api/r/ar_invoices?has.reference=NOTTHERE").await;
     assert_eq!(plain["total"], json!(0), "for someone who can see it, it filters");
     assert_ne!(probe["total"], json!(0), "the filter is dropped, so it can't confirm or deny a value: {probe}");
+    for test in ["where.reference=starts:NOT", "where.reference=empty", "where.reference=eq:NOTTHERE"] {
+        assert_eq!(w.c.get(&format!("/api/r/ar_invoices?{test}")).await["total"], json!(0), "{test}");
+        assert_ne!(u.get(&format!("/api/r/ar_invoices?{test}")).await["total"], json!(0), "{test}");
+    }
+}
+
+#[tokio::test]
+async fn a_column_takes_a_test_chosen_from_its_menu() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    invoices(&mut w).await;
+    let blank = w.customer.clone();
+    w.c.make("ar_invoices", json!({"party_id":blank,"date":"2026-05-10","lines":[{"description":"X","qty":"1","unit_price":"7"}]})).await;
+    // Text, whatever the case.
+    assert_eq!(refs(&mut w, "where.reference=contains:beta").await, ["PO-BETA"]);
+    assert_eq!(refs(&mut w, "where.reference=starts:po-").await, ["PO-BETA", "po-gamma"]);
+    assert_eq!(refs(&mut w, "where.reference=ends:MMA").await, ["po-gamma"]);
+    assert_eq!(refs(&mut w, "where.reference=eq:po_alpha").await, ["PO_ALPHA"]);
+    assert_eq!(refs(&mut w, "where.reference=eq:po").await.len(), 0, "equals is the whole of it");
+    // Something left blank doesn't equal or contain anything, so it is kept by the tests that say not.
+    assert_eq!(refs(&mut w, "where.reference=ne:PO-BETA").await, ["PO_ALPHA", "po-gamma", ""]);
+    assert_eq!(refs(&mut w, "where.reference=not_contains:po").await, [""]);
+    assert_eq!(refs(&mut w, "where.reference=empty").await, [""]);
+    assert_eq!(refs(&mut w, "where.reference=not_empty").await.len(), 3);
+    // A wildcard is only a character.
+    assert_eq!(refs(&mut w, "where.reference=contains:%25").await.len(), 0);
+    assert_eq!(refs(&mut w, "where.reference=starts:PO_").await, ["PO_ALPHA"]);
+    // A column that points elsewhere is tested on the name it shows.
+    assert_eq!(refs(&mut w, "where.party_id=starts:zed").await, ["po-gamma"]);
+    assert_eq!(refs(&mut w, "where.party_id=not_contains:zed").await.len(), 3);
+    // Numbers.
+    assert_eq!(refs(&mut w, "where.total=eq:250").await, ["PO-BETA"]);
+    assert_eq!(refs(&mut w, "where.total=ne:250").await.len(), 3);
+    assert_eq!(refs(&mut w, "where.total=gt:250").await, ["po-gamma"]);
+    assert_eq!(refs(&mut w, "where.total=ge:250").await, ["PO-BETA", "po-gamma"]);
+    assert_eq!(refs(&mut w, "where.total=lt:100").await, [""]);
+    assert_eq!(refs(&mut w, "where.total=le:100").await, ["PO_ALPHA", ""]);
+    assert_eq!(refs(&mut w, "where.total=between:100,250").await, ["PO_ALPHA", "PO-BETA"]);
+    // Dates.
+    assert_eq!(refs(&mut w, "where.date=eq:2026-03-10").await, ["PO-BETA"]);
+    assert_eq!(refs(&mut w, "where.date=lt:2026-03-10").await, ["PO_ALPHA"]);
+    assert_eq!(refs(&mut w, "where.date=ge:2026-04-10").await, ["po-gamma", ""]);
+    assert_eq!(refs(&mut w, "where.date=between:2026-03-01,2026-04-10").await, ["PO-BETA", "po-gamma"]);
+    // Choices: any of several, or none of them.
+    assert_eq!(refs(&mut w, "where.status=in:released").await.len(), 3);
+    assert_eq!(refs(&mut w, "where.status=in:draft").await, [""]);
+    assert_eq!(refs(&mut w, "where.status=in:draft,released").await.len(), 4);
+    assert_eq!(refs(&mut w, "where.status=not_in:released").await, [""]);
+    // Several columns together, and the count follows.
+    assert_eq!(refs(&mut w, "where.reference=starts:po&where.total=gt:100&where.party_id=not_contains:zed").await, ["PO-BETA"]);
+    assert_eq!(w.c.get("/api/r/ar_invoices?where.total=ge:250").await["total"], json!(2));
+    // Anything that isn't a test this column has, or a value of its kind, is ignored and can't reach the query.
+    for odd in ["where.total=gt:abc", "where.total=between:1", "where.total=contains:2", "where.date=gt:yesterday", "where.reference=like:%25", "where.reference=contains:", "where.nonsense=eq:1",
+        "where.total=gt:1;drop%20table%20invoices", "where.reference%20or%201=1=eq:x", "where.status=in:"] {
+        assert_eq!(refs(&mut w, odd).await.len(), 4, "{odd}");
+    }
+    assert_eq!(refs(&mut w, "where.reference=eq:%27%20or%201%3D1%20--").await.len(), 0);
+    assert_eq!(refs(&mut w, "where.status=in:x%27))%20or%201%3D1%20--").await.len(), 0);
+    // And it carries into the export.
+    let (_, _, bytes) = crate::external::get_bytes(&w.c, "/api/r/ar_invoices/export.csv?where.reference=starts:po-g").await;
+    let text = String::from_utf8(bytes).unwrap();
+    assert!(text.contains("po-gamma") && !text.contains("PO-BETA"), "{text}");
 }
 
 #[tokio::test]
@@ -110,7 +172,13 @@ async fn column_widths_are_each_persons_own() {
     for bad in [json!({"number":"wide"}), json!({"number":5}), json!({"number":99999}), json!(["number"])] {
         assert_ne!(w.c.call("PUT", "/api/list-widths/ar_invoices", Some(bad.clone())).await.0, StatusCode::OK, "{bad}");
     }
-    assert_ne!(w.c.call("PUT", "/api/list-widths/nonsense", Some(json!({"a":100}))).await.0, StatusCode::OK);
+    // Any other table is kept under the page it is on.
+    assert_eq!(w.c.call("PUT", "/api/list-widths/lines.sales_orders", Some(json!({"Item":220,"Qty":80}))).await.0, StatusCode::OK);
+    assert_eq!(w.c.get("/api/meta").await["list_widths"]["lines.sales_orders"]["Item"], 220);
+    w.c.call("PUT", "/api/list-widths/lines.sales_orders", Some(json!({}))).await;
+    for bad in ["Not%20A%20Key", "UPPER", &"x".repeat(121)] {
+        assert_ne!(w.c.call("PUT", &format!("/api/list-widths/{bad}"), Some(json!({"a":100}))).await.0, StatusCode::OK, "{bad}");
+    }
     // Empty puts it back.
     w.c.call("PUT", "/api/list-widths/ar_invoices", Some(json!({}))).await;
     assert_eq!(w.c.get("/api/meta").await["list_widths"], json!({}));

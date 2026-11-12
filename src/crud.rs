@@ -215,6 +215,7 @@ fn drop_hidden_queries(ctx: &Ctx, r: &Res, q: &mut HashMap<String, String>) {
         q.remove(&format!("has.{}", f.name));
         q.remove(&format!("min.{}", f.name));
         q.remove(&format!("max.{}", f.name));
+        q.remove(&format!("where.{}", f.name));
         if q.get("sort").is_some_and(|s| s == f.name) {
             q.remove("sort");
         }
@@ -275,6 +276,90 @@ fn shown_sql(r: &Res, f: &Field) -> Option<String> {
     Some(format!("t.{}", f.name))
 }
 
+fn like_text(v: &str) -> String {
+    v.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
+/// A test on text, whatever the case. Something empty counts as not containing or equalling anything.
+fn text_test(sql: &str, op: &str, val: &str, binds: &mut Vec<String>) -> Option<String> {
+    let shown = format!("coalesce(({sql})::text, '')");
+    match op {
+        "empty" => return Some(format!("{shown} = ''")),
+        "not_empty" => return Some(format!("{shown} <> ''")),
+        _ => {}
+    }
+    let v = like_text(val.trim());
+    if v.is_empty() {
+        return None;
+    }
+    let (pattern, not) = match op {
+        "contains" => (format!("%{v}%"), ""),
+        "not_contains" => (format!("%{v}%"), "not "),
+        "eq" => (v, ""),
+        "ne" => (v, "not "),
+        "starts" => (format!("{v}%"), ""),
+        "ends" => (format!("%{v}"), ""),
+        _ => return None,
+    };
+    binds.push(pattern);
+    Some(format!("{shown} {not}ilike ${}", binds.len()))
+}
+
+/// One test on one column, as chosen from the column's own menu: `where.<column>=<test>:<value>`.
+/// The column and the test come from fixed lists, and the value is always bound, so nothing sent can reach the query's text.
+/// A test that doesn't suit the column, or a value that isn't of its kind, is left out.
+fn column_test(r: &Res, col: &str, v: &str, binds: &mut Vec<String>) -> Option<String> {
+    let f = r.field(col)?;
+    let sql = shown_sql(r, f)?;
+    let (op, val) = v.split_once(':').unwrap_or((v, ""));
+    let val = val.trim();
+    if matches!(op, "in" | "not_in") {
+        // One of the choices the column offers. These are compared with what is stored, not with the name shown.
+        let fld = r.column(col)?;
+        if val.is_empty() {
+            return None;
+        }
+        binds.push(val.to_string());
+        let any = format!("t.{}::text = any(string_to_array(${}, ','))", fld.name, binds.len());
+        return Some(if op == "in" { any } else { format!("(t.{} is null or not ({any}))", fld.name) });
+    }
+    let cast = match f.kind {
+        "money" | "qty" | "decimal" | "int" => Some("numeric"),
+        "date" | "datetime" | "datetime_edit" => Some("date"),
+        _ => None,
+    };
+    let Some(cast) = cast.filter(|_| !matches!(op, "empty" | "not_empty")) else {
+        return text_test(&sql, op, val, binds);
+    };
+    let fits = |x: &str| if cast == "numeric" { x.parse::<rust_decimal::Decimal>().is_ok() } else { chrono::NaiveDate::parse_from_str(x, "%Y-%m-%d").is_ok() };
+    // A time on a day is still that day.
+    let shown = format!("({sql})::{cast}");
+    if op == "between" {
+        let (a, b) = val.split_once(',')?;
+        let (a, b) = (a.trim(), b.trim());
+        if !fits(a) || !fits(b) {
+            return None;
+        }
+        binds.push(a.to_string());
+        binds.push(b.to_string());
+        return Some(format!("{shown} between ${}::{cast} and ${}::{cast}", binds.len() - 1, binds.len()));
+    }
+    let sign = match op {
+        "eq" => "=",
+        "ne" => "is distinct from",
+        "gt" => ">",
+        "ge" => ">=",
+        "lt" => "<",
+        "le" => "<=",
+        _ => return None,
+    };
+    if !fits(val) {
+        return None;
+    }
+    binds.push(val.to_string());
+    Some(format!("{shown} {sign} ${}::{cast}", binds.len()))
+}
+
 fn build_where(r: &Res, q: &HashMap<String, String>) -> ListQuery {
     let mut w = format!("true{}", fixed_where(r, "t"));
     let mut binds: Vec<String> = vec![];
@@ -292,6 +377,11 @@ fn build_where(r: &Res, q: &HashMap<String, String>) -> ListQuery {
                 binds.push(v.clone());
                 w.push_str(&format!(" and t.{}::text = ${}", fld.name, binds.len()));
             }
+        if let Some(col) = k.strip_prefix("where.")
+            && let Some(test) = column_test(r, col, v, &mut binds)
+        {
+            w.push_str(&format!(" and ({test})"));
+        }
         // Typed into a column: anywhere in what it shows, whatever the case.
         if let Some(col) = k.strip_prefix("has.")
             && let Some(sql) = r.field(col).and_then(|f| shown_sql(r, f))
@@ -330,6 +420,16 @@ fn build_where(r: &Res, q: &HashMap<String, String>) -> ListQuery {
                 binds.push(v.clone());
                 let (a, b) = (binds.len() - 1, binds.len());
                 w.push_str(&format!(" and exists (select 1 from custom_values v where v.entity = '{}' and v.entity_id = t.id and v.data ->> ${a} = ${b})", r.name));
+            }
+            // The same menu of tests on a field the company added itself. Its name is bound too.
+            if let Some(name) = k.strip_prefix("cwhere.") {
+                let (op, val) = v.split_once(':').unwrap_or((v, ""));
+                binds.push(name.to_string());
+                let value = format!("select v.data ->> ${} from custom_values v where v.entity = '{}' and v.entity_id = t.id limit 1", binds.len(), r.name);
+                match text_test(&value, op, val, &mut binds) {
+                    Some(test) => w.push_str(&format!(" and ({test})")),
+                    None => { binds.pop(); }
+                }
             }
             if let Some(name) = k.strip_prefix("customhas.").filter(|_| !v.trim().is_empty()) {
                 binds.push(name.to_string());
