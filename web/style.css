@@ -148,6 +148,7 @@ tbody tr.link:hover td { background: var(--hover); }
 tbody tr:last-child td { border-bottom: 0; }
 .n { text-align: right; }
 th.n { text-align: right; }
+td.num, th.num { text-align: right; }
 /* A status is always an icon and a word, so colour is never the only sign. The word is mixed towards the text
    colour so it stays readable on its tint in any theme. */
 .tag { --tone: var(--muted); display: inline-flex; align-items: center; gap: 4px; font-size: 12px; font-weight: 500; line-height: 18px; padding: 0 8px 0 6px; border: 1px solid var(--tag-line); border-radius: 10px; color: color-mix(in srgb, var(--tone) 62%, var(--ink)); background: color-mix(in srgb, var(--tone) var(--tint), transparent); white-space: nowrap; vertical-align: middle; }
@@ -394,12 +395,34 @@ textarea:disabled { resize: none; }
 table.sized { table-layout: fixed; width: auto; }
 table.sized td, table.sized th { max-width: none; overflow: hidden; text-overflow: ellipsis; }
 table.sized.lines input:not([type=checkbox]), table.sized.lines select { min-width: 0; }
+tr[hidden] { display: none !important; }
+.filter-note td { height: 36px; color: var(--muted); font-size: 13px; border-top: 1px solid var(--line); border-bottom: 0; }
+.filter-note td > * { vertical-align: middle; }
+.filter-note button { margin-left: 10px; }
+/* A heading of figures keeps its words above the figures' right-hand edge, with its menu to their left. */
+th.n.has-menu .col-menu, th.num.has-menu .col-menu { margin-left: 0; margin-right: 4px; }
+th.n.has-menu, th.num.has-menu { padding-left: 4px; }
+/* Lines: headings sit exactly above what is in the boxes under them, and each column is as wide as what it holds.
+   The description and the item take whatever room is left. */
+.lines th { padding: 7px 13px; }
+.lines th.has-menu { padding-right: 13px; }
+.lines th.n.has-menu { padding-left: 2px; }
+@media (min-width: 641px) {
+  .lines .fig-col { width: 124px; }
+  .lines .day-col { width: 150px; }
+  .lines .tick-col { width: 92px; }
+  .lines .pick-one-col { width: 150px; }
+  .lines .short-col { width: 120px; }
+  .lines td.tick-col { text-align: left; padding-left: 13px; }
+}
+/* On a form a number reads like any other answer, under its label. Figures only line up to the right in tables. */
+.field input.num { text-align: left; }
 /* A heading's own menu: which way to sort, and one test to narrow the list by. */
 th.has-menu.sorted::after { content: none; }
 th.has-menu.sorted .th-label::after { content: " \2193"; }
 th.has-menu.sorted.asc .th-label::after { content: " \2191"; }
 th.has-menu { padding-right: 14px; }
-.col-menu { height: 20px; width: 20px; padding: 0; margin-left: 4px; border: 0; border-radius: 4px; background: none; color: var(--faint); vertical-align: middle; }
+.col-menu { height: 20px; width: 20px; padding: 0; margin-left: 6px; border: 0; border-radius: 4px; background: none; color: var(--faint); vertical-align: middle; }
 .col-menu:hover:not(:disabled), .col-menu[aria-expanded=true] { background: var(--select); color: var(--ink); }
 .col-menu-icon { width: 13px; height: 13px; }
 .col-menu.on { color: var(--on-btn); background: var(--btn); }

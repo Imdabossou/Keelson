@@ -235,8 +235,24 @@ async function act(page, label, { dialog = false } = {}) {
   await lineHead().locator('.col-grip').dblclick({ modifiers: ['Shift'] });
   await page.waitForTimeout(300);
   assert.strictEqual(await page.locator('table.lines.sized').count(), 0, 'Shift and double-click puts the columns back');
+  // Every table has the same menu on its headings, not only the lists: here, the lines of an order.
+  const lineRows = () => page.locator('table.lines tbody tr:not([hidden])').count();
+  const allLines = await lineRows();
+  const lineMenu = lineHead().locator('.col-menu');
+  await lineMenu.click();
+  assert.deepStrictEqual((await page.locator('.col-pop select option').allInnerTexts()).slice(0, 3), ['Contains', 'Does not contain', 'Equals'], 'the same tests as on a list');
+  await page.locator('.col-pop input').fill('no line says this');
+  await page.keyboard.press('Enter');
+  await page.waitForTimeout(200);
+  assert.strictEqual(await lineRows(), 0, 'lines are narrowed where they stand');
+  assert.ok((await page.locator('table.lines .filter-note').innerText()).includes(`Showing 0 of ${allLines}`));
+  await page.locator('table.lines .filter-note button').click();
+  await page.waitForTimeout(200);
+  assert.strictEqual(await lineRows(), allLines);
+  assert.strictEqual(await page.locator('table.lines .filter-note').count(), 0);
   await page.goto(BASE + '/#/users');
   await page.waitForSelector('.content table .col-grip');
+  assert.ok(await page.locator('.content table th .col-menu').count() > 3, 'and the same on a settings page');
 
   // Clicking a heading sorts one way and then the other, and says which.
   await page.goto(BASE + '/#/r/ar_invoices');
