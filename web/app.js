@@ -586,9 +586,11 @@ function menuSections(m, term = '') {
   const off = new Set(m.hidden_modules || []);
   const match = (t) => !term || t.toLowerCase().includes(term);
   const out = [];
+  // Screens for making things of the company's own are gathered under Customise, whichever area's rights they need.
+  const maker = new Set((m.maker || []).flatMap((g) => g[1]));
   for (const mod of m.modules) {
     if (mod.key === 'reports') continue;
-    const rs = m.resources.filter((r) => shown.has(r.name) && r.module === mod.key && r.nav && match(r.title));
+    const rs = m.resources.filter((r) => shown.has(r.name) && r.module === mod.key && r.nav && !maker.has(r.name) && match(r.title));
     const reps = off.has(mod.key) ? [] : m.reports.filter((r) => r.module === mod.key && match(r.title));
     const tools = [];
     const tool = (href, label) => { if (match(label)) tools.push({ href, label }); };
@@ -597,7 +599,7 @@ function menuSections(m, term = '') {
     if (mod.key === 'inventory' && !off.has('inventory') && can('inventory.read')) { tool('#/scan', 'Scan'); tool('#/pick', 'Pick'); tool('#/put-away', 'Put away'); }
     if (mod.key === 'service' && !off.has('service') && can('service.read')) tool('#/board', 'Technicians\u2019 board');
     if (mod.key === 'sales' && !off.has('sales') && can('sales.post')) tool('#/pos', 'Till');
-    if (mod.key === 'admin' && can('admin.read')) { tool('#/users', 'Users'); tool('#/identity', 'Sign-in and directory'); tool('#/email-accounts', 'Email accounts'); tool('#/themes', 'Themes'); tool('#/companies', 'Companies and access'); tool('#/assistant', 'Assistant'); tool('#/system', 'System monitor'); }
+    if (mod.key === 'admin' && can('admin.read')) { tool('#/users', 'Users'); tool('#/identity', 'Sign-in and directory'); tool('#/email-accounts', 'Email accounts'); tool('#/companies', 'Companies and access'); tool('#/assistant', 'Assistant'); tool('#/system', 'System monitor'); }
     if (mod.key === 'admin' && can('admin.write')) tool('#/opening', 'Opening balances');
     const isWork = (r) => r.fields.some((x) => x.name === 'number');
     const page = (r) => ({ href: `#/r/${r.name}`, label: r.title });
@@ -614,13 +616,21 @@ function menuSections(m, term = '') {
     const current = groups.some((g) => g.links.some((l) => l.on || (!l.href.startsWith('#/r/') && curPath.startsWith(l.href + '/'))));
     out.push({ key: mod.key, title: mod.title, groups, current });
   }
+  // Customise: everything a company makes for itself, in one place. Each link is only there for someone who may open it.
+  const reportsOn = can('reports.read') && !off.has('reports');
+  const page = (r) => ({ href: `#/r/${r.name}`, label: r.title });
+  const made = reportsOn ? (m.custom_reports || []).filter((x) => match(x.name)).map((x) => ({ href: `#/designer/${x.id}`, label: x.name })) : [];
+  const screens = [reportsOn ? { href: '#/designer/new', label: 'New report' } : null, { href: '#/arrange', label: 'Home screen' }, can('admin.read') && !off.has('admin') ? { href: '#/themes', label: 'Themes' } : null].filter((l) => l && match(l.label));
+  const groups = [
+    { label: 'Saved reports', links: made },
+    { label: 'Reports and screens', links: screens },
+    ...(m.maker || []).map(([label, names]) => ({ label, links: names.map((n) => m.resources.find((r) => r.name === n && r.nav && shown.has(n))).filter((r) => r && match(r.title)).map(page) })),
+  ].filter((g) => g.links.length);
+  if (groups.length) {
+    for (const g of groups) for (const l of g.links) l.on = curPath === l.href || (l.href.startsWith('#/r/') && curPath.startsWith(l.href + '/'));
+    out.push({ key: 'reports', title: 'Customise', groups, current: curPath.startsWith('#/designer') || groups.some((g) => g.links.some((l) => l.on)) });
+  }
   return out;
-}
-
-function customReportsSection(m, cur) {
-  const links = (m.custom_reports || []).map((x) => ({ href: `#/designer/${x.id}`, label: x.name, on: cur === `#/designer/${x.id}` }));
-  const groups = [...(links.length ? [{ label: 'Saved reports', links }] : []), { label: 'Make one', links: [{ href: '#/designer/new', label: 'New report', on: cur === '#/designer/new' }] }];
-  return { key: 'reports', title: 'Custom reports', groups, current: cur.startsWith('#/designer') };
 }
 
 // Tiles or the full list. A company can decide for everyone in it; otherwise it is each person's choice, kept on their account.
@@ -742,17 +752,6 @@ function shell(content, { title, tag, actions, back }) {
         nav.append(det);
       }
     }
-    if (can('reports.read') && !term && !off.has('reports') && menuStyle() === 'tiles') {
-      const sec = customReportsSection(m, cur);
-      const row = h('button', { type: 'button', class: 'nav-area' + (sec.current ? ' on' : ''), 'data-area': sec.key, 'aria-haspopup': 'true', 'aria-expanded': 'false', 'aria-current': sec.current ? 'true' : null, onclick: () => openArea(sec, row) }, navTitle(sec.key, sec.title));
-      nav.append(row);
-    } else if (can('reports.read') && !term && !off.has('reports')) {
-      const det = h('details', { open: cur.startsWith('#/designer') });
-      det.append(h('summary', {}, navTitle('reports', 'Custom reports')));
-      (m.custom_reports || []).forEach((x) => det.append(navLink(`#/designer/${x.id}`, x.name, cur)));
-      det.append(navLink('#/designer/new', 'New report', cur));
-      nav.append(det);
-    }
   };
   // Typing also finds records: an invoice number or a customer's name goes straight there.
   let finding;
@@ -784,7 +783,7 @@ function shell(content, { title, tag, actions, back }) {
       h('div', { class: 'foot-row' }, h('a', { class: 'btn', href: '#/settings' }, 'Settings'),
         h('button', { onclick: guard(async () => { await signOut(); }) }, 'Sign out'))));
   // Which area this page is in, and a way back to its other pages, without opening the menu.
-  const area = menuStyle() === 'tiles' && cur !== '#/' ? [...menuSections(m), customReportsSection(m, cur)].find((x) => x.current) : null;
+  const area = menuStyle() === 'tiles' && cur !== '#/' ? menuSections(m).find((x) => x.current) : null;
   const crumb = area ? h('button', { type: 'button', class: 'crumb', 'aria-haspopup': 'true', onclick: () => { const row = nav.querySelector(`.nav-area[data-area="${area.key}"]`); if (row) row.click(); } }, area.title) : null;
   document.title = `${kind === 'test' ? 'TEST: ' : ''}${title || 'Keelson'}`;
   const bar = h('div', { class: 'bar' }, envStrip(kind),
@@ -1944,7 +1943,7 @@ function chart(rows) {
   return wrap;
 }
 
-async function dashboard() {
+async function dashboard(opts) {
   const started = renderToken;
   const [d, setup] = await Promise.all([api('GET', '/dashboard'), api('GET', '/getting-started')]);
   if (started !== renderToken) return;
@@ -2040,6 +2039,8 @@ async function dashboard() {
       h('ul', { class: 'steps' }, setup.steps.map((x) => h('li', { class: x.done ? 'done' : '' }, h('a', { href: x.href }, x.label), x.done ? h('span', { class: 'muted' }, ' Done') : null)))));
   }
   shell(parts, { title: state.me.tenant ? state.me.tenant.name : 'Home', actions: [h('button', { onclick: arrange }, 'Arrange')] });
+  // Reached from Customise, the home screen opens ready to be arranged.
+  if (opts && opts.arrange) arrange();
 }
 
 // ---------- print view
@@ -4470,6 +4471,7 @@ async function render() {
       return await portalScreen();
     }
     if (!seg.length) return await dashboard();
+    if (seg[0] === 'arrange') { history.replaceState(null, '', '#/'); return await dashboard({ arrange: true }); }
     if (seg[0] === 'settings') return settingsScreen();
     if (seg[0] === 'group') return await groupScreen();
     if (seg[0] === 'scan') return scanScreen();

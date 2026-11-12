@@ -3585,6 +3585,23 @@ pub static REPORTS: LazyLock<Vec<Report>> = LazyLock::new(|| {
     ]
 });
 
+/// Where a company makes things of its own. These screens are shown together in the menu, under one area, whichever
+/// module's rights they answer to: being listed here changes where a screen is found, never who may open it.
+pub const MAKER_TITLE: &str = "Customise";
+pub const MAKER: &[(&str, &[&str])] = &[
+    ("Fields and wording", &["custom_fields", "email_templates"]),
+    ("How work flows", &["workflows", "workflow_states", "workflow_transitions", "approval_rules", "automation_rules", "automation_schedules"]),
+    ("Data in and out", &["import_scenarios", "export_scenarios"]),
+];
+
+/// The menu area a screen is found under.
+pub fn menu_area(r: &Res) -> String {
+    if MAKER.iter().any(|g| g.1.contains(&r.name)) || r.module == "reports" {
+        return MAKER_TITLE.to_string();
+    }
+    MODULES.iter().find(|(k, _)| *k == r.module).map_or(String::new(), |(_, t)| t.to_string())
+}
+
 pub const MODULES: &[(&str, &str)] = &[
     ("gl", "General ledger"),
     ("ar", "Receivables"),
