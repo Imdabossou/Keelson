@@ -22,6 +22,10 @@ struct Dataset {
     module: &'static str,
     from: &'static str,
     cols: &'static [Col],
+    /// What tells one row from another, when a row is a record: other data can be matched to it.
+    id: Option<&'static str>,
+    /// Columns that point at a record somewhere else: (column, what is stored, the data it points into).
+    refs: &'static [(&'static str, &'static str, &'static str)],
 }
 
 const DATASETS: &[Dataset] = &[
@@ -36,6 +40,8 @@ const DATASETS: &[Dataset] = &[
             Col("branch", "Branch", "text", "b.code"), Col("project", "Project", "text", "p.code"), Col("description", "Description", "text", "l.description"),
             Col("debit", "Debit", "money", "l.debit"), Col("credit", "Credit", "money", "l.credit"), Col("net", "Net", "money", "(l.debit - l.credit)"),
         ],
+        id: None,
+        refs: &[],
     },
     Dataset {
         key: "sales_invoices",
@@ -49,6 +55,8 @@ const DATASETS: &[Dataset] = &[
             Col("net_base", "Net, base currency", "money", "(case when i.doc_type = 'credit' then -1 else 1 end * round(l.amount * i.rate, app_base_dp()))"),
             Col("tax_base", "Tax, base currency", "money", "(case when i.doc_type = 'credit' then -1 else 1 end * round(l.tax_amount * i.rate, app_base_dp()))"),
         ],
+        id: None,
+        refs: &[],
     },
     Dataset {
         key: "purchase_bills",
@@ -60,6 +68,8 @@ const DATASETS: &[Dataset] = &[
             Col("sku", "SKU", "text", "t.sku"), Col("item", "Item", "text", "coalesce(t.name, l.description)"), Col("qty", "Quantity", "qty", "l.qty"),
             Col("net_base", "Net, base currency", "money", "(case when i.doc_type = 'credit' then -1 else 1 end * round(l.amount * i.rate, app_base_dp()))"),
         ],
+        id: None,
+        refs: &[],
     },
     Dataset {
         key: "open_invoices",
@@ -70,6 +80,8 @@ const DATASETS: &[Dataset] = &[
             Col("number", "Invoice", "text", "i.number"), Col("customer", "Customer", "text", "c.name"), Col("date", "Date", "date", "i.date"), Col("due_date", "Due", "date", "i.due_date"),
             Col("days_late", "Days late", "qty", "greatest(current_date - i.due_date, 0)"), Col("currency", "Currency", "text", "i.currency"), Col("open_balance", "Open", "money", "i.open_balance"), Col("open_base", "Open, base currency", "money", "i.open_base"),
         ],
+        id: None,
+        refs: &[],
     },
     Dataset {
         key: "sales_orders",
@@ -80,6 +92,8 @@ const DATASETS: &[Dataset] = &[
             Col("date", "Date", "date", "o.date"), Col("number", "Order", "text", "o.number"), Col("status", "Status", "text", "o.status"), Col("customer", "Customer", "text", "c.name"), Col("sku", "SKU", "text", "t.sku"), Col("item", "Item", "text", "t.name"),
             Col("qty", "Ordered", "qty", "l.qty"), Col("shipped", "Shipped", "qty", "l.shipped_qty"), Col("open_qty", "Still to ship", "qty", "(l.qty - l.shipped_qty)"), Col("amount", "Amount", "money", "l.amount"),
         ],
+        id: None,
+        refs: &[],
     },
     Dataset {
         key: "stock",
@@ -90,6 +104,8 @@ const DATASETS: &[Dataset] = &[
             Col("sku", "SKU", "text", "t.sku"), Col("item", "Item", "text", "t.name"), Col("costing", "Costing", "text", "t.cost_method"), Col("warehouse", "Warehouse", "text", "w.code"),
             Col("qty", "Quantity", "qty", "s.qty"), Col("value", "Value", "money", "s.value"),
         ],
+        id: None,
+        refs: &[],
     },
     Dataset {
         key: "stock_moves",
@@ -100,6 +116,8 @@ const DATASETS: &[Dataset] = &[
             Col("date", "Date", "date", "m.date"), Col("month", "Month", "text", "to_char(m.date, 'YYYY-MM')"), Col("sku", "SKU", "text", "t.sku"), Col("item", "Item", "text", "t.name"), Col("warehouse", "Warehouse", "text", "w.code"),
             Col("source", "Source", "text", "m.source"), Col("qty", "Quantity", "qty", "m.qty"), Col("value", "Value", "money", "m.value"),
         ],
+        id: None,
+        refs: &[],
     },
     Dataset {
         key: "time",
@@ -110,6 +128,8 @@ const DATASETS: &[Dataset] = &[
             Col("date", "Date", "date", "e.date"), Col("month", "Month", "text", "to_char(e.date, 'YYYY-MM')"), Col("employee", "Employee", "text", "p.name"), Col("project", "Project", "text", "j.code"), Col("project_name", "Project name", "text", "j.name"),
             Col("hours", "Hours", "qty", "e.hours"), Col("cost", "Cost", "money", "e.cost_amount"), Col("billable", "Billable value", "money", "e.bill_amount"),
         ],
+        id: None,
+        refs: &[],
     },
     Dataset {
         key: "opportunities",
@@ -120,6 +140,8 @@ const DATASETS: &[Dataset] = &[
             Col("number", "Number", "text", "o.number"), Col("name", "Name", "text", "o.name"), Col("customer", "Customer", "text", "c.name"), Col("stage", "Stage", "text", "o.stage"), Col("close_date", "Expected close", "date", "o.close_date"),
             Col("amount", "Value", "money", "o.amount"), Col("weighted", "Weighted value", "money", "(o.amount * o.probability / 100)"),
         ],
+        id: None,
+        refs: &[],
     },
     Dataset {
         key: "payroll",
@@ -129,49 +151,81 @@ const DATASETS: &[Dataset] = &[
         cols: &[
             Col("pay_date", "Pay date", "date", "r.pay_date"), Col("month", "Month", "text", "to_char(r.pay_date, 'YYYY-MM')"), Col("employee", "Employee", "text", "e.name"), Col("gross", "Gross", "money", "l.gross"), Col("deductions", "Deductions", "money", "l.deductions"), Col("net", "Net", "money", "l.net"), Col("employer_cost", "Employer cost", "money", "l.employer_cost"),
         ],
+        id: None,
+        refs: &[],
     },
 ];
 
+fn leak(x: String) -> &'static str {
+    Box::leak(x.into_boxed_str())
+}
+
+fn field_cols(r: &crate::meta::Res, fields: &[crate::meta::Field], with_computed: bool) -> (Vec<Col>, Vec<(&'static str, &'static str, &'static str)>) {
+    let mut refs = vec![];
+    let cols = fields
+        .iter()
+        .filter(|f| !matches!(f.kind, "json" | "tags") && !f.name.ends_with("_enc"))
+        .map(|f| {
+            let kind = match f.kind {
+                "money" => "money",
+                "qty" | "decimal" | "int" => "qty",
+                "date" => "date",
+                _ => "text",
+            };
+            let expr = if let Some(c) = r.computed.iter().find(|c| with_computed && c.0 == f.name) {
+                c.1.to_string()
+            } else if let Some((label, table, key)) = f.target.and_then(crate::crud::target_sql) {
+                refs.push((f.name, leak(format!("t.{}", f.name)), leak(format!("screen:{}", f.target.unwrap_or_default()))));
+                format!("(select {label} from {table} r where r.{key} = t.{})", f.name)
+            } else {
+                format!("t.{}", f.name)
+            };
+            Col(f.name, f.label, kind, leak(expr))
+        })
+        .collect();
+    (cols, refs)
+}
+
 /// Every screen can be reported on as it stands: its declared fields only, so nothing hidden or secret can be chosen.
 /// Built once from the same definitions as the screens, so a new screen is reportable without more work.
+/// A screen with lines gives a second dataset of those lines, each knowing the record it belongs to.
 fn screen_datasets() -> &'static [Dataset] {
     static BUILT: OnceLock<Vec<Dataset>> = OnceLock::new();
     BUILT.get_or_init(|| {
-        crate::meta::RESOURCES
-            .iter()
-            .filter(|r| !matches!(r.module, "admin" | "reports") && r.nav)
-            .map(|r| {
-                let leak = |x: String| -> &'static str { Box::leak(x.into_boxed_str()) };
-                let cols: Vec<Col> = r
-                    .fields
-                    .iter()
-                    .filter(|f| !matches!(f.kind, "json" | "tags") && !f.name.ends_with("_enc"))
-                    .map(|f| {
-                        let kind = match f.kind {
-                            "money" => "money",
-                            "qty" | "decimal" | "int" => "qty",
-                            "date" => "date",
-                            _ => "text",
-                        };
-                        let expr = if let Some(c) = r.computed.iter().find(|c| c.0 == f.name) {
-                            c.1.to_string()
-                        } else if let Some((label, table, key)) = f.target.and_then(crate::crud::target_sql) {
-                            format!("(select {label} from {table} r where r.{key} = t.{})", f.name)
-                        } else {
-                            format!("t.{}", f.name)
-                        };
-                        Col(f.name, f.label, kind, leak(expr))
-                    })
-                    .collect();
-                Dataset {
-                    key: leak(format!("screen:{}", r.name)),
-                    title: r.title,
-                    module: r.module,
-                    from: leak(format!("{} t where true{}", r.table, crate::crud::fixed_where(r, "t"))),
-                    cols: Box::leak(cols.into_boxed_slice()),
+        let mut out = vec![];
+        for r in crate::meta::RESOURCES.iter().filter(|r| !matches!(r.module, "admin" | "reports") && r.nav) {
+            let (cols, refs) = field_cols(r, &r.fields, true);
+            let key = if r.table == "currencies" { "code" } else { "id" };
+            out.push(Dataset {
+                key: leak(format!("screen:{}", r.name)),
+                title: r.title,
+                module: r.module,
+                from: leak(format!("{} t where true{}", r.table, crate::crud::fixed_where(r, "t"))),
+                cols: Box::leak(cols.into_boxed_slice()),
+                id: Some(leak(format!("t.{key}"))),
+                refs: Box::leak(refs.into_boxed_slice()),
+            });
+            if let Some(l) = &r.lines {
+                let (mut cols, mut refs) = field_cols(r, &l.fields, false);
+                if cols.iter().any(|c| c.0 == "_parent") {
+                    continue;
                 }
-            })
-            .collect()
+                let label = r.label_sql.split(" || ").map(|part| if part.starts_with('\'') { part.to_string() } else { format!("p.{part}") }).collect::<Vec<_>>().join(" || ");
+                cols.insert(0, Col("_parent", r.singular, "text", leak(format!("(select {label} from {} p where p.id = t.{})", r.table, l.fk))));
+                refs.push(("_parent", leak(format!("t.{}", l.fk)), leak(format!("screen:{}", r.name))));
+                out.push(Dataset {
+                    key: leak(format!("lines:{}", r.name)),
+                    title: leak(format!("{}: {}", r.title, l.title.to_lowercase())),
+                    module: r.module,
+                    // A line is only there for someone who can see the record it belongs to.
+                    from: leak(format!("{} t where exists (select 1 from {} p where p.id = t.{}{})", l.table, r.table, l.fk, crate::crud::fixed_where(r, "p"))),
+                    cols: Box::leak(cols.into_boxed_slice()),
+                    id: Some("t.id"),
+                    refs: Box::leak(refs.into_boxed_slice()),
+                });
+            }
+        }
+        out
     })
 }
 
@@ -183,13 +237,18 @@ fn dataset(key: &str) -> Result<&'static Dataset> {
     all_datasets().find(|d| d.key == key).ok_or_else(|| AppError::Rule("That dataset does not exist.".into()))
 }
 
-/// The screen a dataset was built from, whose own rights also apply.
+/// The screen a dataset shows the records of.
 fn screen_of(d: &Dataset) -> Option<&'static crate::meta::Res> {
     d.key.strip_prefix("screen:").and_then(crate::meta::find)
 }
 
+/// The screen a dataset was built from, records or lines, whose own rights also apply.
+fn rights_of(d: &Dataset) -> Option<&'static crate::meta::Res> {
+    d.key.strip_prefix("screen:").or_else(|| d.key.strip_prefix("lines:")).and_then(crate::meta::find)
+}
+
 fn may_use(ctx: &Ctx, d: &Dataset) -> bool {
-    match screen_of(d) {
+    match rights_of(d) {
         Some(r) => ctx.can_res(r, "read"),
         None => ctx.can(&format!("{}.read", d.module)),
     }
@@ -197,14 +256,17 @@ fn may_use(ctx: &Ctx, d: &Dataset) -> bool {
 
 /// A column of a screen's dataset is that screen's field, and follows the role's rule for it.
 fn field_closed(ctx: &Ctx, d: &Dataset, key: &str) -> bool {
-    screen_of(d).is_some_and(|r| ctx.field_hidden(r.name, key))
+    rights_of(d).is_some_and(|r| ctx.field_hidden(r.name, key))
 }
 
 /// The datasets this person may build on.
 pub async fn datasets(ctx: Ctx) -> Json<Value> {
     let rows: Vec<Value> = all_datasets()
         .filter(|d| may_use(&ctx, d))
-        .map(|d| json!({"key": d.key, "title": d.title, "screen": screen_of(d).is_some(), "columns": d.cols.iter().filter(|c| !field_closed(&ctx, d, c.0)).map(|c| json!({"key": c.0, "label": c.1, "kind": c.2})).collect::<Vec<_>>()}))
+        .map(|d| {
+            json!({"key": d.key, "title": d.title, "screen": rights_of(d).is_some(), "record": d.id.is_some(),
+                "columns": d.cols.iter().filter(|c| !field_closed(&ctx, d, c.0)).map(|c| json!({"key": c.0, "label": c.1, "kind": c.2, "points_to": d.refs.iter().find(|r| r.0 == c.0).map(|r| r.2).filter(|k| all_datasets().any(|t| t.key == *k && may_use(&ctx, t)))})).collect::<Vec<_>>()})
+        })
         .collect();
     Json(json!({"rows": rows}))
 }
@@ -227,6 +289,26 @@ pub struct Filter {
     pub ask: bool,
 }
 
+/// More data set beside the first: each row matched to the rows already there by one column on either side.
+#[derive(Deserialize, Clone)]
+pub struct Join {
+    pub dataset: String,
+    /// A column of the data already there, such as `party_id` or `j1.item_id`; `_id` is the record itself.
+    pub left: String,
+    /// A column of this data; `_id` is the record itself.
+    pub right: String,
+    /// Keep rows that have no match here, with these columns left empty.
+    #[serde(default)]
+    pub keep_unmatched: bool,
+}
+
+#[derive(Deserialize, Clone)]
+pub struct SortKey {
+    pub key: String,
+    #[serde(default)]
+    pub descending: bool,
+}
+
 #[derive(Deserialize, Clone)]
 pub struct Chart {
     pub kind: String,
@@ -247,9 +329,17 @@ pub struct Pivot {
 #[derive(Deserialize, Clone)]
 pub struct Definition {
     pub dataset: String,
+    #[serde(default)]
+    pub joins: Vec<Join>,
     pub columns: Vec<ColumnChoice>,
     #[serde(default)]
     pub filters: Vec<Filter>,
+    /// Rows are kept when any one of the filters holds, rather than all of them.
+    #[serde(default)]
+    pub match_any: bool,
+    /// What to order by, in turn. Used in place of `sort` when given.
+    #[serde(default)]
+    pub sorts: Vec<SortKey>,
     #[serde(default)]
     pub sort: Option<String>,
     #[serde(default)]
@@ -266,76 +356,196 @@ pub struct Definition {
     pub pivot: Option<Pivot>,
 }
 
-fn find_col(d: &'static Dataset, key: &str) -> Result<&'static Col> {
-    d.cols.iter().find(|c| c.0 == key).ok_or_else(|| AppError::Rule(format!("{} has no column '{key}'.", d.title)))
+/// Where a report's data comes from: the first dataset as `a`, and any set beside it as `j1`, `j2` and so on.
+/// A column is named by its key alone in the first, or as `j1.key` in another.
+struct Plan {
+    sources: Vec<(String, &'static Dataset)>,
 }
 
-fn filters_sql(def: &Definition, d: &'static Dataset) -> Result<(Vec<String>, String)> {
-    let mut binds = vec![];
-    let mut wheres = String::new();
-    for f in &def.filters {
-        let c = find_col(d, &f.key)?;
-        if f.ask && f.value.trim().is_empty() {
-            continue;
+impl Plan {
+    fn of(def: &Definition) -> Result<Plan> {
+        if def.joins.len() > 6 {
+            return rule("A report can combine up to seven sets of data.");
         }
-        binds.push(f.value.clone());
-        let n = binds.len();
+        let mut sources = vec![("a".to_string(), dataset(&def.dataset)?)];
+        for (i, j) in def.joins.iter().enumerate() {
+            sources.push((format!("j{}", i + 1), dataset(&j.dataset)?));
+        }
+        Ok(Plan { sources })
+    }
+
+    fn joined(&self) -> bool {
+        self.sources.len() > 1
+    }
+
+    fn base(&self) -> &'static Dataset {
+        self.sources[0].1
+    }
+
+    /// Which source a key names, and its name there. Only sources up to `within` can be named.
+    fn place<'k>(&self, key: &'k str, within: usize) -> Result<(usize, &'k str)> {
+        match key.split_once('.') {
+            None => Ok((0, key)),
+            Some((alias, name)) => self.sources[..within].iter().position(|s| s.0 == alias).map(|i| (i, name)).ok_or_else(|| AppError::Rule(format!("This report has no data called '{alias}'."))),
+        }
+    }
+
+    /// A column, and the SQL that gives its value.
+    fn col(&self, key: &str) -> Result<(&'static Dataset, &'static Col, String)> {
+        let (i, name) = self.place(key, self.sources.len())?;
+        let d = self.sources[i].1;
+        let c = d.cols.iter().find(|c| c.0 == name).ok_or_else(|| AppError::Rule(format!("{} has no column '{name}'.", d.title)))?;
+        let sql = if self.joined() { format!("{}.\"{}\"", self.sources[i].0, c.0) } else { c.3.to_string() };
+        Ok((d, c, sql))
+    }
+
+    /// One side of a match. Two sides that each name a record are matched on the record; otherwise on what they show.
+    fn side(&self, key: &str, within: usize, only: Option<usize>) -> Result<(usize, &'static str, bool)> {
+        let (i, name) = self.place(key, within)?;
+        if only.is_some_and(|o| o != i) {
+            return rule("Match the new data by one of its own columns.");
+        }
+        let d = self.sources[i].1;
+        if name == "_id" {
+            return if d.id.is_some() { Ok((i, "_id", true)) } else { rule(format!("{} is not a list of records, so match it by one of its columns.", d.title)) };
+        }
+        let c = d.cols.iter().find(|c| c.0 == name).ok_or_else(|| AppError::Rule(format!("{} has no column '{name}'.", d.title)))?;
+        Ok((i, c.0, d.refs.iter().any(|r| r.0 == c.0)))
+    }
+
+    /// The `from` of the query, ending in a `where` that more can be added to.
+    fn from(&self, def: &Definition) -> Result<String> {
+        if !self.joined() {
+            return Ok(self.base().from.to_string());
+        }
+        // Each source is a query of its own columns under their own names, so the same name in two of them never clashes.
+        let wrapped = |d: &Dataset| {
+            let mut out: Vec<String> = d.cols.iter().map(|c| format!("{} as \"{}\"", c.3, c.0)).collect();
+            out.extend(d.refs.iter().map(|r| format!("{} as \"{}__id\"", r.1, r.0)));
+            out.extend(d.id.iter().map(|id| format!("{id} as \"_id\"")));
+            format!("(select {} from {})", out.join(", "), d.from)
+        };
+        let mut sql = format!("{} a", wrapped(self.base()));
+        for (n, j) in def.joins.iter().enumerate() {
+            let (li, lname, lrec) = self.side(&j.left, n + 1, None)?;
+            let (ri, rname, rrec) = self.side(&format!("j{}.{}", n + 1, j.right), n + 2, Some(n + 1))?;
+            let stored = lrec && rrec;
+            let name = |i: usize, k: &str| format!("{}.\"{k}{}\"", self.sources[i].0, if stored && k != "_id" { "__id" } else { "" });
+            sql.push_str(&format!(" {} {} j{} on {}::text = {}::text", if j.keep_unmatched { "left join" } else { "join" }, wrapped(self.sources[n + 1].1), n + 1, name(li, lname), name(ri, rname)));
+        }
+        sql.push_str(" where true");
+        Ok(sql)
+    }
+
+    /// Every column a definition touches, with the dataset it is in, so each can be checked against the person's rights.
+    fn used(&self, def: &Definition) -> Result<Vec<(&'static Dataset, &'static str)>> {
+        let mut out = vec![];
+        let keys = def.columns.iter().map(|c| c.key.as_str()).chain(def.filters.iter().map(|f| f.key.as_str())).chain(def.group_by.iter().map(String::as_str)).chain(def.sort.iter().map(String::as_str)).chain(def.sorts.iter().map(|s| s.key.as_str())).chain(def.pivot.iter().flat_map(|p| [p.row.as_str(), p.column.as_str(), p.value.as_str()]));
+        for k in keys {
+            let (d, c, _) = self.col(k)?;
+            out.push((d, c.0));
+        }
+        for (n, j) in def.joins.iter().enumerate() {
+            for (i, name, _) in [self.side(&j.left, n + 1, None)?, self.side(&format!("j{}.{}", n + 1, j.right), n + 2, Some(n + 1))?] {
+                if name != "_id" {
+                    out.push((self.sources[i].1, name));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn like_text(v: &str) -> String {
+    v.trim().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
+fn filters_sql(def: &Definition, plan: &Plan) -> Result<(Vec<String>, String)> {
+    let mut binds: Vec<String> = vec![];
+    let mut conds = vec![];
+    for f in &def.filters {
+        let (_, c, sql) = plan.col(&f.key)?;
         let cast = match c.2 {
             "date" => "::date",
             "money" | "qty" => "::numeric",
             _ => "::text",
         };
-        let cond = match f.op.as_str() {
-            "eq" => format!("{}{cast} = ${n}{cast}", c.3),
-            "ne" => format!("{}{cast} is distinct from ${n}{cast}", c.3),
-            "gt" => format!("{}{cast} > ${n}{cast}", c.3),
-            "ge" => format!("{}{cast} >= ${n}{cast}", c.3),
-            "lt" => format!("{}{cast} < ${n}{cast}", c.3),
-            "le" => format!("{}{cast} <= ${n}{cast}", c.3),
-            "contains" => {
-                *binds.last_mut().expect("just pushed") = format!("%{}%", f.value.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
-                format!("{}::text ilike ${n}", c.3)
+        match f.op.as_str() {
+            "empty" => {
+                conds.push(format!("coalesce({sql}::text, '') = ''"));
+                continue;
             }
+            "not_empty" => {
+                conds.push(format!("coalesce({sql}::text, '') <> ''"));
+                continue;
+            }
+            _ => {}
+        }
+        if f.ask && f.value.trim().is_empty() {
+            continue;
+        }
+        if f.op == "between" {
+            let (lo, hi) = f.value.split_once(',').ok_or_else(|| AppError::Rule(format!("{} needs a first and a last value.", c.1)))?;
+            binds.push(lo.trim().to_string());
+            binds.push(hi.trim().to_string());
+            conds.push(format!("{sql}{cast} between ${}{cast} and ${}{cast}", binds.len() - 1, binds.len()));
+            continue;
+        }
+        let n = binds.len() + 1;
+        let (bind, cond) = match f.op.as_str() {
+            "eq" => (f.value.clone(), format!("{sql}{cast} = ${n}{cast}")),
+            "ne" => (f.value.clone(), format!("{sql}{cast} is distinct from ${n}{cast}")),
+            "gt" => (f.value.clone(), format!("{sql}{cast} > ${n}{cast}")),
+            "ge" => (f.value.clone(), format!("{sql}{cast} >= ${n}{cast}")),
+            "lt" => (f.value.clone(), format!("{sql}{cast} < ${n}{cast}")),
+            "le" => (f.value.clone(), format!("{sql}{cast} <= ${n}{cast}")),
+            "contains" => (format!("%{}%", like_text(&f.value)), format!("{sql}::text ilike ${n}")),
+            "not_contains" => (format!("%{}%", like_text(&f.value)), format!("coalesce({sql}::text, '') not ilike ${n}")),
+            "starts" => (format!("{}%", like_text(&f.value)), format!("{sql}::text ilike ${n}")),
+            "ends" => (format!("%{}", like_text(&f.value)), format!("{sql}::text ilike ${n}")),
             _ => return rule("That filter does not exist."),
         };
-        wheres.push_str(&format!(" and {cond}"));
+        binds.push(bind);
+        conds.push(cond);
     }
+    let wheres = if conds.is_empty() { String::new() } else { format!(" and ({})", conds.join(if def.match_any { " or " } else { " and " })) };
     Ok((binds, wheres))
 }
 
-fn compile_pivot(def: &Definition, d: &'static Dataset) -> Result<(String, Vec<String>, Vec<Value>, &'static str)> {
+fn compile_pivot(def: &Definition, plan: &Plan) -> Result<(String, Vec<String>, Vec<Value>, &'static str)> {
     let p = def.pivot.as_ref().expect("checked by the caller");
-    let (row, col, val) = (find_col(d, &p.row)?, find_col(d, &p.column)?, find_col(d, &p.value)?);
+    let ((_, row, row_sql), (_, _, col_sql), (_, val, val_sql)) = (plan.col(&p.row)?, plan.col(&p.column)?, plan.col(&p.value)?);
     let fun = match p.agg.as_deref().unwrap_or("sum") {
         "sum" if val.2 != "text" => "sum",
         "avg" if val.2 != "text" => "avg",
         "count" | "sum" | "avg" => "count",
         _ => return rule("A pivot can total, average or count."),
     };
-    let (binds, wheres) = filters_sql(def, d)?;
-    let sql = format!("select to_jsonb(x) from (select {} as r, {} as k, {fun}({}) as v from {}{wheres} group by 1, 2 order by 1 nulls last, 2 nulls last limit 5000) x", row.3, col.3, val.3, d.from);
+    let (binds, wheres) = filters_sql(def, plan)?;
+    let sql = format!("select to_jsonb(x) from (select {row_sql} as r, {col_sql} as k, {fun}({val_sql}) as v from {}{wheres} group by 1, 2 order by 1 nulls last, 2 nulls last limit 5000) x", plan.from(def)?);
     let cols = vec![json!({"key": "r", "label": row.1, "kind": row.2})];
-    Ok((sql, binds, cols, d.module))
+    Ok((sql, binds, cols, plan.base().module))
 }
 
 /// Turns a definition into SQL using only known text. Returns the query, its bound values and its columns.
 pub fn compile(def: &Definition) -> Result<(String, Vec<String>, Vec<Value>, &'static str)> {
-    let d = dataset(&def.dataset)?;
+    let plan = Plan::of(def)?;
+    let d = plan.base();
     if def.columns.is_empty() && def.pivot.is_none() {
         return rule("Choose at least one column.");
     }
     if def.pivot.is_some() {
-        return compile_pivot(def, d);
+        return compile_pivot(def, &plan);
     }
     let mut select = vec![];
     let mut group = vec![];
     let mut cols = vec![];
     let any_agg = def.columns.iter().any(|c| c.agg.is_some());
     for (i, choice) in def.columns.iter().enumerate() {
-        let c = find_col(d, &choice.key)?;
+        let (_, c, sql) = plan.col(&choice.key)?;
         match choice.agg.as_deref() {
             None => {
-                select.push(format!("{} as c{i}", c.3));
+                select.push(format!("{sql} as c{i}"));
                 group.push(format!("{}", i + 1));
                 cols.push(json!({"key": format!("c{i}"), "label": c.1, "kind": c.2}));
             }
@@ -349,17 +559,17 @@ pub fn compile(def: &Definition) -> Result<(String, Vec<String>, Vec<Value>, &'s
                     "count" => ("count", "Count of", "qty"),
                     _ => return rule("Totals can be sum, average, lowest, highest or count."),
                 };
-                select.push(format!("{fun}({}) as c{i}", c.3));
+                select.push(format!("{fun}({sql}) as c{i}"));
                 cols.push(json!({"key": format!("c{i}"), "label": format!("{label} {}", c.1.to_lowercase()), "kind": kind}));
             }
         }
     }
-    let (binds, wheres) = filters_sql(def, d)?;
+    let (binds, wheres) = filters_sql(def, &plan)?;
     // A plain list of a screen's records knows which record each row is, so a click can open it.
-    if !any_agg && screen_of(d).is_some() {
+    if !any_agg && !plan.joined() && screen_of(d).is_some() {
         select.push("t.id as _id".to_string());
     }
-    let mut sql = format!("select to_jsonb(x) from (select {} from {}{wheres}", select.join(", "), d.from);
+    let mut sql = format!("select to_jsonb(x) from (select {} from {}{wheres}", select.join(", "), plan.from(def)?);
     if any_agg && !group.is_empty() {
         sql.push_str(&format!(" group by {}", group.join(", ")));
     }
@@ -368,16 +578,24 @@ pub fn compile(def: &Definition) -> Result<(String, Vec<String>, Vec<Value>, &'s
         let i = def.columns.iter().position(|c| c.key == *g && c.agg.is_none()).ok_or_else(|| AppError::Rule("Group by one of the report's columns that is shown as itself.".into()))?;
         leading.push(format!("{}", i + 1));
     }
-    let order = match &def.sort {
-        Some(k) => {
-            let i = def.columns.iter().position(|c| c.key == *k).ok_or_else(|| AppError::Rule("Sort by one of the report's columns.".into()))?;
-            format!("{}{}", i + 1, if def.descending { " desc" } else { "" })
+    let at = |k: &str| def.columns.iter().position(|c| c.key == *k).ok_or_else(|| AppError::Rule("Sort by one of the report's columns.".into()));
+    let mut order = vec![];
+    if def.sorts.is_empty() {
+        order.push(match &def.sort {
+            Some(k) => format!("{}{}", at(k)? + 1, if def.descending { " desc" } else { "" }),
+            None => "1".to_string(),
+        });
+    } else {
+        if def.sorts.len() > 5 {
+            return rule("A report can be sorted by up to five columns.");
         }
-        None => "1".to_string(),
-    };
+        for k in &def.sorts {
+            order.push(format!("{}{}", at(&k.key)? + 1, if k.descending { " desc" } else { "" }));
+        }
+    }
     let limit = def.limit.unwrap_or(5000).clamp(1, 20000);
-    let order = if leading.is_empty() { order } else { format!("{}, {order}", leading.join(", ")) };
-    sql.push_str(&format!(" order by {order} nulls last limit {limit}) x"));
+    leading.extend(order);
+    sql.push_str(&format!(" order by {} nulls last limit {limit}) x", leading.join(" nulls last, ")));
     Ok((sql, binds, cols, d.module))
 }
 
@@ -495,14 +713,19 @@ fn to_pivot(row_col: &Value, rows: Vec<Value>) -> Result<(Vec<Value>, Vec<Value>
 }
 
 async fn execute(c: &mut PgConnection, ctx: &Ctx, def: &Definition) -> Result<Value> {
-    let (sql, binds, cols, module) = compile(def)?;
-    let d = dataset(&def.dataset)?;
+    let plan = Plan::of(def)?;
+    let d = plan.base();
+    // Every set of data in the report is one this person could open by itself, and every column one they could see there.
+    // Asked before anything else, so a mistake in the report says nothing about data that is closed to them.
     if !may_use(ctx, d) {
-        ctx.need(&format!("{module}.read"))?;
+        ctx.need(&format!("{}.read", d.module))?;
         return Err(AppError::Forbidden("Your role does not allow that data.".into()));
     }
-    let used = def.columns.iter().map(|c| c.key.as_str()).chain(def.filters.iter().map(|f| f.key.as_str())).chain(def.group_by.iter().map(String::as_str)).chain(def.sort.iter().map(String::as_str)).chain(def.pivot.iter().flat_map(|p| [p.row.as_str(), p.column.as_str(), p.value.as_str()]));
-    if let Some(k) = used.into_iter().find(|k| field_closed(ctx, d, k)) {
+    if plan.sources.iter().any(|s| !may_use(ctx, s.1)) {
+        return Err(AppError::Forbidden("Your role does not allow some of this report's data.".into()));
+    }
+    let (sql, binds, cols, _) = compile(def)?;
+    if let Some((_, k)) = plan.used(def)?.into_iter().find(|(d, k)| field_closed(ctx, d, k)) {
         return Err(AppError::Forbidden(format!("This report uses {k}, which your role cannot see.")));
     }
     let mut q = sqlx::query_scalar::<_, Value>(AssertSqlSafe(sql));
@@ -520,7 +743,7 @@ async fn execute(c: &mut PgConnection, ctx: &Ctx, def: &Definition) -> Result<Va
         let at = |k: &str| def.columns.iter().position(|x| x.key == k).map(|i| format!("c{i}"));
         Some(json!({"kind": ch.kind, "x": at(&ch.x)?, "y": at(&ch.y)?}))
     });
-    Ok(json!({"columns": cols, "rows": rows, "title": def.title, "chart": chart, "link": screen_of(d).filter(|_| !def.columns.iter().any(|x| x.agg.is_some()) && def.pivot.is_none()).map(|r| r.name)}))
+    Ok(json!({"columns": cols, "rows": rows, "title": def.title, "chart": chart, "link": screen_of(d).filter(|_| !plan.joined() && !def.columns.iter().any(|x| x.agg.is_some()) && def.pivot.is_none()).map(|r| r.name)}))
 }
 
 /// Fills the questions a report asks with the answers given. Answers are always bound, never written into the query.
@@ -612,8 +835,9 @@ pub fn validate_saved(ctx: &Ctx, body: &serde_json::Map<String, Value>) -> Resul
     let Some(def) = body.get("definition") else { return Ok(()) };
     let def: Definition = serde_json::from_value(def.clone()).map_err(|_| AppError::Rule("That report definition cannot be read.".into()))?;
     compile(&def)?;
-    let d = dataset(&def.dataset)?;
-    if may_use(ctx, d) { Ok(()) } else { Err(AppError::Forbidden("Your role does not allow that data.".into())) }
+    let plan = Plan::of(&def)?;
+    plan.used(&def)?;
+    if plan.sources.iter().all(|s| may_use(ctx, s.1)) { Ok(()) } else { Err(AppError::Forbidden("Your role does not allow that data.".into())) }
 }
 
 #[cfg(test)]

@@ -213,3 +213,133 @@ async fn a_role_can_be_given_a_home_screen_that_people_can_still_change() {
     assert_eq!(sales.get("/api/dashboard").await["layout"], json!(["tiles"]), "their own wins");
     assert_eq!(w.c.call("PUT", "/api/dashboard/role-layout", Some(json!({"role_id":role,"widgets":["<script>"]}))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
 }
+
+#[tokio::test]
+async fn every_dataset_runs_by_itself_and_beside_another() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let sets = w.c.get("/api/designer/datasets").await;
+    let list = sets["rows"].as_array().unwrap().clone();
+    assert!(list.iter().any(|d| d["key"] == "lines:sales_orders"), "the lines of a document are data too");
+    for d in &list {
+        let key = d["key"].as_str().unwrap();
+        let cols: Vec<Value> = d["columns"].as_array().unwrap().iter().map(|c| json!({"key": c["key"]})).collect();
+        // All of its columns at once, so one that can't be worked out shows here.
+        let (s, out) = w.c.call("POST", "/api/designer/run", Some(json!({"dataset": key, "columns": cols, "limit": 3}))).await;
+        assert_eq!(s, StatusCode::OK, "{key}: {out}");
+        // And wrapped up beside another, matched by its first column, which is how it is read once combined.
+        let first = d["columns"][0]["key"].as_str().unwrap();
+        let wrapped: Vec<Value> = d["columns"].as_array().unwrap().iter().map(|c| json!({"key": format!("j1.{}", c["key"].as_str().unwrap())})).collect();
+        let (s, out) = w.c.call("POST", "/api/designer/run", Some(json!({"dataset": key, "joins": [{"dataset": key, "left": first, "right": first}], "columns": wrapped, "limit": 3}))).await;
+        assert_eq!(s, StatusCode::OK, "{key} combined: {out}");
+    }
+}
+
+#[tokio::test]
+async fn data_from_several_places_is_combined_by_how_it_relates() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let other = w.c.make("customers", json!({"code":"QUIET","name":"Quiet & Co"})).await;
+    let _ = other;
+    let so = w.c.make("sales_orders", json!({"party_id":w.customer,"lines":[{"item_id":w.service,"qty":"3","unit_price":"20"},{"item_id":w.service,"qty":"1","unit_price":"5"}]})).await;
+    let number = w.c.read("sales_orders", &so).await["number"].as_str().unwrap().to_string();
+    // Lines, the order each belongs to, and that order's customer: three places, each matched on the record itself.
+    let def = json!({"dataset":"lines:sales_orders","joins":[
+        {"dataset":"screen:sales_orders","left":"_parent","right":"_id"},
+        {"dataset":"screen:customers","left":"j1.party_id","right":"_id"}],
+        "columns":[{"key":"j1.number"},{"key":"j2.name"},{"key":"j2.code"},{"key":"item_id"},{"key":"qty"}],
+        "filters":[{"key":"j1.number","op":"eq","value":number}],"sorts":[{"key":"qty","descending":true}]});
+    let out = w.c.post("/api/designer/run", def.clone()).await;
+    let r: Vec<Value> = rows(&out).into_iter().filter(|x| x["_style"].is_null()).collect();
+    assert_eq!(r.len(), 2, "{out}");
+    assert_eq!(r[0]["c0"], json!(number));
+    assert_eq!(r[0]["c1"], "Customer One", "the customer comes from the customers screen: {out}");
+    assert_eq!(num(&r[0]["c4"]), d("3"), "largest first");
+    assert_eq!(num(&r[1]["c4"]), d("1"));
+    assert!(out["link"].is_null(), "a row of several records opens none of them");
+    assert!(r[0].get("_id").is_none());
+    // Counting across a match, keeping those with nothing to count.
+    let count = json!({"dataset":"screen:customers","joins":[{"dataset":"screen:sales_orders","left":"_id","right":"party_id","keep_unmatched":true}],
+        "columns":[{"key":"code"},{"key":"j1.number","agg":"count"}],"filters":[{"key":"code","op":"starts","value":"qui"},{"key":"j1.number","op":"eq","value":number}],"match_any":true});
+    let out = w.c.post("/api/designer/run", count).await;
+    let r = rows(&out);
+    let of = |code: &str| r.iter().find(|x| x["c0"] == code).map(|x| num(&x["c1"]));
+    assert_eq!(of("QUIET"), Some(d("0")), "kept with nothing matched: {out}");
+    assert_eq!(r.iter().filter(|x| x["_style"].is_null()).count(), 2, "either filter lets a row in: {out}");
+    // Without keeping the unmatched, only customers with orders are left.
+    let inner = w.c.post("/api/designer/run", json!({"dataset":"screen:customers","joins":[{"dataset":"screen:sales_orders","left":"_id","right":"party_id"}],"columns":[{"key":"code"}],"filters":[{"key":"code","op":"eq","value":"QUIET"}]})).await;
+    assert_eq!(rows(&inner).len(), 0);
+    // Matched on what two columns show, where neither is a record: a report beside a screen.
+    let by_text = w.c.call("POST", "/api/designer/run", Some(json!({"dataset":"sales_invoices","joins":[{"dataset":"screen:customers","left":"customer_code","right":"code"}],"columns":[{"key":"number"},{"key":"j1.name"}]}))).await;
+    assert_eq!(by_text.0, StatusCode::OK, "{}", by_text.1);
+    // The other tests a filter can make.
+    for (f, n) in [(json!({"key":"qty","op":"between","value":"2,4"}), 1), (json!({"key":"qty","op":"between","value":"1,3"}), 2), (json!({"key":"j2.name","op":"ends","value":"ONE"}), 2),
+        (json!({"key":"j2.name","op":"not_contains","value":"customer"}), 0), (json!({"key":"j1.reference","op":"empty"}), 2), (json!({"key":"j1.reference","op":"not_empty"}), 0)] {
+        let mut dd = def.clone();
+        dd["filters"].as_array_mut().unwrap().push(f.clone());
+        let out = w.c.post("/api/designer/run", dd).await;
+        assert_eq!(rows(&out).iter().filter(|x| x["_style"].is_null()).count(), n, "{f}: {out}");
+    }
+    // Another company combining the same data sees none of this one's.
+    let mut b = world(&st).await;
+    let theirs = b.c.post("/api/designer/run", json!({"dataset":"lines:sales_orders","joins":[{"dataset":"screen:sales_orders","left":"_parent","right":"_id"}],"columns":[{"key":"j1.number"}]})).await;
+    assert_eq!(rows(&theirs).len(), 0, "{theirs}");
+    // Nothing sent becomes part of the query: names are only ever ones the screens define.
+    for bad in [
+        json!({"dataset":"lines:sales_orders","joins":[{"dataset":"screen:sales_orders","left":"_parent; drop table x","right":"_id"}],"columns":[{"key":"qty"}]}),
+        json!({"dataset":"lines:sales_orders","joins":[{"dataset":"screen:sales_orders","left":"_parent","right":"id\" or 1=1 --"}],"columns":[{"key":"qty"}]}),
+        json!({"dataset":"lines:sales_orders","joins":[{"dataset":"users","left":"_parent","right":"_id"}],"columns":[{"key":"qty"}]}),
+        json!({"dataset":"lines:sales_orders","joins":[{"dataset":"screen:sales_orders","left":"j1.number","right":"_id"}],"columns":[{"key":"qty"}]}),
+        json!({"dataset":"lines:sales_orders","joins":[{"dataset":"screen:sales_orders","left":"_parent","right":"j1.number"}],"columns":[{"key":"qty"}]}),
+        json!({"dataset":"lines:sales_orders","joins":[{"dataset":"screen:sales_orders","left":"_parent","right":"_id"}],"columns":[{"key":"j2.number"}]}),
+        json!({"dataset":"sales_invoices","joins":[{"dataset":"screen:customers","left":"_id","right":"_id"}],"columns":[{"key":"number"}]}),
+        json!({"dataset":"lines:sales_orders","joins":[{"dataset":"screen:sales_orders","left":"_parent","right":"_id"}],"columns":[{"key":"qty"}],"sorts":[{"key":"j1.number"}]}),
+        json!({"dataset":"lines:sales_orders","columns":[{"key":"qty"}],"filters":[{"key":"qty","op":"between","value":"1"}]}),
+    ] {
+        assert_eq!(w.c.call("POST", "/api/designer/run", Some(bad.clone())).await.0, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn combining_data_never_lends_rights() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    w.c.make("sales_orders", json!({"party_id":w.customer,"reference":"HUSH","lines":[{"item_id":w.service,"qty":"1","unit_price":"20"}]})).await;
+    let orders_and_customers = json!({"dataset":"screen:sales_orders","joins":[{"dataset":"screen:customers","left":"party_id","right":"_id"}],"columns":[{"key":"number"},{"key":"j1.name"}]});
+    // Sales orders alone are open to this person; customers are not, and coming in beside an order doesn't change that.
+    let (mut no_customers, _) = crate::access::with_perms(&st, &mut w.c, json!(["sales.*","ar.*","reports.*","screen:customers=none"])).await;
+    assert_eq!(no_customers.call("POST", "/api/designer/run", Some(json!({"dataset":"screen:sales_orders","columns":[{"key":"number"}]}))).await.0, StatusCode::OK);
+    assert_eq!(no_customers.call("POST", "/api/designer/run", Some(orders_and_customers.clone())).await.0, StatusCode::FORBIDDEN);
+    let listed = no_customers.get("/api/designer/datasets").await;
+    assert!(!listed.to_string().contains("screen:customers\""), "and it isn't offered");
+    // Nor a whole area: purchasing data beside sales data.
+    let (mut sales_only, _) = crate::access::with_perms(&st, &mut w.c, json!(["sales.*","ar.*","reports.*"])).await;
+    assert_eq!(sales_only.call("POST", "/api/designer/run", Some(orders_and_customers.clone())).await.0, StatusCode::OK);
+    for closed in ["screen:purchase_orders", "lines:purchase_orders", "purchase_bills", "payroll"] {
+        let right = if closed == "lines:purchase_orders" { "no_such_column" } else if closed.contains("purchase_orders") { "party_id" } else if closed == "payroll" { "employee" } else { "vendor" };
+        let d = json!({"dataset":"screen:sales_orders","joins":[{"dataset":closed,"left":"party_id","right":right}],"columns":[{"key":"number"}]});
+        assert_eq!(sales_only.call("POST", "/api/designer/run", Some(d)).await.0, StatusCode::FORBIDDEN, "{closed}");
+    }
+    // A field closed by a rule can't be shown, filtered on, sorted by or matched on, in whichever place it sits.
+    let (mut no_ref, _) = crate::access::with_perms(&st, &mut w.c, json!(["sales.*","ar.*","reports.*","field:sales_orders.reference=none","field:customers.name=none"])).await;
+    for d in [
+        json!({"dataset":"screen:customers","joins":[{"dataset":"screen:sales_orders","left":"_id","right":"party_id"}],"columns":[{"key":"code"},{"key":"j1.reference"}]}),
+        json!({"dataset":"screen:customers","joins":[{"dataset":"screen:sales_orders","left":"_id","right":"party_id"}],"columns":[{"key":"code"}],"filters":[{"key":"j1.reference","op":"starts","value":"H"}]}),
+        json!({"dataset":"screen:customers","joins":[{"dataset":"screen:sales_orders","left":"code","right":"reference"}],"columns":[{"key":"code"}]}),
+        json!({"dataset":"screen:sales_orders","joins":[{"dataset":"screen:customers","left":"reference","right":"code"}],"columns":[{"key":"number"}]}),
+        json!({"dataset":"screen:sales_orders","joins":[{"dataset":"screen:customers","left":"party_id","right":"_id"}],"columns":[{"key":"number"},{"key":"j1.name"}]}),
+        json!({"dataset":"lines:sales_orders","joins":[{"dataset":"screen:sales_orders","left":"_parent","right":"_id"}],"columns":[{"key":"qty"}],"pivot":{"row":"j1.reference","column":"item_id","value":"qty"}}),
+    ] {
+        assert_eq!(no_ref.call("POST", "/api/designer/run", Some(d.clone())).await.0, StatusCode::FORBIDDEN, "{d}");
+    }
+    assert_eq!(no_ref.call("POST", "/api/designer/run", Some(json!({"dataset":"screen:customers","joins":[{"dataset":"screen:sales_orders","left":"_id","right":"party_id"}],"columns":[{"key":"code"},{"key":"j1.number"}]}))).await.0, StatusCode::OK);
+    // A saved report combining data is checked against whoever runs it, not whoever made it.
+    let id = w.c.make("custom_reports", json!({"name":"Orders and customers","dataset":"screen:sales_orders","definition":orders_and_customers})).await;
+    assert_eq!(sales_only.call("GET", &format!("/api/designer/{id}/run"), None).await.0, StatusCode::OK);
+    assert_eq!(no_customers.call("GET", &format!("/api/designer/{id}/run"), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(no_customers.call("GET", &format!("/api/designer/{id}/export.csv"), None).await.0, StatusCode::FORBIDDEN);
+    // And nobody can save one over data they can't see.
+    let (s, _) = sales_only.call("POST", "/api/r/custom_reports", Some(json!({"name":"Sneaky","dataset":"screen:sales_orders","definition":{"dataset":"screen:sales_orders","joins":[{"dataset":"payroll","left":"number","right":"employee"}],"columns":[{"key":"number"}]}}))).await;
+    assert_ne!(s, StatusCode::OK);
+    assert_ne!(s, StatusCode::CREATED);
+}

@@ -2179,55 +2179,140 @@ async function designerScreen(id) {
   const v = { name: saved ? saved.name : '', role_id: saved ? saved.role_id : null };
   const holder = h('div', {}, h('div', { class: 'empty' }, 'Choose columns, then run the report.'));
   const builder = h('div', { class: 'panel-body' });
-  const OPS = [['eq', 'is'], ['ne', 'is not'], ['contains', 'contains'], ['gt', 'above'], ['ge', 'from'], ['lt', 'below'], ['le', 'up to']];
+  const OPS = [['eq', 'is'], ['ne', 'is not'], ['contains', 'contains'], ['not_contains', 'does not contain'], ['starts', 'starts with'], ['ends', 'ends with'], ['gt', 'above'], ['ge', 'from'], ['lt', 'below'], ['le', 'up to'], ['between', 'is between'], ['empty', 'is empty'], ['not_empty', 'is not empty']];
   const AGGS = [['', 'Show each'], ['sum', 'Total'], ['avg', 'Average'], ['min', 'Lowest'], ['max', 'Highest'], ['count', 'Count']];
+  d.joins ||= [];
+  d.filters ||= [];
+  // One list of what to order by. A report saved before there could be several is read the same way.
+  if (!(d.sorts || []).length && d.sort) d.sorts = [{ key: d.sort, descending: !!d.descending }];
+  d.sorts ||= [];
+  d.sort = null; d.descending = false;
+  // The data a report draws on: the first set, then any set beside it. A column of a later one is named j1.key, j2.key.
+  const setOf = (key) => sets.find((x) => x.key === key);
+  const sources = () => [{ alias: '', set: setOf(d.dataset) || sets[0] }, ...d.joins.map((j, n) => ({ alias: `j${n + 1}`, set: setOf(j.dataset) })).filter((x) => x.set)];
+  const named = (src, key) => (src.alias ? `${src.alias}.${key}` : key);
+  const allCols = (upTo) => sources().slice(0, upTo).flatMap((src) => src.set.columns.map((c) => ({ ...c, key: named(src, c.key), own: c.key, src })));
+  const colOf = (key) => allCols().find((c) => c.key === key);
+  const labelOf = (key) => { const c = colOf(key); return c ? (d.joins.length ? `${c.src.set.title}: ${c.label}` : c.label) : key; };
+  const groupedOptions = (cols, chosen, extra) => {
+    const bySource = sources().map((src) => [src, cols.filter((c) => c.src.alias === src.alias)]).filter(([, l]) => l.length);
+    const opt = (c) => h('option', { value: c.key, selected: c.key === chosen }, c.label);
+    return [extra || null, ...(bySource.length > 1 ? bySource.map(([src, l]) => h('optgroup', { label: src.set.title }, l.map(opt))) : cols.map(opt))];
+  };
+  // What rows can be matched by: any column, or the record itself where the data is a list of records.
+  const matchCols = (src) => [...(src.set.record ? [{ key: named(src, '_id'), own: '_id', label: 'The record itself', src }] : []), ...src.set.columns.map((c) => ({ ...c, key: named(src, c.key), own: c.key, src }))];
+  // The likeliest way new data relates to what is there: a column that points at it, either way round.
+  const guessMatch = (n) => {
+    const j = d.joins[n];
+    const mine = { alias: `j${n + 1}`, set: setOf(j.dataset) };
+    const earlier = sources().slice(0, n + 1);
+    for (const src of earlier) { const c = src.set.columns.find((x) => x.points_to === j.dataset); if (c && mine.set.record) { j.left = named(src, c.key); j.right = '_id'; return; } }
+    for (const src of earlier) { const c = mine.set.columns.find((x) => x.points_to === src.set.key); if (c && src.set.record) { j.left = named(src, '_id'); j.right = c.key; return; } }
+    j.left = named(earlier[0], earlier[0].set.columns[0].key); j.right = mine.set.columns[0].key;
+  };
+  const uses = (key, alias) => String(key || '').startsWith(`${alias}.`);
+  const dropJoin = (n) => {
+    // What was chosen from the data taken away goes with it, and later sets move up one.
+    const gone = `j${n + 1}`;
+    const moved = (key) => { const m = /^j(\d+)\.(.*)$/.exec(key || ''); return m && Number(m[1]) > n + 1 ? `j${Number(m[1]) - 1}.${m[2]}` : key; };
+    d.joins.splice(n, 1);
+    d.joins = d.joins.filter((j) => !uses(j.left, gone));
+    d.joins.forEach((j) => { j.left = moved(j.left); });
+    d.columns = d.columns.filter((c) => !uses(c.key, gone)).map((c) => ({ ...c, key: moved(c.key) }));
+    d.filters = d.filters.filter((f) => !uses(f.key, gone)).map((f) => ({ ...f, key: moved(f.key) }));
+    d.sorts = d.sorts.filter((x) => !uses(x.key, gone)).map((x) => ({ ...x, key: moved(x.key) }));
+    d.group_by = (d.group_by || []).filter((g) => !uses(g, gone)).map(moved);
+    d.pivot = null; d.chart = null;
+  };
+  const sourceOptions = (chosen) => [['Reports', sets.filter((x) => !x.screen)], ['Screens', sets.filter((x) => x.screen)]].filter(([, l]) => l.length).map(([label, l]) => h('optgroup', { label }, l.map((x) => h('option', { value: x.key, selected: x.key === chosen }, x.title))));
   const draw = () => {
-    const set = sets.find((x) => x.key === d.dataset) || sets[0];
+    const set = setOf(d.dataset) || sets[0];
     d.dataset = set.key;
-    const colRows = set.columns.map((c) => {
+    d.joins = d.joins.filter((j) => setOf(j.dataset));
+    const cols = allCols();
+    const pick = (c) => {
       const chosen = d.columns.find((x) => x.key === c.key);
       const id2 = 'dc' + (++uid);
       return h('div', { class: 'col-pick' }, h('span', { class: 'col-name' }, h('input', { type: 'checkbox', id: id2, checked: !!chosen, onchange: (e) => {
-        if (e.target.checked) d.columns.push({ key: c.key }); else d.columns = d.columns.filter((x) => x.key !== c.key);
+        if (e.target.checked) d.columns.push({ key: c.key }); else { d.columns = d.columns.filter((x) => x.key !== c.key); d.sorts = d.sorts.filter((x) => x.key !== c.key); }
         draw();
       } }), h('label', { for: id2 }, c.label)),
       chosen ? h('select', { 'aria-label': `How to show ${c.label}`, onchange: (e) => { chosen.agg = e.target.value || null; } },
         AGGS.filter(([a]) => c.kind !== 'text' || a === '' || a === 'count').map(([a, t]) => h('option', { value: a, selected: (chosen.agg || '') === a }, t))) : null);
-    });
+    };
+    const colRows = sources().map((src) => [d.joins.length ? h('h4', { class: 'source-head' }, src.set.title) : null, h('div', { class: 'col-picks' }, cols.filter((c) => c.src.alias === src.alias).map(pick))]);
     const pivotPick = (part, none) => h('select', { 'aria-label': `Pivot ${part}`, onchange: (e) => {
       if (part === 'row' && !e.target.value) { d.pivot = null; draw(); return; }
-      const figure = set.columns.find((c) => c.kind !== 'text') || set.columns[0];
-      d.pivot = { row: set.columns[0].key, column: set.columns[0].key, value: figure.key, agg: figure.kind === 'text' ? 'count' : 'sum', ...(d.pivot || {}), [part]: e.target.value };
+      const figure = cols.find((c) => c.kind !== 'text') || cols[0];
+      d.pivot = { row: cols[0].key, column: cols[0].key, value: figure.key, agg: figure.kind === 'text' ? 'count' : 'sum', ...(d.pivot || {}), [part]: e.target.value };
       draw();
-    } }, none ? h('option', { value: '' }, none) : null, set.columns.filter((c) => part !== 'value' || c.kind !== 'text').map((c) => h('option', { value: c.key, selected: d.pivot && d.pivot[part] === c.key }, c.label)));
-    const filterRows = (d.filters || []).map((f, i) => h('div', { class: 'toolbar' },
-      h('select', { 'aria-label': 'Filter column', onchange: (e) => { f.key = e.target.value; } }, set.columns.map((c) => h('option', { value: c.key, selected: c.key === f.key }, c.label))),
-      h('select', { 'aria-label': 'Filter test', onchange: (e) => { f.op = e.target.value; } }, OPS.map(([o, t]) => h('option', { value: o, selected: o === f.op }, t))),
-      h('input', { type: 'text', 'aria-label': 'Filter value', value: f.value || '', oninput: (e) => { f.value = e.target.value; } }),
+    } }, groupedOptions(cols.filter((c) => part !== 'value' || c.kind !== 'text'), d.pivot && d.pivot[part], none ? h('option', { value: '' }, none) : null));
+    const joinRows = d.joins.map((j, n) => {
+      const mine = { alias: `j${n + 1}`, set: setOf(j.dataset) };
+      const earlier = sources().slice(0, n + 1);
+      return h('div', { class: 'join-row' },
+        h('div', { class: 'field' }, h('label', {}, n ? 'And with' : 'Combined with'), h('select', { 'aria-label': `More data ${n + 1}`, onchange: (e) => { const keep = j.keep_unmatched; dropJoin(n); d.joins.splice(n, 0, { dataset: e.target.value, keep_unmatched: keep }); guessMatch(n); draw(); } }, sourceOptions(j.dataset))),
+        h('div', { class: 'field' }, h('label', {}, 'Matched where'), h('select', { 'aria-label': `Match ${n + 1}, from the data already there`, onchange: (e) => { j.left = e.target.value; } },
+          earlier.map((src) => h('optgroup', { label: src.set.title }, matchCols(src).map((c) => h('option', { value: c.key, selected: c.key === j.left }, c.label)))))),
+        h('div', { class: 'field' }, h('label', {}, `is the same as, in ${mine.set.title.toLowerCase()}`), h('select', { 'aria-label': `Match ${n + 1}, in the new data`, onchange: (e) => { j.right = e.target.value; } },
+          matchCols(mine).map((c) => h('option', { value: c.own, selected: c.own === j.right }, c.label)))),
+        h('label', { class: 'keep-check' }, h('input', { type: 'checkbox', checked: !!j.keep_unmatched, onchange: (e) => { j.keep_unmatched = e.target.checked; } }), ' Keep rows with no match'),
+        h('button', { class: 'mini', type: 'button', 'aria-label': `Remove ${mine.set.title}`, onclick: () => { dropJoin(n); draw(); } }, 'Remove'));
+    });
+    const valueBox = (f) => {
+      if (f.op === 'empty' || f.op === 'not_empty') return h('span', { class: 'filter-novalue' });
+      const kind = (colOf(f.key) || {}).kind;
+      const type = kind === 'date' ? 'date' : 'text';
+      if (f.op !== 'between') return h('input', { type, 'aria-label': 'Filter value', value: f.value || '', oninput: (e) => { f.value = e.target.value; } });
+      const parts = String(f.value || '').split(',');
+      const part = (i, word) => h('input', { type, 'aria-label': `Filter ${word} value`, placeholder: word, value: (parts[i] || '').trim(), oninput: (e) => { parts[i] = e.target.value; f.value = `${parts[0] || ''},${parts[1] || ''}`; } });
+      return [part(0, 'first'), part(1, 'last')];
+    };
+    const filterRows = d.filters.map((f, i) => h('div', { class: 'toolbar' },
+      h('select', { 'aria-label': 'Filter column', onchange: (e) => { f.key = e.target.value; draw(); } }, groupedOptions(cols, f.key)),
+      h('select', { 'aria-label': 'Filter test', onchange: (e) => { f.op = e.target.value; draw(); } }, OPS.map(([o, t]) => h('option', { value: o, selected: o === f.op }, t))),
+      valueBox(f),
       h('label', { class: 'ask' }, h('input', { type: 'checkbox', checked: !!f.ask, onchange: (e) => { f.ask = e.target.checked; } }), ' Ask when run'),
       h('button', { class: 'mini', type: 'button', onclick: () => { d.filters.splice(i, 1); draw(); } }, 'Remove')));
-    builder.replaceChildren(
+    const shownCols = d.columns.map((c) => colOf(c.key)).filter(Boolean);
+    const sortRows = d.sorts.map((x, i) => h('div', { class: 'toolbar' },
+      h('select', { 'aria-label': `Sort ${i + 1}`, onchange: (e) => { x.key = e.target.value; } }, shownCols.map((c) => h('option', { value: c.key, selected: c.key === x.key }, labelOf(c.key)))),
+      h('select', { 'aria-label': `Sort ${i + 1} direction`, onchange: (e) => { x.descending = e.target.value === 'desc'; } }, h('option', { value: 'asc', selected: !x.descending }, 'Smallest or earliest first'), h('option', { value: 'desc', selected: !!x.descending }, 'Largest or latest first')),
+      h('button', { class: 'mini', type: 'button', onclick: () => { d.sorts.splice(i, 1); draw(); } }, 'Remove')));
+    builder.replaceChildren(...[
+      h('h3', { class: 'builder-head' }, 'Data'),
       h('div', { class: 'form-grid' },
-        h('div', { class: 'field' }, h('label', {}, 'Data'), h('select', { 'aria-label': 'Data', onchange: (e) => { d.dataset = e.target.value; d.columns = []; d.filters = []; d.sort = null; draw(); } }, [['Reports', sets.filter((x) => !x.screen)], ['Screens', sets.filter((x) => x.screen)]].filter(([, l]) => l.length).map(([label, l]) => h('optgroup', { label }, l.map((x) => h('option', { value: x.key, selected: x.key === d.dataset }, x.title)))))),
-        h('div', { class: 'field' }, h('label', {}, 'Sort by'), h('select', { 'aria-label': 'Sort by', onchange: (e) => { d.sort = e.target.value || null; } }, h('option', { value: '' }, 'First column'), d.columns.map((c) => h('option', { value: c.key, selected: c.key === d.sort }, set.columns.find((x) => x.key === c.key).label)))),
-        field({ name: 'descending', label: 'Largest or latest first', kind: 'bool' }, d, false)),
+        h('div', { class: 'field' }, h('label', {}, 'Start from'), h('select', { 'aria-label': 'Data', onchange: (e) => { d.dataset = e.target.value; d.joins = []; d.columns = []; d.filters = []; d.sorts = []; d.group_by = []; d.pivot = null; d.chart = null; draw(); } }, sourceOptions(d.dataset)))),
+      ...joinRows,
+      h('p', {}, h('button', { class: 'mini', type: 'button', disabled: d.joins.length >= 6, onclick: () => {
+        // Starts with whatever the data already there points at, if anything does.
+        const pointed = sources().flatMap((src) => src.set.columns.map((c) => c.points_to)).find((k) => k && setOf(k) && !sources().some((src) => src.set.key === k));
+        d.joins.push({ dataset: pointed || sets.find((x) => x.key !== d.dataset).key, keep_unmatched: false });
+        guessMatch(d.joins.length - 1);
+        draw();
+      } }, 'Combine with more data')),
       h('h3', { class: 'builder-head' }, 'Columns'),
-      h('div', { class: 'col-picks' }, colRows),
-      h('p', {}, h('button', { class: 'mini', type: 'button', onclick: () => { (d.filters ||= []).push({ key: set.columns[0].key, op: 'eq', value: '' }); draw(); } }, 'Add filter')),
+      ...colRows,
+      h('h3', { class: 'builder-head' }, 'Only rows where'),
       ...filterRows,
+      h('p', { class: 'toolbar' }, h('button', { class: 'mini', type: 'button', onclick: () => { d.filters.push({ key: cols[0].key, op: 'eq', value: '' }); draw(); } }, 'Add filter'),
+        d.filters.length > 1 ? h('select', { 'aria-label': 'How filters combine', onchange: (e) => { d.match_any = e.target.value === 'any'; } }, h('option', { value: 'all', selected: !d.match_any }, 'Rows must pass every filter'), h('option', { value: 'any', selected: !!d.match_any }, 'Rows must pass any one filter')) : null),
+      h('h3', { class: 'builder-head' }, 'Order'),
+      ...sortRows,
+      h('p', {}, h('button', { class: 'mini', type: 'button', disabled: !shownCols.length || d.sorts.length >= 5, onclick: () => { d.sorts.push({ key: (shownCols.find((c) => !d.sorts.some((x) => x.key === c.key)) || shownCols[0]).key, descending: false }); draw(); } }, d.sorts.length ? 'Then sort by' : 'Sort by')),
       h('h3', { class: 'builder-head' }, 'Layout'),
       h('div', { class: 'form-grid' },
         h('div', { class: 'field' }, h('label', {}, 'Title on the page'), h('input', { type: 'text', 'aria-label': 'Title on the page', value: d.title || '', oninput: (e) => { d.title = e.target.value; } })),
-        h('div', { class: 'field' }, h('label', {}, 'Group with subtotals by'), h('select', { 'aria-label': 'Group by', onchange: (e) => { d.group_by = e.target.value ? [e.target.value] : []; } }, h('option', { value: '' }, 'No groups'), d.columns.filter((x) => !x.agg).map((x) => h('option', { value: x.key, selected: (d.group_by || [])[0] === x.key }, set.columns.find((c) => c.key === x.key)?.label || x.key)))),
+        h('div', { class: 'field' }, h('label', {}, 'Group with subtotals by'), h('select', { 'aria-label': 'Group by', onchange: (e) => { d.group_by = e.target.value ? [e.target.value] : []; } }, h('option', { value: '' }, 'No groups'), d.columns.filter((x) => !x.agg).map((x) => h('option', { value: x.key, selected: (d.group_by || [])[0] === x.key }, labelOf(x.key))))),
         h('div', { class: 'field' }, h('label', {}, 'Chart'), h('select', { 'aria-label': 'Chart kind', onchange: (e) => { d.chart = e.target.value ? { ...(d.chart || {}), kind: e.target.value, x: (d.chart && d.chart.x) || (d.columns[0] && d.columns[0].key) || '', y: (d.chart && d.chart.y) || (d.columns[1] && d.columns[1].key) || '' } : null; draw(); } }, [['', 'No chart'], ['bar', 'Bars'], ['line', 'Line']].map(([k, t]) => h('option', { value: k, selected: ((d.chart && d.chart.kind) || '') === k }, t)))),
-        d.chart ? h('div', { class: 'field' }, h('label', {}, 'Along the bottom'), h('select', { 'aria-label': 'Chart along the bottom', onchange: (e) => { d.chart.x = e.target.value; } }, d.columns.map((x) => h('option', { value: x.key, selected: d.chart.x === x.key }, set.columns.find((c) => c.key === x.key)?.label || x.key)))) : null,
-        d.chart ? h('div', { class: 'field' }, h('label', {}, 'Height of each'), h('select', { 'aria-label': 'Chart height', onchange: (e) => { d.chart.y = e.target.value; } }, d.columns.map((x) => h('option', { value: x.key, selected: d.chart.y === x.key }, set.columns.find((c) => c.key === x.key)?.label || x.key)))) : null),
+        d.chart ? h('div', { class: 'field' }, h('label', {}, 'Along the bottom'), h('select', { 'aria-label': 'Chart along the bottom', onchange: (e) => { d.chart.x = e.target.value; } }, d.columns.map((x) => h('option', { value: x.key, selected: d.chart.x === x.key }, labelOf(x.key))))) : null,
+        d.chart ? h('div', { class: 'field' }, h('label', {}, 'Height of each'), h('select', { 'aria-label': 'Chart height', onchange: (e) => { d.chart.y = e.target.value; } }, d.columns.map((x) => h('option', { value: x.key, selected: d.chart.y === x.key }, labelOf(x.key))))) : null),
       can('admin.read') ? h('div', { class: 'form-grid' }, field({ name: 'role_id', label: 'Only for this role', kind: 'ref', target: 'roles' }, v, !writable)) : null,
       h('h3', { class: 'builder-head' }, 'Pivot, in place of the columns above'),
       h('div', { class: 'form-grid' },
         h('div', { class: 'field' }, h('label', {}, 'Rows'), pivotPick('row', 'No pivot')),
         d.pivot ? h('div', { class: 'field' }, h('label', {}, 'Across'), pivotPick('column')) : null,
-        d.pivot ? h('div', { class: 'field' }, h('label', {}, 'Figure'), pivotPick('value')) : null));
+        d.pivot ? h('div', { class: 'field' }, h('label', {}, 'Figure'), pivotPick('value')) : null)].flat(Infinity).filter(Boolean));
   };
   draw();
   const show = (out) => { holder.replaceChildren(h('div', { class: 'panel report' }, reportResults(out))); };
@@ -2247,7 +2332,7 @@ async function designerScreen(id) {
     h('button', { class: 'primary', onclick: run }, 'Run'),
   ];
   // A saved report opens as a report: its questions and its results, with the design folded away.
-  const questions = (d.filters || []).map((f) => ({ f, c: (sets.find((x) => x.key === d.dataset) || sets[0]).columns.find((c) => c.key === f.key) })).filter((q) => q.f.ask && q.c);
+  const questions = (d.filters || []).map((f) => ({ f, c: colOf(f.key) })).filter((q) => q.f.ask && q.c);
   const strip = saved && questions.length ? h('div', { class: 'panel' }, h('form', { class: 'panel-body form-grid', onsubmit: (e) => { e.preventDefault(); run(); } },
     questions.map(({ f, c }) => h('div', { class: 'field' }, h('label', {}, c.label), h('input', { type: c.kind === 'date' ? 'date' : 'text', 'aria-label': `Question: ${c.label}`, value: f.value || '', oninput: (e) => { f.value = e.target.value; } }))),
     h('button', { type: 'submit', class: 'sr-submit', tabindex: -1, 'aria-hidden': 'true' }, 'Run'))) : null;
