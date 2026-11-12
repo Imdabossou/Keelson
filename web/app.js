@@ -850,7 +850,7 @@ function sizeTable(table) {
   const ths = [...row.cells];
   if (!ths.length || [...table.tHead.querySelectorAll('th, td')].some((c) => c.colSpan > 1 || c.rowSpan > 1)) return;
   const was = sizers.get(table);
-  if (was && was.ths.length === ths.length && was.ths.every((t, i) => t === ths[i])) return;
+  if (was && was.ths.length === ths.length && was.ths.every((t, i) => t === ths[i])) { was.refresh(); return; }
   if (!table.dataset.widths) {
     const inDialog = table.closest('dialog');
     const all = [...document.querySelectorAll(inDialog ? 'dialog table' : '.content table')];
@@ -933,7 +933,93 @@ function sizeTable(table) {
     th.classList.add('resizable');
     th.append(grip(th, i));
   });
-  sizers.set(table, { ths, reset });
+  // A list from the server has menus of its own, which ask the server. Any other table is sorted and filtered here.
+  const tests = new Map();
+  const judged = new WeakSet();
+  let note = null;
+  const bodyRows = () => [...table.tBodies].flatMap((b) => [...b.rows]);
+  const plain = (tr) => !SPECIAL_ROW.test(tr.className) && tr.cells.length === ths.length;
+  const kindOf = (i) => {
+    const cells = bodyRows().filter(plain).slice(0, 200).map((tr) => tr.cells[i]);
+    const select = cells.map((td) => td.querySelector('select')).find(Boolean);
+    if (select) return ['choice', [...select.options].map((o) => o.textContent.trim()).filter(Boolean).map((x) => [x, x])];
+    if (cells.some((td) => td.querySelector('input[type=checkbox]'))) return ['choice', [['Yes', 'Yes'], ['No', 'No']]];
+    if (cells.some((td) => td.querySelector('.tag'))) return ['choice', [...new Set(cells.map(cellText).filter(Boolean))].sort().map((x) => [x, x])];
+    const texts = cells.map(cellText).filter(Boolean);
+    if (cells.some((td) => td.querySelector('input[type=date]')) || (texts.length && texts.every(asDay))) return ['date'];
+    // Figures are the columns set to the right. A code made of digits is still a code, and is tested as words.
+    if (/(^|\s)(n|num)(\s|$)/.test(ths[i].className) || cells.some((td) => /(^|\s)(n|num)(\s|$)/.test(td.className) || td.querySelector('input.num'))) return ['number'];
+    return ['text'];
+  };
+  const refresh = () => {
+    const rows = bodyRows();
+    const on = tests.size > 0;
+    let shown = 0;
+    let all = 0;
+    rows.forEach((tr) => {
+      let hide = false;
+      if (!plain(tr)) hide = on && SPECIAL_ROW.test(tr.className);
+      else {
+        all += 1;
+        // A line being typed into, or a new blank one, stays where it is.
+        const fresh = !judged.has(tr) && (tr.contains(document.activeElement) || ([...tr.querySelectorAll('input:not([type=checkbox]):not(:disabled)')].length > 0 && [...tr.querySelectorAll('input:not([type=checkbox]):not(:disabled)')].every((x) => !x.value)));
+        hide = on && !fresh && [...tests].some(([i, t]) => !passesTest(t.kind, t.value, cellText(tr.cells[i])));
+        if (on && !fresh) judged.add(tr);
+        if (!hide) shown += 1;
+      }
+      if (tr.hidden !== hide) tr.hidden = hide;
+    });
+    if (!on) { if (note) { note.remove(); note = null; } return; }
+    const text = `Showing ${shown} of ${all}`;
+    if (!note) {
+      note = h('tfoot', { class: 'filter-note' }, h('tr', {}, h('td', { colspan: ths.length }, h('span', {}, text), h('button', { type: 'button', class: 'mini', onclick: () => { tests.clear(); drawMenus(); refresh(); } }, 'Clear filters'))));
+      table.append(note);
+    } else if (note.querySelector('span').textContent !== text) note.querySelector('span').textContent = text;
+  };
+  const rejudge = () => { bodyRows().forEach((tr) => judged.add(tr)); refresh(); };
+  const buttons = new Map();
+  const drawMenus = () => buttons.forEach((b, i) => { const t = tests.get(i); drawMenuButton(b, ths[i].textContent.trim(), t ? describeTest(t.kind, t.value, t.choices, t.kind === 'date' ? fmtDate : null) : ''); });
+  let sorted = null;
+  const sortRows = (i, dir) => {
+    const [kind] = kindOf(i);
+    const key = (tr) => { const t = cellText(tr.cells[i]); return kind === 'date' ? asDay(t) : kind === 'number' ? asNumber(t) : t.toLowerCase(); };
+    const empty = (k) => k === '' || Number.isNaN(k);
+    [...table.tBodies].forEach((body) => {
+      const rows = [...body.rows];
+      const keyed = rows.filter(plain).map((tr) => [key(tr), tr]);
+      keyed.sort(([a], [b]) => (empty(a) || empty(b) ? empty(a) - empty(b) : (a < b ? -1 : a > b ? 1 : 0) * (dir === 'asc' ? 1 : -1)));
+      body.append(...keyed.map(([, tr]) => tr), ...rows.filter((tr) => !plain(tr)));
+    });
+    sorted = { i, dir };
+    ths.forEach((th, n) => { th.classList.toggle('sorted', n === i); th.classList.toggle('asc', n === i && dir === 'asc'); if (th.classList.contains('sort')) th.setAttribute('aria-sort', n === i ? (dir === 'asc' ? 'ascending' : 'descending') : 'none'); });
+  };
+  // Rows grouped under headings with subtotals only make sense in the order they came in.
+  const sortable = () => !bodyRows().some((tr) => /(^|\s)(subtotal|heading)(\s|$)/.test(tr.className));
+  const openMenu = (i, anchor) => popover(anchor, `${ths[i].textContent.trim()}: sort and filter`, (close) => {
+    const had = tests.get(i);
+    const [kind, choices] = had ? [had.kind, had.choices] : kindOf(i);
+    return columnForm(close, { label: ths[i].textContent.trim(), kind, choices, value: had ? had.value : '', sorted: sorted && sorted.i === i ? sorted.dir : null,
+      onSort: sortable() ? (dir) => sortRows(i, dir) : null,
+      onSet: (v) => { if (v) tests.set(i, { kind, choices, value: v }); else tests.delete(i); drawMenus(); rejudge(); } });
+  });
+  ths.forEach((th, i) => {
+    if (!named[i] || th.querySelector('.col-menu') || table.dataset.menus === 'off') return;
+    if ([...th.childNodes].every((n) => n.nodeType === 3 || (n.classList && n.classList.contains('col-grip')))) {
+      const label = h('span', { class: 'th-label' }, th.textContent.trim());
+      [...th.childNodes].filter((n) => n.nodeType === 3).forEach((n) => n.remove());
+      th.prepend(label);
+    }
+    const b = h('button', { type: 'button', class: 'col-menu', 'aria-haspopup': 'dialog', 'aria-expanded': 'false', onclick: (e) => { e.stopPropagation(); openMenu(i, b); } }, funnel());
+    const grip = th.querySelector(':scope > .col-grip');
+    const label = th.querySelector(':scope > .th-label');
+    if (label && /(^|\s)(n|num)(\s|$)/.test(th.className)) label.before(b); else if (grip) grip.before(b); else th.append(b);
+    th.classList.add('has-menu', 'sort');
+    th.setAttribute('aria-sort', 'none');
+    th.addEventListener('click', (e) => { if (e.target.closest('button, input, select, a, .col-grip') || !sortable()) return; sortRows(i, sorted && sorted.i === i && sorted.dir === 'asc' ? 'desc' : 'asc'); });
+    buttons.set(i, b);
+  });
+  drawMenus();
+  sizers.set(table, { ths, reset, refresh });
   apply(saved());
 }
 let sizeQueued = false;
@@ -986,6 +1072,103 @@ const TESTS = {
   choice: [['in', 'Is any of'], ['not_in', 'Is none of']],
 };
 const funnel = () => svg('0 0 24 24', [['M4 5h16l-6.2 7.4v5.2l-3.6 1.9v-7.1z']], { class: 'col-menu-icon', 'aria-hidden': 'true', 'stroke-width': '1.8', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' });
+// What a column's menu holds: which way to sort, and one test to narrow by. The same wherever a table is.
+// `value` is the test as it is kept, like `starts:SO`; `onSet` is given the new one, or nothing to clear it.
+const splitTest = (v) => { const i = (v || '').indexOf(':'); return i < 0 ? [v || '', ''] : [v.slice(0, i), v.slice(i + 1)]; };
+function describeTest(kind, value, choices, show) {
+  const [op, val] = splitTest(value);
+  const word = ((TESTS[kind] || []).find(([o]) => o === op) || [])[1];
+  if (!word) return '';
+  const shown = show || ((x) => x);
+  if (op === 'empty' || op === 'not_empty') return word;
+  if (kind === 'choice') { const names = new Map(choices || []); return `${word} ${val.split(',').map((x) => names.get(x) || x).join(', ')}`; }
+  if (op === 'between') { const [a, b] = val.split(','); return `${word} ${shown(a)} and ${shown(b)}`; }
+  return `${word} ${kind === 'text' ? `“${val}”` : shown(val)}`;
+}
+function columnForm(close, o) {
+  const kind = o.kind;
+  let [op, val] = splitTest(o.value);
+  if (!TESTS[kind].some(([t]) => t === op)) { op = TESTS[kind][0][0]; val = ''; }
+  const vals = op === 'between' ? [val.split(',')[0] || '', val.split(',')[1] || ''] : [kind === 'choice' || op === 'empty' || op === 'not_empty' ? '' : val, ''];
+  const chosen = new Set(kind === 'choice' ? val.split(',').filter(Boolean) : []);
+  const type = kind === 'date' ? 'date' : kind === 'number' ? 'number' : 'text';
+  const box = h('div', { class: 'col-pop-values' });
+  const one = (i, word) => h('input', { type, step: 'any', 'aria-label': word, placeholder: type === 'text' ? '' : word, title: word, value: vals[i], 'data-first': i === 0, oninput: (e) => { vals[i] = e.target.value; } });
+  const drawValues = () => {
+    if (kind === 'choice') box.replaceChildren(h('div', { class: 'col-pop-choices' }, o.choices.map(([v, l]) => h('label', {}, h('input', { type: 'checkbox', checked: chosen.has(v), onchange: (e) => { if (e.target.checked) chosen.add(v); else chosen.delete(v); } }), l))));
+    else if (op === 'empty' || op === 'not_empty') box.replaceChildren();
+    else if (op === 'between') box.replaceChildren(h('div', { class: 'col-pop-pair' }, one(0, 'From'), one(1, 'To')));
+    else box.replaceChildren(one(0, 'Value'));
+  };
+  drawValues();
+  const set = (v) => { close(true); o.onSet(v); };
+  const apply = () => {
+    const [a, b] = vals.map((x) => String(x).trim());
+    if (kind === 'choice') return set(chosen.size ? `${op}:${o.choices.map(([v]) => v).filter((v) => chosen.has(v)).join(',')}` : '');
+    if (op === 'empty' || op === 'not_empty') return set(op);
+    if (op === 'between') {
+      const swap = a && b && (kind === 'number' ? Number(a) > Number(b) : a > b);
+      return set(a && b ? `between:${swap ? b : a},${swap ? a : b}` : a ? `ge:${a}` : b ? `le:${b}` : '');
+    }
+    return set(a ? `${op}:${a}` : '');
+  };
+  const sortButton = (dir, word) => h('button', { type: 'button', class: 'mini', 'aria-pressed': String(o.sorted === dir), onclick: () => { close(true); o.onSort(dir); } }, word);
+  return h('form', { onsubmit: (e) => { e.preventDefault(); apply(); } },
+    h('div', { class: 'col-pop-title' }, o.label),
+    o.onSort ? h('div', { class: 'col-pop-sort' }, sortButton('asc', 'Sort ascending'), sortButton('desc', 'Sort descending')) : null,
+    h('div', { class: 'col-pop-filter' },
+      h('select', { 'aria-label': `How to filter ${o.label}`, 'data-first': kind === 'choice', onchange: (e) => { op = e.target.value; drawValues(); const i = box.querySelector('input'); if (i && kind !== 'choice') i.focus(); } }, TESTS[kind].map(([t, w]) => h('option', { value: t, selected: t === op }, w))),
+      box),
+    h('div', { class: 'col-pop-foot' }, h('button', { type: 'button', disabled: !o.value, onclick: () => set('') }, 'Clear'), h('button', { class: 'primary', type: 'submit' }, 'Apply')));
+}
+const drawMenuButton = (b, label, on) => {
+  b.classList.toggle('on', !!on);
+  b.setAttribute('aria-label', on ? `${label}, filtered: ${on}. Sort and filter` : `${label}: sort and filter`);
+  b.title = on ? `${label} ${on.charAt(0).toLowerCase()}${on.slice(1)}` : 'Sort and filter';
+};
+
+// Tables that aren't a list from the server are sorted and filtered where they stand, from what their rows show.
+const SPECIAL_ROW = /(^|\s)(total|subtotal|heading)(\s|$)/;
+const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+const cellText = (td) => {
+  if (!td) return '';
+  const c = td.querySelector('input, select, textarea');
+  if (!c) return td.textContent.trim();
+  if (c.type === 'checkbox') return c.checked ? 'Yes' : 'No';
+  if (c.tagName === 'SELECT') return c.selectedOptions[0] ? c.selectedOptions[0].textContent.trim() : '';
+  return String(c.value).trim();
+};
+const asDay = (s) => {
+  let m = /^(\d{4})-(\d{2})-(\d{2})/.exec(s);
+  if (m) return `${m[1]}-${m[2]}-${m[3]}`;
+  m = /^(\d{1,2}) ([A-Za-z]{3})[a-z]*\.? (\d{4})\b/.exec(s);
+  if (m && MONTHS.includes(m[2].toLowerCase())) return `${m[3]}-${String(MONTHS.indexOf(m[2].toLowerCase()) + 1).padStart(2, '0')}-${m[1].padStart(2, '0')}`;
+  m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(s);
+  return m ? `${m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}` : '';
+};
+const asNumber = (s) => {
+  if (!/\d/.test(s) || /[a-z]{4,}/i.test(s)) return NaN;
+  const n = parseFloat(s.replace(/[^0-9.]/g, ''));
+  return /^\s*[(\-−]/.test(s) ? -n : n;
+};
+function passesTest(kind, value, text) {
+  const [op, val] = splitTest(value);
+  if (op === 'empty') return text === '';
+  if (op === 'not_empty') return text !== '';
+  if (kind === 'choice') { const hit = val.split(',').includes(text); return op === 'in' ? hit : !hit; }
+  if (kind === 'text') {
+    const t = text.toLowerCase(); const v = val.trim().toLowerCase();
+    return { contains: t.includes(v), not_contains: !t.includes(v), eq: t === v, ne: t !== v, starts: t.startsWith(v), ends: t.endsWith(v) }[op] ?? true;
+  }
+  const read = kind === 'date' ? asDay : asNumber;
+  const x = read(text);
+  const blank = kind === 'date' ? !x : Number.isNaN(x);
+  const [a, b] = op === 'between' ? val.split(',').map((y) => (kind === 'date' ? y : Number(y))) : [kind === 'date' ? val : Number(val)];
+  if (op === 'ne') return blank || x !== a;
+  if (blank) return false;
+  return { eq: x === a, gt: x > a, ge: x >= a, lt: x < a, le: x <= a, between: x >= a && x <= b }[op] ?? true;
+}
+
 
 // ---------- list screen
 async function listScreen(r, query) {
@@ -1033,9 +1216,10 @@ async function listScreen(r, query) {
   const menuButton = (f) => { const b = h('button', { type: 'button', class: 'col-menu', 'aria-haspopup': 'dialog', 'aria-expanded': 'false', onclick: (e) => { e.stopPropagation(); openColumn(f, b); } }, funnel()); menuButtons.set(f.name, b); return b; };
   const sortBy = (f, dir) => { update({ sort: f.name, dir, offset: 0 }); drawSort(); };
   const head = h('tr', {}, canBulk ? h('th', { class: 'pick-col' }, allBox) : null, cols.map((f) => {
-    if (f.custom) return h('th', { class: 'has-menu' + (NUMERIC.has(f.kind) ? ' n' : ''), scope: 'col', 'data-col': f.name }, h('span', { class: 'th-label' }, f.label), menuButton(f));
+    const inside = NUMERIC.has(f.kind) ? [menuButton(f), h('span', { class: 'th-label' }, f.label)] : [h('span', { class: 'th-label' }, f.label), menuButton(f)];
+    if (f.custom) return h('th', { class: 'has-menu' + (NUMERIC.has(f.kind) ? ' n' : ''), scope: 'col', 'data-col': f.name }, inside);
     return h('th', { 'data-col': f.name, class: 'has-menu sort' + (NUMERIC.has(f.kind) ? ' n' : ''), scope: 'col',
-      onclick: () => { const now = sortNow(); sortBy(f, now.col === f.name && now.dir === 'asc' ? 'desc' : 'asc'); } }, h('span', { class: 'th-label' }, f.label), menuButton(f));
+      onclick: () => { const now = sortNow(); sortBy(f, now.col === f.name && now.dir === 'asc' ? 'desc' : 'asc'); } }, inside);
   }));
   // What the list is in order of, whether someone chose it or it's the list's usual order, so the arrow is always telling the truth.
   const sortNow = () => {
@@ -1054,68 +1238,19 @@ async function listScreen(r, query) {
   };
   drawSort();
   // Each heading has a menu: which way to sort, and one test to narrow the list by.
-  const split = (v) => { const i = (v || '').indexOf(':'); return i < 0 ? [v || '', ''] : [v.slice(0, i), v.slice(i + 1)]; };
   const choicesOf = (f) => (f.kind === 'bool' ? [['true', 'Yes'], ['false', 'No']] : (f.options || []).map((o) => [o, nice(o)]));
-  const shownValue = (f, v) => (testKind(f) === 'date' ? fmtDate(v) : v);
   // What a column is narrowed by, in words.
-  const describe = (f) => {
-    const [op, val] = split(params[whereKey(f)]);
-    const kind = testKind(f);
-    const word = (TESTS[kind].find(([o]) => o === op) || [])[1];
-    if (!word) return '';
-    if (op === 'empty' || op === 'not_empty') return word;
-    if (kind === 'choice') { const names = new Map(choicesOf(f)); return `${word} ${val.split(',').map((x) => names.get(x) || x).join(', ')}`; }
-    if (op === 'between') { const [a, b] = val.split(','); return `${word} ${shownValue(f, a)} and ${shownValue(f, b)}`; }
-    return `${word} ${kind === 'text' ? `“${val}”` : shownValue(f, val)}`;
-  };
+  const describe = (f) => describeTest(testKind(f), params[whereKey(f)], choicesOf(f), testKind(f) === 'date' ? fmtDate : null);
   const drawFilters = () => {
-    cols.forEach((f) => {
-      const b = menuButtons.get(f.name);
-      const on = describe(f);
-      b.classList.toggle('on', !!on);
-      b.setAttribute('aria-label', on ? `${f.label}, filtered: ${on}. Sort and filter` : `${f.label}: sort and filter`);
-      b.title = on ? `${f.label} ${on.charAt(0).toLowerCase()}${on.slice(1)}` : 'Sort and filter';
-    });
+    cols.forEach((f) => drawMenuButton(menuButtons.get(f.name), f.label, describe(f)));
     clearFilters.disabled = !Object.keys(filtersOnly()).length;
     phoneFilters.textContent = cols.some(describe) ? `Filters (${cols.filter(describe).length})` : 'Filters';
   };
   const openColumn = (f, anchor) => popover(anchor, `${f.label}: sort and filter`, (close) => {
-    const kind = testKind(f);
-    const key = whereKey(f);
-    let [op, val] = split(params[key]);
-    if (!TESTS[kind].some(([o]) => o === op)) { op = TESTS[kind][0][0]; val = ''; }
-    const vals = op === 'between' ? [val.split(',')[0] || '', val.split(',')[1] || ''] : [kind === 'choice' || op === 'empty' || op === 'not_empty' ? '' : val, ''];
-    const chosen = new Set(kind === 'choice' ? val.split(',').filter(Boolean) : []);
-    const type = kind === 'date' ? 'date' : kind === 'number' ? 'number' : 'text';
-    const box = h('div', { class: 'col-pop-values' });
-    const one = (i, word) => h('input', { type, step: 'any', 'aria-label': word, placeholder: type === 'text' ? '' : word, title: word, value: vals[i], 'data-first': i === 0, oninput: (e) => { vals[i] = e.target.value; } });
-    const drawValues = () => {
-      if (kind === 'choice') box.replaceChildren(h('div', { class: 'col-pop-choices' }, choicesOf(f).map(([v, l]) => h('label', {}, h('input', { type: 'checkbox', checked: chosen.has(v), onchange: (e) => { if (e.target.checked) chosen.add(v); else chosen.delete(v); } }), l))));
-      else if (op === 'empty' || op === 'not_empty') box.replaceChildren();
-      else if (op === 'between') box.replaceChildren(h('div', { class: 'col-pop-pair' }, one(0, 'From'), one(1, 'To')));
-      else box.replaceChildren(one(0, 'Value'));
-    };
-    drawValues();
-    const set = (v) => { if (v) params[key] = v; else delete params[key]; close(true); update({ offset: 0 }); drawFilters(); };
-    const apply = () => {
-      const [a, b] = vals.map((x) => String(x).trim());
-      if (kind === 'choice') return set(chosen.size ? `${op}:${choicesOf(f).map(([v]) => v).filter((v) => chosen.has(v)).join(',')}` : '');
-      if (op === 'empty' || op === 'not_empty') return set(op);
-      if (op === 'between') {
-        const swap = a && b && (kind === 'number' ? Number(a) > Number(b) : a > b);
-        return set(a && b ? `between:${swap ? b : a},${swap ? a : b}` : a ? `ge:${a}` : b ? `le:${b}` : '');
-      }
-      return set(a ? `${op}:${a}` : '');
-    };
     const now = sortNow();
-    const sortButton = (dir, word) => h('button', { type: 'button', class: 'mini', 'aria-pressed': String(now.col === f.name && now.dir === dir), onclick: () => { close(true); sortBy(f, dir); } }, word);
-    return h('form', { onsubmit: (e) => { e.preventDefault(); apply(); } },
-      h('div', { class: 'col-pop-title' }, f.label),
-      f.custom ? null : h('div', { class: 'col-pop-sort' }, sortButton('asc', 'Sort ascending'), sortButton('desc', 'Sort descending')),
-      h('div', { class: 'col-pop-filter' },
-        h('select', { 'aria-label': `How to filter ${f.label}`, 'data-first': kind === 'choice', onchange: (e) => { op = e.target.value; drawValues(); const i = box.querySelector('input'); if (i && kind !== 'choice') i.focus(); } }, TESTS[kind].map(([o, t]) => h('option', { value: o, selected: o === op }, t))),
-        box),
-      h('div', { class: 'col-pop-foot' }, h('button', { type: 'button', disabled: !params[key], onclick: () => set('') }, 'Clear'), h('button', { class: 'primary', type: 'submit' }, 'Apply')));
+    return columnForm(close, { label: f.label, kind: testKind(f), choices: choicesOf(f), value: params[whereKey(f)], sorted: now.col === f.name ? now.dir : null,
+      onSort: f.custom ? null : (dir) => sortBy(f, dir),
+      onSet: (v) => { if (v) params[whereKey(f)] = v; else delete params[whereKey(f)]; update({ offset: 0 }); drawFilters(); } });
   });
   // On a phone the headings aren't shown, so the same menus are reached from one button.
   const phoneFilters = h('button', { type: 'button', class: 'phone-filters', 'aria-haspopup': 'dialog', 'aria-expanded': 'false', onclick: () => popover(phoneFilters, 'Filters', () => [
@@ -1445,6 +1580,9 @@ async function recordScreen(r, id) {
     // A figure the system fills in only takes up a column once a line has one.
     const cols = L.fields.filter((f) => !f.readonly || rec.lines.some((l) => l[f.name] != null));
     const lineEditable = editable;
+    // How much room a column of lines asks for, by what it holds.
+    const firstRef = cols.find((f) => f.kind === 'ref');
+    const lineCol = (f) => (f === firstRef || ['description', 'name', 'notes'].includes(f.name) ? 'wide-col' : NUMERIC.has(f.kind) ? 'fig-col' : f.kind === 'bool' ? 'tick-col' : f.kind === 'date' ? 'day-col' : f.kind === 'ref' || f.kind === 'enum' ? 'pick-one-col' : 'short-col');
     const tbody = h('tbody');
     const row = (line) => {
       const inputs = {};
@@ -1471,7 +1609,7 @@ async function recordScreen(r, id) {
         } });
         if (f.name === 'amount' || f.name === 'tax_amount') { node.value = money(line[f.name], rec.currency); }
         inputs[f.name] = node;
-        tr.append(h('td', { class: f.kind === 'ref' || f.name === 'description' ? 'wide-col' : '', 'data-label': f.label }, node));
+        tr.append(h('td', { class: lineCol(f), 'data-label': f.label }, node));
       });
       if (lineEditable) tr.append(h('td', { class: 'del' }, h('button', { class: 'mini', type: 'button', 'aria-label': 'Remove line', onclick: () => { rec.lines.splice(rec.lines.indexOf(line), 1); tr.remove(); dirty(); } }, '×')));
       return tr;
@@ -1490,7 +1628,7 @@ async function recordScreen(r, id) {
     linesPanel = h('div', { class: 'panel' },
       h('div', { class: 'panel-head' }, h('h2', {}, L.title), canAdd ? h('button', { class: 'mini', type: 'button', onclick: addLine }, 'Add line') : null),
       h('div', { class: 'table-wrap' }, h('table', { class: 'lines', 'data-widths': `lines.${r.name}` },
-        h('thead', {}, h('tr', {}, cols.map((f) => h('th', { class: NUMERIC.has(f.kind) ? 'n' : '' }, f.label)), lineEditable ? h('th', {}) : null)),
+        h('thead', {}, h('tr', {}, cols.map((f) => h('th', { class: lineCol(f) + (NUMERIC.has(f.kind) ? ' n' : '') }, f.label)), lineEditable ? h('th', { class: 'del' }) : null)),
         tbody)));
     if (isNew && canAdd) addLine();
     // Lines that only mean something for one kind of record, such as a kit's contents.
