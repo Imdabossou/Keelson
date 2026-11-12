@@ -520,10 +520,12 @@ pub async fn customer_statement(c: &mut PgConnection, q: &Q) -> Result<Value> {
 async fn bank_reconciliation(c: &mut PgConnection, q: &Q) -> Result<Value> {
     let bank = p_uuid(q, "bank_account_id")?;
     let d = p_date(q, "as_of", today())?;
-    let b = sqlx::query("select account_id from bank_accounts where id = $1").bind(bank).fetch_one(&mut *c).await?;
+    let b = sqlx::query("select account_id, currency, (select base_currency from tenants where id = app_tenant()) as base from bank_accounts where id = $1").bind(bank).fetch_one(&mut *c).await?;
     let acct: Uuid = b.get("account_id");
+    // In the bank's own currency, as its statement is. A revaluation moves no money, so it is not something to find on one.
+    let amount = crate::gl::bank_line_amount(&b.get::<String, _>("currency"), &b.get::<String, _>("base"));
     let ledger: Decimal = sqlx::query_scalar(AssertSqlSafe(format!(
-        "select coalesce(sum(coalesce(l.txn_amount, l.debit - l.credit)),0) from journal_lines l join journals j on j.id = l.journal_id where l.account_id = $1 and {NOT_DRAFT} and j.date <= $2"
+        "select coalesce(sum({amount}),0) from journal_lines l join journals j on j.id = l.journal_id where l.account_id = $1 and {NOT_DRAFT} and j.date <= $2"
     )))
     .bind(acct)
     .bind(d)
@@ -531,9 +533,9 @@ async fn bank_reconciliation(c: &mut PgConnection, q: &Q) -> Result<Value> {
     .await?;
     let unmatched_stmt = sqlx::query("select date, description, amount from bank_statement_lines where bank_account_id = $1 and status = 'unmatched' and date <= $2 order by date").bind(bank).bind(d).fetch_all(&mut *c).await?;
     let unmatched_ledger = sqlx::query(AssertSqlSafe(format!(
-        "select j.date, j.number, coalesce(l.description, j.description) as description, coalesce(l.txn_amount, l.debit - l.credit) as amount
+        "select j.date, j.number, coalesce(l.description, j.description) as description, {amount} as amount
          from journal_lines l join journals j on j.id = l.journal_id
-         where l.account_id = $1 and {NOT_DRAFT} and j.date <= $2 and not exists (select 1 from bank_statement_lines s where s.matched_line_id = l.id)
+         where l.account_id = $1 and {NOT_DRAFT} and j.date <= $2 and {amount} <> 0 and not exists (select 1 from bank_statement_lines s where s.matched_line_id = l.id)
          order by j.date, j.number"
     )))
     .bind(acct)

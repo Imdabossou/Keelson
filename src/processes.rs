@@ -400,6 +400,7 @@ pub async fn release_claim(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<
         let code: Option<Uuid> = l.get("tax_code_id");
         let desc = l.get::<Option<String>, _>("description").unwrap_or_else(|| number.clone());
         let project: Option<Uuid> = l.get("project_id");
+        gl::refuse_control(c, l.get("account_id")).await?;
         lines.push(Line::new(l.get("account_id"), amount).desc(desc.clone()).project(project).cost_code(l.get("cost_code_id")));
         total += amount;
         let parts = sqlx::query("select part_name, purchase_account, tax, reverse_charge from ks_tax_parts($1, $2, app_base_dp())").bind(code).bind(amount).fetch_all(&mut *c).await?;

@@ -83,6 +83,25 @@ pub async fn default_account(c: &mut PgConnection, role: &str) -> Result<Uuid> {
     }
 }
 
+/// Receivables, payables, stock and goods received are each kept by their own ledger, which is the only thing that may
+/// post to them. An account someone chose on a document is refused here if it is one of those, so the control account
+/// can't drift from the documents behind it.
+pub async fn refuse_control(c: &mut PgConnection, account: Uuid) -> Result<()> {
+    let row = sqlx::query("select code || ' ' || name as label, control from accounts where id = $1").bind(account).fetch_optional(&mut *c).await?;
+    let Some(row) = row else { return rule("Choose one of this company's accounts.") };
+    if row.get::<Option<String>, _>("control").is_some() {
+        return rule(format!("{} is a control account. It only takes postings from its own subledger.", row.get::<String, _>("label")));
+    }
+    Ok(())
+}
+
+/// What a bank account's ledger lines come to in the account's own currency. In the company's currency that is just
+/// debits less credits. In another currency only lines that carry a foreign amount moved any money: a revaluation
+/// changes what the balance is worth, not the balance.
+pub fn bank_line_amount(bank_currency: &str, base_currency: &str) -> &'static str {
+    if bank_currency == base_currency { "(l.debit - l.credit)" } else { "coalesce(l.txn_amount, 0)" }
+}
+
 /// The rate from document currency to base currency: 1 for base, the one given, or the latest on file.
 pub async fn resolve_rate(c: &mut PgConnection, ctx: &Ctx, currency: &str, date: NaiveDate, given: Option<Decimal>) -> Result<Decimal> {
     if currency == ctx.base_currency {

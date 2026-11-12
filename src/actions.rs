@@ -691,18 +691,20 @@ pub async fn auto_match(c: &mut PgConnection, ctx: &Ctx, p: &Value) -> Result<St
     let bank = p_uuid(p, "bank_account_id")?;
     let b = sqlx::query("select account_id, currency from bank_accounts where id = $1").bind(bank).fetch_one(&mut *c).await?;
     let gl_acct: Uuid = b.get("account_id");
+    // Statement lines are in the bank's currency, so they are matched to what moved in that currency.
+    let moved = gl::bank_line_amount(&b.get::<String, _>("currency"), &ctx.base_currency);
     let lines = sqlx::query("select id, date, amount from bank_statement_lines where bank_account_id = $1 and status = 'unmatched' order by date").bind(bank).fetch_all(&mut *c).await?;
     let mut matched = 0;
     for l in &lines {
         let (id, date, amount): (Uuid, NaiveDate, Decimal) = (l.get("id"), l.get("date"), l.get("amount"));
-        let m: Option<Uuid> = sqlx::query_scalar(
-            "select jl.id from journal_lines jl join journals j on j.id = jl.journal_id
-             where jl.account_id = $1 and j.status in ('posted','reversed')
-               and coalesce(jl.txn_amount, jl.debit - jl.credit) = $2
+        let m: Option<Uuid> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "select l.id from journal_lines l join journals j on j.id = l.journal_id
+             where l.account_id = $1 and j.status in ('posted','reversed')
+               and {moved} = $2
                and abs(j.date - $3) <= 7
-               and not exists (select 1 from bank_statement_lines s where s.matched_line_id = jl.id)
-             order by abs(j.date - $3), jl.id limit 1",
-        )
+               and not exists (select 1 from bank_statement_lines s where s.matched_line_id = l.id)
+             order by abs(j.date - $3), l.id limit 1"
+        )))
         .bind(gl_acct)
         .bind(amount)
         .bind(date)
@@ -748,7 +750,10 @@ async fn release_stock_doc(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<
         None => None,
     };
     let offset = match offset.or(reason_account) {
-        Some(o) => o,
+        Some(o) => {
+            gl::refuse_control(c, o).await?;
+            o
+        }
         None => gl::default_account(c, "inventory_adjustment").await?,
     };
     let mut gl_lines = vec![];
@@ -1421,13 +1426,22 @@ async fn dispose_asset(c: &mut PgConnection, ctx: &Ctx, id: Uuid, p: &Value) -> 
     }
     let date = p_date(p, "date")?;
     let proceeds = p_dec(p, "proceeds")?.unwrap_or_default();
+    if proceeds < Decimal::ZERO {
+        return rule("Proceeds cannot be below zero.");
+    }
     let code: String = a.get("code");
     let (cost, acc): (Decimal, Decimal) = (a.get("cost"), a.get("accumulated"));
     let mut lines = vec![Line::new(a.get("asset_account_id"), -cost).desc(format!("Disposal {code}")), Line::new(a.get("accumulated_account_id"), acc).desc(format!("Disposal {code}"))];
     if proceeds > Decimal::ZERO {
         let bank = p_uuid(p, "bank_account_id").map_err(|_| AppError::Rule("Choose the bank account the proceeds went into.".into()))?;
-        let gl_acct: Uuid = sqlx::query_scalar("select account_id from bank_accounts where id = $1").bind(bank).fetch_one(&mut *c).await?;
-        lines.push(Line::new(gl_acct, proceeds).desc(format!("Disposal {code}")));
+        // Proceeds are entered in the company's currency. Booked like that to an account in another one, they would
+        // count as nothing in its own money, and the next revaluation would write them off as an exchange loss.
+        let b = sqlx::query("select account_id, currency from bank_accounts where id = $1").bind(bank).fetch_optional(&mut *c).await?.ok_or_else(|| AppError::Rule("Choose the bank account the proceeds went into.".into()))?;
+        let currency: String = b.get("currency");
+        if currency != ctx.base_currency {
+            return rule(format!("Choose a bank account in {}. Money that arrived in {currency} can be moved there with a bank transfer.", ctx.base_currency));
+        }
+        lines.push(Line::new(b.get("account_id"), proceeds).desc(format!("Disposal {code}")).txn(&currency, proceeds));
     }
     // Book value less proceeds: a positive number is a loss.
     let loss = cost - acc - proceeds;
@@ -1440,6 +1454,12 @@ async fn dispose_asset(c: &mut PgConnection, ctx: &Ctx, id: Uuid, p: &Value) -> 
 /// Brings every open foreign currency balance to the rate on a date. The new value becomes the carrying value,
 /// so settling later books only the movement since. Safe to rerun: an unchanged rate adjusts nothing.
 pub async fn revalue(c: &mut PgConnection, ctx: &Ctx, date: NaiveDate) -> Result<String> {
+    // Each run leaves balances carried at its own rate. One dated before the last would put them back to an older
+    // rate while the ledger for the later date already shows the newer one.
+    let later: Option<NaiveDate> = sqlx::query_scalar("select max(date) from fx_revaluations where journal_id is not null").fetch_one(&mut *c).await?;
+    if let Some(later) = later.filter(|l| *l > date) {
+        return rule(format!("Balances have already been revalued at {later}. Choose that date or a later one."));
+    }
     let reval: Uuid = sqlx::query_scalar("insert into fx_revaluations (date, posted_by) values ($1,$2) returning id").bind(date).bind(&ctx.user_name).fetch_one(&mut *c).await?;
     let fx = gl::default_account(c, "fx").await?;
     let mut lines: Vec<Line> = vec![];

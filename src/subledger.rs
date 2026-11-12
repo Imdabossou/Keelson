@@ -169,7 +169,10 @@ async fn release_invoice_core(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resu
             }
         } else {
             let acct = match explicit {
-                Some(a) => a,
+                Some(a) => {
+                    gl::refuse_control(c, a).await?;
+                    a
+                }
                 None => {
                     let col = if ar { "revenue_account_id" } else { "expense_account_id" };
                     match item_account(c, item, col).await? {
@@ -427,8 +430,11 @@ pub async fn release_payment(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resul
             if row.get::<Option<NaiveDate>, _>("discount_date").is_none_or(|d| p.date > d) {
                 return rule("The early settlement date for this document has passed, or it has no such terms.");
             }
-            if discount > row.get::<Decimal, _>("discount_amount") {
-                return rule(format!("The discount offered is only {}.", row.get::<Decimal, _>("discount_amount").normalize()));
+            // The offer is for the document, not for each payment: two part payments can't each take all of it.
+            let taken: Decimal = sqlx::query_scalar("select coalesce(sum(amount), 0)::numeric from invoice_adjustments where invoice_id = $1 and kind = 'discount'").bind(invoice).fetch_one(&mut *c).await?;
+            let offered: Decimal = row.get("discount_amount");
+            if taken + discount > offered {
+                return rule(if taken.is_zero() { format!("The discount offered is only {}.", offered.normalize()) } else { format!("The discount offered is {}, and {} of it has already been taken.", offered.normalize(), taken.normalize()) });
             }
             adjust(c, ctx, invoice, "discount", discount, p.date, None, Some(id)).await?;
         }
@@ -688,7 +694,10 @@ pub async fn adjust(c: &mut PgConnection, ctx: &Ctx, invoice: Uuid, kind: &str, 
     let base = carrying_base(inv.open_balance, inv.open_base, amount, ctx.base_dp);
     let control = gl::default_account(c, control_role(&inv.side)).await?;
     let other = match account {
-        Some(a) => a,
+        Some(a) => {
+            gl::refuse_control(c, a).await?;
+            a
+        }
         None => {
             let role = match (kind, inv.side.as_str()) {
                 ("discount", "ar") => "discount_allowed",
