@@ -229,6 +229,11 @@ pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> 
         let mut taxable = gross;
         // Pay given up for a pension leaves before anything else, so tax and National Insurance never see it.
         let mut pay = gross;
+        // Income tax already paid this year counts whichever table it was worked out on. Someone whose code gains or
+        // loses its S part way through moves to another table, and tax to date is still tax to date: counted per
+        // table, the new one would find nothing paid and charge the whole year again.
+        let left_behind: Vec<Uuid> = rates.iter().filter(|r| r.cumulative && !applies(r, &who)).map(|r| r.id).collect();
+        let mut carried_over = false;
         // Pre-tax deductions are ordered first, so income tax sees pay after them.
         for rate in rates.iter().filter(|r| applies(r, &who)) {
             let gross_ytd: Decimal = ytd.get::<Decimal, _>("gross") + taxable;
@@ -245,12 +250,17 @@ pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> 
                 .await?;
                 -paid
             } else if rate.cumulative {
+                let mut counted = vec![rate.id];
+                if !carried_over {
+                    counted.extend(&left_behind);
+                    carried_over = true;
+                }
                 let paid: Decimal = sqlx::query_scalar(
                     "select coalesce(sum(a.amount),0)::numeric from pay_run_amounts a join pay_run_lines l on l.id = a.line_id join pay_runs r on r.id = l.run_id
-                     where l.employee_id = $1 and a.rate_id = $2 and r.tax_year_start = $3 and r.status <> 'draft' and r.id <> $4",
+                     where l.employee_id = $1 and a.rate_id = any($2) and r.tax_year_start = $3 and r.status <> 'draft' and r.id <> $4",
                 )
                 .bind(employee)
-                .bind(rate.id)
+                .bind(&counted)
                 .bind(year)
                 .bind(id)
                 .fetch_one(&mut *c)
@@ -264,8 +274,8 @@ pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> 
                     Some(TaxCode::Flat(p)) => round_dp(taxable * p / Decimal::ONE_HUNDRED, dp),
                     Some(TaxCode::Allowance { annual, cumulative: false }) => noncumulative_tax(taxable, annual, &rate.bands, periods, dp),
                     Some(TaxCode::Allowance { annual, cumulative: true }) => cumulative_tax(gross_ytd, paid, annual, &rate.bands, period, periods, dp),
-                    Some(TaxCode::Addition { annual, cumulative: false }) => noncumulative_tax(taxable, -annual, &rate.bands, periods, dp),
-                    // HMRC's regulatory limit: a K code cannot take more than half of pay.
+                    // HMRC's regulatory limit: a K code cannot take more than half of pay, on either basis.
+                    Some(TaxCode::Addition { annual, cumulative: false }) => noncumulative_tax(taxable, -annual, &rate.bands, periods, dp).min(round_dp(taxable / Decimal::from(2), dp)),
                     Some(TaxCode::Addition { annual, cumulative: true }) => cumulative_tax(gross_ytd, paid, -annual, &rate.bands, period, periods, dp).min(round_dp(taxable / Decimal::from(2), dp)),
                     None => cumulative_tax(gross_ytd, paid, rate.allowance, &rate.bands, period, periods, dp),
                 }

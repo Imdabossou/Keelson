@@ -35,6 +35,10 @@ pub async fn run_allocation(c: &mut PgConnection, ctx: &Ctx, rule_id: Uuid, from
     if lines.iter().any(|l| l.get::<Uuid, _>("target_account_id") == source) {
         return rule("An allocation cannot send money back to the account it comes from.");
     }
+    gl::refuse_control(c, source).await?;
+    for l in &lines {
+        gl::refuse_control(c, l.get("target_account_id")).await?;
+    }
     let done: bool = sqlx::query_scalar("select exists(select 1 from allocation_runs where rule_id = $1 and daterange(from_date, to_date, '[]') && daterange($2, $3, '[]'))").bind(rule_id).bind(from).bind(to).fetch_one(&mut *c).await?;
     if done {
         return rule("This allocation has already run for part of that period.");

@@ -263,6 +263,7 @@ pub async fn post_intercompany(ctx: Ctx, State(st): State<AppState>, Json(b): Js
         }
     };
     let mut tx = ctx.begin(&st).await?;
+    gl::refuse_control(&mut tx, b.from_account).await?;
     let ic_here = gl::default_account(&mut tx, "intercompany").await?;
     let j1 = gl::post(&mut tx, &ctx, Journal {
         date: b.date,
@@ -285,6 +286,7 @@ pub async fn post_intercompany(ctx: Ctx, State(st): State<AppState>, Json(b): Js
     gl::audit(&mut tx, &ctx, "journals", Some(j1), "intercompany", None, Some(&json!({"to_company": b.to_company}))).await?;
     // The same transaction switches company, so row level security now only shows the other side.
     sqlx::query("select set_config('app.tenant_id', $1, true)").bind(b.to_company.to_string()).execute(&mut *tx).await?;
+    gl::refuse_control(&mut tx, b.to_account).await?;
     let ic_there = gl::default_account(&mut tx, "intercompany").await?;
     let theirs = round_dp(b.amount * rate, other.base_dp);
     let j2 = gl::post(&mut tx, &other, Journal {

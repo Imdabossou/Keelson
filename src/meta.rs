@@ -1327,7 +1327,8 @@ fn all() -> Vec<Res> {
     v.push(master(
         Res {
             lookup_extra: vec!["currency"],
-            computed: vec![("balance", "(select coalesce(sum(coalesce(l.txn_amount, l.debit - l.credit)),0) from journal_lines l join journals j on j.id = l.journal_id where l.account_id = t.account_id and j.status <> 'draft')")],
+            // In the account's own currency. A revaluation line carries no foreign amount, as it moves no money.
+            computed: vec![("balance", "(select coalesce(sum(case when t.currency = (select base_currency from tenants where id = app_tenant()) then l.debit - l.credit else coalesce(l.txn_amount, 0) end),0) from journal_lines l join journals j on j.id = l.journal_id where l.account_id = t.account_id and j.status <> 'draft')")],
             ..base("bank_accounts", "Bank accounts", "Bank account", "cash", "bank_accounts", "code || ' ' || name", "code")
         },
         &["code", "name"],

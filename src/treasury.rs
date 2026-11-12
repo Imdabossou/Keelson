@@ -50,9 +50,19 @@ pub async fn release_transfer(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resu
     if from_cur == to_cur && arrives != amount {
         return rule("Both accounts are in the same currency, so the same amount has to arrive.");
     }
+    if amount <= Decimal::ZERO || arrives <= Decimal::ZERO {
+        return rule("The amount moved must be above zero.");
+    }
     let date: NaiveDate = t.get("date");
-    let rate = gl::resolve_rate(c, ctx, &from_cur, date, t.get("rate")).await?;
-    let base = round_dp(amount * rate, ctx.base_dp);
+    // Money arriving in the company's own currency is worth exactly what arrived, whatever the day's rate says.
+    // Valued at a rate instead, that account's ledger balance would differ from the bank's for good, as only
+    // accounts in other currencies are ever revalued.
+    let (rate, base) = if to_cur == ctx.base_currency && from_cur != ctx.base_currency {
+        (arrives / amount, arrives)
+    } else {
+        let rate = gl::resolve_rate(c, ctx, &from_cur, date, t.get("rate")).await?;
+        (rate, round_dp(amount * rate, ctx.base_dp))
+    };
     let number: String = t.get("number");
     let journal = gl::post(c, ctx, Journal {
         date,
