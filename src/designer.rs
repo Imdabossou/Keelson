@@ -354,6 +354,9 @@ pub struct Definition {
     pub chart: Option<Chart>,
     #[serde(default)]
     pub pivot: Option<Pivot>,
+    /// The printed page, laid out by hand. Without one, the report prints as a plain table.
+    #[serde(default)]
+    pub layout: Option<crate::layout::Layout>,
 }
 
 /// Where a report's data comes from: the first dataset as `a`, and any set beside it as `j1`, `j2` and so on.
@@ -821,13 +824,51 @@ pub async fn export_saved_xlsx(ctx: Ctx, State(st): State<AppState>, Path(id): P
     Ok(attachment(&name, "xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", crate::scenarios::to_xlsx(&table)?))
 }
 
+/// A report on its own designed page. The rows are the ones the report gave this person, and nothing else is read.
+async fn designed_pdf(c: &mut PgConnection, ctx: &Ctx, def: &Definition, l: &crate::layout::Layout, out: &Value, title: &str) -> Result<Vec<u8>> {
+    let l = &l.placed(&def.columns.iter().map(|c| c.key.as_str()).collect::<Vec<_>>())?;
+    let columns: Vec<(String, String, String)> = out["columns"].as_array().into_iter().flatten().map(|c| (c["key"].as_str().unwrap_or("").to_string(), c["label"].as_str().unwrap_or("").to_string(), c["kind"].as_str().unwrap_or("text").to_string())).collect();
+    // Subtotals worked out for the screen are left out: the page adds up its own, where its design asks for them.
+    let rows: Vec<Value> = out["rows"].as_array().into_iter().flatten().filter(|r| r.get("_style").is_none()).cloned().collect();
+    let group = def.group_by.first().and_then(|g| def.columns.iter().position(|c| c.key == *g)).map(|i| format!("c{i}"));
+    let brand = crate::documents::branding(c, ctx.tenant_id).await?;
+    let date = crate::documents::fmt_date(chrono::Local::now().date_naive());
+    let src = crate::layout::Source { columns: &columns, rows: &rows, group: group.as_deref(), title, company: &brand.name, date: &date };
+    Ok(crate::layout::to_pdf(l, &src, brand.logo.as_deref().and_then(crate::pdf::read_jpeg)))
+}
+
 pub async fn export_saved_pdf(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>, Query(q): Query<HashMap<String, String>>) -> Result<Response> {
-    let (table, name, out) = saved_table(&ctx, &st, id, &q).await?;
-    let title = out["title"].as_str().filter(|t| !t.trim().is_empty()).unwrap_or(&name).to_string();
     let mut tx = ctx.begin(&st).await?;
-    let bytes = crate::documents::report_pdf(&mut tx, ctx.tenant_id, &title, None, &table).await?;
+    let (def, name) = saved(&mut tx, &ctx, id).await?;
+    let def = with_answers(def, &q);
+    let out = execute(&mut tx, &ctx, &def).await?;
+    let title = out["title"].as_str().filter(|t| !t.trim().is_empty()).unwrap_or(&name).to_string();
+    let bytes = match def.layout.as_ref().filter(|_| def.pivot.is_none()) {
+        Some(l) => designed_pdf(&mut tx, &ctx, &def, l, &out, &title).await?,
+        None => {
+            let table = crate::scenarios::Table {
+                columns: out["columns"].as_array().into_iter().flatten().map(|c| (c["key"].as_str().unwrap_or("").to_string(), c["label"].as_str().unwrap_or("").to_string(), c["kind"].as_str().unwrap_or("text").to_string())).collect(),
+                rows: out["rows"].as_array().cloned().unwrap_or_default(),
+            };
+            crate::documents::report_pdf(&mut tx, ctx.tenant_id, &title, None, &table).await?
+        }
+    };
     tx.commit().await?;
     Ok(attachment(&name, "pdf", "application/pdf", bytes))
+}
+
+/// The page as it stands in the designer, before it is saved, to look at while laying it out.
+pub async fn preview_pdf(ctx: Ctx, State(st): State<AppState>, Json(def): Json<Definition>) -> Result<Response> {
+    let Some(l) = def.layout.clone() else { return rule("This report has no page laid out yet.") };
+    if def.pivot.is_some() {
+        return rule("A pivot prints as a table. Take the pivot off to lay out a page.");
+    }
+    let mut tx = ctx.begin(&st).await?;
+    let out = execute(&mut tx, &ctx, &def).await?;
+    let title = def.title.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "Report".to_string());
+    let bytes = designed_pdf(&mut tx, &ctx, &def, &l, &out, &title).await?;
+    tx.commit().await?;
+    Ok(axum::response::IntoResponse::into_response(([(axum::http::header::CONTENT_TYPE, "application/pdf".to_string()), (axum::http::header::CONTENT_DISPOSITION, "inline; filename=\"preview.pdf\"".to_string())], bytes)))
 }
 
 /// Checked on saving, so a broken report shows at once and only people who can see a dataset can save over it.
@@ -837,6 +878,9 @@ pub fn validate_saved(ctx: &Ctx, body: &serde_json::Map<String, Value>) -> Resul
     compile(&def)?;
     let plan = Plan::of(&def)?;
     plan.used(&def)?;
+    if let Some(l) = &def.layout {
+        l.placed(&def.columns.iter().map(|c| c.key.as_str()).collect::<Vec<_>>())?;
+    }
     if plan.sources.iter().all(|s| may_use(ctx, s.1)) { Ok(()) } else { Err(AppError::Forbidden("Your role does not allow that data.".into())) }
 }
 

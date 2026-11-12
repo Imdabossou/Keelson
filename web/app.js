@@ -2168,6 +2168,148 @@ function reportResults(out, limit) {
   return out.chart && out.rows.length ? [reportChart(out.rows, out.chart, out.columns, out.title), table] : [table];
 }
 
+// ---------- laying out a printed page
+// The page is a stack of bands. Words, fields and lines are dragged to where they should print, in points, and the
+// server draws the same places into the PDF. A field is kept by its column's own name in the report.
+const LAY_BANDS = [['page_header', 'Top of every page'], ['group_header', 'Before each group'], ['detail', 'Each row'], ['group_footer', 'After each group, with its totals'], ['report_footer', 'End of the report, with its totals'], ['page_footer', 'Foot of every page']];
+const LAY_SPECIAL = [['@title', 'Report title'], ['@company', 'Company name'], ['@date', 'Date printed'], ['@page', 'Page number'], ['@count', 'Number of rows']];
+const LAY_SCALE = 1.25;
+const layInner = (L) => (L.landscape ? 842 : 595) - 2 * L.margin;
+// A page to start from: the report's columns across the page, a heading over each, and totals under the figures.
+function layStart(cols, grouped, landscape) {
+  const L = { landscape: !!landscape, margin: 36, bands: {} };
+  const W = layInner(L);
+  const weight = (c) => (c.kind === 'text' ? 2 : 1.1);
+  const sum = cols.reduce((a, c) => a + weight(c), 0) || 1;
+  let x = 0;
+  const at = cols.map((c) => { const w = Math.floor((W * weight(c)) / sum); const o = { c, x, w: w - 6 }; x += w; return o; });
+  const fig = (c) => c.kind === 'money' || c.kind === 'qty';
+  const fields = (y, bold, only) => at.filter((o) => !only || only(o.c)).map((o) => ({ kind: 'field', key: o.c.key, x: o.x, y, w: o.w, h: 12, size: 9, bold, align: fig(o.c) ? 'right' : 'left' }));
+  L.bands.page_header = { height: 62, items: [
+    { kind: 'field', key: '@title', x: 0, y: 0, w: Math.floor(W * 0.6), h: 18, size: 14, bold: true, align: 'left' },
+    { kind: 'field', key: '@company', x: Math.floor(W * 0.6), y: 0, w: Math.floor(W * 0.4), h: 12, size: 9, bold: false, align: 'right' },
+    { kind: 'field', key: '@date', x: Math.floor(W * 0.6), y: 14, w: Math.floor(W * 0.4), h: 12, size: 9, bold: false, align: 'right' },
+    ...at.map((o) => ({ kind: 'text', text: o.c.label, x: o.x, y: 42, w: o.w, h: 12, size: 9, bold: true, align: fig(o.c) ? 'right' : 'left' })),
+    { kind: 'line', x: 0, y: 58, w: W, h: 0 }] };
+  L.bands.group_header = { height: grouped ? 20 : 0, items: grouped ? [{ kind: 'field', key: grouped, x: 0, y: 4, w: Math.floor(W * 0.6), h: 13, size: 10, bold: true, align: 'left' }] : [] };
+  L.bands.detail = { height: 16, items: fields(2, false) };
+  L.bands.group_footer = { height: grouped ? 22 : 0, items: grouped ? [{ kind: 'line', x: 0, y: 1, w: W, h: 0 }, ...fields(5, true, fig)] : [] };
+  L.bands.report_footer = { height: 26, items: [{ kind: 'line', x: 0, y: 3, w: W, h: 0 }, ...(at.length && !fig(at[0].c) ? [{ kind: 'text', text: 'Total', x: 0, y: 8, w: at[0].w, h: 12, size: 9, bold: true, align: 'left' }] : []), ...fields(8, true, fig)] };
+  L.bands.page_footer = { height: 18, items: [{ kind: 'field', key: '@page', x: Math.floor(W * 0.6), y: 4, w: Math.floor(W * 0.4), h: 12, size: 8, bold: false, align: 'right' }] };
+  return L;
+}
+// `cols()` gives the report's chosen columns as { key, label, kind }; `preview()` opens the page as it stands.
+function layoutEditor(L, cols, preview, restart) {
+  const root = h('div', { class: 'lay' });
+  let sel = null; // { band, item }
+  let into = 'detail';
+  const snap = (n) => Math.round(n);
+  const px = (n) => `${n * LAY_SCALE}px`;
+  const fieldName = (key) => (LAY_SPECIAL.find(([k]) => k === key) || [])[1] || (cols().find((c) => c.key === key) || {}).label || 'A column no longer in the report';
+  const page = h('div', { class: 'lay-page' });
+  const props = h('div', { class: 'lay-props' });
+  const place = (el, i) => {
+    el.style.left = px(i.x); el.style.top = px(i.y); el.style.width = px(Math.max(i.w, 2)); el.style.height = px(Math.max(i.h, i.kind === 'line' ? 4 : 2));
+    if (i.kind === 'text' || i.kind === 'field') { el.style.fontSize = px(i.size); el.style.fontWeight = i.bold ? '700' : '400'; el.style.textAlign = i.align || 'left'; }
+  };
+  const drawProps = () => {
+    if (!sel) {
+      props.replaceChildren(h('h3', { class: 'builder-head' }, 'Nothing chosen'), h('p', { class: 'when' }, 'Press something on the page to change it, or drag it to where it should print. New things are added to the band last pressed.'));
+      return;
+    }
+    const i = sel.item;
+    const num = (key, label, min, max) => h('div', { class: 'field' }, h('label', {}, label), h('input', { type: 'number', min, max, step: 1, 'aria-label': label, value: Math.round(i[key] * 10) / 10, oninput: (e) => { const v = Number(e.target.value); if (Number.isFinite(v) && v >= min && v <= max) { i[key] = v; redrawItem(); } } }));
+    const band = L.bands[sel.band];
+    const W = layInner(L);
+    props.replaceChildren(...[
+      h('h3', { class: 'builder-head' }, { text: 'Words', field: 'A field', line: 'A line', logo: 'The logo' }[i.kind]),
+      i.kind === 'text' ? h('div', { class: 'field' }, h('label', {}, 'Says'), h('input', { type: 'text', maxlength: 500, 'aria-label': 'Says', value: i.text || '', oninput: (e) => { i.text = e.target.value; redrawItem(); } })) : null,
+      i.kind === 'field' ? h('div', { class: 'field' }, h('label', {}, 'Shows'), h('select', { 'aria-label': 'Shows', onchange: (e) => { i.key = e.target.value; redrawItem(); } },
+        h('optgroup', { label: 'Columns' }, cols().map((c) => h('option', { value: c.key, selected: c.key === i.key }, c.label))), h('optgroup', { label: 'About the report' }, LAY_SPECIAL.map(([k, t]) => h('option', { value: k, selected: k === i.key }, t))))) : null,
+      i.kind === 'text' || i.kind === 'field' ? h('div', { class: 'lay-pair' }, num('size', 'Size', 5, 48),
+        h('div', { class: 'field' }, h('label', {}, 'Sits'), h('select', { 'aria-label': 'Sits', onchange: (e) => { i.align = e.target.value; redrawItem(); } }, [['left', 'Left'], ['center', 'Centre'], ['right', 'Right']].map(([k, t]) => h('option', { value: k, selected: (i.align || 'left') === k }, t))))) : null,
+      i.kind === 'text' || i.kind === 'field' ? h('label', { class: 'keep-check' }, h('input', { type: 'checkbox', checked: !!i.bold, onchange: (e) => { i.bold = e.target.checked; redrawItem(); } }), ' Bold') : null,
+      h('div', { class: 'lay-pair' }, num('x', 'From the left', 0, W), num('y', 'From the top', 0, band.height)),
+      h('div', { class: 'lay-pair' }, num('w', 'Width', 0, W), i.kind === 'line' ? null : num('h', 'Height', 0, band.height)),
+      h('button', { type: 'button', class: 'danger', onclick: () => remove() }, 'Take off the page')].filter(Boolean));
+  };
+  let redrawItem = () => {};
+  const remove = () => { if (!sel) return; const b = L.bands[sel.band]; b.items.splice(b.items.indexOf(sel.item), 1); sel = null; draw(); };
+  const clampItem = (i, band) => {
+    const W = layInner(L);
+    i.w = Math.min(Math.max(i.w, i.kind === 'line' ? 0 : 6), W); i.h = Math.min(Math.max(i.h, i.kind === 'line' ? 0 : 6), band.height);
+    i.x = Math.min(Math.max(0, i.x), W - i.w); i.y = Math.min(Math.max(0, i.y), Math.max(0, band.height - i.h));
+  };
+  const draw = () => {
+    const W = layInner(L);
+    page.style.width = px(W);
+    page.replaceChildren(...LAY_BANDS.map(([key, title]) => {
+      const band = (L.bands[key] ||= { height: 0, items: [] });
+      const area = h('div', { class: 'lay-band' + (into === key ? ' on' : ''), 'data-band': key, onpointerdown: (e) => { if (e.target !== area) return; into = key; sel = null; draw(); } });
+      area.style.height = px(band.height);
+      band.items.forEach((i) => {
+        const chosen = sel && sel.item === i;
+        const el = h('div', { class: `lay-item lay-${i.kind}` + (chosen ? ' on' : ''), tabindex: 0, role: 'button', 'aria-label': i.kind === 'text' ? `Words: ${i.text}` : i.kind === 'field' ? `Field: ${fieldName(i.key)}` : i.kind === 'line' ? 'Line' : 'Logo' },
+          i.kind === 'text' ? (i.text || 'Words') : i.kind === 'field' ? `[${fieldName(i.key)}]` : i.kind === 'logo' ? 'Logo' : '');
+        place(el, i);
+        const choose = () => { if (sel && sel.item === i) return; sel = { band: key, item: i }; into = key; draw(); page.querySelector('.lay-item.on')?.focus(); };
+        const dragging = (e, change) => {
+          e.preventDefault(); e.stopPropagation();
+          const start = { x: e.clientX, y: e.clientY, ix: i.x, iy: i.y, iw: i.w, ih: i.h };
+          const target = e.currentTarget;
+          target.setPointerCapture(e.pointerId);
+          const move = (m) => { change(start, (m.clientX - start.x) / LAY_SCALE, (m.clientY - start.y) / LAY_SCALE); clampItem(i, band); place(page.querySelector('.lay-item.on') || el, i); };
+          const up = () => { target.removeEventListener('pointermove', move); target.removeEventListener('pointerup', up); target.removeEventListener('pointercancel', up); drawProps(); };
+          target.addEventListener('pointermove', move); target.addEventListener('pointerup', up); target.addEventListener('pointercancel', up);
+        };
+        el.addEventListener('pointerdown', (e) => {
+          if (e.target.classList.contains('lay-size')) return;
+          const was = sel && sel.item === i;
+          if (!was) { sel = { band: key, item: i }; into = key; draw(); }
+          const live = page.querySelector('.lay-item.on');
+          if (!live) return;
+          live.focus();
+          // Pressing chose it; the drag carries on from the same press on the box as it is now drawn.
+          e.preventDefault();
+          const start = { x: e.clientX, y: e.clientY, ix: i.x, iy: i.y };
+          live.setPointerCapture(e.pointerId);
+          const move = (m) => { i.x = snap(start.ix + (m.clientX - start.x) / LAY_SCALE); i.y = snap(start.iy + (m.clientY - start.y) / LAY_SCALE); clampItem(i, band); place(live, i); };
+          const up = () => { live.removeEventListener('pointermove', move); live.removeEventListener('pointerup', up); live.removeEventListener('pointercancel', up); drawProps(); };
+          live.addEventListener('pointermove', move); live.addEventListener('pointerup', up); live.addEventListener('pointercancel', up);
+        });
+        el.addEventListener('focus', choose);
+        el.addEventListener('keydown', (e) => {
+          const step = e.shiftKey ? 10 : 1;
+          const by = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] }[e.key];
+          if (by) { e.preventDefault(); i.x += by[0]; i.y += by[1]; clampItem(i, band); place(el, i); drawProps(); }
+          if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); remove(); }
+        });
+        if (chosen) {
+          el.append(h('span', { class: 'lay-size', title: 'Drag to resize', onpointerdown: (e) => dragging(e, (s, dx, dy) => { i.w = snap(s.iw + dx); if (i.kind !== 'line') i.h = snap(s.ih + dy); }) }));
+          redrawItem = () => { clampItem(i, band); place(el, i); if (i.kind === 'text') el.firstChild.textContent = i.text || 'Words'; if (i.kind === 'field') el.firstChild.textContent = `[${fieldName(i.key)}]`; };
+        }
+        area.append(el);
+      });
+      const tall = h('input', { type: 'number', min: 0, max: 700, step: 1, 'aria-label': `Height of ${title.toLowerCase()}`, value: band.height, onchange: (e) => { band.height = Math.min(700, Math.max(0, Number(e.target.value) || 0)); band.items.forEach((i) => clampItem(i, band)); draw(); } });
+      return h('div', { class: 'lay-row' }, h('div', { class: 'lay-band-head' }, h('span', {}, title), h('label', {}, 'Height ', tall)), area);
+    }));
+    drawProps();
+  };
+  const add = (item) => { const band = L.bands[into]; if (band.height < 14) band.height = 16; const i = { x: 0, y: 2, w: 120, h: 12, size: 9, bold: false, align: 'left', ...item }; clampItem(i, band); band.items.push(i); sel = { band: into, item: i }; draw(); page.querySelector('.lay-item.on')?.focus(); };
+  const tools = h('div', { class: 'toolbar' },
+    h('button', { type: 'button', class: 'mini', onclick: () => add({ kind: 'text', text: 'Words' }) }, 'Add words'),
+    h('button', { type: 'button', class: 'mini', onclick: () => add({ kind: 'field', key: (cols()[0] || {}).key || '@title' }) }, 'Add a field'),
+    h('button', { type: 'button', class: 'mini', onclick: () => add({ kind: 'line', w: layInner(L), h: 0 }) }, 'Add a line'),
+    h('button', { type: 'button', class: 'mini', onclick: () => add({ kind: 'logo', w: 90, h: 36 }) }, 'Add the logo'),
+    h('select', { 'aria-label': 'Which way up the page is', onchange: (e) => { L.landscape = e.target.value === 'landscape'; LAY_BANDS.forEach(([k]) => L.bands[k].items.forEach((i) => clampItem(i, L.bands[k]))); draw(); } }, h('option', { value: 'portrait', selected: !L.landscape }, 'Upright page'), h('option', { value: 'landscape', selected: !!L.landscape }, 'Page on its side')),
+    h('div', { class: 'grow' }),
+    h('button', { type: 'button', class: 'mini', onclick: restart }, 'Start again from the columns'),
+    h('button', { type: 'button', onclick: preview }, 'Preview the page'));
+  root.append(tools, h('div', { class: 'lay-main' }, h('div', { class: 'lay-scroll' }, page), props));
+  draw();
+  return root;
+}
+
 async function designerScreen(id) {
   const started = renderToken;
   const { rows: sets } = await api('GET', '/designer/datasets');
@@ -2225,11 +2367,39 @@ async function designerScreen(id) {
     d.pivot = null; d.chart = null;
   };
   const sourceOptions = (chosen) => [['Reports', sets.filter((x) => !x.screen)], ['Screens', sets.filter((x) => x.screen)]].filter(([, l]) => l.length).map(([label, l]) => h('optgroup', { label }, l.map((x) => h('option', { value: x.key, selected: x.key === chosen }, x.title))));
+  // The printed page, if one has been laid out. Its fields name the report's columns, so a column taken out of the
+  // report is taken off the page with it.
+  const pageBox = h('div', {});
+  const pageCols = () => d.columns.map((c) => { const col = colOf(c.key); const word = (AGGS.find(([a]) => a === (c.agg || '')) || [])[1]; return col ? { key: c.key, kind: c.agg === 'count' ? 'qty' : col.kind, label: c.agg ? `${word} ${col.label.toLowerCase()}` : col.label } : null; }).filter(Boolean);
+  const previewPage = guard(async () => {
+    const res = await fetch('/api/designer/preview.pdf', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', ...(state.shownCompany ? { 'X-Company': state.shownCompany } : {}) }, body: JSON.stringify(d) });
+    if (!res.ok) { let why = 'The page could not be made.'; try { why = (await res.json()).error || why; } catch { /* not JSON */ } throw new ApiError(why, res.status); }
+    const url = URL.createObjectURL(await res.blob());
+    const a = h('a', { href: url, target: '_blank', rel: 'noopener' });
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  });
+  const drawPage = () => {
+    if (d.layout) {
+      const have = new Set(d.columns.map((c) => c.key));
+      LAY_BANDS.forEach(([k]) => { const b = (d.layout.bands[k] ||= { height: 0, items: [] }); b.items = b.items.filter((i) => i.kind !== 'field' || i.key.startsWith('@') || have.has(i.key)); });
+    }
+    if (d.pivot) { pageBox.replaceChildren(h('p', { class: 'when' }, 'A pivot prints as a table. Take the pivot off to lay out a page by hand.')); return; }
+    const fresh = () => { d.layout = layStart(pageCols(), (d.group_by || [])[0], d.layout && d.layout.landscape); drawPage(); };
+    if (!d.layout) {
+      pageBox.replaceChildren(h('p', { class: 'when' }, 'This report prints as a plain table. Lay out a page of your own to decide exactly what prints where: headings, fields, lines, totals and the logo.'),
+        h('p', {}, h('button', { class: 'mini', type: 'button', disabled: !d.columns.length, onclick: fresh }, 'Lay out the printed page')));
+      return;
+    }
+    pageBox.replaceChildren(layoutEditor(d.layout, pageCols, previewPage, fresh),
+      h('p', {}, h('button', { class: 'mini danger', type: 'button', onclick: () => { d.layout = null; drawPage(); } }, 'Go back to a plain table')));
+  };
   const draw = () => {
     const set = setOf(d.dataset) || sets[0];
     d.dataset = set.key;
     d.joins = d.joins.filter((j) => setOf(j.dataset));
     const cols = allCols();
+    drawPage();
     const pick = (c) => {
       const chosen = d.columns.find((x) => x.key === c.key);
       const id2 = 'dc' + (++uid);
@@ -2308,6 +2478,8 @@ async function designerScreen(id) {
         d.chart ? h('div', { class: 'field' }, h('label', {}, 'Along the bottom'), h('select', { 'aria-label': 'Chart along the bottom', onchange: (e) => { d.chart.x = e.target.value; } }, d.columns.map((x) => h('option', { value: x.key, selected: d.chart.x === x.key }, labelOf(x.key))))) : null,
         d.chart ? h('div', { class: 'field' }, h('label', {}, 'Height of each'), h('select', { 'aria-label': 'Chart height', onchange: (e) => { d.chart.y = e.target.value; } }, d.columns.map((x) => h('option', { value: x.key, selected: d.chart.y === x.key }, labelOf(x.key))))) : null),
       can('admin.read') ? h('div', { class: 'form-grid' }, field({ name: 'role_id', label: 'Only for this role', kind: 'ref', target: 'roles' }, v, !writable)) : null,
+      h('h3', { class: 'builder-head' }, 'Printed page'),
+      pageBox,
       h('h3', { class: 'builder-head' }, 'Pivot, in place of the columns above'),
       h('div', { class: 'form-grid' },
         h('div', { class: 'field' }, h('label', {}, 'Rows'), pivotPick('row', 'No pivot')),

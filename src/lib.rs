@@ -47,6 +47,7 @@ pub mod payroll;
 pub mod planning;
 pub mod payruns;
 pub mod pdf;
+pub mod layout;
 pub mod pay;
 pub mod portal;
 pub mod processes;
@@ -153,6 +154,7 @@ pub fn router(state: AppState) -> Router {
         .route("/payroll/eps.xml", get(rti::eps))
         .route("/designer/datasets", get(designer::datasets))
         .route("/designer/run", post(designer::run_adhoc))
+        .route("/designer/preview.pdf", post(designer::preview_pdf))
         .route("/designer/{id}/run", get(designer::run_saved))
         .route("/designer/{id}/export.csv", get(designer::export_saved))
         .route("/designer/{id}/export.xlsx", get(designer::export_saved_xlsx))
