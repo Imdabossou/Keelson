@@ -23,6 +23,7 @@ pub mod db;
 pub mod demo;
 pub mod depth;
 pub mod designer;
+pub mod drafting;
 pub mod documents;
 pub mod edi;
 pub mod edi_transport;

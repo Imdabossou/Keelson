@@ -1,0 +1,594 @@
+[
+ {
+  "q": "I want a report that shows sales numbers for this month",
+  "sets": [
+   "sales_invoices",
+   "sales_orders"
+  ],
+  "columns": [],
+  "summed": [
+   "net_base",
+   "amount"
+  ],
+  "period": "this_month"
+ },
+ {
+  "q": "Show me sales by customer this month",
+  "sets": [
+   "sales_invoices"
+  ],
+  "columns": [
+   "customer"
+  ],
+  "summed": [
+   "net_base"
+  ],
+  "period": "this_month"
+ },
+ {
+  "q": "Show me sales by customer for last year",
+  "sets": [
+   "sales_invoices"
+  ],
+  "columns": [
+   "customer"
+  ],
+  "summed": [
+   "net_base"
+  ],
+  "period": "last_year"
+ },
+ {
+  "q": "Total sales per month this year",
+  "sets": [
+   "sales_invoices"
+  ],
+  "columns": [
+   "month"
+  ],
+  "summed": [
+   "net_base"
+  ],
+  "period": "this_year"
+ },
+ {
+  "q": "Give me a breakdown of sales by item last quarter",
+  "sets": [
+   "sales_invoices"
+  ],
+  "columns": [
+   "item"
+  ],
+  "summed": [
+   "net_base"
+  ],
+  "period": "last_quarter"
+ },
+ {
+  "q": "Top 10 customers by sales",
+  "sets": [
+   "sales_invoices"
+  ],
+  "columns": [
+   "customer"
+  ],
+  "summed": [
+   "net_base"
+  ],
+  "period": "none"
+ },
+ {
+  "q": "Sales by salesperson last month",
+  "sets": [
+   "sales_invoices"
+  ],
+  "columns": [
+   "salesperson"
+  ],
+  "summed": [
+   "net_base"
+  ],
+  "period": "last_month"
+ },
+ {
+  "q": "Show me everything we sold to Alder Street Interiors this year",
+  "sets": [
+   "sales_invoices",
+   "sales_orders"
+  ],
+  "columns": [],
+  "summed": [],
+  "period": "this_year",
+  "filter": "alder"
+ },
+ {
+  "q": "How much did we spend with each vendor this year",
+  "sets": [
+   "purchase_bills"
+  ],
+  "columns": [
+   "vendor"
+  ],
+  "summed": [
+   "net_base"
+  ],
+  "period": "this_year"
+ },
+ {
+  "q": "Give me a list of what we bought by item last month",
+  "sets": [
+   "purchase_bills"
+  ],
+  "columns": [
+   "item"
+  ],
+  "summed": [],
+  "period": "last_month"
+ },
+ {
+  "q": "Total spend per supplier last quarter",
+  "sets": [
+   "purchase_bills"
+  ],
+  "columns": [
+   "vendor"
+  ],
+  "summed": [
+   "net_base"
+  ],
+  "period": "last_quarter"
+ },
+ {
+  "q": "List of open invoices with how many days late they are",
+  "sets": [
+   "open_invoices"
+  ],
+  "columns": [
+   "days_late"
+  ],
+  "summed": [],
+  "period": "none"
+ },
+ {
+  "q": "Show me how much each customer owes us",
+  "sets": [
+   "open_invoices"
+  ],
+  "columns": [
+   "customer"
+  ],
+  "summed": [
+   "open_base",
+   "open_balance"
+  ],
+  "period": "none"
+ },
+ {
+  "q": "Give me a table of stock on hand by warehouse",
+  "sets": [
+   "stock"
+  ],
+  "columns": [
+   "warehouse"
+  ],
+  "summed": [],
+  "period": "none"
+ },
+ {
+  "q": "Show me the total stock value per item",
+  "sets": [
+   "stock"
+  ],
+  "columns": [
+   "item"
+  ],
+  "summed": [
+   "value"
+  ],
+  "period": "none"
+ },
+ {
+  "q": "List of stock movements this week",
+  "sets": [
+   "stock_moves"
+  ],
+  "columns": [],
+  "summed": [],
+  "period": "this_week"
+ },
+ {
+  "q": "Hours by employee this month",
+  "sets": [
+   "time"
+  ],
+  "columns": [
+   "employee"
+  ],
+  "summed": [
+   "hours"
+  ],
+  "period": "this_month"
+ },
+ {
+  "q": "Show me billable time per project last month",
+  "sets": [
+   "time"
+  ],
+  "columns": [
+   "project",
+   "project_name"
+  ],
+  "summed": [
+   "billable",
+   "hours"
+  ],
+  "period": "last_month"
+ },
+ {
+  "q": "Total gross pay per employee this year",
+  "sets": [
+   "payroll"
+  ],
+  "columns": [
+   "employee"
+  ],
+  "summed": [
+   "gross"
+  ],
+  "period": "this_year"
+ },
+ {
+  "q": "Give me a report of payroll cost by month",
+  "sets": [
+   "payroll"
+  ],
+  "columns": [
+   "month"
+  ],
+  "summed": [
+   "employer_cost",
+   "gross",
+   "net"
+  ],
+  "period": "none"
+ },
+ {
+  "q": "Show me open opportunities by stage with their value",
+  "sets": [
+   "opportunities",
+   "screen:opportunities"
+  ],
+  "columns": [
+   "stage"
+  ],
+  "summed": [],
+  "period": "none"
+ },
+ {
+  "q": "Give me a breakdown of expenses by account this year",
+  "sets": [
+   "ledger"
+  ],
+  "columns": [
+   "account"
+  ],
+  "summed": [
+   "net",
+   "debit"
+  ],
+  "period": "this_year"
+ },
+ {
+  "q": "Show me ledger totals by account type for last month",
+  "sets": [
+   "ledger"
+  ],
+  "columns": [
+   "account_type"
+  ],
+  "summed": [
+   "net",
+   "debit",
+   "credit"
+  ],
+  "period": "last_month"
+ },
+ {
+  "q": "How many sales orders did we take last week",
+  "sets": [
+   "sales_orders",
+   "screen:sales_orders"
+  ],
+  "columns": [],
+  "summed": [],
+  "period": "last_week"
+ },
+ {
+  "q": "List of open sales order lines still to ship",
+  "sets": [
+   "sales_orders"
+  ],
+  "columns": [],
+  "summed": [],
+  "period": "none"
+ },
+ {
+  "q": "Give me a list of customers with their email and phone",
+  "sets": [
+   "screen:customers"
+  ],
+  "columns": [
+   "email",
+   "phone"
+  ],
+  "summed": [],
+  "period": "none"
+ },
+ {
+  "q": "I need a list of all items with their sale price",
+  "sets": [
+   "screen:items"
+  ],
+  "columns": [
+   "sale_price"
+  ],
+  "summed": [],
+  "period": "none"
+ },
+ {
+  "q": "Show me a list of vendors",
+  "sets": [
+   "screen:vendors"
+  ],
+  "columns": [],
+  "summed": [],
+  "period": "none"
+ },
+ {
+  "q": "Give me a list of purchase orders from the last 30 days",
+  "sets": [
+   "screen:purchase_orders",
+   "lines:purchase_orders"
+  ],
+  "columns": [],
+  "summed": [],
+  "period": "last_30_days"
+ },
+ {
+  "q": "Sales by customer and month for the last 12 months",
+  "sets": [
+   "sales_invoices"
+  ],
+  "columns": [
+   "customer",
+   "month"
+  ],
+  "summed": [
+   "net_base"
+  ],
+  "period": "last_12_months"
+ },
+ {
+  "q": "Show me quantity sold per item today",
+  "sets": [
+   "sales_invoices",
+   "sales_orders"
+  ],
+  "columns": [
+   "item"
+  ],
+  "summed": [
+   "qty"
+  ],
+  "period": "today"
+ },
+ {
+  "q": "Total tax on sales by month this year",
+  "sets": [
+   "sales_invoices"
+  ],
+  "columns": [
+   "month"
+  ],
+  "summed": [
+   "tax_base"
+  ],
+  "period": "this_year"
+ },
+ {
+  "q": "Revenue by item for the previous quarter",
+  "sets": [
+   "sales_invoices"
+  ],
+  "columns": [
+   "item"
+  ],
+  "summed": [
+   "net_base"
+  ],
+  "period": "last_quarter"
+ },
+ {
+  "q": "Which customers bought the most this year",
+  "sets": [
+   "sales_invoices"
+  ],
+  "columns": [
+   "customer"
+  ],
+  "summed": [
+   "net_base",
+   "qty"
+  ],
+  "period": "this_year"
+ },
+ {
+  "q": "I need a summary of turnover per month",
+  "sets": [
+   "sales_invoices"
+  ],
+  "columns": [
+   "month"
+  ],
+  "summed": [
+   "net_base"
+  ],
+  "period": "none"
+ },
+ {
+  "q": "Show me who we owe wages to, total net pay per employee last month",
+  "sets": [
+   "payroll"
+  ],
+  "columns": [
+   "employee"
+  ],
+  "summed": [
+   "net"
+  ],
+  "period": "last_month"
+ },
+ {
+  "q": "Give me a list of overdue invoices and how late they are",
+  "sets": [
+   "open_invoices"
+  ],
+  "columns": [
+   "days_late"
+  ],
+  "summed": [],
+  "period": "none"
+ },
+ {
+  "q": "How much stock do we hold in each warehouse",
+  "sets": [
+   "stock"
+  ],
+  "columns": [
+   "warehouse"
+  ],
+  "summed": [
+   "qty",
+   "value"
+  ],
+  "period": "none"
+ },
+ {
+  "q": "Total purchases by month over the past 12 months",
+  "sets": [
+   "purchase_bills"
+  ],
+  "columns": [
+   "month"
+  ],
+  "summed": [
+   "net_base"
+  ],
+  "period": "last_12_months"
+ },
+ {
+  "q": "Give me a table of timesheet hours per project this week",
+  "sets": [
+   "time"
+  ],
+  "columns": [
+   "project",
+   "project_name"
+  ],
+  "summed": [
+   "hours"
+  ],
+  "period": "this_week"
+ },
+ {
+  "q": "Show me a list of our employees",
+  "sets": [
+   "screen:employees",
+   "screen:payroll_employees"
+  ],
+  "columns": [],
+  "summed": [],
+  "period": "none"
+ },
+ {
+  "q": "I want a list of sales quotes",
+  "sets": [
+   "screen:sales_quotes"
+  ],
+  "columns": [],
+  "summed": [],
+  "period": "none"
+ },
+ {
+  "q": "Show me income by account for this quarter",
+  "sets": [
+   "ledger"
+  ],
+  "columns": [
+   "account"
+  ],
+  "summed": [
+   "net",
+   "credit"
+  ],
+  "period": "this_quarter"
+ },
+ {
+  "q": "Pipeline value by stage",
+  "sets": [
+   "opportunities"
+  ],
+  "columns": [
+   "stage"
+  ],
+  "summed": [
+   "amount",
+   "weighted"
+  ],
+  "period": "none"
+ },
+ {
+  "q": "Give me advice on reducing my tax bill",
+  "none": true
+ },
+ {
+  "q": "Show me how to post a journal",
+  "none": true
+ },
+ {
+  "q": "I want to delete all invoices from last year",
+  "none": true
+ },
+ {
+  "q": "Give me a recipe for banana bread",
+  "none": true
+ },
+ {
+  "q": "Show me a picture of a boat",
+  "none": true
+ },
+ {
+  "q": "I need help resetting my password",
+  "none": true
+ },
+ {
+  "q": "List the steps to run payroll",
+  "none": true
+ },
+ {
+  "q": "Give me a summary of what a credit note is",
+  "none": true
+ },
+ {
+  "q": "Give me a list of things to do in London",
+  "none": true
+ },
+ {
+  "q": "Show me how the VAT return works",
+  "none": true
+ },
+ {
+  "q": "I want you to approve all the bills",
+  "none": true
+ }
+]
