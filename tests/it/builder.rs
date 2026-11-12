@@ -392,3 +392,59 @@ async fn a_report_prints_on_a_page_laid_out_by_hand() {
     assert_eq!(s, StatusCode::OK);
     assert!(pdf.starts_with(b"%PDF"));
 }
+
+#[tokio::test]
+async fn a_dashboard_shows_each_person_only_the_panels_their_role_allows() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    stock_of_invoices(&mut w).await;
+    let sales_report = w.c.make("custom_reports", json!({"name":"Sales by customer","dataset":"sales_invoices","definition":{"dataset":"sales_invoices","columns":[{"key":"customer"},{"key":"net_base","agg":"sum"}],"filters":[{"key":"customer","op":"starts","value":"Cust"}]}})).await;
+    let pay_report = w.c.make("custom_reports", json!({"name":"Pay","dataset":"payroll","definition":{"dataset":"payroll","columns":[{"key":"employee"},{"key":"gross","agg":"sum"}]}})).await;
+    let panels = json!([
+        {"kind":"figure","report_id":sales_report,"title":"Sales","column":"c1","width":"quarter"},
+        {"kind":"chart","report_id":sales_report,"width":"half"},
+        {"kind":"table","report_id":pay_report,"title":"Pay by person","rows":10,"width":"full"}]);
+    let id = w.c.make("dashboards", json!({"name":"Overview","widgets":panels})).await;
+    assert!(w.c.get("/api/meta").await["dashboards"].as_array().unwrap().iter().any(|d| d["name"] == "Overview"));
+    let full = w.c.get(&format!("/api/dashboards/{id}/data")).await;
+    assert_eq!(full["widgets"].as_array().unwrap().len(), 3);
+    let sales = &full["reports"][sales_report.as_str()];
+    assert_eq!(sales["name"], "Sales by customer");
+    let total: rust_decimal::Decimal = sales["rows"].as_array().unwrap().iter().filter(|r| r["_style"].is_null()).map(|r| num(&r["c1"])).sum();
+    assert_eq!(total, d("230"), "100 + 2 x 50 + 30: {sales}");
+    assert!(full["reports"][pay_report.as_str()]["error"].is_null(), "an administrator sees every panel");
+
+    // Someone in sales opens the same dashboard: their panels draw, and the payroll one says why it can't.
+    let (mut seller, sales_role) = join(&st, &mut w.c, "Sales").await;
+    let d2 = seller.get(&format!("/api/dashboards/{id}/data")).await;
+    assert!(d2["reports"][sales_report.as_str()]["rows"].as_array().is_some_and(|r| !r.is_empty()), "{d2}");
+    let closed = &d2["reports"][pay_report.as_str()];
+    assert_eq!(closed["error"], "Your role can't see the data this panel shows.");
+    assert!(closed.get("rows").is_none() && !d2.to_string().contains("gross"), "and nothing of it comes with the reason: {d2}");
+    // A dashboard kept for one role is out of sight for the others, by its id and in their menu.
+    let (mut buyer, _) = join(&st, &mut w.c, "Purchasing").await;
+    let private = w.c.make("dashboards", json!({"name":"Sales only","role_id":sales_role,"widgets":[{"kind":"table","report_id":sales_report}]})).await;
+    assert_eq!(seller.call("GET", &format!("/api/dashboards/{private}/data"), None).await.0, StatusCode::OK);
+    assert_eq!(buyer.call("GET", &format!("/api/dashboards/{private}/data"), None).await.0, StatusCode::NOT_FOUND);
+    assert!(!buyer.get("/api/meta").await["dashboards"].to_string().contains("Sales only"));
+    // A report kept for another role is a panel with a reason, not an error for the whole dashboard.
+    let hidden = w.c.make("custom_reports", json!({"name":"For sales eyes","dataset":"screen:customers","definition":{"dataset":"screen:customers","columns":[{"key":"name"}]},"role_id":sales_role})).await;
+    let mixed = w.c.make("dashboards", json!({"name":"Mixed","widgets":[{"kind":"table","report_id":hidden},{"kind":"table","report_id":uuid::Uuid::new_v4().to_string()}]})).await;
+    let d3 = buyer.get(&format!("/api/dashboards/{mixed}/data")).await;
+    assert!(d3["reports"].as_object().unwrap().values().all(|r| r["error"] == "This panel's report has been removed, or is kept for another role."), "{d3}");
+    // Only those who may write reports can make or change one, and only those who may read them can open one.
+    assert_ne!(seller.call("POST", "/api/r/dashboards", Some(json!({"name":"Mine","widgets":[]}))).await.0, StatusCode::CREATED);
+    let (mut none, _) = crate::access::with_perms(&st, &mut w.c, json!(["sales.*"])).await;
+    assert_eq!(none.call("GET", &format!("/api/dashboards/{id}/data"), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(none.get("/api/meta").await["dashboards"], json!([]));
+    // A panel is a saved report and how to show it; anything else is refused.
+    let many: Vec<Value> = (0..41).map(|_| json!({"kind":"table","report_id":sales_report})).collect();
+    for bad in [json!([{"kind":"sql","report_id":sales_report}]), json!([{"kind":"table","report_id":"select 1"}]), json!([{"kind":"table","report_id":sales_report,"query":"select * from users"}]),
+        json!([{"kind":"table","report_id":sales_report,"width":"huge"}]), json!([{"kind":"table","report_id":sales_report,"rows":100000}]), json!({"kind":"table"}), json!(many)] {
+        let (s, _) = w.c.call("POST", "/api/r/dashboards", Some(json!({"name":format!("Bad {}", uuid::Uuid::new_v4()),"widgets":bad.clone()}))).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+    }
+    // Another company can't open it at all.
+    let mut other = world(&st).await;
+    assert_eq!(other.c.call("GET", &format!("/api/dashboards/{id}/data"), None).await.0, StatusCode::NOT_FOUND);
+}

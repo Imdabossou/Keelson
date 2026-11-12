@@ -57,6 +57,7 @@ const TOOLS: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("page:opening", "#/opening", "Opening balances", "admin", "admin.write", "bring balances across from an old system: what customers owe, what you owe vendors, stock, the ledger"),
     ("page:group", "#/group", "Group accounts and intercompany", "gl", "gl.read", "combined balance sheet and income statement across several companies, and payments between them"),
     ("page:designer", "#/designer/new", "New custom report", "reports", "reports.read", "build your own report: combine data from several places, groups, subtotals, charts, pivots, and a printed page laid out by hand"),
+    ("page:dash-new", "#/dash/new", "New dashboard", "reports", "reports.write", "make a dashboard of your own: panels showing a figure, a chart or a table from your saved reports, shared with everyone or one role"),
     ("page:arrange", "#/arrange", "Home screen", "", "", "arrange your home screen dashboard: choose and order its panels, tiles, charts and saved reports"),
     ("page:assistant", "#/assistant", "Assistant", "admin", "admin.read", "switch Ask Keelson on or off for the company, and download or remove the model it uses"),
     ("page:settings", "#/settings", "Settings", "", "", "your password, two-factor sign-in, light or dark, the menu layout, animations; and the company's details for documents, VAT scheme, financial year, usual tax code and which areas are in the menu"),
@@ -665,7 +666,8 @@ mod tests {
         let all = everything();
         assert!(all.iter().any(|e| e.id == "r:payroll_employees"));
         let sales_only = catalogue(&|p| p.starts_with("sales."), &|r| r.module == "sales", &|r| r.module == "sales", &[]);
-        assert!(sales_only.iter().all(|e| e.area == "Sales" || e.area == "Your account"), "nothing from other areas");
+        // Arranging their own home screen is open to everyone, and is found under Customise.
+        assert!(sales_only.iter().all(|e| e.area == "Sales" || e.area == "Your account" || e.id == "page:arrange"), "nothing from other areas");
         assert!(!sales_only.iter().any(|e| e.id == "r:payroll_employees"));
         let hidden = catalogue(&|_| true, &|_| true, &|_| true, &["payroll".to_string()]);
         assert!(!hidden.iter().any(|e| e.area == "Payroll"), "a hidden area isn't offered");

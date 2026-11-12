@@ -3376,6 +3376,12 @@ fn all() -> Vec<Res> {
         fields: vec![text("name", "Name").req().ls(), text("dataset", "Dataset").req().ls(), rf("role_id", "Only for this role", "roles"), f("definition", "Definition", "json").req()],
         ..base("custom_reports", "Custom reports", "Custom report", "reports", "custom_reports", "name", "name")
     });
+    v.push(Res {
+        search: vec!["name"],
+        nav: false,
+        fields: vec![text("name", "Name").req().ls(), rf("role_id", "Only for this role", "roles"), f("widgets", "Panels", "json").req()],
+        ..base("dashboards", "Dashboards", "Dashboard", "reports", "dashboards", "name", "name")
+    });
     // ---------- Administration
     v.push(Res {
         search: vec!["name"],

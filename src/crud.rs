@@ -931,6 +931,9 @@ fn guard_admin_write(ctx: &Ctx, r: &Res, body: &Map<String, Value>) -> Result<()
     if r.name == "custom_reports" {
         crate::designer::validate_saved(ctx, body)?;
     }
+    if r.name == "dashboards" {
+        crate::designer::validate_dashboard(body)?;
+    }
     if r.name == "roles"
         && let Some(Value::Array(p)) = body.get("perms")
             && p.iter().any(|x| !x.is_string()) {

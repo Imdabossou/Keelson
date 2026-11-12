@@ -620,7 +620,7 @@ function menuSections(m, term = '') {
   const reportsOn = can('reports.read') && !off.has('reports');
   const page = (r) => ({ href: `#/r/${r.name}`, label: r.title });
   const made = reportsOn ? (m.custom_reports || []).filter((x) => match(x.name)).map((x) => ({ href: `#/designer/${x.id}`, label: x.name })) : [];
-  const screens = [reportsOn ? { href: '#/designer/new', label: 'New report' } : null, { href: '#/arrange', label: 'Home screen' }, can('admin.read') && !off.has('admin') ? { href: '#/themes', label: 'Themes' } : null].filter((l) => l && match(l.label));
+  const screens = [reportsOn ? { href: '#/designer/new', label: 'New report' } : null, reportsOn && can('reports.write') ? { href: '#/dash/new', label: 'New dashboard' } : null, { href: '#/arrange', label: 'Home screen' }, can('admin.read') && !off.has('admin') ? { href: '#/themes', label: 'Themes' } : null].filter((l) => l && match(l.label));
   const groups = [
     { label: 'Saved reports', links: made },
     { label: 'Reports and screens', links: screens },
@@ -728,6 +728,8 @@ function shell(content, { title, tag, actions, back }) {
     if (!term) nav.lastChild.classList.add('home');
     const favs = (m.favourites || []).filter((f) => !term || f.label.toLowerCase().includes(term));
     if (favs.length) nav.append(h('div', { class: 'nav-favs' }, h('div', { class: 'nav-group' }, 'Favourites'), favs.map((f) => h('a', { href: f.path, class: cur === f.path ? 'on' : '' }, f.label))));
+    const dashes = (m.dashboards || []).filter((x) => !term || x.name.toLowerCase().includes(term));
+    if (dashes.length) nav.append(h('div', { class: 'nav-favs' }, h('div', { class: 'nav-group' }, 'Dashboards'), dashes.map((x) => h('a', { href: `#/dash/${x.id}`, class: cur === `#/dash/${x.id}` ? 'on' : '' }, x.name))));
     const off = new Set(m.hidden_modules || []);
     const sections = menuSections(m, term);
     // Tiles: one line per area, its pages open as tiles beside the menu. Typing a search, or choosing the full list, shows pages in sections.
@@ -2311,6 +2313,100 @@ function layoutEditor(L, cols, preview, restart) {
   return root;
 }
 
+// ---------- dashboards
+// Any number of dashboards, each a set of panels drawn from saved reports: a single figure, a chart or a table.
+// Every panel is the report run for whoever is looking, so a dashboard shows nobody more than the reports would.
+const DASH_WIDTHS = [['quarter', 'A quarter'], ['third', 'A third'], ['half', 'Half'], ['full', 'Full width']];
+const DASH_KINDS = [['figure', 'One figure'], ['chart', 'A chart'], ['table', 'A table']];
+const realRows = (out) => (out.rows || []).filter((r) => !r._style);
+function dashPanel(w, out) {
+  const title = w.title || (out && out.name) || 'Panel';
+  const head = h('div', { class: 'panel-head' }, h('h2', {}, title), out && !out.error ? h('a', { class: 'btn mini', href: `#/designer/${w.report_id}`, 'aria-label': `Open the report behind ${title}` }, 'Open') : null);
+  const wrap = (body) => h('div', { class: `panel dash-w w-${w.width || 'half'} dash-${w.kind}` }, head, body);
+  if (!out) return wrap(h('div', { class: 'panel-body when' }, 'This panel has no report yet.'));
+  if (out.error) return wrap(h('div', { class: 'panel-body when' }, out.error));
+  const rows = realRows(out);
+  if (w.kind === 'figure') {
+    const col = out.columns.find((c) => c.key === w.column && (c.kind === 'money' || c.kind === 'qty'));
+    const value = col ? rows.reduce((a, r) => a + (Number(r[col.key]) || 0), 0) : rows.length;
+    return wrap(h('div', { class: 'panel-body dash-figure' }, h('strong', {}, col ? asFigure(col, value) : String(value)), h('span', { class: 'muted' }, col ? col.label : rows.length === 1 ? 'row' : 'rows')));
+  }
+  if (w.kind === 'chart') {
+    // The report's own chart if it has one; otherwise its first words against its first figure.
+    const x = out.columns.find((c) => c.kind !== 'money' && c.kind !== 'qty');
+    const y = out.columns.find((c) => c.kind === 'money' || c.kind === 'qty');
+    const ch = out.chart || (x && y ? { kind: x.kind === 'date' ? 'line' : 'bar', x: x.key, y: y.key } : null);
+    if (ch && rows.length) return wrap(reportChart(out.rows, ch, out.columns, title));
+    return wrap(h('div', { class: 'panel-body when' }, rows.length ? 'This report has nothing to chart: it needs a column of words and a column of figures.' : 'No rows.'));
+  }
+  return wrap(reportResults({ ...out, chart: null }, w.rows || 8)[0]);
+}
+async function dashboardScreen(id) {
+  const started = renderToken;
+  const writable = can('reports.write');
+  const fresh = id === 'new';
+  if (fresh && !writable) return notFound();
+  const d = fresh ? { name: '', role_id: null, widgets: [], reports: {} } : await api('GET', `/dashboards/${id}/data`);
+  if (started !== renderToken) return;
+  const editing = writable && (fresh || state.dashEdit === id);
+  state.dashEdit = null;
+  if (!editing) {
+    const grid = h('div', { class: 'dash-grid' }, d.widgets.map((w) => dashPanel(w, d.reports[w.report_id])));
+    shell([d.widgets.length ? grid : h('div', { class: 'panel' }, h('div', { class: 'empty' }, writable ? 'Nothing on this dashboard yet. Choose Edit to add panels from your saved reports.' : 'Nothing on this dashboard yet.'))],
+      { title: d.name, actions: [writable ? h('button', { onclick: () => { state.dashEdit = id; render(); } }, 'Edit') : null] });
+    return;
+  }
+  const v = { name: d.name, role_id: d.role_id };
+  const widgets = d.widgets.map((w) => ({ ...w }));
+  const saved = state.meta.custom_reports || [];
+  // What each report's columns are, for choosing the figure to show. Asked for when a report is first chosen.
+  const known = Object.fromEntries(Object.entries(d.reports).filter(([, o]) => !o.error).map(([k, o]) => [k, o.columns]));
+  const list = h('div', { class: 'dash-edit' });
+  const preview = h('div', { class: 'dash-grid' });
+  const outs = { ...d.reports };
+  const learn = guard(async (rid) => { if (outs[rid]) return; try { outs[rid] = await api('GET', `/designer/${rid}/run`); outs[rid].name = (saved.find((x) => x.id === rid) || {}).name; known[rid] = outs[rid].columns; } catch (e) { outs[rid] = { error: e.message }; } draw(); });
+  const draw = () => {
+    list.replaceChildren(...widgets.map((w, i) => {
+      const figures = (known[w.report_id] || []).filter((c) => c.kind === 'money' || c.kind === 'qty');
+      const move = (by) => () => { widgets.splice(i + by, 0, widgets.splice(i, 1)[0]); draw(); };
+      return h('div', { class: 'dash-edit-row' },
+        h('div', { class: 'field' }, h('label', {}, 'Report'), h('select', { 'aria-label': `Panel ${i + 1} report`, onchange: (e) => { w.report_id = e.target.value; w.column = ''; learn(w.report_id); draw(); } }, saved.map((x) => h('option', { value: x.id, selected: x.id === w.report_id }, x.name)))),
+        h('div', { class: 'field' }, h('label', {}, 'Shown as'), h('select', { 'aria-label': `Panel ${i + 1} shown as`, onchange: (e) => { w.kind = e.target.value; if (w.kind === 'figure' && w.width === 'full') w.width = 'quarter'; draw(); } }, DASH_KINDS.map(([k, t]) => h('option', { value: k, selected: k === w.kind }, t)))),
+        w.kind === 'figure' ? h('div', { class: 'field' }, h('label', {}, 'Figure'), h('select', { 'aria-label': `Panel ${i + 1} figure`, onchange: (e) => { w.column = e.target.value; draw(); } }, h('option', { value: '', selected: !w.column }, 'Number of rows'), figures.map((c) => h('option', { value: c.key, selected: c.key === w.column }, `Total ${c.label.toLowerCase()}`))))
+          : w.kind === 'table' ? h('div', { class: 'field' }, h('label', {}, 'Rows shown'), h('input', { type: 'number', min: 1, max: 100, 'aria-label': `Panel ${i + 1} rows shown`, value: w.rows || 8, oninput: (e) => { const n = Math.round(Number(e.target.value)); if (n >= 1 && n <= 100) { w.rows = n; drawPreview(); } } }))
+          : h('div', { class: 'field' }),
+        h('div', { class: 'field' }, h('label', {}, 'Width'), h('select', { 'aria-label': `Panel ${i + 1} width`, onchange: (e) => { w.width = e.target.value; drawPreview(); } }, DASH_WIDTHS.map(([k, t]) => h('option', { value: k, selected: k === (w.width || 'half') }, t)))),
+        h('div', { class: 'field' }, h('label', {}, 'Title, blank for the report’s name'), h('input', { type: 'text', maxlength: 80, 'aria-label': `Panel ${i + 1} title`, value: w.title || '', oninput: (e) => { w.title = e.target.value; drawPreview(); } })),
+        h('div', { class: 'dash-edit-moves' },
+          h('button', { class: 'mini', type: 'button', disabled: i === 0, 'aria-label': `Move panel ${i + 1} earlier`, onclick: move(-1) }, 'Earlier'),
+          h('button', { class: 'mini', type: 'button', disabled: i === widgets.length - 1, 'aria-label': `Move panel ${i + 1} later`, onclick: move(1) }, 'Later'),
+          h('button', { class: 'mini', type: 'button', 'aria-label': `Remove panel ${i + 1}`, onclick: () => { widgets.splice(i, 1); draw(); } }, 'Remove')));
+    }));
+    drawPreview();
+  };
+  const drawPreview = () => preview.replaceChildren(...widgets.map((w) => dashPanel(w, outs[w.report_id])));
+  const add = h('button', { type: 'button', disabled: !saved.length || widgets.length >= 40, onclick: () => { const rid = saved[0].id; widgets.push({ kind: 'figure', report_id: rid, column: '', width: 'quarter', title: '' }); learn(rid); draw(); } }, 'Add a panel');
+  draw();
+  const body = () => ({ name: v.name, role_id: v.role_id || null, widgets: widgets.map((w) => ({ kind: w.kind, report_id: w.report_id, width: w.width || 'half', ...(w.title ? { title: w.title } : {}), ...(w.kind === 'figure' && w.column ? { column: w.column } : {}), ...(w.kind === 'table' ? { rows: w.rows || 8 } : {}) })) });
+  const save = guard(async () => {
+    if (fresh) { const r = await api('POST', '/r/dashboards', body()); await loadSession(); go(`#/dash/${r.id}`); return; }
+    await api('PUT', `/r/dashboards/${id}`, body()); await loadSession(); await render(); setMsg('Dashboard saved.', 'ok');
+  });
+  shell([
+    h('div', { class: 'panel' }, h('div', { class: 'panel-body' },
+      h('div', { class: 'form-grid' }, field({ name: 'name', label: 'Dashboard name', kind: 'text', required: true }, v, false), can('admin.read') ? field({ name: 'role_id', label: 'Only for this role', kind: 'ref', target: 'roles' }, v, false) : null),
+      h('h3', { class: 'builder-head' }, 'Panels'),
+      saved.length ? null : h('p', { class: 'when' }, 'A panel shows a saved report. Make and save a report first, under New report.'),
+      list, h('p', {}, add))),
+    h('h3', { class: 'builder-head dash-preview-head' }, 'How it will look'),
+    preview,
+  ], { title: fresh ? 'New dashboard' : `Edit ${d.name}`, actions: [
+    !fresh ? h('button', { class: 'danger', onclick: guard(async () => { if (!(await dialog(`Delete ${d.name}?`, () => [h('div', {}, 'The dashboard is removed for everyone. The reports it shows are kept.')], 'Delete'))) return; await api('DELETE', `/r/dashboards/${id}`); await loadSession(); go('#/'); }) }, 'Delete') : null,
+    h('button', { onclick: () => (fresh ? go('#/') : render()) }, 'Cancel'),
+    h('button', { class: 'primary', onclick: save }, 'Save'),
+  ] });
+}
+
 async function designerScreen(id) {
   const started = renderToken;
   const { rows: sets } = await api('GET', '/designer/datasets');
@@ -2503,6 +2599,21 @@ async function designerScreen(id) {
     saved ? h('button', { onclick: () => { location.href = `/api/designer/${id}/export.pdf` + qs(answers()); } }, 'PDF') : null,
     saved ? h('button', { onclick: () => { location.href = `/api/designer/${id}/export.xlsx` + qs(answers()); } }, 'Excel') : null,
     saved ? h('button', { onclick: () => { location.href = `/api/designer/${id}/export.csv` + qs(answers()); }, title: 'Download this report to open in a spreadsheet' }, 'Export CSV') : null,
+    saved && writable ? h('button', { onclick: guard(async () => {
+      // Onto a dashboard that is already there, or the first panel of a new one.
+      const all = state.meta.dashboards || [];
+      const pick = { dash: all.length ? all[0].id : '', name: '', kind: 'table' };
+      const ok = await dialog('Add to a dashboard', () => [
+        h('div', { class: 'field' }, h('label', {}, 'Dashboard'), h('select', { 'aria-label': 'Dashboard', onchange: (e) => { pick.dash = e.target.value; } }, all.map((x) => h('option', { value: x.id }, x.name)), h('option', { value: '' }, 'A new dashboard'))),
+        h('div', { class: 'field' }, h('label', {}, 'Name, for a new one'), h('input', { type: 'text', 'aria-label': 'New dashboard name', oninput: (e) => { pick.name = e.target.value; } })),
+        h('div', { class: 'field' }, h('label', {}, 'Shown as'), h('select', { 'aria-label': 'Shown as', onchange: (e) => { pick.kind = e.target.value; } }, DASH_KINDS.map(([k, t]) => h('option', { value: k, selected: k === pick.kind }, t))))], 'Add', async () => {
+        const panel = { kind: pick.kind, report_id: id, width: pick.kind === 'figure' ? 'quarter' : 'half' };
+        if (pick.dash) { const cur2 = await api('GET', `/r/dashboards/${pick.dash}`); await api('PUT', `/r/dashboards/${pick.dash}`, { name: cur2.name, role_id: cur2.role_id || null, widgets: [...(cur2.widgets || []), panel] }); return pick.dash; }
+        if (!pick.name.trim()) throw new Error('Give the new dashboard a name.');
+        return (await api('POST', '/r/dashboards', { name: pick.name.trim(), widgets: [panel] })).id;
+      });
+      if (ok) { await loadSession(); state.dashEdit = ok; go(`#/dash/${ok}`); }
+    }) }, 'Add to a dashboard') : null,
     saved && writable ? h('button', { class: 'danger', onclick: guard(async () => { await api('DELETE', `/r/custom_reports/${id}`); await loadSession(); go('#/designer/new'); }) }, 'Delete') : null,
     writable ? h('button', { onclick: save }, 'Save') : null,
     h('button', { class: 'primary', onclick: run }, 'Run'),
@@ -4491,6 +4602,7 @@ async function render() {
     if (seg[0] === 'system') return await systemScreen();
     if (seg[0] === 'assistant') return await assistantScreen();
     if (seg[0] === 'designer') return await designerScreen(seg[1]);
+    if (seg[0] === 'dash' && seg[1]) return await dashboardScreen(seg[1]);
     if (seg[0] === 'report') return reportScreen(seg[1], query);
     if (seg[0] === 'print') return await printView(seg[1], seg[2]);
     if (seg[0] === 'r') {
