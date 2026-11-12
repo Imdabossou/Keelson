@@ -285,9 +285,12 @@ pub async fn list_widths(c: &mut PgConnection, user: Uuid) -> Result<Value> {
     Ok(sqlx::query_scalar::<_, Value>("select coalesce(jsonb_object_agg(resource, widths), '{}') from user_list_widths where user_id = $1").bind(user).fetch_one(&mut *c).await?)
 }
 
-/// Saves one list's column widths for this person. An empty list goes back to fitting the page.
+/// Saves one table's column widths for this person. An empty list goes back to fitting the page.
 pub async fn save_list_widths(ctx: Ctx, State(st): State<AppState>, Path(resource): Path<String>, Json(b): Json<serde_json::Map<String, Value>>) -> Result<Json<Value>> {
-    crate::crud::res(&resource)?;
+    // A list is saved under its screen's name, and any other table under the page it is on.
+    if resource.is_empty() || resource.len() > 120 || !resource.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '-')) {
+        return rule("Those column widths can't be saved.");
+    }
     if b.len() > 100 || b.iter().any(|(k, v)| k.len() > 80 || !v.as_i64().is_some_and(|w| (40..=2000).contains(&w))) {
         return rule("Those column widths can't be saved.");
     }
@@ -295,6 +298,10 @@ pub async fn save_list_widths(ctx: Ctx, State(st): State<AppState>, Path(resourc
     if b.is_empty() {
         sqlx::query("delete from user_list_widths where user_id = $1 and resource = $2").bind(ctx.user_id).bind(&resource).execute(&mut *tx).await?;
     } else {
+        let kept: i64 = sqlx::query_scalar("select count(*) from user_list_widths where user_id = $1 and resource <> $2").bind(ctx.user_id).bind(&resource).fetch_one(&mut *tx).await?;
+        if kept >= 500 {
+            return rule("Those column widths can't be saved.");
+        }
         sqlx::query("insert into user_list_widths (user_id, resource, widths) values ($1,$2,$3) on conflict (tenant_id, user_id, resource) do update set widths = $3").bind(ctx.user_id).bind(&resource).bind(Value::Object(b)).execute(&mut *tx).await?;
     }
     tx.commit().await?;

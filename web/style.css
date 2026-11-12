@@ -393,9 +393,36 @@ textarea:disabled { resize: none; }
 .col-grip:focus-visible { outline: none; }
 table.sized { table-layout: fixed; width: auto; }
 table.sized td, table.sized th { max-width: none; overflow: hidden; text-overflow: ellipsis; }
-.filter-row th { padding: 4px 6px; border-bottom: 1px solid var(--line-strong); font-weight: 400; vertical-align: top; }
-.filter-row input, .filter-row select { width: 100%; min-width: 0; height: 26px; font-size: 12px; padding: 0 6px; }
-.filter-range { display: flex; flex-direction: column; gap: 2px; }
+table.sized.lines input:not([type=checkbox]), table.sized.lines select { min-width: 0; }
+/* A heading's own menu: which way to sort, and one test to narrow the list by. */
+th.has-menu.sorted::after { content: none; }
+th.has-menu.sorted .th-label::after { content: " \2193"; }
+th.has-menu.sorted.asc .th-label::after { content: " \2191"; }
+th.has-menu { padding-right: 14px; }
+.col-menu { height: 20px; width: 20px; padding: 0; margin-left: 4px; border: 0; border-radius: 4px; background: none; color: var(--faint); vertical-align: middle; }
+.col-menu:hover:not(:disabled), .col-menu[aria-expanded=true] { background: var(--select); color: var(--ink); }
+.col-menu-icon { width: 13px; height: 13px; }
+.col-menu.on { color: var(--on-btn); background: var(--btn); }
+.col-menu.on .col-menu-icon { fill: currentColor; }
+.col-menu.on:hover:not(:disabled) { background: var(--btn); color: var(--on-btn); opacity: .86; }
+.col-pop { position: fixed; z-index: 45; width: 264px; max-width: calc(100vw - 16px); max-height: calc(100vh - 16px); overflow-y: auto; background: var(--raised); color: var(--ink); border: 1px solid var(--line-strong); border-radius: var(--r2); box-shadow: var(--shadow); padding: 10px; animation: pop-in .12s ease-out; }
+@keyframes pop-in { from { opacity: 0; } to { opacity: 1; } }
+.col-pop form { display: grid; gap: 10px; }
+.col-pop-title { font-weight: 600; font-size: 13px; }
+.col-pop-sort { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
+.col-pop-sort button[aria-pressed=true] { background: var(--select); border-color: var(--ink); font-weight: 600; }
+.col-pop-filter { display: grid; gap: 6px; }
+.col-pop-filter select, .col-pop-filter input:not([type=checkbox]) { width: 100%; min-width: 0; }
+/* The same height whichever test is chosen, so Apply stays where it is. */
+.col-pop-values { min-height: 32px; }
+.col-pop-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.col-pop-choices { display: grid; gap: 2px; max-height: 220px; overflow-y: auto; }
+.col-pop-choices label { display: flex; align-items: center; gap: 8px; min-height: 28px; padding: 0 4px; border-radius: 4px; font-size: 14px; color: var(--ink); cursor: pointer; }
+.col-pop-choices label:hover { background: var(--hover); }
+.col-pop-foot { display: flex; justify-content: space-between; gap: 8px; }
+.col-pop-list { display: grid; gap: 4px; margin-top: 8px; }
+.col-pop-list button { justify-content: space-between; gap: 12px; height: auto; min-height: 40px; white-space: normal; text-align: left; }
+.col-pop-list .muted { font-size: 13px; text-align: right; }
 .phone-filters { display: none; }
 .doc-top { display: grid; grid-template-columns: minmax(0, 1fr) 230px; gap: 14px; align-items: start; }
 .doc-top + .panel { margin-top: 14px; }
@@ -411,11 +438,9 @@ table.sized td, table.sized th { max-width: none; overflow: hidden; text-overflo
 /* On a phone a list becomes a stack of cards, so nothing important is off the side of the screen. */
 @media (max-width: 640px) {
   table.cards thead { display: none; }
-  .phone-filters { display: block; width: 100%; }
-  .phone-filters summary { list-style: none; cursor: pointer; display: inline-flex; align-items: center; margin-bottom: 8px; }
-  .phone-filters .field { display: block; }
-  .toolbar .phone-filters input, .toolbar .phone-filters select { display: block; width: 100%; max-width: none; height: 36px; flex: none; }
-  .phone-filters .filter-range { gap: 4px; }
+  .phone-filters { display: inline-flex; }
+  /* Stacked as cards there are no columns, so nothing is held to a dragged width. */
+  table.sized.cards, table.sized.lines { width: 100% !important; }
   table.cards, table.cards tbody { display: block; }
   table.cards tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 12px; padding: 10px 12px; border-bottom: 1px solid var(--line); }
   table.cards td { display: block; border: 0; padding: 1px 0; height: auto; max-width: none; white-space: normal; text-align: left; }

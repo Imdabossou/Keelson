@@ -146,49 +146,111 @@ async function act(page, label, { dialog = false } = {}) {
   }
   console.log(`opened ${meta.resources.filter((x) => x.nav).length} screens and ${meta.reports.length} reports`);
 
-  // Each column filters, and a column can be dragged wider and stays that way.
+  // Each heading has a menu to filter by, and a column can be dragged wider and stays that way.
   await page.goto(BASE + '/#/r/customers');
-  await page.waitForSelector('.filter-row');
+  await page.waitForSelector('th[data-col="name"] .col-menu');
   await page.waitForTimeout(400);
+  assert.strictEqual(await page.locator('thead tr').count(), 1, 'the headings are one row, with no row of boxes under them');
   const rowsNow = () => page.locator('table.cards tbody tr').count();
   const allCustomers = await rowsNow();
-  await page.locator('.filter-row input[aria-label="Filter by Name"]').fill('alder');
-  await page.waitForTimeout(700);
-  assert.ok((await rowsNow()) < allCustomers, 'typing in a column narrows the list');
-  assert.ok(await page.evaluate(() => document.activeElement.getAttribute('aria-label') === 'Filter by Name'), 'the cursor stays in the box');
+  const nameMenu = page.locator('th[data-col="name"] .col-menu');
+  await nameMenu.click();
+  assert.deepStrictEqual(await page.locator('.col-pop select option').allInnerTexts(), ['Contains', 'Does not contain', 'Equals', 'Does not equal', 'Starts with', 'Ends with', 'Is empty', 'Is not empty']);
+  await page.locator('.col-pop select').selectOption('starts');
+  await page.locator('.col-pop input').fill('alder');
+  await page.keyboard.press('Enter');
+  await page.waitForTimeout(500);
+  const narrowed = await rowsNow();
+  assert.ok(narrowed > 0 && narrowed < allCustomers, 'a test on a column narrows the list');
+  assert.ok(page.url().includes('where.name=starts'), 'and is kept in the address');
+  assert.ok(await nameMenu.evaluate((b) => b.classList.contains('on') && b === document.activeElement), 'the heading shows it is filtered, and the cursor is back on it');
+  assert.ok(!page.url().includes('sort='), 'filtering does not sort');
+  await page.reload();
+  await page.waitForSelector('th[data-col="name"] .col-menu.on');
+  await page.waitForTimeout(400);
+  assert.strictEqual(await rowsNow(), narrowed, 'a filtered list comes back as it was');
+  // The opposite test gives the rest.
+  await page.locator('th[data-col="name"] .col-menu').click();
+  assert.strictEqual(await page.locator('.col-pop input').inputValue(), 'alder', 'the menu opens on what is set');
+  await page.locator('.col-pop select').selectOption('not_contains');
+  await page.locator('.col-pop button[type=submit]').click();
+  await page.waitForTimeout(500);
+  assert.strictEqual(await rowsNow(), allCustomers - narrowed);
+  await page.locator('th[data-col="name"] .col-menu').click();
+  await page.keyboard.press('Escape');
+  assert.strictEqual(await page.locator('.col-pop').count(), 0, 'Escape closes the menu');
   await page.getByRole('button', { name: 'Clear filters' }).click();
   await page.waitForTimeout(500);
   assert.strictEqual(await rowsNow(), allCustomers);
+  assert.strictEqual(await page.locator('.col-menu.on').count(), 0);
+  // Sorting from the menu.
+  await page.locator('th[data-col="name"] .col-menu').click();
+  await page.locator('.col-pop button', { hasText: 'Sort descending' }).click();
+  await page.waitForTimeout(400);
+  assert.strictEqual(await page.locator('th[data-col="name"]').getAttribute('aria-sort'), 'descending');
+  // A link made before columns had menus still filters, and shows on its column.
+  await page.goto(BASE + '/#/r/customers?has.name=alder');
+  await page.waitForSelector('th[data-col="name"] .col-menu.on');
+  await page.waitForTimeout(400);
+  assert.ok((await rowsNow()) < allCustomers);
+  await page.goto(BASE + '/#/r/customers');
+  await page.waitForSelector('th[data-col="name"] .col-grip');
+  await page.waitForTimeout(400);
+  const drag = async (head, by) => {
+    const grip = await head.locator('.col-grip').boundingBox();
+    await page.mouse.move(grip.x + 4, grip.y + 8);
+    await page.mouse.down();
+    await page.mouse.move(grip.x + 4 + by, grip.y + 8, { steps: 4 });
+    await page.mouse.up();
+    await page.waitForTimeout(400);
+  };
   const nameHead = page.locator('th[data-col="name"]');
   const w0 = (await nameHead.boundingBox()).width;
-  const grip = await nameHead.locator('.col-grip').boundingBox();
-  await page.mouse.move(grip.x + 4, grip.y + 8);
-  await page.mouse.down();
-  await page.mouse.move(grip.x + 94, grip.y + 8, { steps: 4 });
-  await page.mouse.up();
-  await page.waitForTimeout(400);
+  await drag(nameHead, 90);
   assert.ok(Math.abs((await nameHead.boundingBox()).width - w0 - 90) < 3, 'the column follows the drag');
   assert.ok(!page.url().includes('sort='), 'dragging does not sort');
   await page.reload();
-  await page.waitForSelector('.filter-row');
+  await page.waitForSelector('table.sized th[data-col="name"] .col-grip');
   await page.waitForTimeout(400);
   assert.ok(Math.abs((await page.locator('th[data-col="name"]').boundingBox()).width - w0 - 90) < 3, 'and stays that way');
   await page.getByRole('button', { name: 'Reset columns' }).click();
   await page.waitForTimeout(300);
+  assert.strictEqual(await page.locator('table.sized').count(), 0, 'Reset columns fits the table to the page again');
+  // The same on any other table: the lines inside a record, kept for every record of that kind.
+  await page.goto(BASE + '/#/r/sales_orders');
+  await page.waitForSelector('table.cards tbody tr.link');
+  await page.locator('table.cards tbody tr.link').first().click();
+  await page.waitForSelector('table.lines .col-grip');
+  await page.waitForTimeout(400);
+  const lineHead = () => page.locator('table.lines th', { hasText: 'Description' }).first();
+  const l0 = (await lineHead().boundingBox()).width;
+  await drag(lineHead(), 80);
+  assert.ok(Math.abs((await lineHead().boundingBox()).width - l0 - 80) < 3, 'a column of lines follows the drag');
+  await page.goto(BASE + '/#/r/sales_orders');
+  await page.waitForSelector('table.cards tbody tr.link');
+  await page.locator('table.cards tbody tr.link').nth(1).click();
+  await page.waitForSelector('table.lines.sized .col-grip');
+  await page.waitForTimeout(400);
+  assert.ok(Math.abs((await lineHead().boundingBox()).width - l0 - 80) < 3, 'and is the same on the next order');
+  await lineHead().locator('.col-grip').dblclick({ modifiers: ['Shift'] });
+  await page.waitForTimeout(300);
+  assert.strictEqual(await page.locator('table.lines.sized').count(), 0, 'Shift and double-click puts the columns back');
+  await page.goto(BASE + '/#/users');
+  await page.waitForSelector('.content table .col-grip');
 
   // Clicking a heading sorts one way and then the other, and says which.
   await page.goto(BASE + '/#/r/ar_invoices');
-  await page.waitForSelector('.filter-row');
+  await page.waitForSelector('th[data-col="date"] .col-menu');
   await page.waitForTimeout(500);
   const firstDate = () => page.locator('table.cards tbody tr').first().locator('td[data-label="Date"]').innerText();
   const dateHead = page.locator('th[data-col="date"]');
   assert.strictEqual(await dateHead.getAttribute('aria-sort'), 'descending', 'the usual order shows on the heading');
   const newest = await firstDate();
-  await dateHead.click();
+  await dateHead.locator('.th-label').click();
   await page.waitForTimeout(500);
   assert.strictEqual(await dateHead.getAttribute('aria-sort'), 'ascending');
   assert.notStrictEqual(await firstDate(), newest, 'oldest first');
-  await dateHead.click();
+  await dateHead.locator('.th-label').click();
   await page.waitForTimeout(500);
   assert.strictEqual(await dateHead.getAttribute('aria-sort'), 'descending');
   assert.strictEqual(await firstDate(), newest, 'and back to newest first');

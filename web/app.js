@@ -835,6 +835,158 @@ function shell(content, { title, tag, actions, back }) {
   if (m.read_only) setMsg('The trial for this company has ended, so it is read-only. Your data is safe and can still be exported.', 'error');
 }
 
+// ---------- column widths
+// Any table with headings can have its columns dragged wider or narrower, wherever it is. Widths are each person's own
+// and kept table by table. Until someone drags one, a table fits itself to the page.
+const sizers = new WeakMap();
+const pageKey = () => {
+  const seg = location.hash.replace(/^#\/?/, '').split('?')[0].split('/').filter(Boolean);
+  if (seg[0] === 'r' && seg.length > 2) seg[2] = 'id';
+  return seg.map((x) => (/^[0-9a-f-]{8,}$|^\d+$|^new$/i.test(x) ? 'id' : x.toLowerCase().replace(/[^a-z0-9_-]/g, '_'))).join('.').slice(0, 90) || 'home';
+};
+function sizeTable(table) {
+  const row = table.tHead && table.tHead.rows[0];
+  if (!row || !state.meta || !state.me) return;
+  const ths = [...row.cells];
+  if (!ths.length || [...table.tHead.querySelectorAll('th, td')].some((c) => c.colSpan > 1 || c.rowSpan > 1)) return;
+  const was = sizers.get(table);
+  if (was && was.ths.length === ths.length && was.ths.every((t, i) => t === ths[i])) return;
+  if (!table.dataset.widths) {
+    const inDialog = table.closest('dialog');
+    const all = [...document.querySelectorAll(inDialog ? 'dialog table' : '.content table')];
+    table.dataset.widths = `${pageKey()}.${inDialog ? 'd' : 't'}${all.indexOf(table)}`;
+  }
+  const store = table.dataset.widths;
+  // Sideways room of its own, so a wide table never pushes the page out.
+  if (!table.parentElement.classList.contains('table-wrap')) { const wrap = h('div', { class: 'table-wrap' }); table.replaceWith(wrap); wrap.append(table); }
+  const seen = new Map();
+  const named = ths.map((th) => !!(th.dataset.col || th.textContent.trim()) && !th.classList.contains('pick-col'));
+  const keys = ths.map((th, i) => {
+    const k = (named[i] ? th.dataset.col || th.textContent.trim() : `#${i}`).slice(0, 70);
+    const n = (seen.get(k) || 0) + 1;
+    seen.set(k, n);
+    return n > 1 ? `${k}~${n}` : k;
+  });
+  table.querySelectorAll(':scope > colgroup').forEach((c) => c.remove());
+  const cols = ths.map(() => h('col', {}));
+  table.prepend(h('colgroup', {}, cols));
+  const saved = () => (state.meta.list_widths || {})[store] || {};
+  const loosen = (width) => { table.classList.remove('sized'); table.style.width = width; cols.forEach((c) => { c.style.width = ''; }); };
+  const measure = () => Object.fromEntries(ths.map((th, i) => { const px = Math.round(th.offsetWidth); return [keys[i], px ? Math.min(2000, Math.max(40, px)) : 140]; }));
+  const apply = (w) => {
+    const sized = keys.some((k) => w[k]);
+    let full = w;
+    if (sized && keys.some((k) => !w[k])) { loosen(''); full = { ...measure(), ...w }; }
+    if (!sized) { loosen(''); return; }
+    table.classList.add('sized');
+    let total = 0;
+    cols.forEach((c, i) => { c.style.width = `${full[keys[i]]}px`; total += full[keys[i]]; });
+    table.style.width = `${total}px`;
+  };
+  const current = () => { const w = saved(); return keys.some((k) => w[k]) ? { ...measure(), ...w } : measure(); };
+  const keep = guard(async (w) => {
+    // Columns that only show on some records keep the widths they were given.
+    const all = Object.keys(w).length ? Object.fromEntries(Object.entries({ ...saved(), ...w }).slice(-100)) : {};
+    state.meta.list_widths = { ...(state.meta.list_widths || {}), [store]: all };
+    table.dispatchEvent(new CustomEvent('widths'));
+    await api('PUT', `/list-widths/${encodeURIComponent(store)}`, all);
+  });
+  const reset = () => { apply({}); return keep({}); };
+  const grip = (th, i) => h('span', { class: 'col-grip', role: 'separator', tabindex: 0, 'aria-orientation': 'vertical', 'aria-label': `Resize ${th.textContent.trim()}`, title: 'Drag to resize. Double-click to fit. Shift and double-click puts every column back.',
+    onclick: (e) => e.stopPropagation(),
+    onpointerdown: (e) => {
+      e.preventDefault(); e.stopPropagation();
+      const g = e.currentTarget;
+      const w = current();
+      apply(w);
+      const x0 = e.clientX;
+      const w0 = w[keys[i]];
+      let moved = false;
+      g.setPointerCapture(e.pointerId);
+      const move = (m) => { moved = true; w[keys[i]] = Math.min(2000, Math.max(50, Math.round(w0 + m.clientX - x0))); apply(w); };
+      const up = () => { g.removeEventListener('pointermove', move); g.removeEventListener('pointerup', up); g.removeEventListener('pointercancel', up); if (moved) keep(w); else apply(saved()); };
+      g.addEventListener('pointermove', move);
+      g.addEventListener('pointerup', up);
+      g.addEventListener('pointercancel', up);
+    },
+    ondblclick: (e) => {
+      e.stopPropagation();
+      if (e.shiftKey) { reset(); return; }
+      const w = current();
+      loosen('auto');
+      w[keys[i]] = Math.min(2000, measure()[keys[i]] + 8);
+      apply(w);
+      keep(w);
+    },
+    onkeydown: (e) => {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      e.preventDefault(); e.stopPropagation();
+      const w = current();
+      w[keys[i]] = Math.min(2000, Math.max(50, w[keys[i]] + (e.key === 'ArrowRight' ? 16 : -16)));
+      apply(w);
+      keep(w);
+    },
+  });
+  ths.forEach((th, i) => {
+    th.querySelectorAll(':scope > .col-grip').forEach((g) => g.remove());
+    if (!named[i]) return;
+    th.classList.add('resizable');
+    th.append(grip(th, i));
+  });
+  sizers.set(table, { ths, reset });
+  apply(saved());
+}
+let sizeQueued = false;
+new MutationObserver(() => {
+  if (sizeQueued) return;
+  sizeQueued = true;
+  requestAnimationFrame(() => { sizeQueued = false; document.querySelectorAll('.content table, dialog table').forEach(sizeTable); });
+}).observe(document.body, { childList: true, subtree: true });
+
+// ---------- a little window that opens beside what was pressed
+let popNow = null;
+function popover(anchor, label, build) {
+  if (popNow) popNow(false);
+  const box = h('div', { class: 'col-pop', role: 'dialog', 'aria-label': label });
+  const away = (e) => { if (!box.contains(e.target) && e.target !== anchor && !anchor.contains(e.target)) close(false); };
+  const keys = (e) => { if (e.key === 'Escape') { e.stopPropagation(); close(true); } };
+  const shut = () => close(false);
+  const close = (refocus) => {
+    if (popNow !== close) return;
+    popNow = null;
+    box.remove();
+    document.removeEventListener('pointerdown', away, true);
+    document.removeEventListener('keydown', keys, true);
+    window.removeEventListener('resize', shut);
+    window.removeEventListener('hashchange', shut);
+    anchor.setAttribute('aria-expanded', 'false');
+    if (refocus && anchor.isConnected) anchor.focus();
+  };
+  popNow = close;
+  box.append(...[build(close)].flat(Infinity).filter(Boolean));
+  document.body.append(box);
+  anchor.setAttribute('aria-expanded', 'true');
+  const a = anchor.getBoundingClientRect();
+  box.style.left = `${Math.max(8, Math.min(a.left - 8, innerWidth - box.offsetWidth - 8))}px`;
+  box.style.top = `${Math.max(8, Math.min(a.bottom + 6, innerHeight - box.offsetHeight - 8))}px`;
+  document.addEventListener('pointerdown', away, true);
+  document.addEventListener('keydown', keys, true);
+  window.addEventListener('resize', shut);
+  window.addEventListener('hashchange', shut);
+  const first = box.querySelector('[data-first]') || box.querySelector('input, select, button');
+  if (first) first.focus();
+  return close;
+}
+
+// The tests each kind of column can be put to.
+const TESTS = {
+  text: [['contains', 'Contains'], ['not_contains', 'Does not contain'], ['eq', 'Equals'], ['ne', 'Does not equal'], ['starts', 'Starts with'], ['ends', 'Ends with'], ['empty', 'Is empty'], ['not_empty', 'Is not empty']],
+  number: [['eq', 'Equals'], ['ne', 'Does not equal'], ['gt', 'Is more than'], ['ge', 'Is at least'], ['lt', 'Is less than'], ['le', 'Is at most'], ['between', 'Is between'], ['empty', 'Is empty'], ['not_empty', 'Is not empty']],
+  date: [['eq', 'Is on'], ['ne', 'Is not on'], ['lt', 'Is before'], ['gt', 'Is after'], ['le', 'Is on or before'], ['ge', 'Is on or after'], ['between', 'Is between'], ['empty', 'Is empty'], ['not_empty', 'Is not empty']],
+  choice: [['in', 'Is any of'], ['not_in', 'Is none of']],
+};
+const funnel = () => svg('0 0 24 24', [['M4 5h16l-6.2 7.4v5.2l-3.6 1.9v-7.1z']], { class: 'col-menu-icon', 'aria-hidden': 'true', 'stroke-width': '1.8', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' });
+
 // ---------- list screen
 async function listScreen(r, query) {
   const params = { q: query.get('q') || '', sort: query.get('sort') || '', dir: query.get('dir') || '', offset: Number(query.get('offset') || 0) };
@@ -842,72 +994,29 @@ async function listScreen(r, query) {
   const extras = customFields(r).filter((c) => c.list);
   const cols = [...r.fields.filter((f) => f.list), ...extras];
   const isDateKind = (f) => ['date', 'datetime', 'datetime_edit'].includes(f.kind);
-  // What each column filters on. Kept in the address, so a filtered list can be shared or come back to.
-  const keysFor = (f) => {
-    if (f.custom) return [`customhas.${f.name}`];
-    if (f.kind === 'enum' || f.kind === 'bool') return [`filter.${f.name}`];
-    if (isDateKind(f)) return [`from.${f.name}`, `to.${f.name}`];
-    if (NUMERIC.has(f.kind)) return [`min.${f.name}`, `max.${f.name}`];
-    return [`has.${f.name}`];
-  };
-  const filterKeys = [...new Set([...cols.flatMap(keysFor), ...r.fields.filter((f) => f.kind === 'ref').map((f) => `filter.${f.name}`)])];
+  // What each column is narrowed by, as a test from its own menu. Kept in the address, so a filtered list can be shared or come back to.
+  const testKind = (f) => (f.custom ? 'text' : f.kind === 'enum' || f.kind === 'bool' ? 'choice' : isDateKind(f) ? 'date' : NUMERIC.has(f.kind) ? 'number' : 'text');
+  const whereKey = (f) => `${f.custom ? 'cwhere' : 'where'}.${f.name}`;
+  const filterKeys = [...new Set([...cols.map(whereKey), ...r.fields.filter((f) => f.kind === 'ref').map((f) => `filter.${f.name}`)])];
   filterKeys.forEach((k) => { if (query.get(k)) params[k] = query.get(k); });
+  // Links made before columns had menus still narrow the list, and show on the column they belong to.
+  cols.forEach((f) => {
+    const key = whereKey(f);
+    const kind = testKind(f);
+    const old = (p) => query.get(`${p}.${f.name}`);
+    if (params[key]) return;
+    if (f.custom) { if (old('customhas')) params[key] = `contains:${old('customhas')}`; return; }
+    if (kind === 'choice') { if (old('filter')) params[key] = `in:${old('filter')}`; return; }
+    if (kind === 'text') { if (old('has')) params[key] = `contains:${old('has')}`; return; }
+    const [lo, hi] = kind === 'date' ? [old('from'), old('to')] : [old('min'), old('max')];
+    if (lo && hi) params[key] = `between:${lo},${hi}`; else if (lo) params[key] = `ge:${lo}`; else if (hi) params[key] = `le:${hi}`;
+  });
   const filtersOnly = () => Object.fromEntries(filterKeys.filter((k) => params[k]).map((k) => [k, params[k]]));
   // Column widths are each person's own. Until someone drags one, the table fits itself to the page.
-  const colEls = new Map();
-  const table = h('table', { class: 'cards' });
-  const savedWidths = () => (state.meta.list_widths || {})[r.name] || {};
-  const applyWidths = (w) => {
-    const sized = Object.keys(w).length > 0;
-    table.classList.toggle('sized', sized);
-    let total = 0;
-    colEls.forEach((col, key) => {
-      const px = key === '\u0000pick' ? 36 : (w[key] || 140);
-      col.style.width = sized ? `${px}px` : '';
-      total += px;
-    });
-    table.style.width = sized ? `${total}px` : '';
-  };
-  const measured = () => { const w = {}; cols.forEach((f) => { const c = table.querySelector(`th[data-col="${CSS.escape(f.name)}"]`); if (c) w[f.name] = Math.round(c.offsetWidth); }); return w; };
-  const saveWidths = guard(async (w) => { state.meta.list_widths = { ...(state.meta.list_widths || {}), [r.name]: w }; drawReset(); await api('PUT', `/list-widths/${r.name}`, w); });
-  const resetWidths = h('button', { onclick: guard(async () => { state.meta.list_widths = { ...(state.meta.list_widths || {}), [r.name]: {} }; applyWidths({}); drawReset(); await api('PUT', `/list-widths/${r.name}`, {}); }) }, 'Reset columns');
-  const drawReset = () => { resetWidths.disabled = !Object.keys(savedWidths()).length; };
-  const resizeGrip = (f) => h('span', { class: 'col-grip', role: 'separator', tabindex: 0, 'aria-orientation': 'vertical', 'aria-label': `Resize ${f.label}`, title: 'Drag to resize, double-click to fit',
-    onclick: (e) => e.stopPropagation(),
-    onpointerdown: (e) => {
-      e.preventDefault(); e.stopPropagation();
-      const grip = e.currentTarget;
-      const start = { ...savedWidths() };
-      const w = Object.keys(start).length ? { ...measured(), ...start } : measured();
-      applyWidths(w);
-      const x0 = e.clientX;
-      const w0 = w[f.name];
-      grip.setPointerCapture(e.pointerId);
-      const move = (m) => { w[f.name] = Math.min(2000, Math.max(50, Math.round(w0 + m.clientX - x0))); applyWidths(w); };
-      const up = () => { grip.removeEventListener('pointermove', move); grip.removeEventListener('pointerup', up); saveWidths(w); };
-      grip.addEventListener('pointermove', move);
-      grip.addEventListener('pointerup', up);
-    },
-    ondblclick: (e) => {
-      e.stopPropagation();
-      const w = { ...measured(), ...savedWidths() };
-      const i = [...table.querySelectorAll('thead tr:first-child th')].findIndex((c) => c.dataset.col === f.name);
-      let widest = 60;
-      table.classList.remove('sized');
-      table.querySelectorAll(`tbody tr td:nth-child(${i + 1})`).forEach((td) => { widest = Math.max(widest, td.scrollWidth); });
-      w[f.name] = Math.min(2000, Math.round(widest + 24));
-      applyWidths(w);
-      saveWidths(w);
-    },
-    onkeydown: (e) => {
-      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
-      e.preventDefault(); e.stopPropagation();
-      const w = { ...measured(), ...savedWidths() };
-      w[f.name] = Math.min(2000, Math.max(50, w[f.name] + (e.key === 'ArrowRight' ? 16 : -16)));
-      applyWidths(w);
-      saveWidths(w);
-    },
-  });
+  const table = h('table', { class: 'cards', 'data-widths': r.name });
+  const resetWidths = h('button', { onclick: () => { const s = sizers.get(table); if (s) s.reset(); } }, 'Reset columns');
+  const drawReset = () => { resetWidths.disabled = !Object.keys((state.meta.list_widths || {})[r.name] || {}).length; };
+  table.addEventListener('widths', drawReset);
   const selected = new Set();
   const bulkActions = r.actions.filter((a) => canAct(r, a) && !['email', 'pay_link', 'duplicate', 'make_recurring'].includes(a.name));
   // A few at once, one field at a time. The server checks each record just as if it were edited by hand.
@@ -920,10 +1029,13 @@ async function listScreen(r, query) {
     tbody.querySelectorAll('input.pick').forEach((box) => { box.checked = e.target.checked; if (e.target.checked) selected.add(box.value); else selected.delete(box.value); });
     drawBulk();
   } }) : null;
+  const menuButtons = new Map();
+  const menuButton = (f) => { const b = h('button', { type: 'button', class: 'col-menu', 'aria-haspopup': 'dialog', 'aria-expanded': 'false', onclick: (e) => { e.stopPropagation(); openColumn(f, b); } }, funnel()); menuButtons.set(f.name, b); return b; };
+  const sortBy = (f, dir) => { update({ sort: f.name, dir, offset: 0 }); drawSort(); };
   const head = h('tr', {}, canBulk ? h('th', { class: 'pick-col' }, allBox) : null, cols.map((f) => {
-    if (f.custom) return h('th', { class: 'resizable' + (NUMERIC.has(f.kind) ? ' n' : ''), scope: 'col', 'data-col': f.name }, f.label, resizeGrip(f));
-    return h('th', { 'data-col': f.name, class: 'resizable sort' + (NUMERIC.has(f.kind) ? ' n' : ''), scope: 'col',
-      onclick: () => { const now = sortNow(); update({ sort: f.name, dir: now.col === f.name && now.dir === 'asc' ? 'desc' : 'asc', offset: 0 }); drawSort(); } }, f.label, resizeGrip(f));
+    if (f.custom) return h('th', { class: 'has-menu' + (NUMERIC.has(f.kind) ? ' n' : ''), scope: 'col', 'data-col': f.name }, h('span', { class: 'th-label' }, f.label), menuButton(f));
+    return h('th', { 'data-col': f.name, class: 'has-menu sort' + (NUMERIC.has(f.kind) ? ' n' : ''), scope: 'col',
+      onclick: () => { const now = sortNow(); sortBy(f, now.col === f.name && now.dir === 'asc' ? 'desc' : 'asc'); } }, h('span', { class: 'th-label' }, f.label), menuButton(f));
   }));
   // What the list is in order of, whether someone chose it or it's the list's usual order, so the arrow is always telling the truth.
   const sortNow = () => {
@@ -941,31 +1053,77 @@ async function listScreen(r, query) {
     });
   };
   drawSort();
-  // One filter under each heading. Typing waits a moment, so it doesn't ask the server at every letter.
-  let filterTimer;
-  const setFilter = (key, value, wait) => {
-    params[key] = value;
-    clearTimeout(filterTimer);
-    filterTimer = setTimeout(() => { update({ offset: 0 }); drawClear(); }, wait ? 280 : 0);
+  // Each heading has a menu: which way to sort, and one test to narrow the list by.
+  const split = (v) => { const i = (v || '').indexOf(':'); return i < 0 ? [v || '', ''] : [v.slice(0, i), v.slice(i + 1)]; };
+  const choicesOf = (f) => (f.kind === 'bool' ? [['true', 'Yes'], ['false', 'No']] : (f.options || []).map((o) => [o, nice(o)]));
+  const shownValue = (f, v) => (testKind(f) === 'date' ? fmtDate(v) : v);
+  // What a column is narrowed by, in words.
+  const describe = (f) => {
+    const [op, val] = split(params[whereKey(f)]);
+    const kind = testKind(f);
+    const word = (TESTS[kind].find(([o]) => o === op) || [])[1];
+    if (!word) return '';
+    if (op === 'empty' || op === 'not_empty') return word;
+    if (kind === 'choice') { const names = new Map(choicesOf(f)); return `${word} ${val.split(',').map((x) => names.get(x) || x).join(', ')}`; }
+    if (op === 'between') { const [a, b] = val.split(','); return `${word} ${shownValue(f, a)} and ${shownValue(f, b)}`; }
+    return `${word} ${kind === 'text' ? `“${val}”` : shownValue(f, val)}`;
   };
-  const filterControl = (f) => {
-    const keys = keysFor(f);
-    if (f.kind === 'enum' || f.kind === 'bool') {
-      const options = f.kind === 'bool' ? [['true', 'Yes'], ['false', 'No']] : (f.options || []).map((o) => [o, nice(o)]);
-      return h('select', { 'aria-label': `Filter by ${f.label}`, onchange: (e) => setFilter(keys[0], e.target.value) }, h('option', { value: '' }, 'Any'), options.map(([v, l]) => h('option', { value: v, selected: params[keys[0]] === v }, l)));
-    }
-    if (isDateKind(f) || NUMERIC.has(f.kind)) {
-      const date = isDateKind(f);
-      const one = (key, word) => h('input', { type: date ? 'date' : 'number', step: 'any', placeholder: word, 'aria-label': `${f.label} ${word.toLowerCase()}`, title: word, value: params[key] || '', oninput: (e) => setFilter(key, e.target.value, true) });
-      return h('div', { class: 'filter-range' }, one(keys[0], date ? 'From' : 'Min'), one(keys[1], date ? 'To' : 'Max'));
-    }
-    return h('input', { type: 'search', placeholder: 'Filter', 'aria-label': `Filter by ${f.label}`, value: params[keys[0]] || '', oninput: (e) => setFilter(keys[0], e.target.value, true) });
+  const drawFilters = () => {
+    cols.forEach((f) => {
+      const b = menuButtons.get(f.name);
+      const on = describe(f);
+      b.classList.toggle('on', !!on);
+      b.setAttribute('aria-label', on ? `${f.label}, filtered: ${on}. Sort and filter` : `${f.label}: sort and filter`);
+      b.title = on ? `${f.label} ${on.charAt(0).toLowerCase()}${on.slice(1)}` : 'Sort and filter';
+    });
+    clearFilters.disabled = !Object.keys(filtersOnly()).length;
+    phoneFilters.textContent = cols.some(describe) ? `Filters (${cols.filter(describe).length})` : 'Filters';
   };
-  const filterRow = h('tr', { class: 'filter-row' }, canBulk ? h('th', { class: 'pick-col' }) : null, cols.map((f) => h('th', { class: 'filter-cell' }, filterControl(f))));
-  const phoneFilters = h('details', { class: 'phone-filters' }, h('summary', { class: 'btn' }, 'Filters'), h('div', { class: 'form-grid' }, cols.map((f) => h('div', { class: 'field' }, h('label', {}, f.label), filterControl(f)))));
-  const clearFilters = h('button', { onclick: () => { filterKeys.forEach((k) => { delete params[k]; }); update({ offset: 0 }); render(); } }, 'Clear filters');
-  const drawClear = () => { clearFilters.disabled = !Object.keys(filtersOnly()).length; };
-  drawClear();
+  const openColumn = (f, anchor) => popover(anchor, `${f.label}: sort and filter`, (close) => {
+    const kind = testKind(f);
+    const key = whereKey(f);
+    let [op, val] = split(params[key]);
+    if (!TESTS[kind].some(([o]) => o === op)) { op = TESTS[kind][0][0]; val = ''; }
+    const vals = op === 'between' ? [val.split(',')[0] || '', val.split(',')[1] || ''] : [kind === 'choice' || op === 'empty' || op === 'not_empty' ? '' : val, ''];
+    const chosen = new Set(kind === 'choice' ? val.split(',').filter(Boolean) : []);
+    const type = kind === 'date' ? 'date' : kind === 'number' ? 'number' : 'text';
+    const box = h('div', { class: 'col-pop-values' });
+    const one = (i, word) => h('input', { type, step: 'any', 'aria-label': word, placeholder: type === 'text' ? '' : word, title: word, value: vals[i], 'data-first': i === 0, oninput: (e) => { vals[i] = e.target.value; } });
+    const drawValues = () => {
+      if (kind === 'choice') box.replaceChildren(h('div', { class: 'col-pop-choices' }, choicesOf(f).map(([v, l]) => h('label', {}, h('input', { type: 'checkbox', checked: chosen.has(v), onchange: (e) => { if (e.target.checked) chosen.add(v); else chosen.delete(v); } }), l))));
+      else if (op === 'empty' || op === 'not_empty') box.replaceChildren();
+      else if (op === 'between') box.replaceChildren(h('div', { class: 'col-pop-pair' }, one(0, 'From'), one(1, 'To')));
+      else box.replaceChildren(one(0, 'Value'));
+    };
+    drawValues();
+    const set = (v) => { if (v) params[key] = v; else delete params[key]; close(true); update({ offset: 0 }); drawFilters(); };
+    const apply = () => {
+      const [a, b] = vals.map((x) => String(x).trim());
+      if (kind === 'choice') return set(chosen.size ? `${op}:${choicesOf(f).map(([v]) => v).filter((v) => chosen.has(v)).join(',')}` : '');
+      if (op === 'empty' || op === 'not_empty') return set(op);
+      if (op === 'between') {
+        const swap = a && b && (kind === 'number' ? Number(a) > Number(b) : a > b);
+        return set(a && b ? `between:${swap ? b : a},${swap ? a : b}` : a ? `ge:${a}` : b ? `le:${b}` : '');
+      }
+      return set(a ? `${op}:${a}` : '');
+    };
+    const now = sortNow();
+    const sortButton = (dir, word) => h('button', { type: 'button', class: 'mini', 'aria-pressed': String(now.col === f.name && now.dir === dir), onclick: () => { close(true); sortBy(f, dir); } }, word);
+    return h('form', { onsubmit: (e) => { e.preventDefault(); apply(); } },
+      h('div', { class: 'col-pop-title' }, f.label),
+      f.custom ? null : h('div', { class: 'col-pop-sort' }, sortButton('asc', 'Sort ascending'), sortButton('desc', 'Sort descending')),
+      h('div', { class: 'col-pop-filter' },
+        h('select', { 'aria-label': `How to filter ${f.label}`, 'data-first': kind === 'choice', onchange: (e) => { op = e.target.value; drawValues(); const i = box.querySelector('input'); if (i && kind !== 'choice') i.focus(); } }, TESTS[kind].map(([o, t]) => h('option', { value: o, selected: o === op }, t))),
+        box),
+      h('div', { class: 'col-pop-foot' }, h('button', { type: 'button', disabled: !params[key], onclick: () => set('') }, 'Clear'), h('button', { class: 'primary', type: 'submit' }, 'Apply')));
+  });
+  // On a phone the headings aren't shown, so the same menus are reached from one button.
+  const phoneFilters = h('button', { type: 'button', class: 'phone-filters', 'aria-haspopup': 'dialog', 'aria-expanded': 'false', onclick: () => popover(phoneFilters, 'Filters', () => [
+    h('div', { class: 'col-pop-title' }, 'Filters'),
+    h('div', { class: 'col-pop-list' }, cols.map((f) => h('button', { type: 'button', onclick: () => openColumn(f, phoneFilters) }, h('span', {}, f.label), h('span', { class: 'muted' }, describe(f) || 'Any')))),
+  ]) }, 'Filters');
+  const clearFilters = h('button', { onclick: () => { filterKeys.forEach((k) => { delete params[k]; }); update({ offset: 0 }); drawFilters(); } }, 'Clear filters');
+  drawFilters();
   const info = h('span', {}, '');
   const prev = h('button', { class: 'mini', onclick: () => update({ offset: Math.max(0, params.offset - limit) }) }, 'Previous');
   const next = h('button', { class: 'mini', onclick: () => update({ offset: params.offset + limit }) }, 'Next');
@@ -1050,9 +1208,7 @@ async function listScreen(r, query) {
     const d = await runAction(r, a);
     if (d) { setMsg(d.message || 'Done.', 'ok'); load(); }
   }) }, a.label));
-  const colgroup = h('colgroup', {}, canBulk ? (() => { const c = h('col', {}); colEls.set('\u0000pick', c); return c; })() : null, cols.map((f) => { const c = h('col', {}); colEls.set(f.name, c); return c; }));
-  table.append(colgroup, h('thead', {}, head, filterRow), tbody);
-  applyWidths(savedWidths());
+  table.append(h('thead', {}, head), tbody);
   drawReset();
   const toolbar = h('div', { class: 'toolbar' }, search, phoneFilters, clearFilters, resetWidths, h('div', { class: 'grow' }), collection,
     r.importable && canRes(r, 'write') ? [importFile, h('button', { onclick: () => importFile.click(), title: 'Import from a CSV file with a heading row' }, 'Import')] : null,
@@ -1333,7 +1489,7 @@ async function recordScreen(r, id) {
     const canAdd = lineEditable && !L.fixed;
     linesPanel = h('div', { class: 'panel' },
       h('div', { class: 'panel-head' }, h('h2', {}, L.title), canAdd ? h('button', { class: 'mini', type: 'button', onclick: addLine }, 'Add line') : null),
-      h('div', { class: 'table-wrap' }, h('table', { class: 'lines' },
+      h('div', { class: 'table-wrap' }, h('table', { class: 'lines', 'data-widths': `lines.${r.name}` },
         h('thead', {}, h('tr', {}, cols.map((f) => h('th', { class: NUMERIC.has(f.kind) ? 'n' : '' }, f.label)), lineEditable ? h('th', {}) : null)),
         tbody)));
     if (isNew && canAdd) addLine();
