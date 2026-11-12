@@ -251,8 +251,11 @@ async function act(page, label, { dialog = false } = {}) {
   assert.strictEqual(await lineRows(), allLines);
   assert.strictEqual(await page.locator('table.lines .filter-note').count(), 0);
   await page.goto(BASE + '/#/users');
-  await page.waitForSelector('.content table .col-grip');
+  await page.waitForSelector('text=Add someone');
+  await page.waitForSelector('.content table th .col-menu');
+  await page.waitForTimeout(200);
   assert.ok(await page.locator('.content table th .col-menu').count() > 3, 'and the same on a settings page');
+  assert.ok(await page.locator('.content table th .col-grip').count() > 3);
 
   // Clicking a heading sorts one way and then the other, and says which.
   await page.goto(BASE + '/#/r/ar_invoices');
