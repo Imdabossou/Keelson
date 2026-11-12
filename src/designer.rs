@@ -271,6 +271,34 @@ pub async fn datasets(ctx: Ctx) -> Json<Value> {
     Json(json!({"rows": rows}))
 }
 
+/// A set of data as one person may use it: its key and title, whether it was prepared by hand for reporting, and the
+/// columns their role can see, as (key, label, kind). Used to tell the assistant what it may draft a report from.
+pub struct Offered {
+    pub key: &'static str,
+    pub title: &'static str,
+    pub prepared: bool,
+    pub columns: Vec<(&'static str, &'static str, &'static str)>,
+}
+
+pub fn offered(ctx: &Ctx) -> Vec<Offered> {
+    all_datasets()
+        .filter(|d| may_use(ctx, d))
+        .map(|d| Offered { key: d.key, title: d.title, prepared: rights_of(d).is_none(), columns: d.cols.iter().filter(|c| !field_closed(ctx, d, c.0)).map(|c| (c.0, c.1, c.2)).collect() })
+        .collect()
+}
+
+/// Every set of data with all its columns, as someone with every right would be offered them. For scoring the assistant.
+pub fn offered_everything() -> Vec<Offered> {
+    all_datasets().map(|d| Offered { key: d.key, title: d.title, prepared: rights_of(d).is_none(), columns: d.cols.iter().map(|c| (c.0, c.1, c.2)).collect() }).collect()
+}
+
+/// Runs a report someone else drafted, as this person, and says how many rows it gives. Refused exactly as it would
+/// be if they had built it by hand.
+pub async fn rows_of(c: &mut PgConnection, ctx: &Ctx, def: &Definition) -> Result<usize> {
+    let out = execute(c, ctx, def).await?;
+    Ok(out["rows"].as_array().map_or(0, |r| r.iter().filter(|x| x.get("_style").is_none()).count()))
+}
+
 #[derive(Deserialize, Clone)]
 pub struct ColumnChoice {
     pub key: String,

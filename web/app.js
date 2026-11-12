@@ -2317,8 +2317,11 @@ async function designerScreen(id) {
   if (started !== renderToken) return;
   const writable = can('reports.write');
   if (!sets.length) return notFound();
-  const d = saved ? saved.definition : { dataset: sets[0].key, columns: [], filters: [] };
-  const v = { name: saved ? saved.name : '', role_id: saved ? saved.role_id : null };
+  // A report the assistant drafted arrives here unsaved, to be looked over like any other.
+  const drafted = !saved && state.draftReport && sets.some((x) => x.key === state.draftReport.dataset) ? state.draftReport : null;
+  state.draftReport = null;
+  const d = saved ? saved.definition : drafted || { dataset: sets[0].key, columns: [], filters: [] };
+  const v = { name: saved ? saved.name : drafted ? (drafted.title || '') : '', role_id: saved ? saved.role_id : null };
   const holder = h('div', {}, h('div', { class: 'empty' }, 'Choose columns, then run the report.'));
   const builder = h('div', { class: 'panel-body' });
   const OPS = [['eq', 'is'], ['ne', 'is not'], ['contains', 'contains'], ['not_contains', 'does not contain'], ['starts', 'starts with'], ['ends', 'ends with'], ['gt', 'above'], ['ge', 'from'], ['lt', 'below'], ['le', 'up to'], ['between', 'is between'], ['empty', 'is empty'], ['not_empty', 'is not empty']];
@@ -2505,12 +2508,20 @@ async function designerScreen(id) {
   ];
   // A saved report opens as a report: its questions and its results, with the design folded away.
   const questions = (d.filters || []).map((f) => ({ f, c: colOf(f.key) })).filter((q) => q.f.ask && q.c);
-  const strip = saved && questions.length ? h('div', { class: 'panel' }, h('form', { class: 'panel-body form-grid', onsubmit: (e) => { e.preventDefault(); run(); } },
-    questions.map(({ f, c }) => h('div', { class: 'field' }, h('label', {}, c.label), h('input', { type: c.kind === 'date' ? 'date' : 'text', 'aria-label': `Question: ${c.label}`, value: f.value || '', oninput: (e) => { f.value = e.target.value; } }))),
+  const strip = (saved || drafted) && questions.length ? h('div', { class: 'panel' }, h('form', { class: 'panel-body form-grid', onsubmit: (e) => { e.preventDefault(); run(); } },
+    questions.map(({ f, c }) => {
+      const type = c.kind === 'date' ? 'date' : 'text';
+      if (f.op !== 'between') return h('div', { class: 'field' }, h('label', {}, c.label), h('input', { type, 'aria-label': `Question: ${c.label}`, value: f.value || '', oninput: (e) => { f.value = e.target.value; } }));
+      // A range is asked as its two ends. Either left blank, the filter isn't applied.
+      const parts = String(f.value || '').split(',');
+      const end = (i, word) => h('div', { class: 'field' }, h('label', {}, `${c.label}, ${word}`), h('input', { type, 'aria-label': `Question: ${c.label}, ${word}`, value: (parts[i] || '').trim(), oninput: (e) => { parts[i] = e.target.value; f.value = parts[0] && parts[1] ? `${parts[0]},${parts[1]}` : ''; } }));
+      return [end(0, 'from'), end(1, 'to')];
+    }),
     h('button', { type: 'submit', class: 'sr-submit', tabindex: -1, 'aria-hidden': 'true' }, 'Run'))) : null;
   const design = h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, field({ name: 'name', label: 'Report name', kind: 'text' }, v, !writable)), builder);
-  shell([strip, saved ? h('details', { class: 'design' }, h('summary', {}, 'Design'), design) : design, h('div', { class: 'files-gap' }, holder)], { title: saved ? ((d.title) || saved.name) : 'New report', actions });
-  if (saved) run();
+  const draftNote = drafted ? h('div', { class: 'panel' }, h('div', { class: 'panel-body when' }, 'Drafted by Ask Keelson from your request, and not saved. Check that it shows what you meant: the design is below, and Save keeps it.')) : null;
+  shell([draftNote, strip, saved || drafted ? h('details', { class: 'design' }, h('summary', {}, 'Design'), design) : design, h('div', { class: 'files-gap' }, holder)], { title: saved ? ((d.title) || saved.name) : drafted ? (d.title || 'New report') : 'New report', actions });
+  if (saved || drafted) run();
 }
 
 // ---------- group reports
@@ -3283,18 +3294,21 @@ function askKeelson() {
       wrap.append(h('button', { type: 'button', class: 'ask-open', 'aria-label': 'Ask Keelson', title: 'Ask Keelson where to find something', onclick: () => { a.open = true; a.opening = true; draw(); wrap.querySelector('textarea').focus(); } }, icon('ask'), h('span', {}, 'Ask')));
       return;
     }
-    const box = h('textarea', { rows: 2, maxlength: 500, placeholder: 'Where do I…? How do I…?', 'aria-label': 'Your question', onkeydown: (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } } });
+    const box = h('textarea', { rows: 2, maxlength: 500, placeholder: can('reports.read') ? 'Where do I…? How do I…? Show me…' : 'Where do I…? How do I…?', 'aria-label': 'Your question', onkeydown: (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } } });
     const log = h('div', { class: 'ask-log', 'aria-live': 'polite' });
     const entry = (x) => h('div', { class: 'ask-turn' },
       h('div', { class: 'ask-q' }, x.q),
       x.waiting ? h('div', { class: 'ask-a ask-wait' }, 'Looking…')
         : x.error ? h('div', { class: 'ask-a ask-error' }, x.error)
         : h('div', { class: 'ask-a' }, h('p', {}, x.answer),
+          // A drafted report opens in the designer, unsaved, where it runs as them and can be checked and changed.
+          x.report ? h('div', { class: 'ask-links' }, h('button', { type: 'button', class: 'primary', onclick: () => { state.draftReport = JSON.parse(JSON.stringify(x.report)); if (matchMedia('(max-width: 860px)').matches) a.open = false; if ((location.hash || '').split('?')[0] === '#/designer/new') render(); else go('#/designer/new'); } }, 'Open the report')) : null,
+          x.report && x.links.length ? h('p', { class: 'when' }, 'Already made, and may be what you are after:') : null,
           x.links.length ? h('div', { class: 'ask-links' }, x.links.map((l) => h('a', { class: 'btn', href: l.href, onclick: () => { if (matchMedia('(max-width: 860px)').matches) { a.open = false; } } }, l.title, h('span', { class: 'ask-area' }, l.area)))) : null,
           x.sure ? null : h('p', { class: 'when' }, 'Not sure about this one. Check it, or ask your administrator.')));
     if (!a.log.length) {
       log.append(h('div', { class: 'ask-empty' }, h('p', {}, 'Ask where to find something or how to do it, in your own words.'),
-        ['How do I pay a supplier?', 'Where do I see who owes us money?', 'How do I do a stocktake?'].map((q) => h('button', { type: 'button', class: 'link', onclick: () => { box.value = q; send(); } }, q))));
+        ['How do I pay a supplier?', 'Where do I see who owes us money?', ...(can('reports.read') ? ['Show me sales by customer this month'] : ['How do I do a stocktake?'])].map((q) => h('button', { type: 'button', class: 'link', onclick: () => { box.value = q; send(); } }, q))));
     } else a.log.forEach((x) => log.append(entry(x)));
     const send = async () => {
       const q = box.value.trim();
@@ -3315,7 +3329,7 @@ function askKeelson() {
     const opening = a.opening;
     a.opening = false;
     wrap.append(h('section', { class: 'ask-panel' + (opening ? ' opening' : ''), role: 'dialog', 'aria-label': 'Ask Keelson', onkeydown: (e) => { if (e.key === 'Escape') { a.open = false; draw(); wrap.querySelector('.ask-open').focus(); } } },
-      h('div', { class: 'ask-head' }, h('span', { class: 'area-mark' }, icon('ask')), h('div', { class: 'area-name' }, h('h2', {}, 'Ask Keelson'), h('div', { class: 'when' }, 'Suggests pages. It never changes anything.')),
+      h('div', { class: 'ask-head' }, h('span', { class: 'area-mark' }, icon('ask')), h('div', { class: 'area-name' }, h('h2', {}, 'Ask Keelson'), h('div', { class: 'when' }, can('reports.read') ? 'Suggests pages and drafts reports. It never changes anything.' : 'Suggests pages. It never changes anything.')),
         h('button', { type: 'button', class: 'mini', onclick: () => { a.open = false; draw(); } }, 'Close')),
       log,
       h('div', { class: 'ask-foot' }, box, h('button', { type: 'button', class: 'primary', onclick: send }, 'Ask'))));

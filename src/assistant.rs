@@ -118,7 +118,7 @@ const STOP: &[&str] = &[
     "keelson", "page", "screen", "go", "at", "up", "into", "as", "if", "would", "like", "please", "help", "show",
 ];
 
-fn tokens(text: &str) -> Vec<String> {
+pub(crate) fn tokens(text: &str) -> Vec<String> {
     let mut low = text.to_lowercase();
     for (from, to) in SAME {
         if low.contains(from) {
@@ -167,7 +167,7 @@ pub fn catalogue(can: &dyn Fn(&str) -> bool, can_res: &dyn Fn(&meta::Res) -> boo
 }
 
 /// Plain keyword search with rarer words counting for more, which is plenty for a few hundred short entries.
-fn rank<'a, T>(items: &'a [T], words_of: impl Fn(&T) -> &[String], question: &[String]) -> Vec<(f64, &'a T)> {
+pub(crate) fn rank<'a, T>(items: &'a [T], words_of: impl Fn(&T) -> &[String], question: &[String]) -> Vec<(f64, &'a T)> {
     let n = items.len() as f64;
     let mut df: HashMap<&str, f64> = HashMap::new();
     for it in items {
@@ -304,15 +304,14 @@ pub struct Reply {
 
 /// Asks the model and checks what comes back. Only ids from what it was shown survive, so its links are always real pages
 /// this person can open.
-pub async fn ask(base: &str, model: &str, found: &Found<'_>, question: &str) -> Result<Reply> {
-    let (system, user) = prompt(found, question);
-    let started = Instant::now();
+/// One question to the model, answered in one fixed shape and nothing else.
+pub(crate) async fn chat(base: &str, model: &str, system: &str, user: &str, shape: Value, max_tokens: u32) -> Result<Value> {
     let body = json!({
         "model": model,
         "temperature": 0.2,
-        "max_tokens": 400,
+        "max_tokens": max_tokens,
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-        "response_format": {"type": "json_schema", "json_schema": {"name": "reply", "strict": true, "schema": schema(found)}},
+        "response_format": {"type": "json_schema", "json_schema": {"name": "reply", "strict": true, "schema": shape}},
         // Small models answer faster and no worse here without a long think first.
         "chat_template_kwargs": {"enable_thinking": false},
     });
@@ -333,7 +332,13 @@ pub async fn ask(base: &str, model: &str, found: &Found<'_>, question: &str) -> 
     }
     let v: Value = res.json().await.map_err(|_| AppError::Rule("The assistant's answer couldn't be read.".into()))?;
     let content = v["choices"][0]["message"]["content"].as_str().unwrap_or("");
-    let parsed: Value = serde_json::from_str(content).unwrap_or(Value::Null);
+    Ok(serde_json::from_str(content).unwrap_or(Value::Null))
+}
+
+pub async fn ask(base: &str, model: &str, found: &Found<'_>, question: &str) -> Result<Reply> {
+    let (system, user) = prompt(found, question);
+    let started = Instant::now();
+    let parsed = chat(base, model, &system, &user, schema(found), 400).await?;
     let shown: HashMap<&str, &Entry> = found.pages.iter().map(|p| (p.id.as_str(), *p)).collect();
     let raw = parsed["answer"].as_str().unwrap_or("").to_lowercase();
     // Its own picks first, most useful first, then any other page its words send people to, so the words and the links agree.
@@ -391,10 +396,43 @@ pub async fn answer(ctx: Ctx, State(st): State<AppState>, Json(b): Json<Question
     // Only that it was used, never what was asked or answered.
     crate::gl::audit(&mut tx, &ctx, "assistant", None, "asked", None, None).await?;
     tx.commit().await?;
-    let cat = catalogue(&|p| ctx.can(p), &|r| ctx.can_res(r, "read"), &|r| ctx.can_report(r.name, r.module), &hidden);
-    let found = retrieve(&cat, q, b.page.as_deref());
     // A model named for the server wins; otherwise the one downloaded and chosen here.
     let model = st.cfg.ai_model.clone().or_else(|| chosen(&st).map(engine_name)).unwrap_or_else(|| "keelson".into());
+    // Asked for a table of their own data, it drafts a report for them to open. It is told only the names of the data
+    // and columns their role can use, never anything in them; the draft is then run as them, by the same code as a
+    // report built by hand, so it can show nothing they couldn't have built themselves. Nothing is saved.
+    if ctx.can("reports.read") && crate::drafting::wants_table(q) {
+        let sets = crate::designer::offered(&ctx);
+        let today = chrono::Local::now().date_naive();
+        if let Some(draft) = crate::drafting::draft(&base, &model, &sets, q, today).await?
+            && let Ok(def) = serde_json::from_value::<crate::designer::Definition>(draft.definition.clone())
+        {
+            let mut tx = ctx.begin(&st).await?;
+            let ran = crate::designer::rows_of(&mut tx, &ctx, &def).await;
+            tx.commit().await.ok();
+            // A draft that won't run is dropped, and they get directions instead.
+            if let Ok(n) = ran {
+                let mut draft = draft;
+                // One row makes no chart.
+                if n < 2 && let Some(o) = draft.definition.as_object_mut() {
+                    o.remove("chart");
+                }
+                let found = match n {
+                    0 => "It finds no rows as it stands.".to_string(),
+                    1 => "It finds one row.".to_string(),
+                    n => format!("It finds {n} rows."),
+                };
+                // Reports that are already made and read like the request are offered beside the draft, found by
+                // their words alone and only among the ones this person can open.
+                let cat = catalogue(&|p| ctx.can(p), &|r| ctx.can_res(r, "read"), &|r| ctx.can_report(r.name, r.module), &hidden);
+                let asked = tokens(q);
+                let ready: Vec<Value> = retrieve(&cat, q, None).pages.iter().filter(|e| e.id.starts_with("report:") && tokens(&e.title).iter().filter(|t| asked.contains(t)).count() >= 2).take(2).map(|e| json!({"id": e.id, "href": e.href, "title": e.title, "area": e.area})).collect();
+                return Ok(Json(json!({"answer": format!("{} {found} Open it to check it, change it or save it.", draft.says), "links": ready, "sure": true, "report": draft.definition})));
+            }
+        }
+    }
+    let cat = catalogue(&|p| ctx.can(p), &|r| ctx.can_res(r, "read"), &|r| ctx.can_report(r.name, r.module), &hidden);
+    let found = retrieve(&cat, q, b.page.as_deref());
     let reply = ask(&base, &model, &found, q).await?;
     Ok(Json(json!({"answer": reply.answer, "links": reply.links, "sure": reply.sure})))
 }
