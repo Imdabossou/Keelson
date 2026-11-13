@@ -240,7 +240,10 @@ async fn tracking_goes_back_to_the_shop_once_the_whole_order_has_shipped() {
     let row = w.c.read("shop_fulfilments", &f_id).await;
     assert_eq!(row["status"], "pending");
     assert!(row["last_error"].as_str().unwrap().contains("503"), "{row}");
-    assert_eq!(keelson::shop::send_due(&st, &owner).await.unwrap(), 0, "not due yet");
+    // Not due yet: its next try is ahead of now. Asked of this one row, since a pass covers every company and
+    // another test's shipment may be going out at the same moment.
+    let ahead: bool = sqlx::query_scalar("select next_at > now() from shop_fulfilments where id = $1::uuid").bind(&f_id).fetch_one(&owner).await.unwrap();
+    assert!(ahead, "not due yet");
     sqlx::query("update shop_fulfilments set next_at = now() where id = $1::uuid").bind(&f_id).execute(&owner).await.unwrap();
     assert_eq!(keelson::shop::send_due(&st, &owner).await.unwrap(), 1);
     assert_eq!(w.c.read("shop_fulfilments", &f_id).await["status"], "sent");

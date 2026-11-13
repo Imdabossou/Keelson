@@ -293,7 +293,7 @@ async function act(page, label, { dialog = false } = {}) {
   await page.locator('.nav-area[data-area=reports]').click();
   await page.waitForSelector('.area-panel .area-tile');
   const makerTiles = await page.locator('.area-panel .area-tile').allInnerTexts();
-  for (const want of ['New report', 'New dashboard', 'Printed documents', 'Home screen', 'Themes', 'Custom fields', 'Email templates', 'Workflows', 'Approval rules', 'Business events', 'Data imports']) assert.ok(makerTiles.some((t) => t.includes(want)), `${want} is under Customise: ${makerTiles}`);
+  for (const want of ['New report', 'New dashboard', 'Printed documents', 'Home screen', 'Themes', 'Custom fields', 'Email templates', 'Workflows', 'Approval rules', 'Triggers', 'Data imports']) assert.ok(makerTiles.some((t) => t.includes(want)), `${want} is under Customise: ${makerTiles}`);
   await page.locator('.area-panel .area-tile', { hasText: 'Email templates' }).click();
   await page.waitForFunction(() => location.hash === '#/r/email_templates' && !document.querySelector('.area-panel'));
   await page.waitForSelector('.nav-area[data-area=reports].on'); // and the area you are in is marked
@@ -809,6 +809,27 @@ async function act(page, label, { dialog = false } = {}) {
   assert.strictEqual(laidPdf.status(), 200);
   const laidText = (await laidPdf.body()).toString('latin1');
   assert.ok(laidText.startsWith('%PDF') && laidText.includes(Buffer.from('Checked by the smoke test').toString('hex').toUpperCase()), 'and the page prints what was put on it');
+  // A column worked out from two others: an average from the totals, which the total row then leaves alone.
+  await page.goto(BASE + '/#/designer/new');
+  await page.waitForSelector('select[aria-label="Data"]');
+  await page.selectOption('select[aria-label="Data"]', 'sales_invoices');
+  for (const l of ['Customer', 'Quantity', 'Net, base currency']) await page.locator(`.col-pick:has(label:text-is("${l}")) input`).first().check();
+  await page.selectOption('select[aria-label="How to show Quantity"]', 'sum');
+  await page.selectOption('select[aria-label="How to show Net, base currency"]', 'sum');
+  await page.getByRole('button', { name: 'Add a worked-out column' }).click();
+  await page.fill('input[aria-label="Worked-out column 1 name"]', 'Average price');
+  await page.keyboard.press('Tab');
+  await page.selectOption('select[aria-label="Worked-out column 1 first figure"]', 'net_base');
+  await page.selectOption('select[aria-label="Worked-out column 1 sum"]', 'div');
+  await page.selectOption('select[aria-label="Worked-out column 1 second figure"]', 'qty');
+  await page.locator('.calc-row .keep-check input').check();
+  assert.ok(!(await page.locator('.content').innerText()).includes('[object'));
+  await page.getByRole('button', { name: 'Run', exact: true }).click();
+  await page.waitForSelector('.report table tbody tr');
+  assert.strictEqual((await page.locator('.report table thead th').allInnerTexts()).map((t) => t.trim())[3], 'Average price');
+  const worked = (await page.locator('.report table tbody tr').first().locator('td').allInnerTexts()).map((t) => Number(t.replace(/,/g, '')));
+  assert.ok(Math.abs(worked[3] - worked[2] / worked[1]) < 0.01, `net over quantity: ${worked}`);
+  assert.strictEqual((await page.locator('.report table tbody tr.total td').nth(3).innerText()).trim(), '', 'an average isn\'t added up');
   // A dashboard is made from saved reports: a figure, a chart and a table, and it is then in the menu.
   await page.goto(BASE + `/#/designer/${built[0]}`);
   await page.waitForSelector('.report table');

@@ -548,6 +548,40 @@
   "period": "none"
  },
  {
+  "q": "Give me a list of sales orders with the customer's email",
+  "sets": [
+   "screen:sales_orders"
+  ],
+  "columns": [
+   "j1.email"
+  ],
+  "summed": [],
+  "period": "none"
+ },
+ {
+  "q": "List purchase orders with the vendor's phone number",
+  "sets": [
+   "screen:purchase_orders"
+  ],
+  "columns": [
+   "j1.phone"
+  ],
+  "summed": [],
+  "period": "none"
+ },
+ {
+  "q": "Show me a list of sales quotes with the customer's email and phone",
+  "sets": [
+   "screen:sales_quotes"
+  ],
+  "columns": [
+   "j1.email",
+   "j1.phone"
+  ],
+  "summed": [],
+  "period": "none"
+ },
+ {
   "q": "Give me advice on reducing my tax bill",
   "none": true
  },
