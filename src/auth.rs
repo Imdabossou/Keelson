@@ -490,6 +490,7 @@ pub struct CompanySettings {
     pub hidden_modules: Option<Vec<String>>,
     pub menu_style: Option<String>,
     pub ownership_percent: Option<Decimal>,
+    pub email_format: Option<String>,
     pub default_tax_code_id: Option<Uuid>,
     pub year_start_month: Option<i32>,
     pub vat_scheme: Option<String>,
@@ -565,6 +566,12 @@ pub async fn company_settings(ctx: Ctx, State(state): State<AppState>, Json(b): 
             return rule("Choose a month from 1 to 12.");
         }
         sqlx::query("update tenants set year_start_month = $2 where id = $1").bind(ctx.tenant_id).bind(month).execute(&mut *tx).await?;
+    }
+    if let Some(format) = &b.email_format {
+        if !matches!(format.as_str(), "html" | "plain") {
+            return rule("Choose formatted or plain text.");
+        }
+        sqlx::query("update tenants set email_format = $2 where id = $1").bind(ctx.tenant_id).bind(format).execute(&mut *tx).await?;
     }
     if let Some(owned) = b.ownership_percent {
         if owned <= Decimal::ZERO || owned > Decimal::ONE_HUNDRED {

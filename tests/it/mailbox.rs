@@ -175,7 +175,10 @@ async fn invoices_go_out_from_the_companys_mailbox_with_the_pdf() {
     let m = &sent[0].2["message"];
     assert_eq!(sent[0].0, "microsoft");
     assert_eq!(m["toRecipients"][0]["emailAddress"]["address"], "customer@example.com");
-    assert_eq!(m["body"]["contentType"], "Text");
+    // Formatted unless the company says otherwise: its name across the top, and nothing in the words taken as markup.
+    assert_eq!(m["body"]["contentType"], "HTML");
+    let page = m["body"]["content"].as_str().unwrap();
+    assert!(page.starts_with("<!doctype html>") && page.contains(">Test Co</td>") && page.contains("color-scheme"), "{page}");
     let a = &m["attachments"][0];
     assert_eq!(a["@odata.type"], "#microsoft.graph.fileAttachment");
     assert_eq!(a["contentType"], "application/pdf");
@@ -189,7 +192,17 @@ async fn invoices_go_out_from_the_companys_mailbox_with_the_pdf() {
     assert_eq!(sent.len(), 2);
     let m = &sent[1].2["message"];
     assert_eq!(m["toRecipients"][0]["emailAddress"]["address"], email.as_str());
-    assert!(m["body"]["content"].as_str().unwrap().contains("https://erp.example/#/reset/"), "{m}");
+    assert!(m["body"]["content"].as_str().unwrap().contains("<a href=\"https://erp.example/#/reset/"), "the link is one to press: {m}");
+    // A company that wants plain text gets the words alone, from then on.
+    assert_eq!(w.c.call("POST", "/api/admin/company", Some(json!({"email_format":"fancy"}))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    w.c.post("/api/admin/company", json!({"email_format":"plain"})).await;
+    assert_eq!(w.c.get("/api/admin/email-accounts").await["email_format"], "plain");
+    w.c.act("ar_invoices", &inv, "email", json!({"to":"customer@example.com"})).await;
+    let sent = fake.0.lock().unwrap().sent.clone();
+    let m = &sent[2].2["message"];
+    assert_eq!(m["body"]["contentType"], "Text");
+    assert!(!m["body"]["content"].as_str().unwrap().contains('<'), "{m}");
+    assert_eq!(m["attachments"][0]["contentType"], "application/pdf");
 }
 
 #[tokio::test]
