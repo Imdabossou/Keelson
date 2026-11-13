@@ -74,6 +74,9 @@ pub async fn run(ctx: Ctx, State(st): State<AppState>, Path((name, id, action)):
     let a = find_action(&r.actions, &action)?;
     ctx.need_action(r, a.perm)?;
     let params = body.map(|b| b.0).unwrap_or(Value::Null);
+    if action == "email" && matches!(r.name, "ar_payments" | "ap_payments") {
+        return crate::documents::email_payment(&ctx, &st, r, id, &params).await;
+    }
     if action == "email" {
         return email_invoice(&ctx, &st, r, id, &params).await;
     }

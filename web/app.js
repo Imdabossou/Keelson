@@ -2337,13 +2337,13 @@ function docStart(doc) {
   const has = (k) => doc.fields.some(([key]) => key === k);
   const t = (text, x, y, w, more) => ({ kind: 'text', text, x, y, w, h: 12, size: 9, bold: false, align: 'left', ...more });
   const f = (key, x, y, w, more) => ({ kind: 'field', key, x, y, w, h: 12, size: 9, bold: false, align: 'left', ...more });
-  const facts = [['Date', '@doc.date'], ['Due', '@doc.due_date'], ['Valid until', '@doc.valid_until'], ['From', '@doc.from'], ['To', '@doc.to'], [doc.key === 'delivery_note' ? 'Your order' : 'Reference', '@doc.reference'],
+  const facts = [[doc.key === 'payslip' ? 'Pay date' : 'Date', '@doc.date'], ['Period', '@doc.period'], ['Tax code', '@doc.tax_code'], ['NI number', '@doc.ni_number'], ['Due', '@doc.due_date'], ['Valid until', '@doc.valid_until'], ['From', '@doc.from'], ['To', '@doc.to'], [doc.key === 'delivery_note' ? 'Your order' : 'Reference', '@doc.reference'],
     ['Sent from', '@doc.warehouse'], ['Currency', '@doc.currency']].filter(([, k]) => has(k)).slice(0, 5);
   // Where each column of lines sits: the figures take a fixed share and the words share what is left.
   const figures = doc.columns.filter((c) => c.kind !== 'text');
   const words = doc.columns.filter((c) => c.kind === 'text');
   const fw = Math.min(doc.key === 'reminder_letter' ? 95 : 70, Math.floor((W * 0.55) / Math.max(1, figures.length)));
-  const weight = (c) => (c.key === 'description' ? 3 : c.key === 'place' || c.key === 'kind' ? 1.6 : 1);
+  const weight = (c) => (c.key === 'description' ? 3 : c.key === 'place' || c.key === 'kind' || c.key === 'reference' ? 1.6 : 1);
   const left = W - figures.length * fw;
   const share = words.reduce((a, c) => a + weight(c), 0) || 1;
   let wx = 0;
@@ -2355,7 +2355,7 @@ function docStart(doc) {
   const heads = (y) => [...at.map((o) => t(o.c.label, o.x, y, o.w, { bold: true, align: o.c.kind === 'text' ? 'left' : 'right' })), { kind: 'line', x: 0, y: y + 15, w: W, h: 0 }];
   // A letter says its piece before the list, so the headings over the list come after the words, once.
   const letter = has('@doc.body');
-  const to = { purchase_order: 'To', reminder_letter: 'To', ar_invoice: 'Bill to', delivery_note: 'Deliver to', statement: 'Account' }[doc.key] || 'For';
+  const to = { purchase_order: 'To', reminder_letter: 'To', ar_invoice: 'Bill to', delivery_note: 'Deliver to', statement: 'Account', remittance: 'Paid to', receipt: 'Received from', payslip: 'Employee' }[doc.key] || 'For';
   L.bands.page_header = { height: letter ? 196 : 214, items: [
     { kind: 'logo', x: 0, y: 0, w: 150, h: 48 },
     f('@doc.title', W - 240, 2, 240, { h: 24, size: 20, bold: true, align: 'right' }),
@@ -2379,8 +2379,10 @@ function docStart(doc) {
     if (has('@doc.still_to_pay')) { foot.push(f('@doc.still_to_pay', W - 215, y, 215, { bold: true, align: 'right' })); }
     y = 88;
   } else if (has('@doc.total')) {
-    foot.push(t(doc.key === 'statement' ? 'Balance due' : 'Total overdue', W - 255, 12, 90, { h: 14, size: 11, bold: true }), f('@doc.currency', W - 165, 12, 40, { h: 14, size: 11, bold: true }), f('@doc.total', W - 120, 12, 120, { h: 14, size: 11, bold: true, align: 'right' }));
+    foot.push(t({ statement: 'Balance due', remittance: 'Paid', receipt: 'Received', payslip: 'Net pay' }[doc.key] || 'Total overdue', W - 255, 12, 90, { h: 14, size: 11, bold: true }), ...(has('@doc.currency') ? [f('@doc.currency', W - 165, 12, 40, { h: 14, size: 11, bold: true })] : []), f('@doc.total', W - 120, 12, 120, { h: 14, size: 11, bold: true, align: 'right' }));
     y = 38;
+    if (has('@doc.employer_paid')) { foot.push(f('@doc.employer_paid', 0, y, W, { h: 12, grow: true })); y += 18; }
+    if (has('@doc.unapplied')) { foot.push(f('@doc.unapplied', W - 300, y - 6, 300, { align: 'right' })); y += 14; }
   }
   if (has('@doc.notes')) { foot.push(f('@doc.notes', 0, y, W, { h: 24, grow: true })); y += 30; }
   if (has('@co.bank_details') && ['ar_invoice', 'statement', 'reminder_letter'].includes(doc.key)) { foot.push(t('How to pay', 0, y, 200, { bold: true }), f('@co.bank_details', 0, y + 14, W, { h: 24, grow: true })); y += 44; }
@@ -2417,7 +2419,7 @@ async function docLayoutsScreen(key) {
     box.replaceChildren(h('div', { class: 'panel' }, h('div', { class: 'panel-body' },
       layoutEditor(own.layout, () => doc.columns, guard(() => openPdf(`/admin/document-layouts/${doc.key}/preview.pdf`, { layout: own.layout })), () => { own.layout = docStart(doc); draw(); },
         { bands: DOC_BANDS, specials, specialsLabel: 'About the document', columnsLabel: 'Each line', restartLabel: 'Start again from the standard look' }),
-      h('p', { class: 'when' }, doc.key === 'statement' ? 'Preview shows the last three months for the customer you invoiced most recently.' : doc.key === 'delivery_note' ? 'Preview uses your newest shipment. A shipment still being picked prints as a pick list on the standard page; your page is used once it has shipped.' : 'Preview uses your newest document of this kind. A draft or pro forma always says so at the top of each page, unless you place that notice yourself.'))));
+      h('p', { class: 'when' }, ['remittance', 'receipt'].includes(doc.key) ? 'Preview uses your newest released payment. A payment that was reversed always says so at the top of each page, unless you place that notice yourself.' : doc.key === 'payslip' ? 'Preview uses your newest released pay run, with a page for each person in it.' : doc.key === 'statement' ? 'Preview shows the last three months for the customer you invoiced most recently.' : doc.key === 'delivery_note' ? 'Preview uses your newest shipment. A shipment still being picked prints as a pick list on the standard page; your page is used once it has shipped.' : 'Preview uses your newest document of this kind. A draft or pro forma always says so at the top of each page, unless you place that notice yourself.'))));
   };
   draw();
   shell([box], { title: doc.title, back: '#/doc-layouts', actions: [

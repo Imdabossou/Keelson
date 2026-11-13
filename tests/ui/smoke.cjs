@@ -858,10 +858,10 @@ async function act(page, label, { dialog = false } = {}) {
   assert.strictEqual(await page.locator('.nav-favs a', { hasText: 'Smoke overview' }).count(), 1, 'and it is in the menu');
   // A company lays out its own invoice, and the invoice then prints on it; taking it away puts the standard page back.
   await page.goto(BASE + '/#/doc-layouts');
-  await page.waitForSelector('.content table tbody tr');
-  assert.strictEqual(await page.locator('.content table tbody tr').count(), 7);
+  await page.locator('.content table tbody tr', { hasText: 'Invoices and credit notes' }).waitFor();
+  assert.strictEqual(await page.locator('.content table tbody tr').count(), 10);
   // The page each kind starts from is one the server will take, and long descriptions are set to grow.
-  for (const kind of ['delivery_note', 'statement', 'reminder_letter']) {
+  for (const kind of ['delivery_note', 'statement', 'reminder_letter', 'remittance', 'receipt', 'payslip']) {
     await page.goto(BASE + `/#/doc-layouts/${kind}`);
     await page.getByRole('button', { name: 'Lay out your own page' }).click();
     await page.waitForSelector('.lay-page .lay-item');
@@ -870,7 +870,6 @@ async function act(page, label, { dialog = false } = {}) {
     assert.strictEqual(await page.evaluate((k) => fetch(`/api/admin/document-layouts/${k}`, { method: 'DELETE', headers: { 'X-Requested-With': 'fetch' } }).then((r) => r.status), kind), 200);
   }
   await page.goto(BASE + '/#/doc-layouts');
-  await page.waitForSelector('.content table tbody tr');
   await page.locator('.content table tbody tr', { hasText: 'Invoices and credit notes' }).locator('a').click();
   await page.getByRole('button', { name: 'Lay out your own page' }).click();
   await page.waitForSelector('.lay-page .lay-item');

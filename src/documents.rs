@@ -585,6 +585,144 @@ pub async fn statement_pdf(c: &mut PgConnection, ctx: &Ctx, party: Uuid, from: N
     Ok((format!("statement-{code}.pdf"), s.done()))
 }
 
+/// What a payment says to whoever was paid, or whoever paid: a remittance advice to a vendor, a receipt to a customer.
+pub struct PaymentSheet {
+    pub ar: bool,
+    pub number: String,
+    pub date: NaiveDate,
+    pub reference: String,
+    pub currency: String,
+    pub party: String,
+    pub address: Option<String>,
+    pub email: Option<String>,
+    pub void: bool,
+    pub amount: String,
+    /// Left over after everything it settled, if anything is.
+    pub unapplied: Option<String>,
+    /// For each invoice it settled: number, the other side's reference, date, invoice total, discount taken, paid.
+    pub lines: Vec<[String; 6]>,
+}
+
+impl PaymentSheet {
+    pub fn title(&self) -> &'static str {
+        if self.ar { "Receipt" } else { "Remittance advice" }
+    }
+    pub fn notice(&self) -> &'static str {
+        if self.void { "VOID: this payment was reversed." } else { "" }
+    }
+}
+
+pub async fn payment_sheet(c: &mut PgConnection, id: Uuid) -> Result<PaymentSheet> {
+    let h = sqlx::query(
+        "select p.side, p.number, p.date, p.reference, coalesce(p.currency, t.base_currency) as currency, p.amount, p.unapplied, p.status, b.name, b.address, b.email, ks_dp(coalesce(p.currency, t.base_currency)) as dp
+         from payments p join business_accounts b on b.id = p.party_id join tenants t on t.id = p.tenant_id where p.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *c)
+    .await?
+    .ok_or(AppError::NotFound)?;
+    let status: String = h.get("status");
+    if status == "draft" {
+        return rule("Release the payment first.");
+    }
+    let dp = h.get::<i32, _>("dp") as u32;
+    // What it settled as things stand: an application that was undone and its opposite come to nothing and are left out.
+    let rows = sqlx::query(
+        "select i.number, i.reference, i.date, i.total, sum(a.amount) as paid,
+                coalesce((select sum(j.amount) from invoice_adjustments j where j.payment_id = $1 and j.invoice_id = i.id and j.kind = 'discount'), 0) as discount
+         from applications a join invoices i on i.id = a.invoice_id where a.payment_id = $1
+         group by i.id, i.number, i.reference, i.date, i.total having sum(a.amount) <> 0 order by i.date, i.number",
+    )
+    .bind(id)
+    .fetch_all(&mut *c)
+    .await?;
+    let lines = rows
+        .iter()
+        .map(|r| {
+            let discount: Decimal = r.get("discount");
+            [r.get("number"), r.get::<Option<String>, _>("reference").unwrap_or_default(), fmt_date(r.get("date")), fmt_money(r.get("total"), dp), if discount.is_zero() { String::new() } else { fmt_money(discount, dp) }, fmt_money(r.get("paid"), dp)]
+        })
+        .collect();
+    let unapplied: Decimal = h.get("unapplied");
+    Ok(PaymentSheet {
+        ar: h.get::<String, _>("side") == "ar",
+        number: h.get("number"),
+        date: h.get("date"),
+        reference: h.get::<Option<String>, _>("reference").unwrap_or_default(),
+        currency: h.get("currency"),
+        party: h.get("name"),
+        address: h.get("address"),
+        email: h.get("email"),
+        void: status == "void",
+        amount: fmt_money(h.get("amount"), dp),
+        unapplied: (!unapplied.is_zero() && status == "released").then(|| fmt_money(unapplied, dp)),
+        lines,
+    })
+}
+
+/// A remittance advice for a payment to a vendor, or a receipt for one from a customer.
+pub async fn payment_pdf(c: &mut PgConnection, tenant: Uuid, id: Uuid) -> Result<(String, Vec<u8>)> {
+    let p = payment_sheet(c, id).await?;
+    let doc = if p.ar { "receipt" } else { "remittance" };
+    if let Some(l) = crate::doc_layouts::saved(c, doc).await? {
+        return crate::doc_layouts::render(c, tenant, doc, Of::Record(id), &l).await;
+    }
+    let brand = branding(c, tenant).await?;
+    let mut s = Sheet::new(brand, p.title(), &p.number);
+    let mut facts = vec![("Date".to_string(), fmt_date(p.date))];
+    if !p.reference.is_empty() {
+        facts.push(("Reference".to_string(), p.reference.clone()));
+    }
+    facts.push(("Currency".to_string(), p.currency.clone()));
+    s.parties(if p.ar { "Received from" } else { "Paid to" }, &p.party, p.address.as_deref(), &facts);
+    if p.void {
+        s.paragraph(None, p.notice());
+    }
+    let cols = [
+        Col { label: "Invoice", x: LEFT, width: 95.0, right: false },
+        Col { label: if p.ar { "Your reference" } else { "Your invoice" }, x: 140.0, width: 105.0, right: false },
+        Col { label: "Date", x: 250.0, width: 65.0, right: false },
+        Col { label: "Invoice total", x: 320.0, width: 80.0, right: true },
+        Col { label: "Discount", x: 405.0, width: 65.0, right: true },
+        Col { label: "Paid", x: 475.0, width: 80.0, right: true },
+    ];
+    s.table_head(&cols);
+    for l in &p.lines {
+        s.row(&cols, l, false);
+    }
+    let rows: Vec<(String, String)> = p.unapplied.iter().map(|u| ("Not yet set against an invoice".to_string(), u.clone())).collect();
+    s.totals(&rows, (format!("{} {}", if p.ar { "Received" } else { "Paid" }, p.currency), p.amount.clone()));
+    Ok((format!("{}.pdf", p.number), s.done()))
+}
+
+/// Sends whoever was paid their remittance advice, or whoever paid their receipt, with the PDF attached.
+pub async fn email_payment(ctx: &Ctx, st: &AppState, r: &crate::meta::Res, id: Uuid, p: &Value) -> Result<Json<Value>> {
+    if !crate::mailbox::enabled(st, ctx.tenant_id).await {
+        return rule("Email is not set up on this server.");
+    }
+    let mut tx = ctx.begin(st).await?;
+    crud::read_row(&mut tx, r, id).await?;
+    let sheet = payment_sheet(&mut tx, id).await?;
+    let to = p.get("to").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).or(sheet.email.clone());
+    let Some(to) = to else { return rule(format!("This {} has no email address. Enter one to send to.", if sheet.ar { "customer" } else { "vendor" })) };
+    let company: String = sqlx::query_scalar("select name from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
+    let (file, pdf) = payment_pdf(&mut tx, ctx.tenant_id, id).await?;
+    let (subject, body) = if sheet.ar {
+        (format!("Receipt {} from {company}", sheet.number), format!("Thank you for your payment of {} {} on {}. Your receipt is attached.", sheet.amount, sheet.currency, fmt_date(sheet.date)))
+    } else {
+        (format!("Remittance advice {} from {company}", sheet.number), format!("{company} paid you {} {} on {}. The remittance advice attached shows which invoices it covers.", sheet.amount, sheet.currency, fmt_date(sheet.date)))
+    };
+    let details = json!({"number": sheet.number, "company": company, "amount": sheet.amount, "currency": sheet.currency});
+    let (subject, body, task) = crate::emailing::wording(&mut tx, r.name, id, subject, body, &details).await?;
+    gl::audit(&mut tx, ctx, r.name, Some(id), "email", None, Some(&json!({"to": to}))).await?;
+    tx.commit().await?;
+    crate::mailbox::send(st, ctx.tenant_id, &task, &to, &subject, body, Some((file, pdf))).await.map_err(|e| {
+        tracing::error!("payment email failed: {e:#}");
+        AppError::Rule(crate::mailbox::refusal(&e))
+    })?;
+    Ok(Json(json!({"message": format!("Sent to {to}.")})))
+}
+
 pub const REMINDER_SUBJECT: &str = "Overdue account";
 pub const REMINDER_BODY: &str = "These invoices are overdue. Please pay them now.";
 /// The invoices a reminder lists: what a customer ($1) owed and was late with on the letter's date ($2).
@@ -640,6 +778,9 @@ async fn payslips_pdf(c: &mut PgConnection, ctx: &Ctx, run: Uuid) -> Result<(Str
     let r = sqlx::query("select number, pay_date, period_no, status from pay_runs where id = $1").bind(run).fetch_one(&mut *c).await?;
     if r.get::<String, _>("status") == "draft" {
         return rule("Release the pay run first.");
+    }
+    if let Some(l) = crate::doc_layouts::saved(c, "payslip").await? {
+        return crate::doc_layouts::render(c, ctx.tenant_id, "payslip", Of::Record(run), &l).await;
     }
     let brand = branding(c, ctx.tenant_id).await?;
     let number: String = r.get("number");
@@ -735,6 +876,7 @@ pub async fn pdf_for(c: &mut PgConnection, ctx: &Ctx, res: &str, id: Uuid) -> Re
         "sales_orders" | "sales_quotes" => Some(order_pdf(c, ctx.tenant_id, id, true).await?),
         "purchase_orders" => Some(order_pdf(c, ctx.tenant_id, id, false).await?),
         "shipments" => Some(shipment_pdf(c, ctx.tenant_id, id).await?),
+        "ar_payments" | "ap_payments" => Some(payment_pdf(c, ctx.tenant_id, id).await?),
         _ => None,
     })
 }
@@ -754,6 +896,7 @@ pub async fn document(ctx: Ctx, State(st): State<AppState>, Path((res, id)): Pat
         "sales_orders" | "sales_quotes" => order_pdf(&mut tx, ctx.tenant_id, id, true).await?,
         "purchase_orders" => order_pdf(&mut tx, ctx.tenant_id, id, false).await?,
         "shipments" => shipment_pdf(&mut tx, ctx.tenant_id, id).await?,
+        "ar_payments" | "ap_payments" => payment_pdf(&mut tx, ctx.tenant_id, id).await?,
         "pick_waves" => wave_pdf(&mut tx, ctx.tenant_id, id).await?,
         "pension_letters" => pension_letter_pdf(&mut tx, ctx.tenant_id, id).await?,
         "pay_runs" => payslips_pdf(&mut tx, &ctx, id).await?,
