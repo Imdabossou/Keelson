@@ -4056,7 +4056,13 @@ async function emailAccountsScreen() {
   const fallback = d.accounts.find((a) => a.is_default);
   const routes = d.accounts.length ? h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'What sends from where')), h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Email'), h('th', {}, 'Sends from'))), h('tbody', {}, d.tasks.map((t) => h('tr', {}, h('td', {}, t.label), h('td', {}, h('select', { disabled: !write, 'aria-label': `${t.label} sends from`, onchange: guard(async (e) => { await api('PUT', '/admin/email-routes', { task: t.key, mailbox_id: e.target.value || null }); setMsg('Saved.', 'ok'); }) },
     h('option', { value: '' }, fallback ? `Default (${fallback.name})` : 'Default'), d.accounts.map((a) => h('option', { value: a.id, selected: chosen(t.key) === a.id }, a.name)))))))))) : null;
-  shell([accounts, routes], { title: 'Email accounts' });
+  // How every email from this company looks. Saved as it is chosen.
+  const look = h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'How emails look')), h('div', { class: 'panel-body' },
+    h('div', { class: 'form-grid' }, h('div', { class: 'field' }, h('label', { for: 'email-format' }, 'Format'),
+      h('select', { id: 'email-format', disabled: !write, onchange: guard(async (e) => { await api('POST', '/admin/company', { email_format: e.target.value }); setMsg('Saved.', 'ok'); }) },
+        [['html', 'Formatted'], ['plain', 'Plain text']].map(([v, t]) => h('option', { value: v, selected: d.email_format === v }, t))))),
+    h('p', { class: 'when' }, 'Formatted emails have the company name across the top, set-out paragraphs and a button for each link, and follow the reader\'s light or dark setting. Plain text sends the words alone. The words are the same either way, and a formatted email carries the plain one for mail programs that show only text.')));
+  shell([accounts, look, routes], { title: 'Email accounts' });
 }
 
 // Beside a template: everything it can use, a click to add it, and what it looks like with a real record.

@@ -80,7 +80,7 @@ pub const BLANKED: &[(&str, &[&str])] = &[
 /// address limits, is left behind; a test fails if a new column is on neither list.
 pub const COMPANY_COPIED: &[&str] = &[
     "base_currency", "plan_code", "trial_ends_at", "subscription_status", "require_2fa", "vrn", "small_employer", "employment_allowance", "doc_address", "doc_phone", "doc_email",
-    "doc_tax_number", "doc_footer", "logo_jpeg", "levy_payer", "levy_allowance", "session_idle_minutes", "hidden_modules", "menu_style", "assistant", "ownership_percent", "setup_dismissed", "default_tax_code_id",
+    "doc_tax_number", "doc_footer", "logo_jpeg", "levy_payer", "levy_allowance", "session_idle_minutes", "hidden_modules", "menu_style", "assistant", "ownership_percent", "email_format", "setup_dismissed", "default_tax_code_id",
     "year_start_month", "vat_scheme", "holiday_year_month", "working_days", "timesheet_approval", "retention_years", "portal_auto_confirm", "balance_branches",
 ];
 pub const COMPANY_LEFT_OUT: &[&str] = &[
