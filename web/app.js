@@ -620,7 +620,7 @@ function menuSections(m, term = '') {
   const reportsOn = can('reports.read') && !off.has('reports');
   const page = (r) => ({ href: `#/r/${r.name}`, label: r.title });
   const made = reportsOn ? (m.custom_reports || []).filter((x) => match(x.name)).map((x) => ({ href: `#/designer/${x.id}`, label: x.name })) : [];
-  const screens = [reportsOn ? { href: '#/designer/new', label: 'New report' } : null, reportsOn && can('reports.write') ? { href: '#/dash/new', label: 'New dashboard' } : null, { href: '#/arrange', label: 'Home screen' }, can('admin.read') && !off.has('admin') ? { href: '#/themes', label: 'Themes' } : null].filter((l) => l && match(l.label));
+  const screens = [reportsOn ? { href: '#/designer/new', label: 'New report' } : null, reportsOn && can('reports.write') ? { href: '#/dash/new', label: 'New dashboard' } : null, { href: '#/arrange', label: 'Home screen' }, can('admin.read') && !off.has('admin') ? { href: '#/doc-layouts', label: 'Printed documents' } : null, can('admin.read') && !off.has('admin') ? { href: '#/themes', label: 'Themes' } : null].filter((l) => l && match(l.label));
   const groups = [
     { label: 'Saved reports', links: made },
     { label: 'Reports and screens', links: screens },
@@ -2174,7 +2174,7 @@ function reportResults(out, limit) {
 // ---------- laying out a printed page
 // The page is a stack of bands. Words, fields and lines are dragged to where they should print, in points, and the
 // server draws the same places into the PDF. A field is kept by its column's own name in the report.
-const LAY_BANDS = [['page_header', 'Top of every page'], ['group_header', 'Before each group'], ['detail', 'Each row'], ['group_footer', 'After each group, with its totals'], ['report_footer', 'End of the report, with its totals'], ['page_footer', 'Foot of every page']];
+const LAY_BANDS = [['page_header', 'Top of every page'], ['report_header', 'Start of the report, once'], ['group_header', 'Before each group'], ['detail', 'Each row'], ['group_footer', 'After each group, with its totals'], ['report_footer', 'End of the report, with its totals'], ['page_footer', 'Foot of every page']];
 const LAY_SPECIAL = [['@title', 'Report title'], ['@company', 'Company name'], ['@date', 'Date printed'], ['@page', 'Page number'], ['@count', 'Number of rows']];
 const LAY_SCALE = 1.25;
 const layInner = (L) => (L.landscape ? 842 : 595) - 2 * L.margin;
@@ -2194,6 +2194,7 @@ function layStart(cols, grouped, landscape) {
     { kind: 'field', key: '@date', x: Math.floor(W * 0.6), y: 14, w: Math.floor(W * 0.4), h: 12, size: 9, bold: false, align: 'right' },
     ...at.map((o) => ({ kind: 'text', text: o.c.label, x: o.x, y: 42, w: o.w, h: 12, size: 9, bold: true, align: fig(o.c) ? 'right' : 'left' })),
     { kind: 'line', x: 0, y: 58, w: W, h: 0 }] };
+  L.bands.report_header = { height: 0, items: [] };
   L.bands.group_header = { height: grouped ? 20 : 0, items: grouped ? [{ kind: 'field', key: grouped, x: 0, y: 4, w: Math.floor(W * 0.6), h: 13, size: 10, bold: true, align: 'left' }] : [] };
   L.bands.detail = { height: 16, items: fields(2, false) };
   L.bands.group_footer = { height: grouped ? 22 : 0, items: grouped ? [{ kind: 'line', x: 0, y: 1, w: W, h: 0 }, ...fields(5, true, fig)] : [] };
@@ -2202,13 +2203,16 @@ function layStart(cols, grouped, landscape) {
   return L;
 }
 // `cols()` gives the report's chosen columns as { key, label, kind }; `preview()` opens the page as it stands.
-function layoutEditor(L, cols, preview, restart) {
+function layoutEditor(L, cols, preview, restart, opts) {
+  // A report's bands and fields unless told otherwise: a document has bands and fields of its own.
+  const BANDS = (opts && opts.bands) || LAY_BANDS;
+  const SPECIAL = (opts && opts.specials) || LAY_SPECIAL;
   const root = h('div', { class: 'lay' });
   let sel = null; // { band, item }
   let into = 'detail';
   const snap = (n) => Math.round(n);
   const px = (n) => `${n * LAY_SCALE}px`;
-  const fieldName = (key) => (LAY_SPECIAL.find(([k]) => k === key) || [])[1] || (cols().find((c) => c.key === key) || {}).label || 'A column no longer in the report';
+  const fieldName = (key) => (SPECIAL.find(([k]) => k === key) || [])[1] || (cols().find((c) => c.key === key) || {}).label || 'A column no longer in the report';
   const page = h('div', { class: 'lay-page' });
   const props = h('div', { class: 'lay-props' });
   const place = (el, i) => {
@@ -2228,7 +2232,7 @@ function layoutEditor(L, cols, preview, restart) {
       h('h3', { class: 'builder-head' }, { text: 'Words', field: 'A field', line: 'A line', logo: 'The logo' }[i.kind]),
       i.kind === 'text' ? h('div', { class: 'field' }, h('label', {}, 'Says'), h('input', { type: 'text', maxlength: 500, 'aria-label': 'Says', value: i.text || '', oninput: (e) => { i.text = e.target.value; redrawItem(); } })) : null,
       i.kind === 'field' ? h('div', { class: 'field' }, h('label', {}, 'Shows'), h('select', { 'aria-label': 'Shows', onchange: (e) => { i.key = e.target.value; redrawItem(); } },
-        h('optgroup', { label: 'Columns' }, cols().map((c) => h('option', { value: c.key, selected: c.key === i.key }, c.label))), h('optgroup', { label: 'About the report' }, LAY_SPECIAL.map(([k, t]) => h('option', { value: k, selected: k === i.key }, t))))) : null,
+        h('optgroup', { label: (opts && opts.columnsLabel) || 'Columns' }, cols().map((c) => h('option', { value: c.key, selected: c.key === i.key }, c.label))), h('optgroup', { label: (opts && opts.specialsLabel) || 'About the report' }, SPECIAL.map(([k, t]) => h('option', { value: k, selected: k === i.key }, t))))) : null,
       i.kind === 'text' || i.kind === 'field' ? h('div', { class: 'lay-pair' }, num('size', 'Size', 5, 48),
         h('div', { class: 'field' }, h('label', {}, 'Sits'), h('select', { 'aria-label': 'Sits', onchange: (e) => { i.align = e.target.value; redrawItem(); } }, [['left', 'Left'], ['center', 'Centre'], ['right', 'Right']].map(([k, t]) => h('option', { value: k, selected: (i.align || 'left') === k }, t))))) : null,
       i.kind === 'text' || i.kind === 'field' ? h('label', { class: 'keep-check' }, h('input', { type: 'checkbox', checked: !!i.bold, onchange: (e) => { i.bold = e.target.checked; redrawItem(); } }), ' Bold') : null,
@@ -2246,7 +2250,7 @@ function layoutEditor(L, cols, preview, restart) {
   const draw = () => {
     const W = layInner(L);
     page.style.width = px(W);
-    page.replaceChildren(...LAY_BANDS.map(([key, title]) => {
+    page.replaceChildren(...BANDS.map(([key, title]) => {
       const band = (L.bands[key] ||= { height: 0, items: [] });
       const area = h('div', { class: 'lay-band' + (into === key ? ' on' : ''), 'data-band': key, onpointerdown: (e) => { if (e.target !== area) return; into = key; sel = null; draw(); } });
       area.style.height = px(band.height);
@@ -2304,13 +2308,99 @@ function layoutEditor(L, cols, preview, restart) {
     h('button', { type: 'button', class: 'mini', onclick: () => add({ kind: 'field', key: (cols()[0] || {}).key || '@title' }) }, 'Add a field'),
     h('button', { type: 'button', class: 'mini', onclick: () => add({ kind: 'line', w: layInner(L), h: 0 }) }, 'Add a line'),
     h('button', { type: 'button', class: 'mini', onclick: () => add({ kind: 'logo', w: 90, h: 36 }) }, 'Add the logo'),
-    h('select', { 'aria-label': 'Which way up the page is', onchange: (e) => { L.landscape = e.target.value === 'landscape'; LAY_BANDS.forEach(([k]) => L.bands[k].items.forEach((i) => clampItem(i, L.bands[k]))); draw(); } }, h('option', { value: 'portrait', selected: !L.landscape }, 'Upright page'), h('option', { value: 'landscape', selected: !!L.landscape }, 'Page on its side')),
+    h('select', { 'aria-label': 'Which way up the page is', onchange: (e) => { L.landscape = e.target.value === 'landscape'; BANDS.forEach(([k]) => L.bands[k].items.forEach((i) => clampItem(i, L.bands[k]))); draw(); } }, h('option', { value: 'portrait', selected: !L.landscape }, 'Upright page'), h('option', { value: 'landscape', selected: !!L.landscape }, 'Page on its side')),
     h('div', { class: 'grow' }),
-    h('button', { type: 'button', class: 'mini', onclick: restart }, 'Start again from the columns'),
+    h('button', { type: 'button', class: 'mini', onclick: restart }, (opts && opts.restartLabel) || 'Start again from the columns'),
     h('button', { type: 'button', onclick: preview }, 'Preview the page'));
   root.append(tools, h('div', { class: 'lay-main' }, h('div', { class: 'lay-scroll' }, page), props));
   draw();
   return root;
+}
+
+// Asks the server for a PDF made from what is on screen, and opens it in a new tab.
+async function openPdf(path, body) {
+  const res = await fetch('/api' + path, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', ...(state.shownCompany ? { 'X-Company': state.shownCompany } : {}) }, body: JSON.stringify(body) });
+  if (!res.ok) { let why = 'The page could not be made.'; try { why = (await res.json()).error || why; } catch { /* not JSON */ } throw new ApiError(why, res.status); }
+  const url = URL.createObjectURL(await res.blob());
+  h('a', { href: url, target: '_blank', rel: 'noopener' }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
+// ---------- the company's own page for the documents it sends
+const DOC_BANDS = [['page_header', 'Top of every page'], ['report_header', 'Before the first line, once'], ['detail', 'Each line'], ['report_footer', 'After the last line'], ['page_footer', 'Foot of every page']];
+// A page to start from, set out much like the standard one, for the company to move about.
+function docStart(doc) {
+  const L = { landscape: false, margin: 40, bands: { group_header: { height: 0, items: [] }, group_footer: { height: 0, items: [] }, report_header: { height: 0, items: [] } } };
+  const W = layInner(L);
+  const has = (k) => doc.fields.some(([key]) => key === k);
+  const t = (text, x, y, w, more) => ({ kind: 'text', text, x, y, w, h: 12, size: 9, bold: false, align: 'left', ...more });
+  const f = (key, x, y, w, more) => ({ kind: 'field', key, x, y, w, h: 12, size: 9, bold: false, align: 'left', ...more });
+  const facts = [['Date', '@doc.date'], has('@doc.due_date') ? ['Due', '@doc.due_date'] : null, has('@doc.valid_until') ? ['Valid until', '@doc.valid_until'] : null, ['Reference', '@doc.reference'], ['Currency', '@doc.currency']].filter(Boolean);
+  // Where each column of lines sits: the description takes what the figures leave.
+  const figures = doc.columns.filter((c) => c.kind !== 'text');
+  const fw = Math.min(70, Math.floor((W * 0.55) / Math.max(1, figures.length)));
+  let x = W - figures.length * fw;
+  const at = doc.columns.map((c) => { if (c.kind === 'text') return { c, x: 0, w: W - figures.length * fw - 8 }; const o = { c, x, w: fw - 6 }; x += fw; return o; });
+  L.bands.page_header = { height: 214, items: [
+    { kind: 'logo', x: 0, y: 0, w: 150, h: 48 },
+    f('@doc.title', W - 240, 2, 240, { h: 24, size: 20, bold: true, align: 'right' }),
+    f('@doc.number', W - 240, 28, 240, { size: 10, align: 'right' }),
+    f('@co.name', 0, 54, 280, { size: 8.5, bold: true }), f('@co.address', 0, 65, 280, { h: 34, size: 8.5 }),
+    f('@co.phone', W - 240, 54, 240, { size: 8.5, align: 'right' }), f('@co.email', W - 240, 65, 240, { size: 8.5, align: 'right' }), f('@co.tax_number', W - 240, 76, 240, { size: 8.5, align: 'right' }),
+    { kind: 'line', x: 0, y: 104, w: W, h: 0 },
+    t(doc.key === 'purchase_order' ? 'To' : doc.key === 'ar_invoice' ? 'Bill to' : 'For', 0, 114, 120, { size: 8.5 }),
+    f('@doc.party', 0, 126, 290, { h: 14, size: 11, bold: true }), f('@doc.address', 0, 142, 290, { h: 48, size: 9.5 }),
+    ...facts.flatMap(([label, key], i) => [t(label, W - 215, 114 + i * 14, 90, { size: 9.5 }), f(key, W - 120, 114 + i * 14, 120, { size: 9.5, bold: true, align: 'right' })]),
+    ...at.map((o) => t(o.c.label, o.x, 196, o.w, { bold: true, align: o.c.kind === 'text' ? 'left' : 'right' })),
+    { kind: 'line', x: 0, y: 211, w: W, h: 0 }] };
+  L.bands.detail = { height: 16, items: at.map((o) => f(o.c.key, o.x, 2, o.w, { align: o.c.kind === 'text' ? 'left' : 'right' })) };
+  L.bands.report_footer = { height: 170, items: [
+    { kind: 'line', x: 0, y: 4, w: W, h: 0 },
+    t('Subtotal', W - 215, 12, 90), f('@doc.subtotal', W - 120, 12, 120, { align: 'right' }),
+    t('VAT', W - 215, 26, 90), f('@doc.tax_total', W - 120, 26, 120, { align: 'right' }),
+    { kind: 'line', x: W - 215, y: 42, w: 215, h: 0 },
+    t('Total', W - 215, 47, 50, { h: 14, size: 11, bold: true }), f('@doc.currency', W - 165, 47, 40, { h: 14, size: 11, bold: true }), f('@doc.total', W - 120, 47, 120, { h: 14, size: 11, bold: true, align: 'right' }),
+    ...(has('@doc.still_to_pay') ? [f('@doc.still_to_pay', W - 215, 66, 215, { bold: true, align: 'right' })] : []),
+    f('@doc.notes', 0, 88, W, { h: 36 }),
+    ...(doc.key === 'ar_invoice' ? [f('@co.bank_details', 0, 128, W, { h: 38 })] : [])] };
+  L.bands.page_footer = { height: 28, items: [f('@co.footer', 0, 4, W - 120, { h: 22, size: 8 }), f('@page', W - 110, 4, 110, { size: 8, align: 'right' })] };
+  return L;
+}
+async function docLayoutsScreen(key) {
+  const started = renderToken;
+  if (!can('admin.read')) return notFound();
+  const { documents } = await api('GET', '/admin/document-layouts');
+  if (started !== renderToken) return;
+  const writable = can('admin.write');
+  if (!key) {
+    shell([h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, h('p', { class: 'when' }, 'Each kind of document prints on a standard page until you lay out your own. Your page is then used wherever that document is printed, emailed or downloaded.')),
+      h('div', { class: 'table-wrap' }, h('table', { 'data-menus': 'off' }, h('thead', {}, h('tr', {}, h('th', {}, 'Document'), h('th', {}, 'Prints on'), h('th', {}))),
+        h('tbody', {}, documents.map((d) => h('tr', {}, h('td', {}, d.title), h('td', {}, d.layout ? 'Your own page' : 'The standard page'), h('td', { class: 'n' }, h('a', { class: 'btn mini', href: `#/doc-layouts/${d.key}` }, d.layout ? 'Change' : writable ? 'Lay out your own' : 'Look'))))))))], { title: 'Printed documents' });
+    return;
+  }
+  const doc = documents.find((d) => d.key === key);
+  if (!doc) return notFound();
+  const own = { layout: doc.layout ? JSON.parse(JSON.stringify(doc.layout)) : null };
+  const box = h('div', {});
+  const specials = [...doc.fields, ['@page', 'Page number'], ['@date', 'Date printed']];
+  const draw = () => {
+    if (!own.layout) {
+      box.replaceChildren(h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, h('p', {}, `${doc.title} print on the standard page.`),
+        writable ? h('p', {}, h('button', { class: 'primary', type: 'button', onclick: () => { own.layout = docStart(doc); draw(); } }, 'Lay out your own page')) : null)));
+      return;
+    }
+    // Bands a document has no use for are kept empty, so the page reads the same to the server.
+    for (const k of ['group_header', 'group_footer', 'report_header']) own.layout.bands[k] ||= { height: 0, items: [] };
+    box.replaceChildren(h('div', { class: 'panel' }, h('div', { class: 'panel-body' },
+      layoutEditor(own.layout, () => doc.columns, guard(() => openPdf(`/admin/document-layouts/${doc.key}/preview.pdf`, { layout: own.layout })), () => { own.layout = docStart(doc); draw(); },
+        { bands: DOC_BANDS, specials, specialsLabel: 'About the document', columnsLabel: 'Each line', restartLabel: 'Start again from the standard look' }),
+      h('p', { class: 'when' }, 'Preview uses your newest document of this kind. A draft or pro forma always says so at the top of each page, unless you place that notice yourself.'))));
+  };
+  draw();
+  shell([box], { title: doc.title, back: '#/doc-layouts', actions: [
+    writable && doc.layout ? h('button', { class: 'danger', onclick: guard(async () => { if (!(await dialog('Go back to the standard page?', () => [h('div', {}, `Your own page for ${doc.title.toLowerCase()} is removed, and they print on the standard page again.`)], 'Use the standard page'))) return; await api('DELETE', `/admin/document-layouts/${doc.key}`); go('#/doc-layouts'); setMsg('Back on the standard page.', 'ok'); }) }, 'Use the standard page') : null,
+    writable ? h('button', { class: 'primary', onclick: guard(async () => { if (!own.layout) return; await api('PUT', `/admin/document-layouts/${doc.key}`, { layout: own.layout }); await render(); setMsg('Saved. This page is now used for every copy.', 'ok'); }) }, 'Save') : null,
+  ] });
 }
 
 // ---------- dashboards
@@ -2471,14 +2561,7 @@ async function designerScreen(id) {
   // report is taken off the page with it.
   const pageBox = h('div', {});
   const pageCols = () => d.columns.map((c) => { const col = colOf(c.key); const word = (AGGS.find(([a]) => a === (c.agg || '')) || [])[1]; return col ? { key: c.key, kind: c.agg === 'count' ? 'qty' : col.kind, label: c.agg ? `${word} ${col.label.toLowerCase()}` : col.label } : null; }).filter(Boolean);
-  const previewPage = guard(async () => {
-    const res = await fetch('/api/designer/preview.pdf', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', ...(state.shownCompany ? { 'X-Company': state.shownCompany } : {}) }, body: JSON.stringify(d) });
-    if (!res.ok) { let why = 'The page could not be made.'; try { why = (await res.json()).error || why; } catch { /* not JSON */ } throw new ApiError(why, res.status); }
-    const url = URL.createObjectURL(await res.blob());
-    const a = h('a', { href: url, target: '_blank', rel: 'noopener' });
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 60000);
-  });
+  const previewPage = guard(() => openPdf('/designer/preview.pdf', d));
   const drawPage = () => {
     if (d.layout) {
       const have = new Set(d.columns.map((c) => c.key));
@@ -4603,6 +4686,7 @@ async function render() {
     if (seg[0] === 'assistant') return await assistantScreen();
     if (seg[0] === 'designer') return await designerScreen(seg[1]);
     if (seg[0] === 'dash' && seg[1]) return await dashboardScreen(seg[1]);
+    if (seg[0] === 'doc-layouts') return await docLayoutsScreen(seg[1]);
     if (seg[0] === 'report') return reportScreen(seg[1], query);
     if (seg[0] === 'print') return await printView(seg[1], seg[2]);
     if (seg[0] === 'r') {

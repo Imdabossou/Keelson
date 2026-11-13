@@ -23,6 +23,7 @@ pub mod db;
 pub mod demo;
 pub mod depth;
 pub mod designer;
+pub mod doc_layouts;
 pub mod drafting;
 pub mod documents;
 pub mod edi;
@@ -176,6 +177,9 @@ pub fn router(state: AppState) -> Router {
         .route("/pdf/{res}/{id}", get(documents::document))
         .route("/portal/invoices/{id}/pdf", get(documents::portal_invoice))
         .route("/admin/branding", get(documents::get_branding).put(documents::put_branding))
+        .route("/admin/document-layouts", get(doc_layouts::list))
+        .route("/admin/document-layouts/{doc}", axum::routing::put(doc_layouts::put).delete(doc_layouts::remove))
+        .route("/admin/document-layouts/{doc}/preview.pdf", post(doc_layouts::preview))
         .route("/admin/branding/logo", axum::routing::put(documents::put_logo))
         .route("/workflow/{res}/{id}", get(workflow::position).post(workflow::advance))
         .route("/workflow-layout/{id}", axum::routing::put(workflow::save_layout))

@@ -448,3 +448,77 @@ async fn a_dashboard_shows_each_person_only_the_panels_their_role_allows() {
     let mut other = world(&st).await;
     assert_eq!(other.c.call("GET", &format!("/api/dashboards/{id}/data"), None).await.0, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn a_company_lays_out_its_own_invoice_and_every_copy_prints_on_it() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let inv = w.c.make("ar_invoices", json!({"party_id":w.customer,"reference":"PO-778","lines":[{"description":"Oak shelf","qty":"2","unit_price":"50"}]})).await;
+    let pdf_text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).to_string();
+    let (_, _, before) = crate::external::get_bytes(&w.c, &format!("/api/pdf/ar_invoices/{inv}")).await;
+    assert!(pdf_text(before).contains(&hex("Bill to")), "the standard page until a company makes its own");
+    let listed = w.c.get("/api/admin/document-layouts").await;
+    let kinds: Vec<&str> = listed["documents"].as_array().unwrap().iter().map(|d| d["key"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["ar_invoice", "sales_quote", "sales_order", "purchase_order"]);
+    assert!(listed["documents"][0]["layout"].is_null());
+
+    let layout = json!({"margin": 40, "bands": {
+        "page_header": {"height": 40, "items": [{"kind":"field","key":"@doc.title","x":0,"y":0,"w":200,"h":20,"size":16,"bold":true}, {"kind":"field","key":"@doc.number","x":300,"y":0,"w":200,"h":14,"align":"right"}, {"kind":"text","text":"Our own heading","x":0,"y":24,"w":200,"h":12}]},
+        "report_header": {"height": 70, "items": [{"kind":"field","key":"@doc.party","x":0,"y":0,"w":250,"h":14,"bold":true}, {"kind":"field","key":"@doc.reference","x":300,"y":0,"w":200,"h":12,"align":"right"}]},
+        "detail": {"height": 16, "items": [{"kind":"field","key":"description","x":0,"y":2,"w":250,"h":12}, {"kind":"field","key":"qty","x":260,"y":2,"w":60,"h":12,"align":"right"}, {"kind":"field","key":"amount","x":400,"y":2,"w":100,"h":12,"align":"right"}]},
+        "report_footer": {"height": 30, "items": [{"kind":"field","key":"@doc.total","x":400,"y":6,"w":100,"h":14,"align":"right","bold":true}]},
+        "page_footer": {"height": 16, "items": [{"kind":"field","key":"@page","x":0,"y":2,"w":200,"h":12}]}}});
+    let (s, m) = w.c.call("PUT", "/api/admin/document-layouts/ar_invoice", Some(json!({"layout":layout}))).await;
+    assert_eq!(s, StatusCode::OK, "{m}");
+    let (s, _, bytes) = crate::external::get_bytes(&w.c, &format!("/api/pdf/ar_invoices/{inv}")).await;
+    assert_eq!(s, StatusCode::OK);
+    let text = pdf_text(bytes);
+    for want in ["Our own heading", "Invoice", "Customer One", "PO-778", "Oak shelf", "100.00", "Page 1 of 1"] {
+        assert!(text.contains(&hex(want)), "the company's page says {want}");
+    }
+    assert!(!text.contains(&hex("Bill to")), "and the standard page is gone");
+    assert!(text.contains(&hex("DRAFT: this document has not been issued.")), "a draft still says it is one, though the design gave that no place");
+    // Released, the notice goes. The pro forma of a draft says what it is on the company's page too.
+    let draft2 = w.c.make("ar_invoices", json!({"party_id":w.customer,"lines":[{"description":"Pine shelf","qty":"1","unit_price":"30"}]})).await;
+    let (_, _, pf) = crate::external::get_bytes(&w.c, &format!("/api/pdf/pro-forma/{draft2}")).await;
+    let pf = pdf_text(pf);
+    assert!(pf.contains(&hex("Pro forma invoice")) && pf.contains(&hex("This is not a tax invoice")), "a pro forma");
+    w.c.act("ar_invoices", &inv, "release", json!({})).await;
+    let (_, _, bytes) = crate::external::get_bytes(&w.c, &format!("/api/pdf/ar_invoices/{inv}")).await;
+    assert!(!pdf_text(bytes).contains(&hex("DRAFT")));
+    // One kind of document's page leaves the others as they were.
+    let so = w.c.make("sales_orders", json!({"party_id":w.customer,"lines":[{"item_id":w.service,"qty":"1","unit_price":"20"}]})).await;
+    let (_, _, order) = crate::external::get_bytes(&w.c, &format!("/api/pdf/sales_orders/{so}")).await;
+    assert!(!pdf_text(order).contains(&hex("Our own heading")));
+    let mut order_layout = layout.clone();
+    order_layout["bands"]["report_header"]["items"][1]["key"] = json!("@doc.valid_until");
+    assert_ne!(w.c.call("PUT", "/api/admin/document-layouts/sales_order", Some(json!({"layout":order_layout.clone()}))).await.0, StatusCode::OK, "an order has no valid-until date to show");
+    assert_eq!(w.c.call("PUT", "/api/admin/document-layouts/sales_quote", Some(json!({"layout":order_layout}))).await.0, StatusCode::OK);
+    let (_, _, order) = crate::external::get_bytes(&w.c, &format!("/api/pdf/sales_orders/{so}")).await;
+    assert!(!pdf_text(order).contains(&hex("Our own heading")), "a quotation's page isn't an order's");
+    // A page can only show what that document has, and only an administrator can change one.
+    for (band, item) in [("detail", json!({"kind":"field","key":"cost","x":0,"y":0,"w":50,"h":10})), ("page_header", json!({"kind":"field","key":"@doc.iban","x":0,"y":0,"w":50,"h":10})),
+        ("page_header", json!({"kind":"field","key":"@users.password_hash","x":0,"y":0,"w":50,"h":10})), ("detail", json!({"kind":"image","x":0,"y":0,"w":50,"h":10}))] {
+        let mut bad = layout.clone();
+        bad["bands"][band]["items"].as_array_mut().unwrap().push(item.clone());
+        assert_eq!(w.c.call("PUT", "/api/admin/document-layouts/ar_invoice", Some(json!({"layout":bad.clone()}))).await.0, StatusCode::UNPROCESSABLE_ENTITY, "{item}");
+        assert_eq!(w.c.call("POST", "/api/admin/document-layouts/ar_invoice/preview.pdf", Some(json!({"layout":bad}))).await.0, StatusCode::UNPROCESSABLE_ENTITY, "{item}");
+    }
+    assert_eq!(w.c.call("PUT", "/api/admin/document-layouts/payslip", Some(json!({"layout":layout.clone()}))).await.0, StatusCode::NOT_FOUND);
+    let (mut seller, _) = join(&st, &mut w.c, "Sales").await;
+    assert_eq!(seller.call("PUT", "/api/admin/document-layouts/ar_invoice", Some(json!({"layout":layout.clone()}))).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(seller.call("DELETE", "/api/admin/document-layouts/ar_invoice", None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(seller.call("GET", "/api/admin/document-layouts", None).await.0, StatusCode::FORBIDDEN);
+    // Looked at before it is saved, with the newest real invoice.
+    assert_eq!(w.c.call("POST", "/api/admin/document-layouts/ar_invoice/preview.pdf", Some(json!({"layout":layout.clone()}))).await.0, StatusCode::OK);
+    assert_eq!(w.c.call("POST", "/api/admin/document-layouts/purchase_order/preview.pdf", Some(json!({"layout":layout.clone()}))).await.0, StatusCode::UNPROCESSABLE_ENTITY, "nothing to show it with yet");
+    // Another company still prints on the standard page.
+    let mut other = world(&st).await;
+    let theirs = other.c.make("ar_invoices", json!({"party_id":other.customer,"lines":[{"description":"x","qty":"1","unit_price":"1"}]})).await;
+    let (_, _, bytes) = crate::external::get_bytes(&other.c, &format!("/api/pdf/ar_invoices/{theirs}")).await;
+    assert!(pdf_text(bytes).contains(&hex("Bill to")));
+    // And taking the layout away puts the standard page back.
+    assert_eq!(w.c.call("DELETE", "/api/admin/document-layouts/ar_invoice", None).await.0, StatusCode::OK);
+    let (_, _, bytes) = crate::external::get_bytes(&w.c, &format!("/api/pdf/ar_invoices/{inv}")).await;
+    assert!(pdf_text(bytes).contains(&hex("Bill to")));
+}
