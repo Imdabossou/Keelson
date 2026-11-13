@@ -1,4 +1,5 @@
 //! The papers a business sends: invoices, statements, orders, delivery notes, payslips and overdue letters, with its own branding.
+use crate::doc_layouts::Of;
 use crate::AppState;
 use crate::crud;
 use crate::ctx::Ctx;
@@ -294,7 +295,7 @@ async fn invoice_sheet(c: &mut PgConnection, tenant: Uuid, id: Uuid, pro_forma: 
     };
     // A company that has laid out its own invoice prints on that, wherever the invoice is asked for.
     if ar && let Some(l) = crate::doc_layouts::saved(c, "ar_invoice").await? {
-        return crate::doc_layouts::render(c, tenant, "ar_invoice", id, &l, pro_forma).await;
+        return crate::doc_layouts::render(c, tenant, "ar_invoice", if pro_forma { Of::ProForma(id) } else { Of::Record(id) }, &l).await;
     }
     let number: String = h.get("number");
     let mut s = Sheet::new(brand, title, &number);
@@ -363,7 +364,7 @@ async fn order_pdf(c: &mut PgConnection, tenant: Uuid, id: Uuid, sales: bool) ->
     let title = if !sales { "Purchase order" } else if h.get::<String, _>("kind") == "quote" { "Quotation" } else { "Order confirmation" };
     let doc = if !sales { "purchase_order" } else if h.get::<String, _>("kind") == "quote" { "sales_quote" } else { "sales_order" };
     if let Some(l) = crate::doc_layouts::saved(c, doc).await? {
-        return crate::doc_layouts::render(c, tenant, doc, id, &l, false).await;
+        return crate::doc_layouts::render(c, tenant, doc, Of::Record(id), &l).await;
     }
     let number: String = h.get("number");
     let mut s = Sheet::new(brand, title, &number);
@@ -483,6 +484,10 @@ async fn shipment_pdf(c: &mut PgConnection, tenant: Uuid, id: Uuid) -> Result<(S
     let brand = branding(c, tenant).await?;
     let number: String = h.get("number");
     let picking = h.get::<String, _>("status") == "draft";
+    // A pick list is the warehouse's own working paper: only the note that goes with the goods is the company's to lay out.
+    if !picking && let Some(l) = crate::doc_layouts::saved(c, "delivery_note").await? {
+        return crate::doc_layouts::render(c, tenant, "delivery_note", Of::Record(id), &l).await;
+    }
     let mut s = Sheet::new(brand, if picking { "Pick list" } else { "Delivery note" }, &number);
     let mut facts = vec![("Date".to_string(), fmt_date(h.get("date"))), ("From".to_string(), h.get::<String, _>("warehouse"))];
     if let Some(r) = h.get::<Option<String>, _>("reference").filter(|r| !r.is_empty()) {
@@ -541,6 +546,9 @@ async fn shipment_pdf(c: &mut PgConnection, tenant: Uuid, id: Uuid) -> Result<(S
 /// Everything on a customer's account over a period, with what is owed by age.
 pub async fn statement_pdf(c: &mut PgConnection, ctx: &Ctx, party: Uuid, from: NaiveDate, to: NaiveDate) -> Result<(String, Vec<u8>)> {
     let p = sqlx::query("select code, name, address from business_accounts where id = $1 and is_customer").bind(party).fetch_one(&mut *c).await?;
+    if let Some(l) = crate::doc_layouts::saved(c, "statement").await? {
+        return crate::doc_layouts::render(c, ctx.tenant_id, "statement", Of::Statement { party, from, to }, &l).await;
+    }
     let mut q = HashMap::new();
     q.insert("party_id".to_string(), party.to_string());
     q.insert("from".to_string(), from.to_string());
@@ -577,6 +585,11 @@ pub async fn statement_pdf(c: &mut PgConnection, ctx: &Ctx, party: Uuid, from: N
     Ok((format!("statement-{code}.pdf"), s.done()))
 }
 
+pub const REMINDER_SUBJECT: &str = "Overdue account";
+pub const REMINDER_BODY: &str = "These invoices are overdue. Please pay them now.";
+/// The invoices a reminder lists: what a customer ($1) owed and was late with on the letter's date ($2).
+pub const REMINDER_INVOICES: &str = "select number, date, due_date, currency, open_balance, ks_dp(currency) as dp from invoices where side = 'ar' and party_id = $1 and status = 'released' and doc_type = 'invoice' and open_balance > 0 and due_date < $2 order by due_date";
+
 /// A letter about overdue invoices, using the words set for its level.
 pub async fn dunning_pdf(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<(String, String, String, Vec<u8>)> {
     let l = sqlx::query(
@@ -591,8 +604,12 @@ pub async fn dunning_pdf(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<(S
     let brand = branding(c, ctx.tenant_id).await?;
     let bank = brand.bank_details.clone();
     let number: String = l.get("number");
-    let subject = l.get::<Option<String>, _>("subject").unwrap_or_else(|| "Overdue account".into());
-    let body = l.get::<Option<String>, _>("body").unwrap_or_else(|| "These invoices are overdue. Please pay them now.".into());
+    let subject = l.get::<Option<String>, _>("subject").unwrap_or_else(|| REMINDER_SUBJECT.into());
+    let body = l.get::<Option<String>, _>("body").unwrap_or_else(|| REMINDER_BODY.into());
+    if let Some(own) = crate::doc_layouts::saved(c, "reminder_letter").await? {
+        let (file, bytes) = crate::doc_layouts::render(c, ctx.tenant_id, "reminder_letter", Of::Record(id), &own).await?;
+        return Ok((file, subject, body, bytes));
+    }
     let name: String = l.get("name");
     let mut s = Sheet::new(brand, "Reminder", &number);
     s.parties("To", &name, l.get::<Option<String>, _>("address").as_deref(), &[("Date".to_string(), fmt_date(date))]);
@@ -605,7 +622,7 @@ pub async fn dunning_pdf(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<(S
         Col { label: "Owed", x: 400.0, width: 155.0, right: true },
     ];
     s.table_head(&cols);
-    let rows = sqlx::query("select number, date, due_date, currency, open_balance, ks_dp(currency) as dp from invoices where side = 'ar' and party_id = $1 and status = 'released' and doc_type = 'invoice' and open_balance > 0 and due_date < $2 order by due_date").bind(party).bind(date).fetch_all(&mut *c).await?;
+    let rows = sqlx::query(REMINDER_INVOICES).bind(party).bind(date).fetch_all(&mut *c).await?;
     for r in &rows {
         let due: NaiveDate = r.get("due_date");
         let dp = r.get::<i32, _>("dp") as u32;

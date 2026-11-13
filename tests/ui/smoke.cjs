@@ -859,12 +859,25 @@ async function act(page, label, { dialog = false } = {}) {
   // A company lays out its own invoice, and the invoice then prints on it; taking it away puts the standard page back.
   await page.goto(BASE + '/#/doc-layouts');
   await page.waitForSelector('.content table tbody tr');
-  assert.strictEqual(await page.locator('.content table tbody tr').count(), 4);
+  assert.strictEqual(await page.locator('.content table tbody tr').count(), 7);
+  // The page each kind starts from is one the server will take, and long descriptions are set to grow.
+  for (const kind of ['delivery_note', 'statement', 'reminder_letter']) {
+    await page.goto(BASE + `/#/doc-layouts/${kind}`);
+    await page.getByRole('button', { name: 'Lay out your own page' }).click();
+    await page.waitForSelector('.lay-page .lay-item');
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await page.waitForFunction(() => document.getElementById('msg').textContent.includes('Saved'));
+    assert.strictEqual(await page.evaluate((k) => fetch(`/api/admin/document-layouts/${k}`, { method: 'DELETE', headers: { 'X-Requested-With': 'fetch' } }).then((r) => r.status), kind), 200);
+  }
+  await page.goto(BASE + '/#/doc-layouts');
+  await page.waitForSelector('.content table tbody tr');
   await page.locator('.content table tbody tr', { hasText: 'Invoices and credit notes' }).locator('a').click();
   await page.getByRole('button', { name: 'Lay out your own page' }).click();
   await page.waitForSelector('.lay-page .lay-item');
   assert.deepStrictEqual(await page.locator('.lay-band-head span').allInnerTexts(), ['Top of every page', 'Before the first line, once', 'Each line', 'After the last line', 'Foot of every page']);
   assert.ok(await page.locator('.lay-item', { hasText: '[Customer]' }).count() >= 1 && await page.locator('.lay-item', { hasText: '[Total]' }).count() >= 1, 'it starts from the standard look, to be moved about');
+  await page.locator('.lay-band[data-band="detail"] .lay-item', { hasText: '[Description]' }).click();
+  assert.ok(await page.locator('.lay-props label', { hasText: 'Grows to fit long words' }).locator('input').isChecked(), 'a long description takes the lines it needs');
   await page.locator('.lay-band[data-band="report_header"]').evaluate((b) => b.previousElementSibling.querySelector('input').focus());
   await page.keyboard.press('Control+A');
   await page.keyboard.type('20');
