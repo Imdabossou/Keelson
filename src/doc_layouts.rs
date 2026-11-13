@@ -1,5 +1,5 @@
 //! A company's own page for the documents it sends: invoices and credit notes, quotations, order confirmations,
-//! purchase orders, delivery notes, statements, reminder letters, remittance advice, receipts and payslips. The page is laid out in the browser with the same bands and boxes as a report's, and drawn by
+//! purchase orders, delivery notes, statements, reminder letters, remittance advice, receipts, payslips and pension letters. The page is laid out in the browser with the same bands and boxes as a report's, and drawn by
 //! the same code. Without a layout of its own, a document prints on the standard page as before.
 use crate::AppState;
 use crate::ctx::Ctx;
@@ -27,6 +27,7 @@ pub const DOCS: &[(&str, &str, &str)] = &[
     ("remittance", "Remittance advice", "ap_payments"),
     ("receipt", "Customer receipts", "ar_payments"),
     ("payslip", "Payslips", "pay_runs"),
+    ("pension_letter", "Pension letters", "pension_letters"),
 ];
 
 /// Which one to print.
@@ -47,6 +48,8 @@ fn line_fields(doc: &str) -> Vec<(&'static str, &'static str, bool)> {
             return vec![("number", "Invoice", false), ("reference", if doc == "receipt" { "Customer's reference" } else { "Vendor's invoice number" }, false), ("date", "Date", false), ("total", "Invoice total", true), ("discount", "Discount", true), ("paid", "Paid", true)];
         }
         "payslip" => return vec![("description", "Item", false), ("amount", "Amount", true)],
+        // A letter has no lines: everything it says is in its words.
+        "pension_letter" => return vec![],
         "reminder_letter" => return vec![("number", "Invoice", false), ("date", "Date", false), ("due_date", "Was due", false), ("days_late", "Days late", true), ("owed", "Owed", true)],
         _ => {}
     }
@@ -72,6 +75,7 @@ fn doc_fields(doc: &str) -> Vec<(&'static str, &'static str)> {
             ("doc.address", if doc == "receipt" { "Customer's address" } else { "Vendor's address" }), ("doc.total", if doc == "receipt" { "Amount received" } else { "Amount paid" }),
             ("doc.unapplied", "Not yet set against an invoice"), ("doc.notice", "Notice that it was reversed"),
         ]),
+        "pension_letter" => v.extend([("doc.date", "Date"), ("doc.party", "Employee"), ("doc.address", "Employee's address"), ("doc.subject", "Heading of the letter"), ("doc.body", "Words of the letter")]),
         "payslip" => v.extend([
             ("doc.date", "Pay date"), ("doc.period", "Period"), ("doc.party", "Employee"), ("doc.address", "Employee's address"), ("doc.employee_code", "Employee code"), ("doc.tax_code", "Tax code"),
             ("doc.ni_number", "NI number"), ("doc.gross", "Gross pay"), ("doc.total", "Net pay"), ("doc.employer_paid", "What the employer paid on top"),
@@ -95,7 +99,7 @@ fn doc_fields(doc: &str) -> Vec<(&'static str, &'static str)> {
         }
     }
     v.extend([("co.name", "Company name"), ("co.address", "Company address"), ("co.phone", "Company phone"), ("co.email", "Company email"), ("co.tax_number", "VAT number")]);
-    if !matches!(doc, "delivery_note" | "remittance" | "receipt" | "payslip") {
+    if !matches!(doc, "delivery_note" | "remittance" | "receipt" | "payslip" | "pension_letter") {
         v.push(("co.bank_details", "How to pay"));
     }
     v.push(("co.footer", "Company footer"));
@@ -265,6 +269,17 @@ async fn data(c: &mut PgConnection, tenant: Uuid, doc: &str, of: Of) -> Result<V
                 json!({"c0": l.get::<String, _>("sku"), "c1": l.get::<String, _>("name"), "c2": place.join(", "), "c3": l.get::<Decimal, _>("qty").normalize().to_string()})
             })
             .collect();
+    } else if doc == "pension_letter" {
+        let p = crate::documents::pension_letter(c, tenant, id).await?;
+        title = crate::documents::PENSION_TITLE.to_string();
+        number = p.reference.clone();
+        notice = String::new();
+        put("doc.date", fmt_date(p.date));
+        put("doc.party", p.name.clone());
+        put("doc.address", text(p.address.clone()));
+        put("doc.subject", crate::documents::PENSION_HEADING.to_string());
+        put("doc.body", p.body.clone());
+        rows = vec![];
     } else if doc == "remittance" || doc == "receipt" {
         let p = crate::documents::payment_sheet(c, id).await?;
         if p.ar != (doc == "receipt") {
@@ -406,6 +421,7 @@ pub async fn render(c: &mut PgConnection, tenant: Uuid, doc: &str, of: Of, l: &L
     let name = match doc {
         "statement" => format!("statement-{number}.pdf"),
         "payslip" => format!("payslips-{number}.pdf"),
+        "pension_letter" => format!("pension-{number}.pdf"),
         _ => format!("{number}.pdf"),
     };
     Ok((name, crate::layout::to_pdf_many(&placed, &srcs, brand.logo.as_deref().and_then(crate::pdf::read_jpeg))))
@@ -470,6 +486,7 @@ pub async fn preview(ctx: Ctx, State(st): State<AppState>, Path(doc): Path<Strin
         "statement" => "select party_id from invoices where side = 'ar' and status = 'released' order by date desc, number desc limit 1",
         "remittance" => "select id from payments where side = 'ap' and status = 'released' order by date desc, number desc limit 1",
         "receipt" => "select id from payments where side = 'ar' and status = 'released' order by date desc, number desc limit 1",
+        "pension_letter" => "select id from pension_letters order by date desc, created_at desc limit 1",
         "payslip" => "select id from pay_runs where status <> 'draft' order by pay_date desc, number desc limit 1",
         _ => "select id from dunning_letters order by date desc, number desc limit 1",
     };

@@ -237,6 +237,10 @@ pub async fn seed(state: &AppState, email: &str, password: &str) -> Result<()> {
         {"account_id":a("6400"),"description":"Train to Chapel library","amount":"64.50","tax_code_id":std,"project_id":proj},
         {"account_id":a("6400"),"description":"Parking","amount":"12"}]})).await?;
     act(c, &ctx, "expense_claims", claim, "release", Value::Null).await?;
+    // A statement from the landlord to check: this month's rent as billed, and a charge that never arrived as a bill.
+    mk(c, &ctx, "vendor_statements", json!({"party_id":rent_vendor,"date":today,"closing_balance":"3350","lines":[
+        {"reference":format!("Rent {}", month_start(today, 0).format("%b %Y")),"date":month_start(today, 0),"amount":"3200"},
+        {"reference":"Service charge Q4","date":today,"amount":"150"}]})).await?;
     let sub = mk(c, &ctx, "ap_bills", json!({"party_id":vend[2],"date":today,"reference":"Workshop software","lines":[{"description":"Workshop software","qty":"1","unit_price":"79","account_id":a("6300"),"tax_code_id":std}]})).await?;
     act(c, &ctx, "ap_bills", sub, "make_recurring", json!({"name":"Workshop software","frequency":"monthly","next_date":month_start(today, 0) + Duration::days(31),"auto_release":false})).await?;
     mk(c, &ctx, "bank_rules", json!({"match_text":"bank charge","account_id":a("6900"),"description":"Bank charges"})).await?;

@@ -2352,10 +2352,10 @@ function docStart(doc) {
     if (c.kind === 'text') { const w = Math.floor((left * weight(c)) / share); const o = { c, x: wx, w: w - 8 }; wx += w; return o; }
     const o = { c, x, w: fw - 6 }; x += fw; return o;
   });
-  const heads = (y) => [...at.map((o) => t(o.c.label, o.x, y, o.w, { bold: true, align: o.c.kind === 'text' ? 'left' : 'right' })), { kind: 'line', x: 0, y: y + 15, w: W, h: 0 }];
+  const heads = (y) => !at.length ? [] : [...at.map((o) => t(o.c.label, o.x, y, o.w, { bold: true, align: o.c.kind === 'text' ? 'left' : 'right' })), { kind: 'line', x: 0, y: y + 15, w: W, h: 0 }];
   // A letter says its piece before the list, so the headings over the list come after the words, once.
   const letter = has('@doc.body');
-  const to = { purchase_order: 'To', reminder_letter: 'To', ar_invoice: 'Bill to', delivery_note: 'Deliver to', statement: 'Account', remittance: 'Paid to', receipt: 'Received from', payslip: 'Employee' }[doc.key] || 'For';
+  const to = { purchase_order: 'To', reminder_letter: 'To', pension_letter: 'To', ar_invoice: 'Bill to', delivery_note: 'Deliver to', statement: 'Account', remittance: 'Paid to', receipt: 'Received from', payslip: 'Employee' }[doc.key] || 'For';
   L.bands.page_header = { height: letter ? 196 : 214, items: [
     { kind: 'logo', x: 0, y: 0, w: 150, h: 48 },
     f('@doc.title', W - 240, 2, 240, { h: 24, size: 20, bold: true, align: 'right' }),
@@ -2369,8 +2369,8 @@ function docStart(doc) {
     ...(letter ? [] : heads(196))] };
   if (letter) L.bands.report_header = { height: 72, items: [f('@doc.subject', 0, 0, W, { h: 14, size: 11, bold: true }), f('@doc.body', 0, 20, W, { h: 24, size: 9.5, grow: true }), ...heads(54)] };
   // A long description takes the lines it needs and the row gets taller for it.
-  L.bands.detail = { height: 16, items: at.map((o) => f(o.c.key, o.x, 2, o.w, { align: o.c.kind === 'text' ? 'left' : 'right', ...(o.c.key === 'description' || o.c.key === 'place' ? { grow: true } : {}) })) };
-  const foot = [{ kind: 'line', x: 0, y: 4, w: W, h: 0 }];
+  L.bands.detail = { height: at.length ? 16 : 0, items: at.map((o) => f(o.c.key, o.x, 2, o.w, { align: o.c.kind === 'text' ? 'left' : 'right', ...(o.c.key === 'description' || o.c.key === 'place' ? { grow: true } : {}) })) };
+  const foot = at.length ? [{ kind: 'line', x: 0, y: 4, w: W, h: 0 }] : [];
   let y = 12;
   if (has('@doc.subtotal')) {
     foot.push(t('Subtotal', W - 215, 12, 90), f('@doc.subtotal', W - 120, 12, 120, { align: 'right' }), t('VAT', W - 215, 26, 90), f('@doc.tax_total', W - 120, 26, 120, { align: 'right' }), { kind: 'line', x: W - 215, y: 42, w: 215, h: 0 },
@@ -2419,7 +2419,7 @@ async function docLayoutsScreen(key) {
     box.replaceChildren(h('div', { class: 'panel' }, h('div', { class: 'panel-body' },
       layoutEditor(own.layout, () => doc.columns, guard(() => openPdf(`/admin/document-layouts/${doc.key}/preview.pdf`, { layout: own.layout })), () => { own.layout = docStart(doc); draw(); },
         { bands: DOC_BANDS, specials, specialsLabel: 'About the document', columnsLabel: 'Each line', restartLabel: 'Start again from the standard look' }),
-      h('p', { class: 'when' }, ['remittance', 'receipt'].includes(doc.key) ? 'Preview uses your newest released payment. A payment that was reversed always says so at the top of each page, unless you place that notice yourself.' : doc.key === 'payslip' ? 'Preview uses your newest released pay run, with a page for each person in it.' : doc.key === 'statement' ? 'Preview shows the last three months for the customer you invoiced most recently.' : doc.key === 'delivery_note' ? 'Preview uses your newest shipment. A shipment still being picked prints as a pick list on the standard page; your page is used once it has shipped.' : 'Preview uses your newest document of this kind. A draft or pro forma always says so at the top of each page, unless you place that notice yourself.'))));
+      h('p', { class: 'when' }, ['remittance', 'receipt'].includes(doc.key) ? 'Preview uses your newest released payment. A payment that was reversed always says so at the top of each page, unless you place that notice yourself.' : doc.key === 'pension_letter' ? 'Preview uses your newest pension letter. What the letter says is set by the pension rules and stays the same on any page; add words of your own around it.' : doc.key === 'payslip' ? 'Preview uses your newest released pay run, with a page for each person in it.' : doc.key === 'statement' ? 'Preview shows the last three months for the customer you invoiced most recently.' : doc.key === 'delivery_note' ? 'Preview uses your newest shipment. A shipment still being picked prints as a pick list on the standard page; your page is used once it has shipped.' : 'Preview uses your newest document of this kind. A draft or pro forma always says so at the top of each page, unless you place that notice yourself.'))));
   };
   draw();
   shell([box], { title: doc.title, back: '#/doc-layouts', actions: [

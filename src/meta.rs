@@ -1317,13 +1317,35 @@ fn all() -> Vec<Res> {
             fixed: true,
             fields: vec![rf("party_id", "Vendor", "vendors").ro(), rf("invoice_id", "Bill", "ap_bills").ro(), money("amount", "Pay").req(), money("discount", "Discount taken").ro()],
         }),
-        actions: vec![act("release", "Release", &["draft"], "ap.post").primary().confirm("Pay these bills? A payment is recorded for each vendor.")],
+        actions: vec![
+            act("release", "Release", &["draft"], "ap.post").primary().confirm("Pay these bills? A payment is recorded for each vendor."),
+            act("email_remittances", "Email remittance advice", &["released"], "ap.post").confirm("Email each vendor in this run a remittance advice showing which bills were paid?"),
+        ],
         collection_actions: vec![act("propose", "Propose a run", &[], "ap.post").params(vec![
             rf("bank_account_id", "Pay from", "bank_accounts").req(),
             date("date", "Pay date").req().def("today"),
             date("through", "Due by").req().def("today"),
         ])],
         ..base("payment_runs", "Payment runs", "Payment run", "ap", "payment_runs", "number", "date desc, number desc")
+    });
+    v.push(Res {
+        search: vec!["notes"],
+        links: vec![Link { label: "Check against our books", path: "#/report/vendor_statement_check?statement_id={id}", when: vec![""] }],
+        fields: vec![
+            rf("party_id", "Vendor", "vendors").req().ls(),
+            date("date", "Statement date").req().def("today").ls(),
+            money("closing_balance", "Balance the statement shows").ls(),
+            text("notes", "Notes").ls(),
+        ],
+        lines: Some(Lines {
+            table: "vendor_statement_lines",
+            fk: "statement_id",
+            show_when: None,
+            title: "What the statement lists as unpaid. Enter credits as minus amounts",
+            fixed: false,
+            fields: vec![text("reference", "Their invoice number").req(), date("date", "Date"), money("amount", "Amount they say is owed").req()],
+        }),
+        ..base("vendor_statements", "Vendor statements", "Vendor statement", "ap", "vendor_statements", "date::text", "date desc, created_at desc")
     });
     // ---------- Cash
     v.push(master(
@@ -3539,6 +3561,7 @@ pub static REPORTS: LazyLock<Vec<Report>> = LazyLock::new(|| {
             p
         }),
         rep("ap_aging", "Payables aging", "ap", asof()),
+        rep("vendor_statement_check", "Vendor statement check", "ap", vec![rf("statement_id", "Vendor statement", "vendor_statements").req()]),
         rep("bank_reconciliation", "Bank reconciliation", "cash", vec![rf("bank_account_id", "Bank account", "bank_accounts").req(), date("as_of", "As of").req().def("today")]),
         rep("stock_valuation", "Stock valuation", "inventory", vec![]),
         rep("stock_on_date", "Stock on a past date", "inventory", asof()),

@@ -859,9 +859,9 @@ async function act(page, label, { dialog = false } = {}) {
   // A company lays out its own invoice, and the invoice then prints on it; taking it away puts the standard page back.
   await page.goto(BASE + '/#/doc-layouts');
   await page.locator('.content table tbody tr', { hasText: 'Invoices and credit notes' }).waitFor();
-  assert.strictEqual(await page.locator('.content table tbody tr').count(), 10);
+  assert.strictEqual(await page.locator('.content table tbody tr').count(), 11);
   // The page each kind starts from is one the server will take, and long descriptions are set to grow.
-  for (const kind of ['delivery_note', 'statement', 'reminder_letter', 'remittance', 'receipt', 'payslip']) {
+  for (const kind of ['delivery_note', 'statement', 'reminder_letter', 'remittance', 'receipt', 'payslip', 'pension_letter']) {
     await page.goto(BASE + `/#/doc-layouts/${kind}`);
     await page.getByRole('button', { name: 'Lay out your own page' }).click();
     await page.waitForSelector('.lay-page .lay-item');
@@ -893,6 +893,15 @@ async function act(page, label, { dialog = false } = {}) {
   await page.locator('dialog button[type=submit]').click();
   await page.waitForFunction(() => location.hash === '#/doc-layouts');
   assert.ok(!(await pdfSays('Thank you for your order')) && await pdfSays('Bill to'), 'and on the standard page again once that is taken away');
+  // A vendor's statement is set against the bills on the books, from the statement itself.
+  const aStatement = await page.evaluate(() => fetch('/api/r/vendor_statements?limit=1').then((r) => r.json()).then((d) => d.rows[0].id));
+  await page.goto(BASE + `/#/r/vendor_statements/${aStatement}`);
+  const check = page.locator('a.btn', { hasText: 'Check against our books' });
+  await check.waitFor();
+  assert.ok((await check.getAttribute('href')).includes(`#/report/vendor_statement_check?statement_id=${aStatement}`));
+  await page.goto(BASE + `/#/report/vendor_statement_check?statement_id=${aStatement}`);
+  await page.locator('.content td', { hasText: 'Not on our books' }).first().waitFor();
+  assert.ok((await page.locator('.content').innerText()).includes('Paid or settled on our books'), 'what was paid and what never arrived are told apart');
   // The monitor opens, and a role can be narrowed screen by screen.
   await page.goto(BASE + '/#/system');
   await page.waitForSelector('text=Signed in');
