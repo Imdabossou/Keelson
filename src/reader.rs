@@ -130,6 +130,10 @@ fn statement_answer(s: &Statement, vendor: Option<(Uuid, String, Option<String>,
     if !s.lines.is_empty() {
         note("lines", "Invoices and credits listed", format!("{}, adding up to {total}", s.lines.len()));
     }
+    let blank = s.lines.iter().filter(|l| l.0.is_empty()).count();
+    if blank > 0 {
+        note("blank", "Rows with no invoice number", format!("{blank}. The number is left blank on those lines: fill it in from the document"));
+    }
     if let Some(b) = s.brought_forward {
         note("brought_forward", "Balance brought forward", format!("{b}, not itemised on the statement, so not in the lines"));
     }
@@ -308,7 +312,7 @@ fn kind(bytes: &[u8]) -> Option<&'static str> {
 pub async fn text_of(bytes: &[u8], table: bool) -> Result<(String, bool)> {
     // A table is read with its spacing kept, so each figure stays under its heading, and further into the document.
     let ocr: &[&str] = if table { &["-l", "eng", "--psm", "6", "-c", "preserve_interword_spaces=1"] } else { &["-l", "eng", "--psm", "4"] };
-    let (pages, scans) = if table { ("10", "4") } else { ("3", "2") };
+    let (pages, scans) = ("10", "4");
     let Some(ext) = kind(bytes) else { return rule("That isn't a PDF or a picture the reader knows. Use a PDF, JPEG, PNG, TIFF or WebP.") };
     let _turn = READERS.acquire().await.map_err(|e| AppError::Internal(e.into()))?;
     let dir = std::env::temp_dir().join(format!("keelson-read-{}", Uuid::new_v4()));
@@ -412,6 +416,7 @@ pub async fn read_bill(ctx: Ctx, State(st): State<AppState>, Path(name): Path<St
         .await?,
         None => None,
     };
+    let codes: Vec<(Uuid, String, Decimal)> = sqlx::query_as("select id, code || ' ' || name, rate from tax_codes where active order by code").fetch_all(&mut *tx).await?;
     let mut tax_code: Option<(Uuid, String)> = last.as_ref().and_then(|l| Some((l.get::<Option<Uuid>, _>("tax_code_id")?, l.get::<Option<String>, _>("tax")?)));
     let rate_fits = |code_rate: Decimal| f.rate.is_some_and(|r| (r - code_rate).abs() <= Decimal::new(5, 1));
     if f.rate.is_some() {
@@ -420,8 +425,7 @@ pub async fn read_bill(ctx: Ctx, State(st): State<AppState>, Path(name): Path<St
             None => None,
         };
         if !last_rate.is_some_and(rate_fits) {
-            let codes = sqlx::query("select id, code || ' ' || name as label, rate from tax_codes where active order by code").fetch_all(&mut *tx).await?;
-            tax_code = codes.iter().find(|c| rate_fits(c.get("rate"))).map(|c| (c.get("id"), c.get("label")));
+            tax_code = codes.iter().find(|c| rate_fits(c.2)).map(|c| (c.0, c.1.clone()));
         }
     }
     let currency = f.currency.clone().or_else(|| vendor.as_ref().and_then(|v| v.2.clone()));
@@ -453,22 +457,41 @@ pub async fn read_bill(ctx: Ctx, State(st): State<AppState>, Path(name): Path<St
         header.insert("currency__label".into(), json!(c));
     }
     let net = f.net.or(f.total.filter(|_| f.tax.is_none()));
-    let mut line = serde_json::Map::new();
-    if let Some(n) = net {
-        line.insert("description".into(), json!(match &f.number { Some(no) => format!("As on their bill {no}"), None => "As on their bill".to_string() }));
-        line.insert("qty".into(), json!("1"));
-        line.insert("unit_price".into(), json!(n.to_string()));
-        note("unit_price", "Before tax", n.to_string());
-        if let Some(l) = &last
-            && let (Some(id), Some(label)) = (l.get::<Option<Uuid>, _>("account_id"), l.get::<Option<String>, _>("account"))
-        {
+    let account = last.as_ref().and_then(|l| Some((l.get::<Option<Uuid>, _>("account_id")?, l.get::<Option<String>, _>("account")?)));
+    // Each line of the bill, where they come to its amount before tax; otherwise that amount on one line.
+    let copied = net.and_then(|n| crate::bill_lines::bill_lines(&text, n));
+    let rows: Vec<(String, Decimal, Decimal, Option<Decimal>)> = match (&copied, net) {
+        (Some(ls), _) => ls.iter().map(|l| (l.description.clone(), l.qty, l.unit_price, l.rate)).collect(),
+        (None, Some(n)) => vec![(match &f.number { Some(no) => format!("As on their bill {no}"), None => "As on their bill".to_string() }, Decimal::ONE, n, None)],
+        (None, None) => vec![],
+    };
+    let mut lines: Vec<Value> = vec![];
+    for (description, qty, unit_price, rate) in &rows {
+        let mut line = serde_json::Map::new();
+        line.insert("description".into(), json!(description));
+        line.insert("qty".into(), json!(qty.normalize().to_string()));
+        line.insert("unit_price".into(), json!(unit_price.to_string()));
+        if let Some((id, label)) = &account {
             line.insert("account_id".into(), json!(id));
             line.insert("account_id__label".into(), json!(label));
-            note("account_id", "Account", format!("{label}, as on their last bill"));
         }
-        if let Some((id, label)) = &tax_code {
+        // A rate printed on the row itself picks that row's tax code; otherwise the document's.
+        let own = rate.and_then(|r| codes.iter().find(|c| (c.2 - r).abs() <= Decimal::new(5, 1))).map(|c| (c.0, c.1.clone()));
+        if let Some((id, label)) = own.as_ref().or(tax_code.as_ref()) {
             line.insert("tax_code_id".into(), json!(id));
             line.insert("tax_code_id__label".into(), json!(label));
+        }
+        lines.push(Value::Object(line));
+    }
+    if let Some(n) = net {
+        match &copied {
+            Some(ls) => note("lines", "Lines", format!("{} copied from the bill, coming to its {n} before tax", ls.len())),
+            None => note("unit_price", "Before tax", format!("{n}, on one line: the bill's own lines could not be read so that they came to it")),
+        }
+        if let Some((_, label)) = &account {
+            note("account_id", "Account", format!("{label}, as on their last bill"));
+        }
+        if let Some((_, label)) = &tax_code {
             note("tax_code_id", "Tax", label.clone());
         }
     }
@@ -485,7 +508,7 @@ pub async fn read_bill(ctx: Ctx, State(st): State<AppState>, Path(name): Path<St
         .collect();
     Ok(Json(json!({
         "fields": header,
-        "lines": if line.is_empty() { vec![] } else { vec![Value::Object(line)] },
+        "lines": lines,
         "found": found,
         "missing": missing,
         "total": f.total,

@@ -47,6 +47,52 @@ async fn a_credit_note_can_be_paid_back_and_the_books_follow() {
     assert_eq!(gl(&mut w.c, "1000").await - b0, d("30"));
     assert_eq!(gl(&mut w.c, "2000").await - ap0, d("-30"));
     assert_books_balance(&mut w.c).await;
+    // Undoing it puts the money and the credit back, and the aged list says so from that day.
+    let today = chrono::Local::now().date_naive();
+    assert_eq!(w.c.act_raw("ap_bills", &vc, "undo_refund", json!({"date": today - chrono::Duration::days(1)})).await.0, StatusCode::UNPROCESSABLE_ENTITY, "not before it was made");
+    w.c.act("ap_bills", &vc, "undo_refund", json!({"date": today})).await;
+    assert_eq!((gl(&mut w.c, "1000").await - b0, gl(&mut w.c, "2000").await - ap0), (d("0"), d("0")));
+    assert_eq!(num(&w.c.read("ap_bills", &vc).await["open_balance"]), d("30"));
+    assert_eq!(w.c.act_raw("ap_bills", &vc, "undo_refund", json!({"date": today})).await.0, StatusCode::UNPROCESSABLE_ENTITY, "nothing left to undo");
+    // It can be refunded again afterwards, and voided once that is undone too.
+    w.c.act("ap_bills", &vc, "refund", refund("30", &bank)).await;
+    w.c.act("ap_bills", &vc, "undo_refund", json!({"date": today})).await;
+    w.c.act("ap_bills", &vc, "void", json!({"date": today})).await;
+    assert_books_balance(&mut w.c).await;
+}
+
+#[tokio::test]
+async fn a_credit_note_in_another_currency_is_refunded_at_the_days_rate_and_the_difference_is_an_exchange_one() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let eur_gl = w.c.lookup_id("accounts", "1010").await;
+    let eur_bank = w.c.make("bank_accounts", json!({"code":"BEUR","name":"Euro bank","account_id":eur_gl,"currency":"EUR"})).await;
+    let cust = w.c.make("customers", json!({"code":"CEU","name":"Euro customer","currency":"EUR"})).await;
+    let today = chrono::Local::now().date_naive();
+    // 100 EUR credited at 0.85 is carried at 85.00.
+    let credit = w.c.make("ar_invoices", json!({"party_id":cust,"doc_type":"credit","rate":"0.85","lines":[{"description":"Back","qty":"1","unit_price":"100"}]})).await;
+    w.c.act("ar_invoices", &credit, "release", json!({})).await;
+    let (bank0, ar0, fx0) = (gl(&mut w.c, "1010").await, gl(&mut w.c, "1100").await, gl(&mut w.c, "4910").await);
+    assert_eq!(w.c.act_raw("ar_invoices", &credit, "refund", json!({"bank_account_id":w.bank,"amount":"40","date":today})).await.0, StatusCode::UNPROCESSABLE_ENTITY, "a sterling bank can't pay euros back");
+    // 40 EUR handed back at 0.90 costs 36.00, against 34.00 it was carried at: 2.00 lost on exchange.
+    w.c.act("ar_invoices", &credit, "refund", json!({"bank_account_id":eur_bank,"amount":"40","date":today,"rate":"0.90"})).await;
+    assert_eq!((gl(&mut w.c, "1010").await - bank0, gl(&mut w.c, "1100").await - ar0, gl(&mut w.c, "4910").await - fx0), (d("-36"), d("34"), d("2")));
+    let row = w.c.read("ar_invoices", &credit).await;
+    assert_eq!((num(&row["open_balance"]), num(&row["open_base"])), (d("60"), d("51")));
+    assert_books_balance(&mut w.c).await;
+    // Undone, everything is as it was.
+    w.c.act("ar_invoices", &credit, "undo_refund", json!({"date": today})).await;
+    assert_eq!((gl(&mut w.c, "1010").await - bank0, gl(&mut w.c, "1100").await - ar0, gl(&mut w.c, "4910").await - fx0), (d("0"), d("0"), d("0")));
+    let row = w.c.read("ar_invoices", &credit).await;
+    assert_eq!((num(&row["open_balance"]), num(&row["open_base"])), (d("100"), d("85")));
+    // All of it back at 0.80 costs 80.00 against 85.00 carried: 5.00 gained, and nothing is left behind.
+    w.c.act("ar_invoices", &credit, "refund", json!({"bank_account_id":eur_bank,"date":today,"rate":"0.80"})).await;
+    assert_eq!((gl(&mut w.c, "1010").await - bank0, gl(&mut w.c, "1100").await - ar0, gl(&mut w.c, "4910").await - fx0), (d("-80"), d("85"), d("-5")));
+    let row = w.c.read("ar_invoices", &credit).await;
+    assert_eq!((num(&row["open_balance"]), num(&row["open_base"])), (d("0"), d("0")));
+    let aged = w.c.report("ar_aging", "").await;
+    assert!(!aged.iter().any(|r| r.to_string().contains("Euro customer")), "nothing still shows as theirs: {aged:?}");
+    assert_books_balance(&mut w.c).await;
 }
 
 #[tokio::test]

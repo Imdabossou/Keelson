@@ -45,6 +45,18 @@ async fn another_ledger_changes_nothing_in_the_real_books() {
     assert_eq!(tb(w.c.report("ledger_trial_balance", &format!("ledger_id={ifrs}&as_of=2026-12-31")).await), Some((d("0"), d("50"), d("50"))), "only its own ledger");
     assert_eq!(tb(w.c.report("ledger_trial_balance", &format!("ledger_id={tax}&as_of=2026-12-31")).await), Some((d("0"), d("7"), d("7"))));
     assert_eq!(tb(w.c.report("ledger_trial_balance", &format!("ledger_id={ifrs}&as_of=2026-05-01")).await), None, "not before its date");
+    // The income statement and balance sheet can be asked for with a ledger's adjustments in: 50 more expense, 50 less cash.
+    let named = |rows: &[Value], n: &str| rows.iter().find(|x| x["name"] == n).map(|x| num(&x["amount"])).unwrap();
+    let plain = w.c.report("income_statement", "from=2026-01-01&to=2026-12-31").await;
+    let with = w.c.report("income_statement", &format!("from=2026-01-01&to=2026-12-31&ledger_id={ifrs}")).await;
+    assert_eq!(named(&with, "Net profit"), named(&plain, "Net profit") - d("50"));
+    assert_eq!(named(&w.c.report("income_statement", &format!("from=2026-01-01&to=2026-05-01&ledger_id={ifrs}")).await, "Net profit"), named(&plain, "Net profit"), "not before its date");
+    let plain = w.c.report("balance_sheet", "as_of=2026-12-31").await;
+    let with = w.c.report("balance_sheet", &format!("as_of=2026-12-31&ledger_id={ifrs}")).await;
+    assert_eq!(named(&with, "Total assets"), named(&plain, "Total assets") - d("50"));
+    assert_eq!(named(&with, "Total assets"), named(&with, "Total liabilities and equity"), "and it still balances");
+    let (s, m) = w.c.call("GET", &format!("/api/reports/income_statement?ledger_id={ifrs}&branch_id={ifrs}"), None).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{m}");
     // It always balances, and the real figures come through.
     let rows = w.c.report("ledger_trial_balance", &format!("ledger_id={ifrs}&as_of=2026-12-31")).await;
     assert_eq!(rows.iter().map(|r| num(&r["adjusted"])).sum::<rust_decimal::Decimal>(), d("0"));

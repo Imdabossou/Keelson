@@ -70,21 +70,28 @@ const NOT_DRAFT: &str = "j.status <> 'draft'";
 type Balance = (String, String, String, String, Decimal);
 
 async fn balances(c: &mut PgConnection, from: Option<NaiveDate>, to: NaiveDate) -> Result<Vec<Balance>> {
-    balances_for(c, from, to, None, None).await
+    balances_for(c, from, to, None, None, None).await
 }
 
-async fn balances_for(c: &mut PgConnection, from: Option<NaiveDate>, to: NaiveDate, branch: Option<Uuid>, cost_center: Option<Uuid>) -> Result<Vec<Balance>> {
+/// Balances by account. With a ledger, its posted adjustments are added to the company's own figures; they carry no
+/// branch or cost centre, so they are left out when either is asked for.
+async fn balances_for(c: &mut PgConnection, from: Option<NaiveDate>, to: NaiveDate, branch: Option<Uuid>, cost_center: Option<Uuid>, ledger: Option<Uuid>) -> Result<Vec<Balance>> {
     let r = sqlx::query(AssertSqlSafe(format!(
-        "select a.code, a.name, a.type, coalesce(a.section, 'Other') as section,
-                coalesce(sum(l.debit - l.credit), 0) as bal
-         from accounts a join journal_lines l on l.account_id = a.id join journals j on j.id = l.journal_id
-         where {NOT_DRAFT} and j.date <= $1 and ($2::date is null or j.date >= $2) and ($3::uuid is null or l.branch_id = $3) and ($4::uuid is null or l.cost_center_id = $4)
-         group by a.code, a.name, a.type, a.section having sum(l.debit - l.credit) <> 0 order by a.code"
+        "select a.code, a.name, a.type, coalesce(a.section, 'Other') as section, coalesce(sum(x.v), 0) as bal
+         from accounts a join (
+           select l.account_id, l.debit - l.credit as v from journal_lines l join journals j on j.id = l.journal_id
+           where {NOT_DRAFT} and j.date <= $1 and ($2::date is null or j.date >= $2) and ($3::uuid is null or l.branch_id = $3) and ($4::uuid is null or l.cost_center_id = $4)
+           union all
+           select l.account_id, l.debit - l.credit from ledger_adjustment_lines l join ledger_adjustments d on d.id = l.adjustment_id
+           where d.ledger_id = $5 and d.status <> 'draft' and d.date <= $1 and ($2::date is null or d.date >= $2) and $3::uuid is null and $4::uuid is null
+         ) x on x.account_id = a.id
+         group by a.code, a.name, a.type, a.section having sum(x.v) <> 0 order by a.code"
     )))
     .bind(to)
     .bind(from)
     .bind(branch)
     .bind(cost_center)
+    .bind(ledger)
     .fetch_all(&mut *c)
     .await?;
     Ok(r.iter().map(|x| (x.get("code"), x.get("name"), x.get("type"), x.get("section"), x.get("bal"))).collect())
@@ -230,16 +237,21 @@ async fn income_statement(c: &mut PgConnection, q: &Q) -> Result<Value> {
     let to = p_date(q, "to", today())?;
     let branch = q.get("branch_id").and_then(|s| Uuid::parse_str(s).ok());
     let cost_center = q.get("cost_center_id").and_then(|s| Uuid::parse_str(s).ok());
-    let bal = balances_for(c, Some(from), to, branch, cost_center).await?;
+    let ledger = q.get("ledger_id").and_then(|s| Uuid::parse_str(s).ok());
+    if ledger.is_some() && (branch.is_some() || cost_center.is_some()) {
+        return crate::error::rule("A ledger's adjustments have no branch or cost centre. Choose the ledger or the branch, not both.");
+    }
+    let bal = balances_for(c, Some(from), to, branch, cost_center, ledger).await?;
     let (rows, _) = pnl_rows(&bal);
     Ok(json!({"columns": [col("code","Code","text"), col("name","Account","text"), col("amount","Amount","money")], "rows": rows}))
 }
 
 async fn balance_sheet(c: &mut PgConnection, q: &Q) -> Result<Value> {
     let d = p_date(q, "as_of", today())?;
-    let bal = balances(c, None, d).await?;
+    let ledger = q.get("ledger_id").and_then(|s| Uuid::parse_str(s).ok());
+    let bal = balances_for(c, None, d, None, None, ledger).await?;
     let began = financial_year_start(c, d).await?;
-    let this_year: Decimal = balances(c, Some(began), d).await?.iter().filter(|x| x.2 == "income" || x.2 == "expense").map(|x| -x.4).sum();
+    let this_year: Decimal = balances_for(c, Some(began), d, None, None, ledger).await?.iter().filter(|x| x.2 == "income" || x.2 == "expense").map(|x| -x.4).sum();
     let mut out = vec![];
     let mut section = |title: &str, ty: &str, sign: Decimal| -> Decimal {
         let mut t = Decimal::ZERO;
@@ -405,7 +417,7 @@ async fn aging(c: &mut PgConnection, q: &Q, side: &str) -> Result<Value> {
                - coalesce((select sum(a.base_target) from applications a where a.invoice_id = i.id and a.date <= $2), 0)
                - coalesce((select sum(a.base) from invoice_adjustments a where a.invoice_id = i.id and a.date <= $2), 0)
                - coalesce((select sum(a.base_source) from applications a where a.credit_id = i.id and a.date <= $2), 0)
-               - coalesce((select sum(a.amount) from credit_refunds a where a.invoice_id = i.id and a.date <= $2), 0)) as open
+               - coalesce((select sum(coalesce(a.base_amount, a.amount)) from credit_refunds a where a.invoice_id = i.id and a.date <= $2 and (a.undone_on is null or a.undone_on > $2)), 0)) as open
            from invoices i where i.side = $1 and i.status = 'released' and i.date <= $2
            union all
            select p.party_id, p.date,
@@ -488,6 +500,7 @@ pub async fn customer_statement(c: &mut PgConnection, q: &Q) -> Result<Value> {
            union all select f.date, i.number, 'Revaluation', case when i.doc_type='credit' then -f.adjustment else f.adjustment end from fx_revaluation_lines f join invoices i on i.id = f.invoice_id where i.side='ar' and i.party_id=$1
            union all select f.date, p.number, 'Revaluation', -f.adjustment from fx_revaluation_lines f join payments p on p.id = f.payment_id where p.side='ar' and p.party_id=$1
            union all select r.date, i.number, 'Refund', r.amount from credit_refunds r join invoices i on i.id = r.invoice_id where i.side='ar' and i.party_id=$1
+           union all select r.undone_on, i.number, 'Refund undone', -r.amount from credit_refunds r join invoices i on i.id = r.invoice_id where i.side='ar' and i.party_id=$1 and r.undone_on is not null
          ) x where date <= $3 order by date, number",
     )
     .bind(party)
@@ -536,7 +549,7 @@ async fn vendor_statement_check(c: &mut PgConnection, q: &Q) -> Result<Value> {
                   - coalesce((select sum(a.amount) from applications a where a.invoice_id = i.id and a.date <= $2), 0)
                   - coalesce((select sum(a.amount) from invoice_adjustments a where a.invoice_id = i.id and a.date <= $2), 0)
                   - coalesce((select sum(a.amount) from applications a where a.credit_id = i.id and a.date <= $2), 0)
-                  - coalesce((select sum(a.amount) from credit_refunds a where a.invoice_id = i.id and a.date <= $2), 0) end as open
+                  - coalesce((select sum(a.amount) from credit_refunds a where a.invoice_id = i.id and a.date <= $2 and (a.undone_on is null or a.undone_on > $2)), 0) end as open
          from invoices i where i.side = 'ap' and i.party_id = $1 and i.status = 'released' order by i.date, i.number",
     )
     .bind(party)
@@ -604,7 +617,8 @@ async fn received_not_billed(c: &mut PgConnection, q: &Q) -> Result<Value> {
          from receipt_lines rl join receipts r on r.id = rl.receipt_id join purchase_orders o on o.id = r.order_id
          join items i on i.id = rl.item_id join business_accounts b on b.id = r.party_id
          left join lateral (select sum(l.qty) as qty, sum(l.grni_amount) as value from invoice_lines l join invoices v on v.id = l.invoice_id
-                            where l.receipt_line_id = rl.id and v.status = 'released' and v.date <= $1) x on true
+                            where l.receipt_line_id = rl.id and v.date <= $1
+                              and (v.status = 'released' or (v.status = 'void' and exists (select 1 from journals u where u.reversal_of = v.journal_id and u.date > $1)))) x on true
          where r.status = 'released' and r.date <= $1 and (rl.qty > coalesce(x.qty, 0) or coalesce(rl.value, 0) <> coalesce(x.value, 0))
          order by b.name, r.date, r.number, rl.line_no",
     )
@@ -621,7 +635,7 @@ async fn received_not_billed(c: &mut PgConnection, q: &Q) -> Result<Value> {
     }
     out.push(json!({"vendor": "Total", "value": n(total), "_style": "total"}));
     // The ledger's account for goods received not invoiced should say the same. If it doesn't, something was posted
-    // to it by hand, or a bill matched to a receipt has been voided since the date asked for.
+    // to it by hand. A matched bill voided after the date asked for still counts as billed on that date.
     let account: Option<Uuid> = sqlx::query_scalar("select account_id from account_defaults where role = 'grni'").fetch_optional(&mut *c).await?;
     if let Some(account) = account {
         let ledger: Decimal = sqlx::query_scalar(AssertSqlSafe(format!("select coalesce(sum(l.credit - l.debit), 0) from journal_lines l join journals j on j.id = l.journal_id where {NOT_DRAFT} and l.account_id = $1 and j.date <= $2")))
@@ -631,7 +645,7 @@ async fn received_not_billed(c: &mut PgConnection, q: &Q) -> Result<Value> {
             .await?;
         out.push(json!({"vendor": "In the ledger", "value": n(ledger), "_style": "total"}));
         if ledger != total {
-            out.push(json!({"vendor": "Difference", "item": "Look for a journal posted straight to the account, or a matched bill voided since this date", "value": n(ledger - total), "_style": "total"}));
+            out.push(json!({"vendor": "Difference", "item": "Look for a journal posted straight to the account", "value": n(ledger - total), "_style": "total"}));
         }
     }
     Ok(json!({"columns": [col("vendor","Vendor","text"), col("receipt","Receipt","text"), col("date","Received","date"), col("order_no","Order","text"), col("sku","SKU","text"), col("item","Item","text"),

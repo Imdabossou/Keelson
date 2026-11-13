@@ -320,7 +320,9 @@ fn invoice(side: &'static str) -> Res {
         rf("bank_account_id", "From bank account", "bank_accounts").req(),
         money("amount", "Amount, blank for all that is open"),
         date("date", "Date").req().def("today"),
+        dec("rate", "Exchange rate, for another currency. Blank uses the rate for the day"),
     ]);
+    let undo_refund = act("undo_refund", "Undo last refund", &["released"], if ar { "ar.post" } else { "ap.post" }).confirm("Undo the latest refund against this credit note? Its journal is reversed and the credit is open again.").params(vec![date("date", "Date").req().def("today")]);
     let fields = vec![
         text("number", "Number").ro().ls(),
         en("doc_type", "Type", &["invoice", "credit"]).def("invoice").ls(),
@@ -358,9 +360,9 @@ fn invoice(side: &'static str) -> Res {
             vec![Link { label: "PDF", path: "/api/pdf/ap_bills/{id}", when: vec!["draft", "released", "void"] }]
         },
         actions: if ar {
-            vec![release, act("send_to_printer", "Send to printer", &["released"], "ar.post").params(vec![rf("printer_id", "Printer", "printers").req(), int("copies", "Copies").def("1")]), act("email", "Email", &["released"], "ar.post").params(vec![text("to", "Send to")]), act("pay_link", "Card payment link", &["released"], "ar.post"), apply, refund, write_off, undo, release_held, void, duplicate, repeat]
+            vec![release, act("send_to_printer", "Send to printer", &["released"], "ar.post").params(vec![rf("printer_id", "Printer", "printers").req(), int("copies", "Copies").def("1")]), act("email", "Email", &["released"], "ar.post").params(vec![text("to", "Send to")]), act("pay_link", "Card payment link", &["released"], "ar.post"), apply, refund, undo_refund.clone(), write_off, undo, release_held, void, duplicate, repeat]
         } else {
-            vec![release, act("deduct_cis", "Make CIS deduction", &["released"], "ap.post").params(vec![money("paying", "Paying this much now, blank for the whole bill"), date("date", "Date of payment").req().def("today")]), apply, refund, write_off, undo, release_held, void, duplicate, repeat]
+            vec![release, act("deduct_cis", "Make CIS deduction", &["released"], "ap.post").params(vec![money("paying", "Paying this much now, blank for the whole bill"), date("date", "Date of payment").req().def("today")]), apply, refund, undo_refund.clone(), write_off, undo, release_held, void, duplicate, repeat]
         },
         printable: true,
         collection_actions: if ar {
@@ -3546,9 +3548,14 @@ pub static REPORTS: LazyLock<Vec<Report>> = LazyLock::new(|| {
             let mut p = range();
             p.push(rf("branch_id", "Branch", "branches"));
             p.push(rf("cost_center_id", "Cost centre", "cost_centers"));
+            p.push(rf("ledger_id", "With the adjustments of this ledger", "ledgers"));
             p
         }),
-        rep("balance_sheet", "Balance sheet", "gl", asof()),
+        rep("balance_sheet", "Balance sheet", "gl", {
+            let mut p = asof();
+            p.push(rf("ledger_id", "With the adjustments of this ledger", "ledgers"));
+            p
+        }),
         rep("cash_flow", "Cash flow", "gl", range()),
         rep("cash_forecast", "Cash forecast", "cash", vec![]),
         rep("general_ledger", "General ledger", "gl", {

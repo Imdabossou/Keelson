@@ -36,8 +36,11 @@ async fn a_photo_of_a_bill_fills_in_the_bill() {
         assert_eq!(f["reference"], "NT-20417");
         assert_eq!(f["date"], "2026-11-03");
         assert_eq!(f["due_date"], "2026-12-03");
-        let line = &r["lines"][0];
-        assert_eq!(num(&line["unit_price"]), d("523.00"));
+        // Each line of the bill is copied, because together they come to its amount before tax.
+        let lines = r["lines"].as_array().unwrap();
+        assert_eq!(lines.iter().map(|l| (num(&l["qty"]), num(&l["unit_price"]))).collect::<Vec<_>>(), vec![(d("12"), d("41.50")), (d("1"), d("25.00"))], "{r}");
+        assert!(lines[0]["description"].as_str().unwrap().contains("Oak boards"), "{r}");
+        let line = &lines[1];
         assert_eq!(line["account_id"], expense.as_str());
         assert_eq!(line["tax_code_id"], w.std.as_str());
         assert_eq!(num(&r["total"]), d("627.60"));
