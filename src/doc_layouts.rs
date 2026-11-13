@@ -1,5 +1,5 @@
 //! A company's own page for the documents it sends: invoices and credit notes, quotations, order confirmations,
-//! purchase orders, delivery notes, statements and reminder letters. The page is laid out in the browser with the same bands and boxes as a report's, and drawn by
+//! purchase orders, delivery notes, statements, reminder letters, remittance advice, receipts and payslips. The page is laid out in the browser with the same bands and boxes as a report's, and drawn by
 //! the same code. Without a layout of its own, a document prints on the standard page as before.
 use crate::AppState;
 use crate::ctx::Ctx;
@@ -24,6 +24,9 @@ pub const DOCS: &[(&str, &str, &str)] = &[
     ("delivery_note", "Delivery notes", "shipments"),
     ("statement", "Customer statements", "customers"),
     ("reminder_letter", "Reminder letters", "dunning_letters"),
+    ("remittance", "Remittance advice", "ap_payments"),
+    ("receipt", "Customer receipts", "ar_payments"),
+    ("payslip", "Payslips", "pay_runs"),
 ];
 
 /// Which one to print.
@@ -40,6 +43,10 @@ fn line_fields(doc: &str) -> Vec<(&'static str, &'static str, bool)> {
     match doc {
         "delivery_note" => return vec![("sku", "SKU", false), ("description", "Item", false), ("place", "Bin and lot", false), ("qty", "Quantity", true)],
         "statement" => return vec![("date", "Date", false), ("number", "Number", false), ("kind", "Type", false), ("amount", "Amount", true), ("balance", "Balance", true)],
+        "remittance" | "receipt" => {
+            return vec![("number", "Invoice", false), ("reference", if doc == "receipt" { "Customer's reference" } else { "Vendor's invoice number" }, false), ("date", "Date", false), ("total", "Invoice total", true), ("discount", "Discount", true), ("paid", "Paid", true)];
+        }
+        "payslip" => return vec![("description", "Item", false), ("amount", "Amount", true)],
         "reminder_letter" => return vec![("number", "Invoice", false), ("date", "Date", false), ("due_date", "Was due", false), ("days_late", "Days late", true), ("owed", "Owed", true)],
         _ => {}
     }
@@ -60,6 +67,15 @@ fn doc_fields(doc: &str) -> Vec<(&'static str, &'static str)> {
             ("doc.warehouse", "Sent from"), ("doc.carrier", "Carrier"), ("doc.tracking_number", "Tracking number"),
         ]),
         "statement" => v.extend([("doc.from", "From"), ("doc.to", "To"), ("doc.currency", "Currency"), ("doc.party", "Customer"), ("doc.address", "Customer's address"), ("doc.total", "Balance due")]),
+        "remittance" | "receipt" => v.extend([
+            ("doc.date", "Date"), ("doc.reference", "Reference"), ("doc.currency", "Currency"), ("doc.party", if doc == "receipt" { "Customer" } else { "Vendor" }),
+            ("doc.address", if doc == "receipt" { "Customer's address" } else { "Vendor's address" }), ("doc.total", if doc == "receipt" { "Amount received" } else { "Amount paid" }),
+            ("doc.unapplied", "Not yet set against an invoice"), ("doc.notice", "Notice that it was reversed"),
+        ]),
+        "payslip" => v.extend([
+            ("doc.date", "Pay date"), ("doc.period", "Period"), ("doc.party", "Employee"), ("doc.address", "Employee's address"), ("doc.employee_code", "Employee code"), ("doc.tax_code", "Tax code"),
+            ("doc.ni_number", "NI number"), ("doc.gross", "Gross pay"), ("doc.total", "Net pay"), ("doc.employer_paid", "What the employer paid on top"),
+        ]),
         "reminder_letter" => v.extend([
             ("doc.date", "Date"), ("doc.party", "Customer"), ("doc.address", "Customer's address"), ("doc.subject", "Heading of the letter"), ("doc.body", "Words of the letter"),
             ("doc.currency", "Currency"), ("doc.total", "Total overdue"),
@@ -79,7 +95,7 @@ fn doc_fields(doc: &str) -> Vec<(&'static str, &'static str)> {
         }
     }
     v.extend([("co.name", "Company name"), ("co.address", "Company address"), ("co.phone", "Company phone"), ("co.email", "Company email"), ("co.tax_number", "VAT number")]);
-    if doc != "delivery_note" {
+    if !matches!(doc, "delivery_note" | "remittance" | "receipt" | "payslip") {
         v.push(("co.bank_details", "How to pay"));
     }
     v.push(("co.footer", "Company footer"));
@@ -121,12 +137,53 @@ fn qty_with_unit(qty: Decimal, uom: Option<String>) -> String {
 }
 
 /// Everything one document says, already in the words and figures it prints: the same as the standard page shows.
-async fn data(c: &mut PgConnection, tenant: Uuid, doc: &str, of: Of) -> Result<Data> {
+/// One for each person paid in a run, with the same figures as the standard payslip.
+async fn payslips(c: &mut PgConnection, tenant: Uuid, run: Uuid) -> Result<Vec<Data>> {
+    let r = sqlx::query("select number, pay_date, period_no, status, app_base_dp() as dp from pay_runs where id = $1").bind(run).fetch_optional(&mut *c).await?.ok_or(AppError::NotFound)?;
+    if r.get::<String, _>("status") == "draft" {
+        return rule("Release the pay run first.");
+    }
+    let brand = branding(c, tenant).await?;
+    let dp = r.get::<i32, _>("dp") as u32;
+    let number: String = r.get("number");
+    let lines = sqlx::query("select l.id, l.gross, l.net, l.overtime_pay, l.holiday_pay, e.code, e.name, e.tax_code, e.tax_reference, e.address from pay_run_lines l join employees e on e.id = l.employee_id where l.run_id = $1 order by e.code").bind(run).fetch_all(&mut *c).await?;
+    let mut out = vec![];
+    for l in &lines {
+        let mut rows = vec![];
+        for (key, label) in [("overtime_pay", "Of which overtime"), ("holiday_pay", "Of which holiday pay")] {
+            let amount: Decimal = l.get(key);
+            if !amount.is_zero() {
+                rows.push(json!({"c0": label, "c1": fmt_money(amount, dp)}));
+            }
+        }
+        rows.push(json!({"c0": "Gross pay", "c1": fmt_money(l.get("gross"), dp)}));
+        let parts = sqlx::query("select p.name, p.paid_by, a.amount from pay_run_amounts a join payroll_rates p on p.id = a.rate_id where a.line_id = $1 order by p.paid_by desc, p.code").bind(l.get::<Uuid, _>("id")).fetch_all(&mut *c).await?;
+        for p in parts.iter().filter(|p| p.get::<String, _>("paid_by") == "employee") {
+            rows.push(json!({"c0": p.get::<String, _>("name"), "c1": fmt_money(-p.get::<Decimal, _>("amount"), dp)}));
+        }
+        let employer: Vec<String> = parts.iter().filter(|p| p.get::<String, _>("paid_by") == "employer").map(|p| format!("Paid by employer: {} {}", p.get::<String, _>("name"), fmt_money(p.get("amount"), dp))).collect();
+        let text = |o: Option<String>| o.unwrap_or_default();
+        let extras = vec![
+            ("doc.title", "Payslip".to_string()), ("doc.number", number.clone()), ("doc.date", fmt_date(r.get("pay_date"))), ("doc.period", r.get::<i32, _>("period_no").to_string()),
+            ("doc.party", l.get("name")), ("doc.address", text(l.get("address"))), ("doc.employee_code", l.get("code")), ("doc.tax_code", text(l.get("tax_code"))), ("doc.ni_number", text(l.get("tax_reference"))),
+            ("doc.gross", fmt_money(l.get("gross"), dp)), ("doc.total", fmt_money(l.get("net"), dp)), ("doc.employer_paid", employer.join("\n")),
+            ("co.name", brand.name.clone()), ("co.address", text(brand.address.clone())), ("co.phone", text(brand.phone.clone())), ("co.email", text(brand.email.clone())),
+            ("co.tax_number", brand.tax_number.clone().map(|t| format!("VAT number: {t}")).unwrap_or_default()), ("co.footer", text(brand.footer.clone())),
+        ];
+        out.push(Data { title: "Payslip".into(), number: number.clone(), notice: String::new(), extras: extras.into_iter().map(|(k, v)| (k.to_string(), v)).collect(), rows });
+    }
+    Ok(out)
+}
+
+async fn data(c: &mut PgConnection, tenant: Uuid, doc: &str, of: Of) -> Result<Vec<Data>> {
     let (id, pro_forma) = match of {
         Of::Record(id) => (id, false),
         Of::ProForma(id) => (id, true),
         Of::Statement { party, .. } => (party, false),
     };
+    if doc == "payslip" {
+        return payslips(c, tenant, id).await;
+    }
     let brand = branding(c, tenant).await?;
     let text = |o: Option<String>| o.unwrap_or_default();
     let mut extras: Vec<(String, String)> = vec![];
@@ -208,6 +265,22 @@ async fn data(c: &mut PgConnection, tenant: Uuid, doc: &str, of: Of) -> Result<D
                 json!({"c0": l.get::<String, _>("sku"), "c1": l.get::<String, _>("name"), "c2": place.join(", "), "c3": l.get::<Decimal, _>("qty").normalize().to_string()})
             })
             .collect();
+    } else if doc == "remittance" || doc == "receipt" {
+        let p = crate::documents::payment_sheet(c, id).await?;
+        if p.ar != (doc == "receipt") {
+            return Err(AppError::NotFound);
+        }
+        title = p.title().to_string();
+        number = p.number.clone();
+        notice = p.notice().to_string();
+        put("doc.date", fmt_date(p.date));
+        put("doc.reference", p.reference.clone());
+        put("doc.currency", p.currency.clone());
+        put("doc.party", p.party.clone());
+        put("doc.address", text(p.address.clone()));
+        put("doc.total", p.amount.clone());
+        put("doc.unapplied", p.unapplied.as_ref().map(|u| format!("Not yet set against an invoice: {u} {}", p.currency)).unwrap_or_default());
+        rows = p.lines.iter().map(|l| json!({"c0": l[0], "c1": l[1], "c2": l[2], "c3": l[3], "c4": l[4], "c5": l[5]})).collect();
     } else if doc == "statement" {
         let Of::Statement { party, from, to } = of else { return Err(AppError::NotFound) };
         let p = sqlx::query("select b.code, b.name, b.address, t.base_currency, app_base_dp() as dp from business_accounts b join tenants t on t.id = b.tenant_id where b.id = $1 and b.is_customer").bind(party).fetch_optional(&mut *c).await?.ok_or(AppError::NotFound)?;
@@ -316,20 +389,26 @@ async fn data(c: &mut PgConnection, tenant: Uuid, doc: &str, of: Of) -> Result<D
     put("co.email", brand.email.clone().unwrap_or_default());
     put("co.tax_number", brand.tax_number.clone().map(|t| format!("VAT number: {t}")).unwrap_or_default());
     put("co.footer", brand.footer.clone().unwrap_or_default());
-    Ok(Data { title, number, notice, extras, rows })
+    Ok(vec![Data { title, number, notice, extras, rows }])
 }
 
 /// One document on a laid-out page. Gives the file's name and the file.
 pub async fn render(c: &mut PgConnection, tenant: Uuid, doc: &str, of: Of, l: &Layout) -> Result<(String, Vec<u8>)> {
     let placed = checked(doc, l)?;
-    let d = data(c, tenant, doc, of).await?;
+    let all = data(c, tenant, doc, of).await?;
     // Every figure is already written as it prints, in the document's own currency, so the page adds nothing up.
     let columns: Vec<(String, String, String)> = line_fields(doc).iter().enumerate().map(|(i, f)| (format!("c{i}"), f.1.to_string(), "text".to_string())).collect();
     let brand = branding(c, tenant).await?;
     let today = fmt_date(chrono::Local::now().date_naive());
-    let src = Source { columns: &columns, rows: &d.rows, group: None, title: &format!("{} {}", d.title, d.number), company: &brand.name, date: &today, extras: &d.extras, notice: &d.notice };
-    let name = if doc == "statement" { format!("statement-{}.pdf", d.number) } else { format!("{}.pdf", d.number) };
-    Ok((name, crate::layout::to_pdf(&placed, &src, brand.logo.as_deref().and_then(crate::pdf::read_jpeg))))
+    let titles: Vec<String> = all.iter().map(|d| format!("{} {}", d.title, d.number)).collect();
+    let srcs: Vec<Source> = all.iter().zip(&titles).map(|(d, title)| Source { columns: &columns, rows: &d.rows, group: None, title, company: &brand.name, date: &today, extras: &d.extras, notice: &d.notice }).collect();
+    let number = all.first().map(|d| d.number.as_str()).unwrap_or("none");
+    let name = match doc {
+        "statement" => format!("statement-{number}.pdf"),
+        "payslip" => format!("payslips-{number}.pdf"),
+        _ => format!("{number}.pdf"),
+    };
+    Ok((name, crate::layout::to_pdf_many(&placed, &srcs, brand.logo.as_deref().and_then(crate::pdf::read_jpeg))))
 }
 
 /// The kinds of document, what each can show, and the company's own layout where it has one.
@@ -389,10 +468,13 @@ pub async fn preview(ctx: Ctx, State(st): State<AppState>, Path(doc): Path<Strin
         "delivery_note" => "select id from shipments order by status = 'released' desc, date desc, number desc limit 1",
         // A statement is shown for whoever was invoiced last.
         "statement" => "select party_id from invoices where side = 'ar' and status = 'released' order by date desc, number desc limit 1",
+        "remittance" => "select id from payments where side = 'ap' and status = 'released' order by date desc, number desc limit 1",
+        "receipt" => "select id from payments where side = 'ar' and status = 'released' order by date desc, number desc limit 1",
+        "payslip" => "select id from pay_runs where status <> 'draft' order by pay_date desc, number desc limit 1",
         _ => "select id from dunning_letters order by date desc, number desc limit 1",
     };
     let Some(id) = sqlx::query_scalar::<_, Uuid>(newest).fetch_optional(&mut *tx).await? else {
-        return rule(format!("There is nothing under {title} to show the page with yet. {}", if key == "statement" { "Release an invoice, then preview." } else { "Make one, then preview." }));
+        return rule(format!("There is nothing under {title} to show the page with yet. {}", if key == "statement" { "Release an invoice, then preview." } else if matches!(key, "remittance" | "receipt") { "Release a payment, then preview." } else if key == "payslip" { "Release a pay run, then preview." } else { "Make one, then preview." }));
     };
     let today = chrono::Local::now().date_naive();
     let of = if key == "statement" { Of::Statement { party: id, from: today - chrono::Duration::days(90), to: today } } else { Of::Record(id) };

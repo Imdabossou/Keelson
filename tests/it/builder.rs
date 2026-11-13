@@ -459,7 +459,7 @@ async fn a_company_lays_out_its_own_invoice_and_every_copy_prints_on_it() {
     assert!(pdf_text(before).contains(&hex("Bill to")), "the standard page until a company makes its own");
     let listed = w.c.get("/api/admin/document-layouts").await;
     let kinds: Vec<&str> = listed["documents"].as_array().unwrap().iter().map(|d| d["key"].as_str().unwrap()).collect();
-    assert_eq!(kinds, ["ar_invoice", "sales_quote", "sales_order", "purchase_order", "delivery_note", "statement", "reminder_letter"]);
+    assert_eq!(kinds, ["ar_invoice", "sales_quote", "sales_order", "purchase_order", "delivery_note", "statement", "reminder_letter", "remittance", "receipt", "payslip"]);
     assert!(listed["documents"][0]["layout"].is_null());
 
     let layout = json!({"margin": 40, "bands": {
@@ -504,7 +504,7 @@ async fn a_company_lays_out_its_own_invoice_and_every_copy_prints_on_it() {
         assert_eq!(w.c.call("PUT", "/api/admin/document-layouts/ar_invoice", Some(json!({"layout":bad.clone()}))).await.0, StatusCode::UNPROCESSABLE_ENTITY, "{item}");
         assert_eq!(w.c.call("POST", "/api/admin/document-layouts/ar_invoice/preview.pdf", Some(json!({"layout":bad}))).await.0, StatusCode::UNPROCESSABLE_ENTITY, "{item}");
     }
-    assert_eq!(w.c.call("PUT", "/api/admin/document-layouts/payslip", Some(json!({"layout":layout.clone()}))).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(w.c.call("PUT", "/api/admin/document-layouts/p45", Some(json!({"layout":layout.clone()}))).await.0, StatusCode::NOT_FOUND);
     let (mut seller, _) = join(&st, &mut w.c, "Sales").await;
     assert_eq!(seller.call("PUT", "/api/admin/document-layouts/ar_invoice", Some(json!({"layout":layout.clone()}))).await.0, StatusCode::FORBIDDEN);
     assert_eq!(seller.call("DELETE", "/api/admin/document-layouts/ar_invoice", None).await.0, StatusCode::FORBIDDEN);
@@ -682,4 +682,118 @@ async fn delivery_notes_statements_and_reminders_print_on_the_companys_own_page_
     assert_eq!(w.c.call("DELETE", "/api/admin/document-layouts/reminder_letter", None).await.0, StatusCode::OK);
     let (_, _, bytes) = crate::external::get_bytes(&w.c, &format!("/api/pdf/dunning_letters/{id}")).await;
     assert!(!pdf_text(bytes).contains(&hex("Our reminder heading")), "and taking the page away puts the standard letter back");
+}
+
+#[tokio::test]
+async fn a_payment_tells_the_other_side_what_it_covered() {
+    let mut st = state().await;
+    let outbox = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    st.mailer = keelson::mail::Mailer::Capture(outbox.clone());
+    let mut w = world(&st).await;
+    let pdf_text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).to_string();
+    // Two bills, 200 and 50, and 300 paid: 250 settles them and 50 is left over.
+    let big = w.c.make("ap_bills", json!({"party_id":w.vendor,"reference":"THEIRS-9","lines":[{"description":"Timber","qty":"1","unit_price":"200"}]})).await;
+    let small = w.c.make("ap_bills", json!({"party_id":w.vendor,"reference":"THEIRS-12","lines":[{"description":"Glue","qty":"1","unit_price":"50"}]})).await;
+    for b in [&big, &small] {
+        w.c.act("ap_bills", b, "release", json!({})).await;
+    }
+    let big_no = w.c.read("ap_bills", &big).await["number"].as_str().unwrap().to_string();
+    let pay = w.c.make("ap_payments", json!({"party_id":w.vendor,"bank_account_id":w.bank,"amount":"300","reference":"BACS 42","lines":[{"invoice_id":big,"amount":"200","discount":0},{"invoice_id":small,"amount":"50","discount":0}]})).await;
+    assert_eq!(w.c.call("GET", &format!("/api/pdf/ap_payments/{pay}"), None).await.0, StatusCode::UNPROCESSABLE_ENTITY, "nothing to tell anyone until it is released");
+    w.c.act("ap_payments", &pay, "release", json!({})).await;
+    let (s, _, bytes) = crate::external::get_bytes(&w.c, &format!("/api/pdf/ap_payments/{pay}")).await;
+    assert_eq!(s, StatusCode::OK);
+    let text = pdf_text(bytes);
+    for want in ["Remittance advice", "Paid to", "Vendor One", "BACS 42", big_no.as_str(), "THEIRS-9", "THEIRS-12", "200.00", "50.00", "300.00", "Not yet set against an invoice"] {
+        assert!(text.contains(&hex(want)), "the remittance advice says {want}");
+    }
+    // Taken back off one bill, that bill is no longer on it and more is left over.
+    w.c.act("ap_payments", &pay, "undo", json!({"invoice_id":small,"date":chrono::Local::now().date_naive()})).await;
+    let (_, _, bytes) = crate::external::get_bytes(&w.c, &format!("/api/pdf/ap_payments/{pay}")).await;
+    let text = pdf_text(bytes);
+    assert!(text.contains(&hex("THEIRS-9")) && !text.contains(&hex("THEIRS-12")) && text.contains(&hex("100.00")), "only what it still settles");
+    // Emailed to the vendor with the page attached.
+    let m = w.c.act("ap_payments", &pay, "email", json!({"to":"accounts@vendor.example"})).await;
+    assert_eq!(m["message"], "Sent to accounts@vendor.example.");
+    let sent = outbox.lock().unwrap().last().unwrap().clone();
+    assert_eq!(sent.to, "accounts@vendor.example");
+    assert!(sent.subject.starts_with("Remittance advice PAY-") && sent.body.contains("300.00"), "{} / {}", sent.subject, sent.body);
+    assert!(sent.attachment.unwrap().1.starts_with(b"%PDF"));
+
+    // A customer's receipt shows the discount they took: 1000 less 2% settled with 980.
+    let terms = w.c.make("payment_terms", json!({"code":"2-10","name":"2% 10 net 30","net_days":30,"discount_days":10,"discount_percent":"2"})).await;
+    let inv = w.c.make("ar_invoices", json!({"party_id":w.customer,"terms_id":terms,"lines":[{"description":"W","qty":"1","unit_price":"1000"}]})).await;
+    w.c.act("ar_invoices", &inv, "release", json!({})).await;
+    let rcpt = w.c.make("ar_payments", json!({"party_id":w.customer,"bank_account_id":w.bank,"amount":"980","lines":[{"invoice_id":inv,"amount":"980","discount":"20"}]})).await;
+    w.c.act("ar_payments", &rcpt, "release", json!({})).await;
+    let (_, _, bytes) = crate::external::get_bytes(&w.c, &format!("/api/pdf/ar_payments/{rcpt}")).await;
+    let text = pdf_text(bytes);
+    for want in ["Receipt", "Received from", "Customer One", "1,000.00", "20.00", "980.00"] {
+        assert!(text.contains(&hex(want)), "the receipt says {want}");
+    }
+    assert!(!text.contains(&hex("Not yet set against an invoice")), "nothing is left over");
+
+    // The company's own page for one, and the other stays as it was.
+    let layout = json!({"margin": 40, "bands": {
+        "page_header": {"height": 40, "items": [{"kind":"text","text":"Our payment heading","x":0,"y":0,"w":300,"h":16,"size":12}, {"kind":"field","key":"@doc.party","x":0,"y":20,"w":300,"h":12}]},
+        "detail": {"height": 16, "items": [{"kind":"field","key":"reference","x":0,"y":2,"w":150,"h":12}, {"kind":"field","key":"paid","x":400,"y":2,"w":100,"h":12,"align":"right"}]},
+        "report_footer": {"height": 40, "items": [{"kind":"field","key":"@doc.total","x":400,"y":4,"w":100,"h":12,"align":"right"}, {"kind":"field","key":"@doc.unapplied","x":100,"y":20,"w":400,"h":12,"align":"right"}]}}});
+    let (s, m) = w.c.call("PUT", "/api/admin/document-layouts/remittance", Some(json!({"layout":layout.clone()}))).await;
+    assert_eq!(s, StatusCode::OK, "{m}");
+    let (_, _, bytes) = crate::external::get_bytes(&w.c, &format!("/api/pdf/ap_payments/{pay}")).await;
+    let text = pdf_text(bytes);
+    for want in ["Our payment heading", "Vendor One", "THEIRS-9", "200.00", "300.00", "Not yet set against an invoice: 100.00"] {
+        assert!(text.contains(&hex(want)), "the company's remittance page says {want}");
+    }
+    let (_, _, bytes) = crate::external::get_bytes(&w.c, &format!("/api/pdf/ar_payments/{rcpt}")).await;
+    assert!(!pdf_text(bytes).contains(&hex("Our payment heading")));
+    assert_eq!(w.c.call("POST", "/api/admin/document-layouts/receipt/preview.pdf", Some(json!({"layout":layout}))).await.0, StatusCode::OK);
+    // Reversed, it says so.
+    w.c.act("ar_payments", &rcpt, "undo", json!({"date":chrono::Local::now().date_naive()})).await;
+    w.c.act("ar_payments", &rcpt, "void", json!({"date":chrono::Local::now().date_naive()})).await;
+    let (_, _, bytes) = crate::external::get_bytes(&w.c, &format!("/api/pdf/ar_payments/{rcpt}")).await;
+    assert!(pdf_text(bytes).contains(&hex("VOID: this payment was reversed.")));
+    // Someone who can't see vendor payments can't have the page either.
+    let (mut seller, _) = join(&st, &mut w.c, "Sales").await;
+    assert_eq!(seller.call("GET", &format!("/api/pdf/ap_payments/{pay}"), None).await.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn payslips_print_on_the_companys_own_page_one_person_to_a_page() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let pdf_text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).to_string();
+    w.c.post("/api/r/payroll_rates/actions/load_uk", json!({})).await;
+    w.c.make("payroll_employees", json!({"code":"E1","name":"Morag Bell","annual_salary":"36000","tax_code":"1257L"})).await;
+    w.c.make("payroll_employees", json!({"code":"E2","name":"Idris Cole","annual_salary":"24000","tax_code":"1257L"})).await;
+    let run = w.c.make("pay_runs", json!({"tax_year_start":"2026-04-06","period_no":1,"pay_date":"2026-04-30","bank_account_id":w.bank})).await;
+    let layout = json!({"margin": 40, "bands": {
+        "page_header": {"height": 50, "items": [{"kind":"text","text":"Our payslip heading","x":0,"y":0,"w":300,"h":16,"size":12}, {"kind":"field","key":"@doc.party","x":0,"y":20,"w":300,"h":12}, {"kind":"field","key":"@page","x":300,"y":20,"w":200,"h":12,"align":"right"}]},
+        "detail": {"height": 16, "items": [{"kind":"field","key":"description","x":0,"y":2,"w":300,"h":12}, {"kind":"field","key":"amount","x":400,"y":2,"w":100,"h":12,"align":"right"}]},
+        "report_footer": {"height": 50, "items": [{"kind":"text","text":"Take home","x":300,"y":4,"w":90,"h":12}, {"kind":"field","key":"@doc.total","x":400,"y":4,"w":100,"h":12,"align":"right"}, {"kind":"field","key":"@doc.employer_paid","x":0,"y":22,"w":500,"h":12,"grow":true}]}}});
+    let (s, m) = w.c.call("PUT", "/api/admin/document-layouts/payslip", Some(json!({"layout":layout.clone()}))).await;
+    assert_eq!(s, StatusCode::OK, "{m}");
+    assert_eq!(w.c.call("GET", &format!("/api/pdf/pay_runs/{run}"), None).await.0, StatusCode::UNPROCESSABLE_ENTITY, "not before the run is released");
+    assert_eq!(w.c.call("POST", "/api/admin/document-layouts/payslip/preview.pdf", Some(json!({"layout":layout.clone()}))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    w.c.act("pay_runs", &run, "release", json!({})).await;
+    let (s, _, bytes) = crate::external::get_bytes(&w.c, &format!("/api/pdf/pay_runs/{run}")).await;
+    assert_eq!(s, StatusCode::OK);
+    let text = pdf_text(bytes);
+    assert_eq!(text.matches(&hex("Our payslip heading")).count(), 2, "a page each");
+    assert_eq!(text.matches(&hex("Page 1 of 1")).count(), 2, "and each numbers its own pages");
+    // The same figures as the report on screen: 36,000 a year is 3,000 a month, taxed 390.20 on code 1257L.
+    let slips = w.c.report("payslips", &format!("run_id={run}")).await;
+    assert_eq!(num(&slips.iter().find(|r| r["item"] == "Income tax").unwrap()["amount"]), d("-390.20"));
+    for want in ["Morag Bell", "Idris Cole", "Gross pay", "3,000.00", "2,000.00", "Income tax", "-390.20", "Take home", "Paid by employer"] {
+        assert!(text.contains(&hex(want)), "the payslips say {want}");
+    }
+    let row = w.c.read("pay_runs", &run).await;
+    for l in row["lines"].as_array().unwrap() {
+        assert!(text.contains(&hex(&keelson::documents::fmt_money(num(&l["net"]), 2))), "each person's take-home pay is as the run worked it out");
+    }
+    assert_eq!(w.c.call("POST", "/api/admin/document-layouts/payslip/preview.pdf", Some(json!({"layout":layout}))).await.0, StatusCode::OK);
+    assert_eq!(w.c.call("DELETE", "/api/admin/document-layouts/payslip", None).await.0, StatusCode::OK);
+    let (_, _, bytes) = crate::external::get_bytes(&w.c, &format!("/api/pdf/pay_runs/{run}")).await;
+    let text = pdf_text(bytes);
+    assert!(!text.contains(&hex("Our payslip heading")) && text.contains(&hex("Net pay")), "the standard payslip again");
 }

@@ -418,6 +418,7 @@ fn payment(side: &'static str) -> Res {
                 money("amount", "Amount").req(),
                 date("date", "Date").req().def("today"),
             ]),
+            act("email", if ar { "Email receipt" } else { "Email remittance advice" }, &["released"], post).params(vec![text("to", "Send to")]),
             act("undo", "Undo applications", &["released"], post)
                 .confirm("Take this payment back off what it settled? Those documents reopen, and any discount it took is reversed.")
                 .params(vec![rf("invoice_id", "Only this document, blank for all", if ar { "ar_invoices" } else { "ap_bills" }), date("date", "Date").req().def("today")]),
@@ -425,6 +426,7 @@ fn payment(side: &'static str) -> Res {
                 .confirm("Void this payment? Its ledger entries are reversed.")
                 .params(vec![date("date", "Reversal date").req().def("today")]),
         ],
+        links: vec![if ar { Link { label: "Receipt", path: "/api/pdf/ar_payments/{id}", when: vec!["released", "void"] } } else { Link { label: "Remittance advice", path: "/api/pdf/ap_payments/{id}", when: vec!["released", "void"] } }],
         ..base(name, title, singular, module, "payments", "number", "date desc, number desc")
     })
 }
@@ -973,7 +975,7 @@ fn all() -> Vec<Res> {
         importable: false,
         fields: vec![
             text("name", "Name").req().ls(),
-            en("resource", "For", &["ar_invoices", "customers", "sales_orders", "sales_quotes", "shipments", "purchase_orders", "requisitions", "vendor_quotes", "service_orders", "service_appointments", "cases", "holiday_requests"]).req().ls(),
+            en("resource", "For", &["ar_invoices", "ar_payments", "customers", "sales_orders", "sales_quotes", "shipments", "purchase_orders", "ap_payments", "requisitions", "vendor_quotes", "service_orders", "service_appointments", "cases", "holiday_requests"]).req().ls(),
             en("task", "Sends from the account for, blank for the usual", &["invoices", "statements", "reminders", "sales", "purchasing", "service", "support", "people", "campaigns", "reports", "notices"]).ls(),
             text("to_expr", "Send to, blank for the usual. Can use {{customer.email}}"),
             text("subject", "Subject").req().ls(),

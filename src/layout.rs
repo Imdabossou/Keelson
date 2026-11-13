@@ -418,12 +418,19 @@ pub fn lay_out(l: &Layout, src: &Source) -> Vec<Vec<Draw>> {
 
 /// The pages as a file.
 pub fn to_pdf(l: &Layout, src: &Source, logo: Option<Jpeg>) -> Vec<u8> {
+    to_pdf_many(l, std::slice::from_ref(src), logo)
+}
+
+/// Several documents on the same layout in one file, each starting on a new page and numbering its own pages:
+/// a payslip for each person in a pay run.
+pub fn to_pdf_many(l: &Layout, srcs: &[Source], logo: Option<Jpeg>) -> Vec<u8> {
     let (pw, ph) = l.page();
-    let mut pdf = Pdf::sized(src.title, pw, ph);
+    let mut pdf = Pdf::sized(srcs.first().map_or("", |s| s.title), pw, ph);
     if let Some(j) = logo {
         pdf.set_logo(j);
     }
-    for (n, page) in lay_out(l, src).iter().enumerate() {
+    let pages: Vec<Vec<Draw>> = srcs.iter().flat_map(|s| lay_out(l, s)).collect();
+    for (n, page) in pages.iter().enumerate() {
         if n > 0 {
             pdf.new_page();
         }
