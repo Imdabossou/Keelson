@@ -1,0 +1,24 @@
+e
+STATEMENT                                                                                 FromDate 1 Nov 2026
+To Date          30 Nov 2026
+Harbour Joinery Ltd
+Unit 4, Quay Road                                                                                     VAT Number GB 123 4567 89
+I BS1 4QA
+Gl           2                                                                                                     Northwind Timber Ltd
+Date            Activity                               Reference        Due Date               Invoice Payments         Balance
+Amount                                   GBP
+1 Nov         Opening Balance                                                               310.00           0.00          310.00
+2026
+3 Nov         Invoice # INV-20417          PO-1188          3 Dec                  627.60                          937.60
+2026                                                                                2026
+6 Nov         Payment on Invoice #         BACS                                                           310.00           627.60
+2026            INV-20390
+10 Nov       Invoice # INV-20455          PO-1201          10 Dec              1,200.00                        1,827.60
+2026                                                                                2026
+14 Nov        Credit Note # CN-0031        INV-20417                                      -60.00                           1,767.60
+2026
+18 Nov         Payment on Invoice #          Faster                                                                  400.00         1,367.60
+2026            INV-20455                           payment
+21 Nov       Invoice # INV-20502                               21 Dec                  84.30                        1,451.90
+2026                                                                                2026
+BALANCE DUE GBP 1,451.90

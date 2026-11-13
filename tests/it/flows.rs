@@ -1040,3 +1040,43 @@ async fn a_quote_becomes_its_own_order_and_stays_as_sent() {
     assert_eq!(w.c.read("sales_quotes", &q2).await["status"], "draft");
     assert_books_balance(&mut w.c).await;
 }
+
+#[tokio::test]
+async fn what_was_received_and_not_yet_billed_is_listed_as_at_a_date_and_agrees_with_the_ledger() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let today = chrono::Local::now().date_naive();
+    let received = today - chrono::Duration::days(5);
+    // 3 units worth 100.00 in all, received five days ago; one of them billed today, clearing 33.33.
+    let po = w.c.make("purchase_orders", json!({"party_id":w.vendor,"warehouse_id":w.wh,"date":received,"rate":"1","lines":[{"item_id":w.widget,"qty":"3","unit_price":"33.3333"}]})).await;
+    w.c.act("purchase_orders", &po, "approve", json!({})).await;
+    let rc = w.c.act("purchase_orders", &po, "create_receipt", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    let mut r = w.c.read("receipts", &rc).await;
+    r["date"] = json!(received);
+    let (s, v) = w.c.call("PUT", &format!("/api/r/receipts/{rc}"), Some(r)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    w.c.act("receipts", &rc, "release", json!({})).await;
+    let id = w.c.act("purchase_orders", &po, "create_bill", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    let mut b = w.c.read("ap_bills", &id).await;
+    b["lines"][0]["qty"] = json!("1");
+    assert_eq!(w.c.call("PUT", &format!("/api/r/ap_bills/{id}"), Some(b)).await.0, StatusCode::OK);
+    w.c.act("ap_bills", &id, "release", json!({})).await;
+
+    let rows = w.c.report("received_not_billed", "").await;
+    let line = &rows[0];
+    assert_eq!((num(&line["qty"]), num(&line["billed"]), num(&line["waiting"]), num(&line["value"]), line["days"].as_i64()), (d("3"), d("1"), d("2"), d("66.67"), Some(5)));
+    let named = |rows: &[serde_json::Value], n: &str| rows.iter().find(|x| x["vendor"] == n).map(|x| num(&x["value"]));
+    assert_eq!((named(&rows, "Total"), named(&rows, "In the ledger"), named(&rows, "Difference")), (Some(d("66.67")), Some(d("66.67")), None));
+    // The day before the bill, all three were still waiting; the day before they arrived, nothing was.
+    let rows = w.c.report("received_not_billed", &format!("as_of={}", today - chrono::Duration::days(1))).await;
+    assert_eq!((num(&rows[0]["waiting"]), named(&rows, "Total"), named(&rows, "In the ledger")), (d("3"), Some(d("100.00")), Some(d("100.00"))));
+    let rows = w.c.report("received_not_billed", &format!("as_of={}", received - chrono::Duration::days(1))).await;
+    assert_eq!((rows.len(), named(&rows, "Total"), named(&rows, "In the ledger")), (2, Some(d("0")), Some(d("0"))));
+    // Billing the rest clears the list.
+    let id = w.c.act("purchase_orders", &po, "create_bill", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    w.c.act("ap_bills", &id, "release", json!({})).await;
+    let rows = w.c.report("received_not_billed", "").await;
+    assert_eq!((rows.len(), named(&rows, "Total"), named(&rows, "In the ledger")), (2, Some(d("0")), Some(d("0"))));
+    let (mut seller, _) = crate::builder::join(&st, &mut w.c, "Sales").await;
+    assert_eq!(seller.call("GET", "/api/reports/received_not_billed", None).await.0, StatusCode::FORBIDDEN);
+}

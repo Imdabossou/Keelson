@@ -1,0 +1,15 @@
+Northwind Timber Ltd
+12 Mill Lane, Leeds LS1 2AB                                                                     Statement
+VAT Registration No.: GB123456789
+TO          )                                                                                       STATEMENT NO. 1048
+Harbour Joinery Ltd
+DATE                  30/11/2026
+TOTAL DUE          £1,451.90
+DATE                       ACTIVITY                                                      AMOUNT                BALANCE
+31/10/2026               Balance Forward                                                                        310.00
+03/11/2026                Invoice #20417                                                    627.60                     937.60
+06/11/2026                Payment                                                           -310.00                     627.60
+10/11/2026                Invoice #20455                                                  1,200.00                   1,827.60
+14/11/2026                Credit Memo #31                                                  -60.00                   1,767.60
+18/11/2026                Payment #BACS 4471                                          -400.00                   1,367.60
+21/11/2026                Invoice #20502                                                     84.30                   1,451.90

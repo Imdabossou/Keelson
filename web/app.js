@@ -1773,7 +1773,8 @@ function readNotice({ file, read, res }) {
   return h('div', { class: 'panel read-note', role: 'status' },
     h('div', { class: 'panel-head' }, h('h2', {}, `Read from ${file.name}`), h('a', { class: 'btn', href: url, target: '_blank', rel: 'noopener' }, 'Open the document')),
     h('div', { class: 'panel-body' },
-      h('p', { class: 'read-warn' }, h('strong', {}, `Check every value against the document before you create the ${what}.`), what === 'statement' ? ' Reading a statement is less sure than reading a bill: layouts vary, a row can be missed, and only the first three pages are read. Count the lines against the document.' : ' Reading gets most bills right, but not all of them, and a wrong figure is easy to miss. What was filled in is marked.'),
+      h('p', { class: 'read-warn' }, h('strong', {}, `Check every value against the document before you create the ${what}.`), what === 'statement' ? ' Reading a statement is less sure than reading a bill: layouts vary and a row can be missed. The first ten pages are read, or the first four of a scan. Count the lines against the document.' : ' Reading gets most bills right, but not all of them, and a wrong figure is easy to miss. What was filled in is marked.'),
+      read.adds_up === false ? h('p', { class: 'read-warn' }, h('strong', {}, 'What was read does not come to the balance the statement shows.'), ' A row has probably been missed or misread, so go through the lines one by one.') : null,
       read.found.length ? h('dl', { class: 'read-found' }, read.found.flatMap((x) => [h('dt', {}, x.label), h('dd', {}, x.value)])) : null,
       read.missing.length ? h('p', { class: 'when' }, `Not found, so fill these in yourself: ${read.missing.join(', ').toLowerCase()}.`) : null));
 }

@@ -106,3 +106,34 @@ async fn a_vendors_statement_pdf_fills_in_the_statement() {
     let req = axum::http::Request::builder().method("POST").uri("/api/read/vendor_statements").header("cookie", seller.cookie.clone().unwrap()).header("host", "erp.test").body(axum::body::Body::from(pdf.clone())).unwrap();
     assert_eq!(seller.app.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
 }
+
+/// Another package's statement, as a PDF and as a poor photo, through the whole reader.
+#[tokio::test]
+async fn statements_from_other_systems_are_read_from_a_pdf_and_from_a_photo() {
+    let have = |cmd: &str| std::process::Command::new(cmd).arg("-v").output().is_ok();
+    if !have("pdftotext") || !have("tesseract") {
+        eprintln!("skipped: no pdftotext or tesseract here");
+        return;
+    }
+    let st = state().await;
+    let mut w = world(&st).await;
+    let vendor = w.c.make("vendors", json!({"code":"NWT","name":"Northwind Timber Ltd"})).await;
+    use tower::ServiceExt;
+    let read = async |file: &str| {
+        let bytes = std::fs::read(format!("{}/tests/statements/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let req = axum::http::Request::builder().method("POST").uri("/api/read/vendor_statements").header("cookie", w.c.cookie.clone().unwrap()).header("host", "erp.test").body(axum::body::Body::from(bytes)).unwrap();
+        let res = w.c.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{file}");
+        serde_json::from_slice::<Value>(&res.into_body().collect().await.unwrap().to_bytes()).unwrap()
+    };
+    let lines = |r: &Value| r["lines"].as_array().unwrap().iter().map(|l| (l["reference"].as_str().unwrap().to_string(), l["amount"].as_str().unwrap().to_string())).collect::<Vec<_>>();
+    let own = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+    // Everything in the month with a running balance: the invoices and the credit, not the payments, and it adds up.
+    let r = read("cloud_activity.pdf").await;
+    assert_eq!(lines(&r), own(&[("INV-20417", "627.60"), ("INV-20455", "1200.00"), ("CN-0031", "-60.00"), ("INV-20502", "84.30")]), "{r}");
+    assert_eq!((r["fields"]["party_id"].as_str(), r["fields"]["date"].as_str(), r["fields"]["closing_balance"].as_str(), r["adds_up"].as_bool(), r["ocr"].as_bool()), (Some(vendor.as_str()), Some("2026-11-30"), Some("1451.90"), Some(true), Some(false)), "{r}");
+    // A tilted, blurred photo of a debit-and-credit statement: which column a figure is in decides what it is.
+    let r = read("desktop_debit_credit.photo.jpg").await;
+    assert_eq!(lines(&r), own(&[("20417", "627.60"), ("20455", "1200.00"), ("CR31", "-60.00"), ("20502", "84.30")]), "{r}");
+    assert_eq!((r["fields"]["date"].as_str(), r["fields"]["closing_balance"].as_str(), r["adds_up"].as_bool(), r["ocr"].as_bool()), (Some("2026-11-30"), Some("1141.90"), Some(true), Some(true)), "{r}");
+}

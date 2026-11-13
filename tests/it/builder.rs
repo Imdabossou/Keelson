@@ -903,7 +903,14 @@ async fn a_vendors_statement_is_checked_against_the_bills_on_the_books() {
     // They say 430; we say 100 + 250 + 0 + 60 = 410; the differences above come to the same 20.
     let total = row("Total");
     assert_eq!((num(&total["they"]), num(&total["we"]), num(&total["difference"]), total["result"].as_str().unwrap()), (d("430"), d("410"), d("20"), "Does not agree"));
-    assert_eq!(num(&row("Balance the statement shows")["difference"]), d("70"), "and the lines keyed in fall 70 short of the statement's own balance");
+    // The balance is set against everything the books say is owed, so a statement that doesn't itemise still gets an answer.
+    let balance = row("Balance the statement shows");
+    assert_eq!((num(&balance["they"]), num(&balance["we"]), num(&balance["difference"]), balance["result"].as_str().unwrap()), (d("500"), d("410"), d("90"), "Does not agree with what the books say is owed"));
+    assert_eq!(num(&row("Lines entered")["difference"]), d("70"), "and the lines keyed in fall 70 short of the statement's own balance");
+    // A statement whose balance is right agrees on it, whatever its lines say.
+    let right = w.c.make("vendor_statements", json!({"party_id":w.vendor,"date":stated,"closing_balance":"450","lines":[{"reference":"INV-1","amount":"100"}]})).await;
+    let rows = w.c.report("vendor_statement_check", &format!("statement_id={right}")).await;
+    assert_eq!(rows.iter().find(|x| x["reference"] == "Balance the statement shows").unwrap()["result"], "Agrees with what the books say is owed");
     // Nothing was posted by looking.
     assert_books_balance(&mut w.c).await;
     // Only people who can see payables, and only this company.

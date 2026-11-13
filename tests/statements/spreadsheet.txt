@@ -1,0 +1,14 @@
+NORTHWIND TIMBER LTD — 12 Mill Lane, Leeds LS1 2AB — VAT no. GB 123 4567 89
+
+Customer statement for: Harbour Joinery Ltd    Statement date: 30th November 2026
+
+ Invoice No      Invoice Date       Due Date        Your PO          Amount           Paid    Outstanding
+ NT/20417        03/11/26           03/12/26        1188             £627.60          £0.00        £627.60
+ NT/20455        10/11/26           10/12/26        1201           £1,200.00        £400.00        £800.00
+ CN/0031         14/11/26                           1188             (£60.00)         £0.00        (£60.00)
+ NT/20502        21/11/26           21/12/26                          £84.30          £0.00         £84.30
+
+                                                                                Total outstanding: £1,451.90
+
+Please pay by BACS to sort code 00-00-00 account 12345678. Thank you.
+

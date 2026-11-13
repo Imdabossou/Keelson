@@ -5,6 +5,7 @@ use crate::AppState;
 use crate::crud;
 use crate::ctx::Ctx;
 use crate::error::{AppError, Result, rule};
+use crate::statement_read::{Statement, parse_statement};
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
@@ -45,7 +46,7 @@ static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
 });
 static NUMERIC_DATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(\d{1,2})[/.\-](\d{1,2})[/.\-](\d{4}|\d{2})\b").unwrap());
 static ISO_DATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(\d{4})-(\d{2})-(\d{2})\b").unwrap());
-static WORD_DATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(\d{1,2})(?:st|nd|rd|th)?\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?,?\s+(\d{4})\b").unwrap());
+static WORD_DATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(\d{1,2})(?:st|nd|rd|th)?\s*(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?,?\s+(\d{4})\b|\b(\d{1,2})-(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*-(\d{4}|\d{2})\b").unwrap());
 static WORD_DATE_US: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})\b").unwrap());
 static TERMS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:net|within|terms:?)\s*(\d{1,3})\s*days\b|\b(\d{1,3})\s*days\b").unwrap());
 static VAT_NO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(GB\s?\d{3}\s?\d{4}\s?\d{2}(?:\s?\d{3})?|[A-Z]{2}\s?[0-9A-Z]{8,12})\b").unwrap());
@@ -56,7 +57,7 @@ fn month(m: &str) -> Option<u32> {
 }
 
 /// Dates on a line, in the order they appear. Numbers are read the UK way round: day, then month.
-fn dates_in(line: &str) -> Vec<NaiveDate> {
+pub(crate) fn dates_in(line: &str) -> Vec<NaiveDate> {
     let mut out: Vec<(usize, NaiveDate)> = vec![];
     for c in ISO_DATE.captures_iter(line) {
         if let Some(d) = NaiveDate::from_ymd_opt(c[1].parse().unwrap_or(0), c[2].parse().unwrap_or(0), c[3].parse().unwrap_or(0)) {
@@ -71,8 +72,11 @@ fn dates_in(line: &str) -> Vec<NaiveDate> {
         }
     }
     for c in WORD_DATE.captures_iter(line) {
-        if let (Some(m), Ok(day), Ok(y)) = (month(&c[2]), c[1].parse(), c[3].parse())
-            && let Some(d) = NaiveDate::from_ymd_opt(y, m, day)
+        // Either "3 Nov 2026" or "03-Nov-26".
+        let (day, mon, year) = if c.get(1).is_some() { (&c[1], &c[2], &c[3]) } else { (&c[4], &c[5], &c[6]) };
+        let y: i32 = year.parse().unwrap_or(0);
+        if let (Some(m), Ok(day)) = (month(mon), day.parse())
+            && let Some(d) = NaiveDate::from_ymd_opt(if y < 100 { 2000 + y } else { y }, m, day)
         {
             out.push((c.get(0).map_or(0, |m| m.start()), d));
         }
@@ -105,59 +109,6 @@ fn date_for(lines: &[String], i: usize) -> Option<NaiveDate> {
     dates_in(&lines[i]).first().copied().or_else(|| lines.get(i + 1).and_then(|n| dates_in(n).first().copied()))
 }
 
-/// What a vendor's statement lists, as far as it could be read.
-#[derive(Debug, Default, PartialEq)]
-pub struct Statement {
-    pub date: Option<NaiveDate>,
-    pub balance: Option<Decimal>,
-    /// Each invoice or credit listed: its number, its date and the amount, credits as minus.
-    pub lines: Vec<(String, Option<NaiveDate>, Decimal)>,
-    /// Payments listed. They aren't things owed, so they are counted and left out.
-    pub payments: usize,
-}
-
-static ANY_DATE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}[/.\-]\d{1,2}[/.\-](?:\d{4}|\d{2})\b|\b\d{1,2}(?:st|nd|rd|th)?\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?,?\s+\d{4}\b|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}\b").unwrap()
-});
-
-/// Finds the rows of a statement: a line with a date, something that looks like an invoice number, and an amount.
-/// Kept apart from reading the file so it can be checked on its own.
-pub fn parse_statement(text: &str) -> Statement {
-    let lines: Vec<String> = text.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|l| !l.is_empty()).collect();
-    let low: Vec<String> = lines.iter().map(|l| l.to_lowercase()).collect();
-    let mut s = Statement::default();
-    // Where the columns end in a running balance, the amount is the figure before it.
-    let running = low.iter().any(|l| l.contains("date") && amounts_in(l).is_empty() && l.trim_end().ends_with("balance") && has_any(l, &["amount", "debit", "value", "invoice"]));
-    for (i, l) in low.iter().enumerate() {
-        if l.contains("statement date") || (l.starts_with("date") && dates_in(&lines[i]).len() == 1 && amounts_in(l).is_empty()) {
-            s.date = s.date.or(date_for(&lines, i));
-        }
-        if has_any(l, &["balance due", "total due", "amount due", "total outstanding", "closing balance", "balance outstanding", "account balance", "total balance", "balance owing"]) {
-            s.balance = amount_for(&lines, i).or(s.balance);
-        }
-        let dates = dates_in(&lines[i]);
-        let bare = ANY_DATE.replace_all(&lines[i], " ").into_owned();
-        let amounts = amounts_in(&bare);
-        if dates.is_empty() || amounts.is_empty() || has_any(l, &["balance", "total", "brought forward", "b/f", "statement", "page "]) {
-            continue;
-        }
-        if has_any(l, &["payment", "receipt", "remittance", "bacs", "paid", "thank you"]) {
-            s.payments += 1;
-            continue;
-        }
-        // The number: the first word left, once dates and amounts are taken out, that holds a digit.
-        let words = AMOUNT.replace_all(&bare, " ").into_owned();
-        let Some(reference) = words.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric())).find(|w| w.len() >= 3 && w.chars().any(|c| c.is_ascii_digit())) else { continue };
-        let mut amount = if running && amounts.len() >= 2 { amounts[amounts.len() - 2] } else { amounts[amounts.len() - 1] };
-        let credit = l.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| matches!(w, "credit" | "cn" | "crn" | "cr"));
-        if credit && amount > Decimal::ZERO {
-            amount = -amount;
-        }
-        s.lines.push((reference.to_string(), dates.first().copied(), amount));
-    }
-    s
-}
-
 fn statement_answer(s: &Statement, vendor: Option<(Uuid, String, Option<String>, &'static str)>, ocr: bool, text: &str) -> Value {
     let mut header = serde_json::Map::new();
     let mut found: Vec<Value> = vec![];
@@ -179,8 +130,20 @@ fn statement_answer(s: &Statement, vendor: Option<(Uuid, String, Option<String>,
     if !s.lines.is_empty() {
         note("lines", "Invoices and credits listed", format!("{}, adding up to {total}", s.lines.len()));
     }
+    if let Some(b) = s.brought_forward {
+        note("brought_forward", "Balance brought forward", format!("{b}, not itemised on the statement, so not in the lines"));
+    }
     if s.payments > 0 {
-        note("payments", "Payments listed", format!("{}, left out: a statement is checked on what it says is still owed", s.payments));
+        note("payments", "Payments listed", format!("{}, coming to {}, left out: the lines are what was invoiced and credited", s.payments, s.paid.abs()));
+    }
+    if s.running {
+        note("running", "Kind of statement", "Everything in a period, not only what is still open. Invoices it shows as paid will check as paid; the balance is the thing to compare.".to_string());
+    }
+    // The reader's own check: what it read should come to the balance the statement prints.
+    match s.adds_up() {
+        Some(true) => note("adds_up", "Adds up", format!("What was read comes to the statement's balance of {}", s.balance.unwrap_or_default())),
+        Some(false) => note("adds_up", "Does not add up", format!("What was read comes to {}, and the statement's balance is {}. A row has probably been missed or misread: check each line.", s.read_total(), s.balance.unwrap_or_default())),
+        None => {}
     }
     let missing: Vec<&str> = [("Vendor", vendor.is_none()), ("Statement date", s.date.is_none()), ("The invoices it lists", s.lines.is_empty())].iter().filter(|(_, m)| *m).map(|(l, _)| *l).collect();
     json!({
@@ -190,6 +153,7 @@ fn statement_answer(s: &Statement, vendor: Option<(Uuid, String, Option<String>,
         "missing": missing,
         "total": null,
         "tax": null,
+        "adds_up": s.adds_up(),
         "ocr": ocr,
         "text": text.chars().take(20000).collect::<String>(),
     })
@@ -341,7 +305,10 @@ fn kind(bytes: &[u8]) -> Option<&'static str> {
 }
 
 /// The document's text. A PDF with text in it is read as it is; a scan or a photo is read by OCR, up to its first two pages.
-pub async fn text_of(bytes: &[u8]) -> Result<(String, bool)> {
+pub async fn text_of(bytes: &[u8], table: bool) -> Result<(String, bool)> {
+    // A table is read with its spacing kept, so each figure stays under its heading, and further into the document.
+    let ocr: &[&str] = if table { &["-l", "eng", "--psm", "6", "-c", "preserve_interword_spaces=1"] } else { &["-l", "eng", "--psm", "4"] };
+    let (pages, scans) = if table { ("10", "4") } else { ("3", "2") };
     let Some(ext) = kind(bytes) else { return rule("That isn't a PDF or a picture the reader knows. Use a PDF, JPEG, PNG, TIFF or WebP.") };
     let _turn = READERS.acquire().await.map_err(|e| AppError::Internal(e.into()))?;
     let dir = std::env::temp_dir().join(format!("keelson-read-{}", Uuid::new_v4()));
@@ -350,11 +317,11 @@ pub async fn text_of(bytes: &[u8]) -> Result<(String, bool)> {
         let file = format!("in.{ext}");
         tokio::fs::write(dir.join(&file), bytes).await.map_err(|e| AppError::Internal(e.into()))?;
         if ext == "pdf" {
-            let text = String::from_utf8_lossy(&run("pdftotext", &["-layout", "-l", "3", &file, "-"], &dir).await?).into_owned();
+            let text = String::from_utf8_lossy(&run("pdftotext", &["-layout", "-l", pages, &file, "-"], &dir).await?).into_owned();
             if text.chars().filter(|c| c.is_alphanumeric()).count() >= 40 {
                 return Ok((text, false));
             }
-            run("pdftoppm", &["-r", "300", "-l", "2", "-png", &file, "page"], &dir).await?;
+            run("pdftoppm", &["-r", "300", "-l", scans, "-png", &file, "page"], &dir).await?;
             let mut pages = vec![];
             let mut rd = tokio::fs::read_dir(&dir).await.map_err(|e| AppError::Internal(e.into()))?;
             while let Some(e) = rd.next_entry().await.map_err(|e| AppError::Internal(e.into()))? {
@@ -366,12 +333,12 @@ pub async fn text_of(bytes: &[u8]) -> Result<(String, bool)> {
             pages.sort();
             let mut text = String::new();
             for p in pages {
-                text.push_str(&String::from_utf8_lossy(&run("tesseract", &[&p, "stdout", "-l", "eng", "--psm", "4"], &dir).await?));
+                text.push_str(&String::from_utf8_lossy(&run("tesseract", &[&[p.as_str(), "stdout"], ocr].concat(), &dir).await?));
                 text.push('\n');
             }
             return Ok((text, true));
         }
-        Ok((String::from_utf8_lossy(&run("tesseract", &[&file, "stdout", "-l", "eng", "--psm", "4"], &dir).await?).into_owned(), true))
+        Ok((String::from_utf8_lossy(&run("tesseract", &[&[file.as_str(), "stdout"], ocr].concat(), &dir).await?).into_owned(), true))
     }
     .await;
     let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -422,7 +389,7 @@ pub async fn read_bill(ctx: Ctx, State(st): State<AppState>, Path(name): Path<St
         return rule("Files can be up to 5 MB.");
     }
     st.limiter.hit(&format!("read:{}", ctx.user_id), 30, Duration::from_secs(600))?;
-    let (text, ocr) = text_of(&body).await?;
+    let (text, ocr) = text_of(&body, name == "vendor_statements").await?;
     let f = parse(&text);
     let mut tx = ctx.begin(&st).await?;
     if name == "vendor_statements" {
@@ -533,27 +500,6 @@ mod tests {
     use super::*;
     fn d(s: &str) -> Decimal {
         Decimal::from_str(s).unwrap()
-    }
-
-    #[test]
-    fn a_statement_with_a_running_balance_and_a_payment() {
-        let s = parse_statement(
-            "Northwind Timber Ltd\nSTATEMENT\nStatement date: 30/11/2026\nAccount: HARB01\n\nDate        Reference   Type      Amount     Balance\n03/11/2026  NT-20417   Invoice    627.60     627.60\n10/11/2026  NT-20455   Invoice  1,200.00   1,827.60\n14/11/2026  CN-0031    Credit      60.00   1,767.60\n20/11/2026  BACS       Payment    627.60   1,140.00\n\nCurrent 1,140.00   30 days 0.00   60 days 0.00\nBalance due   £1,140.00\n",
-        );
-        assert_eq!(s.date, NaiveDate::from_ymd_opt(2026, 11, 30));
-        assert_eq!(s.balance, Some(d("1140.00")));
-        assert_eq!(s.payments, 1, "a payment isn't something owed");
-        // The amount, not the running balance beside it; and a credit counts against what is owed.
-        assert_eq!(s.lines, vec![("NT-20417".to_string(), NaiveDate::from_ymd_opt(2026, 11, 3), d("627.60")), ("NT-20455".to_string(), NaiveDate::from_ymd_opt(2026, 11, 10), d("1200.00")), ("CN-0031".to_string(), NaiveDate::from_ymd_opt(2026, 11, 14), d("-60.00"))]);
-    }
-
-    #[test]
-    fn a_statement_of_open_items_with_dates_in_words_and_dots() {
-        let s = parse_statement("Outstanding invoices as at 30 November 2026\nDate Invoice Details Outstanding\n3 Nov 2026 INV 4471 Hinges 96.00\n05.11.2026 4502 Screws, box of 200 18.50\nNo date here 4999 12.00\nTotal outstanding 114.50\n");
-        assert_eq!(s.lines, vec![("4471".to_string(), NaiveDate::from_ymd_opt(2026, 11, 3), d("96.00")), ("4502".to_string(), NaiveDate::from_ymd_opt(2026, 11, 5), d("18.50"))], "a dotted date isn't read as an amount, and a row with no date is left for a person");
-        assert_eq!(s.balance, Some(d("114.50")));
-        assert_eq!(s.date, None, "not guessed");
-        assert_eq!(parse_statement("nothing like a statement"), Statement::default());
     }
 
     #[test]
