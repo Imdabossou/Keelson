@@ -193,6 +193,10 @@ pub fn redact(ctx: &Ctx, r: &Res, row: &mut Value) {
             o.remove(f.name);
             o.remove(&format!("{}__label", f.name));
         }
+        // A company's own fields take rules too, named `custom.` and the field.
+        if let Some(Value::Object(custom)) = o.get_mut("custom") {
+            custom.retain(|k, _| !ctx.field_hidden(r.name, &format!("custom.{k}")));
+        }
         // Lines take a rule of their own, named for the screen and the line's field.
         if let (Some(l), Some(Value::Array(lines))) = (&r.lines, o.get_mut("lines")) {
             for f in l.fields.iter().filter(|f| ctx.field_hidden(r.name, f.name)) {
@@ -221,6 +225,7 @@ fn drop_hidden_queries(ctx: &Ctx, r: &Res, q: &mut HashMap<String, String>) {
         }
         unsearched.push(f.name);
     }
+    q.retain(|k, _| !(k.starts_with("custom.") && ctx.field_hidden(r.name, k)));
     // Set here whatever the caller sent, and it can only ever narrow a search.
     q.insert(UNSEARCHED.to_string(), unsearched.join(","));
 }
@@ -233,6 +238,9 @@ fn drop_closed_fields(ctx: &Ctx, r: &Res, body: &mut Map<String, Value>) {
         if ctx.field_right(r.name, f.name).is_some() {
             body.remove(f.name);
         }
+    }
+    if let Some(Value::Object(custom)) = body.get_mut("custom") {
+        custom.retain(|k, _| ctx.field_right(r.name, &format!("custom.{k}")).is_none());
     }
     // An existing line keeps what is not sent. A new line gets the usual value, as it would from the item.
     if let (Some(l), Some(Value::Array(lines))) = (&r.lines, body.get_mut("lines")) {
@@ -1108,7 +1116,8 @@ pub async fn export_csv(ctx: Ctx, State(st): State<AppState>, Path(name): Path<S
     let mut tx = ctx.begin(&st).await?;
     drop_hidden_queries(&ctx, r, &mut q);
     let (rows, _) = list_rows(&mut tx, r, &q, 100_000, 0).await?;
-    let defs = if has_custom(r) { custom_defs(&mut tx, r).await? } else { vec![] };
+    let mut defs = if has_custom(r) { custom_defs(&mut tx, r).await? } else { vec![] };
+    defs.retain(|d| !ctx.field_hidden(r.name, &format!("custom.{}", d.name)));
     tx.commit().await?;
     let mut w = csv::Writer::from_writer(vec![]);
     let shown: Vec<&Field> = r.fields.iter().filter(|f| !ctx.field_hidden(r.name, f.name)).collect();

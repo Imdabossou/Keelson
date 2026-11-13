@@ -652,11 +652,17 @@ async function act(page, label, { dialog = false } = {}) {
   await page.waitForSelector('.env-strip');
   await page.waitForSelector('.form-grid');
   const errorsBefore = errors.length;
+  // The refusal shows on whichever request meets it first: the save below, or anything the page asks for by itself
+  // in between, which redraws the form before the save is pressed. So the message is watched for from here on.
+  await page.evaluate(() => {
+    window.sawSwitched = false;
+    new MutationObserver(() => { const m = document.getElementById('msg'); if (m && m.textContent.includes('another tab')) window.sawSwitched = true; }).observe(document.body, { childList: true, characterData: true, subtree: true });
+  });
   await page.evaluate((id) => fetch('/api/auth/switch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ tenant_id: id }) }), main);
   await field(page, 'Code').locator('input').first().fill('WRONG');
   await field(page, 'Name').locator('input').first().fill('Meant for test');
   await page.locator('.bar-actions button.primary').click();
-  await page.waitForFunction(() => document.getElementById('msg').textContent.includes('another tab'));
+  await page.waitForFunction(() => window.sawSwitched);
   await page.waitForFunction(() => !document.querySelector('.env-strip'));
   const wrong = await page.evaluate(() => fetch('/api/r/customers?q=WRONG').then((r) => r.json()).then((r) => r.total));
   assert.strictEqual(wrong, 0, 'nothing landed in production');

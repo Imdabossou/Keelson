@@ -496,7 +496,7 @@ pub async fn customer_statement(c: &mut PgConnection, q: &Q) -> Result<Value> {
            from invoices where side='ar' and status='released' and party_id=$1
            union all select date, number, 'Payment', -round(amount*rate, app_base_dp()) from payments where side='ar' and status='released' and party_id=$1
            union all select a.date, i.number, 'Exchange difference', a.fx_diff from applications a join invoices i on i.id = a.invoice_id where a.side='ar' and i.party_id=$1 and a.fx_diff <> 0
-           union all select a.date, i.number, case a.kind when 'discount' then 'Settlement discount' when 'retention' then 'Retention held' else 'Written off' end, -a.base from invoice_adjustments a join invoices i on i.id = a.invoice_id where i.side='ar' and i.party_id=$1
+           union all select a.date, i.number, case a.kind when 'discount' then 'Settlement discount' when 'retention' then 'Retention held' when 'cis_suffered' then 'CIS held back' else 'Written off' end, -a.base from invoice_adjustments a join invoices i on i.id = a.invoice_id where i.side='ar' and i.party_id=$1
            union all select f.date, i.number, 'Revaluation', case when i.doc_type='credit' then -f.adjustment else f.adjustment end from fx_revaluation_lines f join invoices i on i.id = f.invoice_id where i.side='ar' and i.party_id=$1
            union all select f.date, p.number, 'Revaluation', -f.adjustment from fx_revaluation_lines f join payments p on p.id = f.payment_id where p.side='ar' and p.party_id=$1
            union all select r.date, i.number, 'Refund', r.amount from credit_refunds r join invoices i on i.id = r.invoice_id where i.side='ar' and i.party_id=$1
@@ -638,6 +638,32 @@ async fn orders_due(c: &mut PgConnection, q: &Q, sales: bool) -> Result<Value> {
     out.push(json!({"party": format!("{late} late of {}", rows.len()), "_style": "total"}));
     Ok(json!({"columns": [col("due", if sales { "Wanted by" } else { "Expected" }, "date"), col("number","Order","text"), col("party", if sales { "Customer" } else { "Vendor" }, "text"), col("sku","SKU","text"), col("item","Item","text"),
         col("qty","Ordered","qty"), col("done", if sales { "Shipped" } else { "Received" }, "qty"), col("left", if sales { "To ship" } else { "To come" }, "qty"), col("value","Value of what is left","money"), col("currency","Currency","text"), col("late","Days late","qty")], "rows": out}))
+}
+
+/// Tax contractors held back from what they paid us, by tax month (the 6th to the 5th) and customer: the figures for
+/// setting it against what the company owes HMRC, or reclaiming it. Deductions since taken back are left out.
+async fn cis_suffered(c: &mut PgConnection, q: &Q) -> Result<Value> {
+    let from = p_date(q, "from", year_start())?;
+    let to = p_date(q, "to", today())?;
+    let rows = sqlx::query(
+        "select (date_trunc('month', a.date - 5) + interval '5 days')::date as month, b.code, b.name, count(distinct a.invoice_id) as invoices, sum(a.base) as held
+         from invoice_adjustments a join invoices i on i.id = a.invoice_id join business_accounts b on b.id = i.party_id
+         where a.kind = 'cis_suffered' and a.date between $1 and $2
+         group by 1, b.code, b.name having sum(a.base) <> 0 order by 1, b.code",
+    )
+    .bind(from)
+    .bind(to)
+    .fetch_all(&mut *c)
+    .await?;
+    let mut out = vec![];
+    let mut total = Decimal::ZERO;
+    for x in &rows {
+        let held: Decimal = x.get("held");
+        total += held;
+        out.push(json!({"month": x.get::<NaiveDate,_>("month").to_string(), "code": x.get::<String,_>("code"), "name": x.get::<String,_>("name"), "invoices": x.get::<i64,_>("invoices"), "held": n(held)}));
+    }
+    out.push(json!({"name": "Total", "held": n(total), "_style": "total"}));
+    Ok(json!({"columns": [col("month","Tax month from","date"), col("code","Code","text"), col("name","Customer","text"), col("invoices","Invoices","qty"), col("held","Tax held back","money")], "rows": out}))
 }
 
 /// period end it is the list behind the accrual.
@@ -1179,6 +1205,7 @@ pub async fn build(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
         "lot_trace" => lot_trace(c, q).await,
         "rfq_comparison" => rfq_comparison(c, q).await,
         "cis_return" => cis_return(c, q).await,
+        "cis_suffered" => cis_suffered(c, q).await,
         "ledger_trial_balance" => crate::books::ledger_trial_balance(c, p_uuid(q, "ledger_id")?, p_date(q, "as_of", today())?).await,
         "asset_book_register" => crate::books::book_register(c, p_uuid(q, "book_id")?, p_date(q, "as_of", today())?).await,
         "branch_balances" => crate::books::branch_balances(c, p_date(q, "as_of", today())?).await,

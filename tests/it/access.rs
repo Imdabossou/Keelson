@@ -93,3 +93,28 @@ async fn the_monitor_shows_this_company_and_sign_ins_can_be_ended() {
     sqlx::query("update sessions set last_seen_at = now() - interval '6 minutes' where user_id in (select id from users where name = 'T')").execute(&owner).await.unwrap();
     assert_eq!(idle.call("GET", "/api/r/customers", None).await.0, StatusCode::UNAUTHORIZED, "left too long");
 }
+
+#[tokio::test]
+async fn a_companys_own_fields_can_be_hidden_or_locked_for_a_role_like_any_other() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    w.c.make("custom_fields", json!({"resource":"customers","name":"risk","label":"Risk rating"})).await;
+    w.c.make("custom_fields", json!({"resource":"customers","name":"region","label":"Region"})).await;
+    w.c.make("custom_fields", json!({"resource":"customers","name":"note","label":"Note"})).await;
+    let mut rec = w.c.read("customers", &w.customer).await;
+    rec["custom"] = json!({"risk":"high","region":"North","note":"a"});
+    assert_eq!(w.c.call("PUT", &format!("/api/r/customers/{}", w.customer), Some(rec)).await.0, StatusCode::OK);
+    let (mut u, _) = with_perms(&st, &mut w.c, json!(["ar.*","field:customers.custom.risk=none","field:customers.custom.region=view"])).await;
+    // Hidden: not on the record, the list or the file, and it can't be filtered on to find it out.
+    let seen = u.read("customers", &w.customer).await;
+    assert_eq!(seen["custom"], json!({"region":"North","note":"a"}), "{seen}");
+    assert!(!u.get("/api/r/customers").await.to_string().contains("high"));
+    let csv = u.get("/api/r/customers/export.csv").await.to_string();
+    assert!(csv.contains("Region") && !csv.contains("Risk rating") && !csv.contains("high"), "{csv}");
+    assert_eq!(u.get("/api/r/customers?custom.risk=low").await["total"], w.c.get("/api/r/customers").await["total"], "a filter on it is ignored, so it tells nothing");
+    // Neither can be changed by this role, whatever is sent; the open one can.
+    let mut mine = seen.clone();
+    mine["custom"] = json!({"risk":"low","region":"South","note":"b"});
+    assert_eq!(u.call("PUT", &format!("/api/r/customers/{}", w.customer), Some(mine)).await.0, StatusCode::OK);
+    assert_eq!(w.c.read("customers", &w.customer).await["custom"], json!({"risk":"high","region":"North","note":"b"}));
+}
