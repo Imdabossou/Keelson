@@ -26,7 +26,7 @@ pub const TASKS: &[(&str, &str)] = &[
     ("people", "Holiday and staff notices"),
     ("campaigns", "Campaigns"),
     ("reports", "Scheduled reports"),
-    ("notices", "Business events"),
+    ("notices", "Triggers"),
 ];
 
 /// The kinds of record templates exist for, and what their email is for unless a template says otherwise.

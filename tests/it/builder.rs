@@ -522,3 +522,75 @@ async fn a_company_lays_out_its_own_invoice_and_every_copy_prints_on_it() {
     let (_, _, bytes) = crate::external::get_bytes(&w.c, &format!("/api/pdf/ar_invoices/{inv}")).await;
     assert!(pdf_text(bytes).contains(&hex("Bill to")));
 }
+
+#[tokio::test]
+async fn a_column_can_be_worked_out_from_others_row_by_row_or_from_their_totals() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    // CustA: 1 at 100 and 2 at 50, so 3 sold for 200. CustB: 1 at 30.
+    stock_of_invoices(&mut w).await;
+    let only = json!([{"key":"customer","op":"starts","value":"Cust"}]);
+    let def = json!({"dataset":"sales_invoices","filters":only,
+        "calcs":[
+            {"key":"levy","label":"Levy at 10 each","left":"qty","op":"mul","value":"10","kind":"money"},
+            {"key":"after","label":"Net after levy","left":"net_base","op":"sub","right":"=levy"},
+            {"key":"each","label":"Average price","left":"net_base","op":"div","right":"qty","of_totals":true,"kind":"money"},
+            {"key":"share","label":"Levy as % of net","left":"=levy","op":"pct","right":"net_base","of_totals":true}],
+        "columns":[{"key":"customer"},{"key":"net_base","agg":"sum"},{"key":"=levy","agg":"sum"},{"key":"=after","agg":"sum"},{"key":"=each"},{"key":"=share"}],
+        "sorts":[{"key":"=each","descending":true}]});
+    let out = w.c.post("/api/designer/run", def.clone()).await;
+    let r = rows(&out);
+    let labels: Vec<&str> = out["columns"].as_array().unwrap().iter().map(|c| c["label"].as_str().unwrap()).collect();
+    assert_eq!(labels[4..], ["Average price", "Levy as % of net"]);
+    let a = r.iter().find(|x| x["c0"] == "CustA").unwrap();
+    let b = r.iter().find(|x| x["c0"] == "CustB").unwrap();
+    assert_eq!((num(&a["c1"]), num(&a["c2"]), num(&a["c3"])), (d("200"), d("30"), d("170")), "3 sold: levy 30, leaving 170: {a}");
+    assert_eq!(num(&a["c4"]), d("66.67"), "200 over 3, from the totals and to the penny");
+    assert_eq!(num(&a["c5"]), d("15"), "30 as a percentage of 200");
+    assert_eq!((num(&b["c2"]), num(&b["c4"]), num(&b["c5"])), (d("10"), d("30"), d("33.3333")), "{b}");
+    assert_eq!(r[0]["c0"], "CustA", "sorted by a worked-out column, largest first");
+    // The total row adds up what can be added, and leaves an average and a percentage alone.
+    let total = r.iter().find(|x| x["_style"] == "total").expect("a total row");
+    assert_eq!((num(&total["c1"]), num(&total["c2"]), num(&total["c3"])), (d("230"), d("40"), d("190")));
+    assert!(total["c4"].is_null() && total["c5"].is_null(), "{total}");
+    // Row by row, a worked-out column filters and lists like any other.
+    let lines = w.c.post("/api/designer/run", json!({"dataset":"sales_invoices","calcs":def["calcs"],"columns":[{"key":"number"},{"key":"net_base"},{"key":"=after"}],
+        "filters":[{"key":"customer","op":"starts","value":"Cust"},{"key":"=after","op":"ge","value":"80"}]})).await;
+    let kept: Vec<_> = rows(&lines).into_iter().filter(|x| x["_style"].is_null()).collect();
+    assert_eq!(kept.len(), 2, "100 less 10, and 100 less 20: {lines}");
+    assert!(kept.iter().all(|x| num(&x["c2"]) >= d("80")));
+    // Nothing divides by nothing: it is left empty rather than failing.
+    let none = w.c.post("/api/designer/run", json!({"dataset":"sales_invoices","calcs":[{"key":"z","label":"Over nothing","left":"net_base","op":"div","value":"0"}],"columns":[{"key":"number"},{"key":"=z"}],"filters":only})).await;
+    assert!(rows(&none).iter().filter(|x| x["_style"].is_null()).all(|x| x["c1"].is_null()), "{none}");
+    // What can't be worked out is refused, and nothing typed becomes part of the query.
+    for calcs in [
+        json!([{"key":"a","label":"A","left":"net_base","op":"mul","right":"=b"},{"key":"b","label":"B","left":"net_base","op":"mul","right":"=a"}]),
+        json!([{"key":"a","label":"A","left":"=a","op":"add","value":"1"}]),
+        json!([{"key":"a","label":"A","left":"customer","op":"add","value":"1"}]),
+        json!([{"key":"a","label":"A","left":"net_base","op":"power","value":"2"}]),
+        json!([{"key":"a","label":"A","left":"net_base","op":"mul","value":"2); drop table invoices; --"}]),
+        json!([{"key":"a","label":"A","left":"net_base); drop table invoices; --","op":"mul","value":"2"}]),
+        json!([{"key":"a b","label":"A","left":"net_base","op":"mul","value":"2"}]),
+        json!([{"key":"a","label":"","left":"net_base","op":"mul","value":"2"}]),
+        json!([{"key":"a","label":"A","left":"net_base","op":"mul"}]),
+        json!([{"key":"t","label":"T","left":"net_base","op":"div","right":"qty","of_totals":true},{"key":"a","label":"A","left":"=t","op":"mul","value":"2"}]),
+    ] {
+        let last = calcs.as_array().unwrap().last().unwrap()["key"].as_str().unwrap().to_string();
+        let (s, m) = w.c.call("POST", "/api/designer/run", Some(json!({"dataset":"sales_invoices","calcs":calcs,"columns":[{"key":"customer"},{"key":format!("={last}")}]}))).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{calcs}: {m}");
+    }
+    for bad in [json!({"filters":[{"key":"=each","op":"gt","value":"1"}]}), json!({"columns":[{"key":"=gone"}]}), json!({"pivot":{"row":"customer","column":"type","value":"=each"}})] {
+        let mut dd = def.clone();
+        for (k, v) in bad.as_object().unwrap() {
+            dd[k] = v.clone();
+        }
+        assert_eq!(w.c.call("POST", "/api/designer/run", Some(dd)).await.0, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+    }
+    // A worked-out column is only for someone who may see every column it rests on, however many steps down.
+    w.c.make("sales_orders", json!({"party_id":w.customer,"lines":[{"item_id":w.service,"qty":"2","unit_price":"20"}]})).await;
+    let hidden = json!({"dataset":"screen:sales_orders","calcs":[{"key":"x","label":"Doubled","left":"total","op":"mul","value":"2"},{"key":"y","label":"And one","left":"=x","op":"add","value":"1"}],"columns":[{"key":"number"},{"key":"=y"}]});
+    assert_eq!(w.c.call("POST", "/api/designer/run", Some(hidden.clone())).await.0, StatusCode::OK);
+    let (mut no_total, _) = crate::access::with_perms(&st, &mut w.c, json!(["sales.*","reports.*","field:sales_orders.total=none"])).await;
+    assert_eq!(no_total.call("POST", "/api/designer/run", Some(json!({"dataset":"screen:sales_orders","columns":[{"key":"number"}]}))).await.0, StatusCode::OK);
+    assert_eq!(no_total.call("POST", "/api/designer/run", Some(hidden)).await.0, StatusCode::FORBIDDEN);
+}

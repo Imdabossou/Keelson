@@ -2417,7 +2417,7 @@ function dashPanel(w, out) {
   if (out.error) return wrap(h('div', { class: 'panel-body when' }, out.error));
   const rows = realRows(out);
   if (w.kind === 'figure') {
-    const col = out.columns.find((c) => c.key === w.column && (c.kind === 'money' || c.kind === 'qty'));
+    const col = out.columns.find((c) => c.key === w.column && (c.kind === 'money' || c.kind === 'qty') && !c.no_total);
     const value = col ? rows.reduce((a, r) => a + (Number(r[col.key]) || 0), 0) : rows.length;
     return wrap(h('div', { class: 'panel-body dash-figure' }, h('strong', {}, col ? asFigure(col, value) : String(value)), h('span', { class: 'muted' }, col ? col.label : rows.length === 1 ? 'row' : 'rows')));
   }
@@ -2457,7 +2457,7 @@ async function dashboardScreen(id) {
   const learn = guard(async (rid) => { if (outs[rid]) return; try { outs[rid] = await api('GET', `/designer/${rid}/run`); outs[rid].name = (saved.find((x) => x.id === rid) || {}).name; known[rid] = outs[rid].columns; } catch (e) { outs[rid] = { error: e.message }; } draw(); });
   const draw = () => {
     list.replaceChildren(...widgets.map((w, i) => {
-      const figures = (known[w.report_id] || []).filter((c) => c.kind === 'money' || c.kind === 'qty');
+      const figures = (known[w.report_id] || []).filter((c) => (c.kind === 'money' || c.kind === 'qty') && !c.no_total);
       const move = (by) => () => { widgets.splice(i + by, 0, widgets.splice(i, 1)[0]); draw(); };
       return h('div', { class: 'dash-edit-row' },
         h('div', { class: 'field' }, h('label', {}, 'Report'), h('select', { 'aria-label': `Panel ${i + 1} report`, onchange: (e) => { w.report_id = e.target.value; w.column = ''; learn(w.report_id); draw(); } }, saved.map((x) => h('option', { value: x.id, selected: x.id === w.report_id }, x.name)))),
@@ -2523,12 +2523,29 @@ async function designerScreen(id) {
   const setOf = (key) => sets.find((x) => x.key === key);
   const sources = () => [{ alias: '', set: setOf(d.dataset) || sets[0] }, ...d.joins.map((j, n) => ({ alias: `j${n + 1}`, set: setOf(j.dataset) })).filter((x) => x.set)];
   const named = (src, key) => (src.alias ? `${src.alias}.${key}` : key);
-  const allCols = (upTo) => sources().slice(0, upTo).flatMap((src) => src.set.columns.map((c) => ({ ...c, key: named(src, c.key), own: c.key, src })));
+  d.calcs ||= [];
+  const dataCols = (upTo) => sources().slice(0, upTo).flatMap((src) => src.set.columns.map((c) => ({ ...c, key: named(src, c.key), own: c.key, src })));
+  // Columns worked out from others. Each is named =key wherever a column is named, and takes the kind its sum would.
+  const WORKED = { alias: '=', set: { title: 'Worked out' } };
+  const isFigure = (c) => c && (c.kind === 'money' || c.kind === 'qty');
+  const calcCols = () => {
+    const out = [];
+    d.calcs.forEach((c) => {
+      const part = (key) => [...dataCols(), ...out].find((x) => x.key === key);
+      const l = part(c.left), r = part(c.right);
+      const guess = c.op === 'mul' ? ((l && l.kind === 'money') || (r && r.kind === 'money') ? 'money' : 'qty') : c.op === 'div' || c.op === 'pct' ? 'qty' : (l ? l.kind : 'qty');
+      out.push({ key: `=${c.key}`, own: c.key, label: c.label || 'Worked out', kind: c.kind || guess, calc: c, src: WORKED });
+    });
+    return out;
+  };
+  const allCols = (upTo) => (upTo === undefined ? [...dataCols(), ...calcCols()] : dataCols(upTo));
   const colOf = (key) => allCols().find((c) => c.key === key);
   const labelOf = (key) => { const c = colOf(key); return c ? (d.joins.length ? `${c.src.set.title}: ${c.label}` : c.label) : key; };
   const groupedOptions = (cols, chosen, extra) => {
     const bySource = sources().map((src) => [src, cols.filter((c) => c.src.alias === src.alias)]).filter(([, l]) => l.length);
     const opt = (c) => h('option', { value: c.key, selected: c.key === chosen }, c.label);
+    const worked = cols.filter((c) => c.src === WORKED);
+    if (worked.length) bySource.push([WORKED, worked]);
     return [extra || null, ...(bySource.length > 1 ? bySource.map(([src, l]) => h('optgroup', { label: src.set.title }, l.map(opt))) : cols.map(opt))];
   };
   // What rows can be matched by: any column, or the record itself where the data is a list of records.
@@ -2590,10 +2607,38 @@ async function designerScreen(id) {
         if (e.target.checked) d.columns.push({ key: c.key }); else { d.columns = d.columns.filter((x) => x.key !== c.key); d.sorts = d.sorts.filter((x) => x.key !== c.key); }
         draw();
       } }), h('label', { for: id2 }, c.label)),
-      chosen ? h('select', { 'aria-label': `How to show ${c.label}`, onchange: (e) => { chosen.agg = e.target.value || null; } },
+      chosen && !(c.calc && c.calc.of_totals) ? h('select', { 'aria-label': `How to show ${c.label}`, onchange: (e) => { chosen.agg = e.target.value || null; } },
         AGGS.filter(([a]) => c.kind !== 'text' || a === '' || a === 'count').map(([a, t]) => h('option', { value: a, selected: (chosen.agg || '') === a }, t))) : null);
     };
-    const colRows = sources().map((src) => [d.joins.length ? h('h4', { class: 'source-head' }, src.set.title) : null, h('div', { class: 'col-picks' }, cols.filter((c) => c.src.alias === src.alias).map(pick))]);
+    const colRows = sources().map((src) => [d.joins.length || d.calcs.length ? h('h4', { class: 'source-head' }, src.set.title) : null, h('div', { class: 'col-picks' }, cols.filter((c) => c.src.alias === src.alias).map(pick))]);
+    if (d.calcs.length) colRows.push([h('h4', { class: 'source-head' }, 'Worked out'), h('div', { class: 'col-picks' }, cols.filter((c) => c.src === WORKED).map(pick))]);
+    // Each worked-out column: a figure, what is done to it, and a second figure or a plain number.
+    const CALC_OPS = [['mul', 'times'], ['add', 'plus'], ['sub', 'less'], ['div', 'divided by'], ['pct', 'as a % of']];
+    const dropCalc = (key) => {
+      const gone = `=${key}`;
+      d.calcs = d.calcs.filter((c) => c.key !== key && c.left !== gone && c.right !== gone);
+      const there = new Set(d.calcs.map((c) => `=${c.key}`));
+      const keep = (k) => !String(k || '').startsWith('=') || there.has(k);
+      d.columns = d.columns.filter((c) => keep(c.key)); d.filters = d.filters.filter((f) => keep(f.key)); d.sorts = d.sorts.filter((x) => keep(x.key));
+      d.group_by = (d.group_by || []).filter(keep);
+      if (d.chart && !(keep(d.chart.x) && keep(d.chart.y))) d.chart = null;
+      if (d.pivot && !(keep(d.pivot.row) && keep(d.pivot.column) && keep(d.pivot.value))) d.pivot = null;
+    };
+    const calcRows = d.calcs.map((c, i) => {
+      // Figures from the data, and worked-out ones that come before this one and aren't already from totals.
+      const figures = [...dataCols().filter(isFigure), ...calcCols().slice(0, i).filter((x) => isFigure(x) && !x.calc.of_totals)];
+      if (!figures.some((x) => x.key === c.left)) c.left = (figures[0] || {}).key || '';
+      const byNumber = c.right == null || c.right === '';
+      return h('div', { class: 'calc-row' },
+        h('div', { class: 'field' }, h('label', {}, 'Called'), h('input', { type: 'text', maxlength: 60, 'aria-label': `Worked-out column ${i + 1} name`, value: c.label || '', oninput: (e) => { c.label = e.target.value; }, onchange: () => draw() })),
+        h('div', { class: 'field' }, h('label', {}, 'Take'), h('select', { 'aria-label': `Worked-out column ${i + 1} first figure`, onchange: (e) => { c.left = e.target.value; draw(); } }, groupedOptions(figures, c.left))),
+        h('div', { class: 'field' }, h('label', {}, 'And'), h('select', { 'aria-label': `Worked-out column ${i + 1} sum`, onchange: (e) => { c.op = e.target.value; draw(); } }, CALC_OPS.map(([k, t]) => h('option', { value: k, selected: k === c.op }, t)))),
+        h('div', { class: 'field' }, h('label', {}, 'This'), h('select', { 'aria-label': `Worked-out column ${i + 1} second figure`, onchange: (e) => { if (e.target.value === '') { c.right = null; c.value = c.value || '1'; } else { c.right = e.target.value; c.value = null; } draw(); } }, groupedOptions(figures, byNumber ? '' : c.right, h('option', { value: '', selected: byNumber }, 'A number')))),
+        byNumber ? h('div', { class: 'field' }, h('label', {}, 'Number'), h('input', { type: 'number', step: 'any', 'aria-label': `Worked-out column ${i + 1} number`, value: c.value ?? '', oninput: (e) => { c.value = e.target.value; } })) : h('div', { class: 'field' }),
+        h('div', { class: 'field' }, h('label', {}, 'Shown as'), h('select', { 'aria-label': `Worked-out column ${i + 1} shown as`, onchange: (e) => { c.kind = e.target.value || null; draw(); } }, [['', 'Whatever fits'], ['money', 'Money'], ['qty', 'A number']].map(([k, t]) => h('option', { value: k, selected: (c.kind || '') === k }, t)))),
+        h('label', { class: 'keep-check', title: 'Works it out from the totals of the two figures, as an average price or a margin percentage needs, in place of adding up each row’s answer' }, h('input', { type: 'checkbox', checked: !!c.of_totals, onchange: (e) => { c.of_totals = e.target.checked; draw(); } }), ' From the totals'),
+        h('button', { class: 'mini', type: 'button', 'aria-label': `Remove ${c.label || 'worked-out column'}`, onclick: () => { dropCalc(c.key); draw(); } }, 'Remove'));
+    });
     const pivotPick = (part, none) => h('select', { 'aria-label': `Pivot ${part}`, onchange: (e) => {
       if (part === 'row' && !e.target.value) { d.pivot = null; draw(); return; }
       const figure = cols.find((c) => c.kind !== 'text') || cols[0];
@@ -2646,6 +2691,15 @@ async function designerScreen(id) {
       } }, 'Combine with more data')),
       h('h3', { class: 'builder-head' }, 'Columns'),
       ...colRows,
+      h('h3', { class: 'builder-head' }, 'Worked-out columns'),
+      ...calcRows,
+      h('p', {}, h('button', { class: 'mini', type: 'button', disabled: d.calcs.length >= 20 || !dataCols().some(isFigure), onclick: () => {
+        const first = dataCols().find(isFigure);
+        const key = 'k' + Math.random().toString(36).slice(2, 9);
+        d.calcs.push({ key, label: `Worked out ${d.calcs.length + 1}`, left: first.key, op: 'mul', right: null, value: '1', kind: null, of_totals: false });
+        d.columns.push({ key: `=${key}` });
+        draw();
+      } }, 'Add a worked-out column')),
       h('h3', { class: 'builder-head' }, 'Only rows where'),
       ...filterRows,
       h('p', { class: 'toolbar' }, h('button', { class: 'mini', type: 'button', onclick: () => { d.filters.push({ key: cols[0].key, op: 'eq', value: '' }); draw(); } }, 'Add filter'),

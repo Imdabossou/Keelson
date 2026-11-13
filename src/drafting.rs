@@ -55,7 +55,7 @@ pub fn candidates<'a>(sets: &'a [Offered], question: &str) -> Vec<&'a Offered> {
         .map(|set| Worded {
             set,
             name: tokens(&format!("{} {}", set.title, ABOUT.iter().find(|a| a.0 == set.key).map_or("", |a| a.1))),
-            columns: tokens(&set.columns.iter().map(|c| c.1).collect::<Vec<_>>().join(" ")),
+            columns: tokens(&set.columns.iter().map(|c| c.1.as_str()).collect::<Vec<_>>().join(" ")),
         })
         .collect();
     let q = tokens(question);
@@ -79,6 +79,73 @@ pub fn candidates<'a>(sets: &'a [Offered], question: &str) -> Vec<&'a Offered> {
     scored.into_iter().take(8).map(|(_, s)| s).collect()
 }
 
+/// The chosen set, with the records its rows point at set beside it where the request asks for something only they
+/// hold: the customer's email on a list of orders, say. Only sets this person was offered can be brought in, so the
+/// model is still told nothing it couldn't be told on its own.
+pub fn widen(set: &Offered, sets: &[Offered], question: &str) -> Offered {
+    let q = tokens(question);
+    let own: Vec<String> = tokens(&set.columns.iter().map(|c| c.1.as_str()).collect::<Vec<_>>().join(" "));
+    let mut found: Vec<(usize, &(String, &'static str), &Offered)> = set
+        .points
+        .iter()
+        .filter_map(|p| {
+            let target = sets.iter().find(|t| t.key == p.1 && t.key != set.key && !t.columns.is_empty())?;
+            let theirs = tokens(&target.columns.iter().map(|c| c.1.as_str()).collect::<Vec<_>>().join(" "));
+            // Words of the request that this set can't answer and that one can.
+            let gain = q.iter().filter(|w| theirs.contains(w) && !own.contains(w)).count();
+            (gain > 0).then_some((gain, p, target))
+        })
+        .collect();
+    found.sort_by_key(|f| std::cmp::Reverse(f.0));
+    found.truncate(2);
+    let mut wide = Offered { key: set.key, title: set.title, prepared: set.prepared, columns: set.columns.clone(), points: set.points.clone(), joined: vec![] };
+    for (n, (_, point, target)) in found.into_iter().enumerate() {
+        let via = set.columns.iter().find(|c| c.0 == point.0).map_or(target.title, |c| c.1.as_str());
+        for c in target.columns.iter().take(25) {
+            wide.columns.push((format!("j{}.{}", n + 1, c.0), format!("{via}: {}", c.1), c.2));
+        }
+        wide.joined.push((point.0.clone(), target.key));
+    }
+    wide
+}
+
+/// Keeps only the sets beside the first that the draft uses, numbers them in the order kept, and says how each is matched.
+fn settle_joins(def: &mut Value, set: &Offered) {
+    if set.joined.is_empty() {
+        return;
+    }
+    let mut keys: Vec<String> = vec![];
+    for part in ["columns", "filters", "sorts"] {
+        keys.extend(def[part].as_array().into_iter().flatten().filter_map(|x| x["key"].as_str().map(str::to_string)));
+    }
+    let kept: Vec<usize> = (1..=set.joined.len()).filter(|n| keys.iter().any(|k| k.starts_with(&format!("j{n}.")))).collect();
+    let moved = |key: &str| -> String {
+        for (new, old) in kept.iter().enumerate() {
+            if let Some(rest) = key.strip_prefix(&format!("j{old}.")) {
+                return format!("j{}.{rest}", new + 1);
+            }
+        }
+        key.to_string()
+    };
+    for part in ["columns", "filters", "sorts"] {
+        // Looked for, never made: asking for a part that isn't there must not leave an empty one behind.
+        for x in def.get_mut(part).and_then(Value::as_array_mut).into_iter().flatten() {
+            if let Some(k) = x["key"].as_str().map(moved) {
+                x["key"] = json!(k);
+            }
+        }
+    }
+    for end in ["x", "y"] {
+        if let Some(k) = def.get("chart").and_then(|c| c[end].as_str()).map(moved) {
+            def["chart"][end] = json!(k);
+        }
+    }
+    if !kept.is_empty() {
+        // Rows with nothing to match are kept, so bringing in a customer never drops an order.
+        def["joins"] = kept.iter().map(|n| json!({"dataset": set.joined[n - 1].1, "left": set.joined[n - 1].0, "right": "_id", "keep_unmatched": true})).collect();
+    }
+}
+
 fn pick_prompt(cands: &[&Offered], question: &str) -> (String, String) {
     let mut system = String::from(
         "You decide which one set of a company's data a request should be answered from, in Keelson, a business system. \
@@ -89,7 +156,7 @@ fn pick_prompt(cands: &[&Offered], question: &str) -> (String, String) {
          or for anything that is not a table of their own records or figures, or if no set below fits.\n\nSets (key: name. What it is for. Its columns):\n",
     );
     for c in cands {
-        let cols: Vec<&str> = c.columns.iter().take(24).map(|x| x.1).collect();
+        let cols: Vec<&str> = c.columns.iter().take(24).map(|x| x.1.as_str()).collect();
         system.push_str(&format!("{}: {}. {}. Columns: {}\n", c.key, c.title, about(c), cols.join(", ")));
     }
     (system, question.trim().to_string())
@@ -166,13 +233,16 @@ fn build_prompt(set: &Offered, question: &str, today: NaiveDate) -> (String, Str
     for c in &set.columns {
         system.push_str(&format!("{}: {}, {}\n", c.0, c.1, match c.2 { "money" => "money", "qty" => "number", "date" => "date", _ => "text" }));
     }
+    if !set.joined.is_empty() {
+        system.push_str("\nA column whose key starts with j1. or j2. belongs to the record that row points to, such as the customer of an order. Use one when they ask for something only that record holds, such as an email or a phone number.\n");
+    }
     (system, question.trim().to_string())
 }
 
 fn build_shape(set: &Offered) -> Value {
-    let keys: Vec<&str> = set.columns.iter().map(|c| c.0).collect();
+    let keys: Vec<&str> = set.columns.iter().map(|c| c.0.as_str()).collect();
     let with_none = |list: Vec<&str>| -> Vec<String> { std::iter::once("none".to_string()).chain(list.into_iter().map(str::to_string)).collect() };
-    let dates: Vec<&str> = set.columns.iter().filter(|c| c.2 == "date").map(|c| c.0).collect();
+    let dates: Vec<&str> = set.columns.iter().filter(|c| c.2 == "date" && !c.0.contains('.')).map(|c| c.0.as_str()).collect();
     json!({
         "type": "object",
         "properties": {
@@ -200,7 +270,7 @@ pub struct Draft {
 pub fn definition(set: &Offered, chose: &Value, question: &str, today: NaiveDate) -> Option<Draft> {
     let col = |key: &str| set.columns.iter().find(|c| c.0 == key);
     let figure = |kind: &str| matches!(kind, "money" | "qty");
-    let mut columns: Vec<(&'static str, &'static str, Option<&str>)> = vec![];
+    let mut columns: Vec<(&str, &str, Option<&str>)> = vec![];
     for c in chose["columns"].as_array()? {
         let Some(found) = c["key"].as_str().and_then(col) else { continue };
         let agg = match c["show"].as_str().unwrap_or("each") {
@@ -208,20 +278,20 @@ pub fn definition(set: &Offered, chose: &Value, question: &str, today: NaiveDate
             a @ ("sum" | "avg" | "min" | "max") if figure(found.2) => SHOWS.iter().copied().find(|s| *s == a),
             _ => None,
         };
-        if !columns.iter().any(|x| x.0 == found.0) && columns.len() < 8 {
-            columns.push((found.0, found.1, agg));
+        if !columns.iter().any(|x| x.0 == found.0.as_str()) && columns.len() < 8 {
+            columns.push((found.0.as_str(), found.1.as_str(), agg));
         }
     }
     if columns.is_empty() {
         return None;
     }
-    let label = |key: &str| col(key).map_or("", |c| c.1);
+    let label = |key: &str| col(key).map_or("", |c| c.1.as_str());
     let mut filters = vec![];
     let mut said = vec![];
     // The time they named, as two dates worked out here. It is asked again each time the report runs, so it can be moved on.
     // A period is taken from the request's own words first; the model's choice only counts if the request speaks of a time.
     let when = named_period(question).or(chose["period"].as_str().filter(|_| mentions_time(question))).and_then(|p| period(p, today).map(|d| (p, d)));
-    let date_col = chose["date_column"].as_str().and_then(col).filter(|c| c.2 == "date").or_else(|| set.columns.iter().find(|c| c.2 == "date"));
+    let date_col = chose["date_column"].as_str().and_then(col).filter(|c| c.2 == "date" && !c.0.contains('.')).or_else(|| set.columns.iter().find(|c| c.2 == "date" && !c.0.contains('.')));
     if let (Some((name, (from, to))), Some(dc)) = (when, date_col) {
         filters.push(json!({"key": dc.0, "op": "between", "value": format!("{from},{to}"), "ask": true}));
         let words = PERIODS.iter().find(|p| p.0 == name).map_or(name, |p| p.1);
@@ -296,6 +366,10 @@ pub fn definition(set: &Offered, chose: &Value, question: &str, today: NaiveDate
         says.push_str(&s);
     }
     says.push('.');
+    settle_joins(&mut def, set);
+    if let Some(n) = def["joins"].as_array().map(Vec::len) {
+        says.push_str(if n == 1 { " It brings in one related set of records." } else { " It brings in related sets of records." });
+    }
     Some(Draft { definition: def, says })
 }
 
@@ -310,9 +384,10 @@ pub async fn draft(base: &str, model: &str, sets: &[Offered], question: &str, to
     let keys: Vec<&str> = std::iter::once("none").chain(cands.iter().map(|c| c.key)).collect();
     let picked = chat(base, model, &system, &user, json!({"type": "object", "properties": {"set": {"type": "string", "enum": keys}}, "required": ["set"]}), 40).await?;
     let Some(set) = picked["set"].as_str().and_then(|k| cands.iter().find(|c| c.key == k)) else { return Ok(None) };
-    let (system, user) = build_prompt(set, question, today);
-    let chose = chat(base, model, &system, &user, build_shape(set), 500).await?;
-    Ok(definition(set, &chose, question, today))
+    let wide = widen(set, sets, question);
+    let (system, user) = build_prompt(&wide, question, today);
+    let chose = chat(base, model, &system, &user, build_shape(&wide), 500).await?;
+    Ok(definition(&wide, &chose, question, today))
 }
 
 #[cfg(test)]
@@ -362,7 +437,7 @@ mod tests {
     }
 
     fn sales() -> Offered {
-        Offered { key: "sales_invoices", title: "Sales invoice lines", prepared: true, columns: vec![("date", "Date", "date"), ("month", "Month", "text"), ("customer", "Customer", "text"), ("item", "Item", "text"), ("qty", "Quantity", "qty"), ("net_base", "Net, base currency", "money")] }
+        Offered { key: "sales_invoices", title: "Sales invoice lines", prepared: true, columns: vec![("date".into(), "Date".into(), "date"), ("month".into(), "Month".into(), "text"), ("customer".into(), "Customer".into(), "text"), ("item".into(), "Item".into(), "text"), ("qty".into(), "Quantity".into(), "qty"), ("net_base".into(), "Net, base currency".into(), "money")], points: vec![], joined: vec![] }
     }
 
     #[test]
@@ -406,12 +481,41 @@ mod tests {
     }
 
     #[test]
+    fn related_records_are_brought_in_only_when_asked_for_and_only_if_used() {
+        let mut orders = Offered { key: "screen:sales_orders", title: "Sales orders", prepared: false, columns: vec![("number".into(), "Number".into(), "text"), ("party_id".into(), "Customer".into(), "text"), ("date".into(), "Date".into(), "date"), ("total".into(), "Total".into(), "money")], points: vec![("party_id".into(), "screen:customers"), ("branch_id".into(), "screen:branches")], joined: vec![] };
+        let customers = Offered { key: "screen:customers", title: "Customers", prepared: false, columns: vec![("name".into(), "Name".into(), "text"), ("email".into(), "Email".into(), "text"), ("phone".into(), "Phone".into(), "text")], points: vec![], joined: vec![] };
+        let branches = Offered { key: "screen:branches", title: "Branches", prepared: false, columns: vec![("code".into(), "Code".into(), "text")], points: vec![], joined: vec![] };
+        let sets = vec![customers, branches];
+        // Nothing in the request needs another set.
+        assert!(widen(&orders, &sets, "list of sales orders with their totals").joined.is_empty());
+        // An email is only on the customer.
+        let wide = widen(&orders, &sets, "list of sales orders with the customer email");
+        assert_eq!(wide.joined, vec![("party_id".to_string(), "screen:customers")]);
+        assert!(wide.columns.iter().any(|c| c.0 == "j1.email" && c.1 == "Customer: Email"));
+        assert!(build_shape(&wide)["properties"]["columns"]["items"]["properties"]["key"]["enum"].to_string().contains("j1.email"));
+        assert!(!build_shape(&wide)["properties"]["date_column"]["enum"].to_string().contains("j1."));
+        let chose = json!({"title": "Orders", "columns": [{"key": "number", "show": "each"}, {"key": "j1.email", "show": "each"}], "period": "none", "date_column": "none", "filters": [{"key": "j1.name", "test": "contains", "value": "Alder"}], "sort_by": "none", "largest_first": false});
+        let d = definition(&wide, &chose, "list of sales orders with the customer email", day("2026-11-12")).unwrap();
+        assert_eq!(d.definition["joins"], json!([{"dataset": "screen:customers", "left": "party_id", "right": "_id", "keep_unmatched": true}]));
+        assert_eq!(d.definition["columns"], json!([{"key": "number"}, {"key": "j1.email"}]));
+        assert!(d.says.ends_with("It brings in one related set of records."), "{}", d.says);
+        let def: crate::designer::Definition = serde_json::from_value(d.definition).unwrap();
+        crate::designer::compile(&def).unwrap();
+        // Offered but not used, the other set is left out of the report altogether.
+        let plain = definition(&wide, &json!({"columns": [{"key": "number", "show": "each"}], "period": "none", "filters": []}), "x", day("2026-11-12")).unwrap();
+        assert!(plain.definition.get("joins").is_none());
+        // A set the person isn't offered can't be brought in, whatever the order points at.
+        orders.points = vec![("party_id".into(), "screen:secret")];
+        assert!(widen(&orders, &sets, "orders with the customer email").joined.is_empty());
+    }
+
+    #[test]
     fn the_likeliest_data_comes_first_and_the_model_is_held_to_it() {
         let sets = vec![
-            Offered { key: "screen:items", title: "Items", prepared: false, columns: vec![("sku", "SKU", "text"), ("name", "Name", "text")] },
+            Offered { key: "screen:items", title: "Items", prepared: false, columns: vec![("sku".into(), "SKU".into(), "text"), ("name".into(), "Name".into(), "text")], points: vec![], joined: vec![] },
             sales(),
-            Offered { key: "screen:sales_orders", title: "Sales orders", prepared: false, columns: vec![("number", "Number", "text"), ("date", "Date", "date"), ("total", "Total", "money")] },
-            Offered { key: "empty", title: "Sales nothing", prepared: true, columns: vec![] },
+            Offered { key: "screen:sales_orders", title: "Sales orders", prepared: false, columns: vec![("number".into(), "Number".into(), "text"), ("date".into(), "Date".into(), "date"), ("total".into(), "Total".into(), "money")], points: vec![], joined: vec![] },
+            Offered { key: "empty", title: "Sales nothing", prepared: true, columns: vec![], points: vec![], joined: vec![] },
         ];
         let c = candidates(&sets, "sales by customer this month");
         assert_eq!(c[0].key, "sales_invoices");

@@ -195,7 +195,7 @@ fn shown(v: &Value, kind: &str) -> String {
     match (v, kind) {
         (Value::Null, _) => String::new(),
         (v, "money") => dec(v).map(|d| format!("{}{}", if d < Decimal::ZERO { "-" } else { "" }, fmt_money(d, 2))).unwrap_or_default(),
-        (v, "qty") => dec(v).map(|d| d.normalize().to_string()).unwrap_or_default(),
+        (v, "qty" | "ratio") => dec(v).map(|d| d.normalize().to_string()).unwrap_or_default(),
         (Value::String(s), "date") => chrono::NaiveDate::parse_from_str(s.get(..10).unwrap_or(s), "%Y-%m-%d").map(fmt_date).unwrap_or_else(|_| s.clone()),
         (Value::String(s), _) => s.clone(),
         (v, _) => v.to_string(),

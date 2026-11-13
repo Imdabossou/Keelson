@@ -277,19 +277,33 @@ pub struct Offered {
     pub key: &'static str,
     pub title: &'static str,
     pub prepared: bool,
-    pub columns: Vec<(&'static str, &'static str, &'static str)>,
+    pub columns: Vec<(String, String, &'static str)>,
+    /// Columns that point at a record in another set, as (column, that set's key).
+    pub points: Vec<(String, &'static str)>,
+    /// Sets brought in beside this one, in order, as (the column each is matched by, its key). Their columns are
+    /// among `columns` as `j1.name`, `j2.name`. Empty for a set as it stands.
+    pub joined: Vec<(String, &'static str)>,
 }
 
 pub fn offered(ctx: &Ctx) -> Vec<Offered> {
     all_datasets()
         .filter(|d| may_use(ctx, d))
-        .map(|d| Offered { key: d.key, title: d.title, prepared: rights_of(d).is_none(), columns: d.cols.iter().filter(|c| !field_closed(ctx, d, c.0)).map(|c| (c.0, c.1, c.2)).collect() })
+        .map(|d| Offered {
+            key: d.key,
+            title: d.title,
+            prepared: rights_of(d).is_none(),
+            columns: d.cols.iter().filter(|c| !field_closed(ctx, d, c.0)).map(|c| (c.0.to_string(), c.1.to_string(), c.2)).collect(),
+            points: d.refs.iter().filter(|r| !field_closed(ctx, d, r.0)).map(|r| (r.0.to_string(), r.2)).collect(),
+            joined: vec![],
+        })
         .collect()
 }
 
 /// Every set of data with all its columns, as someone with every right would be offered them. For scoring the assistant.
 pub fn offered_everything() -> Vec<Offered> {
-    all_datasets().map(|d| Offered { key: d.key, title: d.title, prepared: rights_of(d).is_none(), columns: d.cols.iter().map(|c| (c.0, c.1, c.2)).collect() }).collect()
+    all_datasets()
+        .map(|d| Offered { key: d.key, title: d.title, prepared: rights_of(d).is_none(), columns: d.cols.iter().map(|c| (c.0.to_string(), c.1.to_string(), c.2)).collect(), points: d.refs.iter().map(|r| (r.0.to_string(), r.2)).collect(), joined: vec![] })
+        .collect()
 }
 
 /// Runs a report someone else drafted, as this person, and says how many rows it gives. Refused exactly as it would
@@ -330,6 +344,30 @@ pub struct Join {
     pub keep_unmatched: bool,
 }
 
+/// A column worked out from two others, or from one and a number: a margin, a price times a quantity, a share.
+#[derive(Deserialize, Clone)]
+pub struct Calc {
+    /// Its own short name. Used as `=name` wherever a column is named.
+    pub key: String,
+    pub label: String,
+    /// A column, or an earlier worked-out column as `=name`.
+    pub left: String,
+    /// `add`, `sub`, `mul`, `div`, or `pct` for the left as a percentage of the right.
+    pub op: String,
+    #[serde(default)]
+    pub right: Option<String>,
+    /// A plain number to use in place of a second column.
+    #[serde(default)]
+    pub value: Option<String>,
+    /// `money` or `qty`, when the usual guess isn't wanted.
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// Worked out from the totals of its two columns rather than row by row: a margin percentage for each customer
+    /// is the total margin over the total sales, not the sum of each line's percentage.
+    #[serde(default)]
+    pub of_totals: bool,
+}
+
 #[derive(Deserialize, Clone)]
 pub struct SortKey {
     pub key: String,
@@ -359,6 +397,8 @@ pub struct Definition {
     pub dataset: String,
     #[serde(default)]
     pub joins: Vec<Join>,
+    #[serde(default)]
+    pub calcs: Vec<Calc>,
     pub columns: Vec<ColumnChoice>,
     #[serde(default)]
     pub filters: Vec<Filter>,
@@ -391,6 +431,18 @@ pub struct Definition {
 /// A column is named by its key alone in the first, or as `j1.key` in another.
 struct Plan {
     sources: Vec<(String, &'static Dataset)>,
+    calcs: Vec<Calc>,
+}
+
+/// A column as the query uses it, whether it comes from the data or is worked out.
+struct Found {
+    label: String,
+    kind: &'static str,
+    sql: String,
+    /// Worked out from totals, so it is already one figure for each group of rows.
+    total: bool,
+    /// A figure that can't be added to others of its kind and still mean anything, such as a percentage.
+    lone: bool,
 }
 
 impl Plan {
@@ -402,7 +454,18 @@ impl Plan {
         for (i, j) in def.joins.iter().enumerate() {
             sources.push((format!("j{}", i + 1), dataset(&j.dataset)?));
         }
-        Ok(Plan { sources })
+        if def.calcs.len() > 20 {
+            return rule("A report can have up to 20 worked-out columns.");
+        }
+        for (i, c) in def.calcs.iter().enumerate() {
+            if c.key.is_empty() || c.key.len() > 16 || !c.key.chars().all(|x| x.is_ascii_lowercase() || x.is_ascii_digit()) || def.calcs[..i].iter().any(|o| o.key == c.key) {
+                return rule("That worked-out column cannot be read.");
+            }
+            if c.label.trim().is_empty() || c.label.chars().count() > 60 {
+                return rule("Give each worked-out column a name of up to 60 characters.");
+            }
+        }
+        Ok(Plan { sources, calcs: def.calcs.clone() })
     }
 
     fn joined(&self) -> bool {
@@ -419,6 +482,92 @@ impl Plan {
             None => Ok((0, key)),
             Some((alias, name)) => self.sources[..within].iter().position(|s| s.0 == alias).map(|i| (i, name)).ok_or_else(|| AppError::Rule(format!("This report has no data called '{alias}'."))),
         }
+    }
+
+    /// Any column by its key: one of the data's own, or a worked-out one as `=name`.
+    fn find(&self, key: &str) -> Result<Found> {
+        match key.strip_prefix('=') {
+            Some(name) => {
+                let at = self.calcs.iter().position(|c| c.key == name).ok_or_else(|| AppError::Rule("This report uses a worked-out column that is no longer there.".into()))?;
+                self.calc(at)
+            }
+            None => {
+                let (_, c, sql) = self.col(key)?;
+                Ok(Found { label: c.1.to_string(), kind: c.2, sql, total: false, lone: false })
+            }
+        }
+    }
+
+    /// A worked-out column as SQL. Its parts are only ever columns of the data, earlier worked-out columns and a
+    /// number that has been read as one, so nothing typed becomes part of the query.
+    fn calc(&self, at: usize) -> Result<Found> {
+        let c = &self.calcs[at];
+        let part = |key: &str| -> Result<Found> {
+            // Only what was worked out before it, so two can never depend on each other.
+            if let Some(name) = key.strip_prefix('=')
+                && !self.calcs[..at].iter().any(|o| o.key == name)
+            {
+                return rule(format!("{} can only use worked-out columns that come before it.", c.label));
+            }
+            let f = self.find(key)?;
+            if !matches!(f.kind, "money" | "qty") {
+                return rule(format!("{} is worked out from figures, and {} is not one.", c.label, f.label));
+            }
+            if f.total {
+                return rule(format!("{} uses {}, which is worked out from totals and can't be used again.", c.label, f.label));
+            }
+            Ok(f)
+        };
+        let left = part(&c.left)?;
+        let wrap = |f: &Found| if c.of_totals { format!("sum({})", f.sql) } else { format!("({})::numeric", f.sql) };
+        let (right_sql, right_kind) = match (&c.right, &c.value) {
+            (Some(k), _) if !k.is_empty() => {
+                let r = part(k)?;
+                (wrap(&r), r.kind)
+            }
+            (_, Some(v)) => {
+                let n: Decimal = v.trim().parse().map_err(|_| AppError::Rule(format!("{} needs a second column or a number.", c.label)))?;
+                (format!("({n})::numeric"), "qty")
+            }
+            _ => return rule(format!("{} needs a second column or a number.", c.label)),
+        };
+        let l = wrap(&left);
+        let (expr, guess) = match c.op.as_str() {
+            "add" => (format!("{l} + {right_sql}"), left.kind),
+            "sub" => (format!("{l} - {right_sql}"), left.kind),
+            "mul" => (format!("{l} * {right_sql}"), if left.kind == "money" || right_kind == "money" { "money" } else { "qty" }),
+            "div" => (format!("{l} / nullif({right_sql}, 0)"), "qty"),
+            "pct" => (format!("100 * {l} / nullif({right_sql}, 0)"), "qty"),
+            _ => return rule("A worked-out column adds, takes away, multiplies, divides or gives a percentage."),
+        };
+        let kind = match c.kind.as_deref() {
+            Some("money") => "money",
+            Some("qty") => "qty",
+            _ => guess,
+        };
+        let lone = matches!(c.op.as_str(), "div" | "pct") || (c.of_totals && c.op == "mul");
+        Ok(Found { label: c.label.trim().to_string(), kind, sql: format!("round(({expr})::numeric, {})", if kind == "money" { 2 } else { 4 }), total: c.of_totals, lone })
+    }
+
+    /// The columns of the data a key rests on, for checking each against the person's rights.
+    fn leaves(&self, key: &str, out: &mut Vec<(&'static Dataset, &'static str)>) -> Result<()> {
+        match key.strip_prefix('=') {
+            Some(name) => {
+                let c = self.calcs.iter().find(|c| c.key == name).ok_or_else(|| AppError::Rule("This report uses a worked-out column that is no longer there.".into()))?;
+                self.leaves(&c.left, out)?;
+                if let Some(r) = c.right.as_deref().filter(|r| !r.is_empty()) {
+                    // A worked-out column can only name ones before it, so this always comes to an end.
+                    if r.strip_prefix('=') != Some(name) {
+                        self.leaves(r, out)?;
+                    }
+                }
+            }
+            None => {
+                let (d, c, _) = self.col(key)?;
+                out.push((d, c.0));
+            }
+        }
+        Ok(())
     }
 
     /// A column, and the SQL that gives its value.
@@ -473,8 +622,9 @@ impl Plan {
         let mut out = vec![];
         let keys = def.columns.iter().map(|c| c.key.as_str()).chain(def.filters.iter().map(|f| f.key.as_str())).chain(def.group_by.iter().map(String::as_str)).chain(def.sort.iter().map(String::as_str)).chain(def.sorts.iter().map(|s| s.key.as_str())).chain(def.pivot.iter().flat_map(|p| [p.row.as_str(), p.column.as_str(), p.value.as_str()]));
         for k in keys {
-            let (d, c, _) = self.col(k)?;
-            out.push((d, c.0));
+            // Worked out first, which refuses anything that leans on itself, and then followed down to the data.
+            self.find(k)?;
+            self.leaves(k, &mut out)?;
         }
         for (n, j) in def.joins.iter().enumerate() {
             for (i, name, _) in [self.side(&j.left, n + 1, None)?, self.side(&format!("j{}.{}", n + 1, j.right), n + 2, Some(n + 1))?] {
@@ -495,7 +645,11 @@ fn filters_sql(def: &Definition, plan: &Plan) -> Result<(Vec<String>, String)> {
     let mut binds: Vec<String> = vec![];
     let mut conds = vec![];
     for f in &def.filters {
-        let (_, c, sql) = plan.col(&f.key)?;
+        let found = plan.find(&f.key)?;
+        if found.total {
+            return rule(format!("{} is worked out from totals, so rows can't be filtered by it.", found.label));
+        }
+        let (c, sql) = ((f.key.as_str(), found.label.as_str(), found.kind), found.sql.as_str());
         let cast = match c.2 {
             "date" => "::date",
             "money" | "qty" => "::numeric",
@@ -545,16 +699,20 @@ fn filters_sql(def: &Definition, plan: &Plan) -> Result<(Vec<String>, String)> {
 
 fn compile_pivot(def: &Definition, plan: &Plan) -> Result<(String, Vec<String>, Vec<Value>, &'static str)> {
     let p = def.pivot.as_ref().expect("checked by the caller");
-    let ((_, row, row_sql), (_, _, col_sql), (_, val, val_sql)) = (plan.col(&p.row)?, plan.col(&p.column)?, plan.col(&p.value)?);
+    let (row, col, val) = (plan.find(&p.row)?, plan.find(&p.column)?, plan.find(&p.value)?);
+    if row.total || col.total || val.total {
+        return rule("A pivot can't use a column worked out from totals.");
+    }
+    let (row_sql, col_sql, val_sql) = (&row.sql, &col.sql, &val.sql);
     let fun = match p.agg.as_deref().unwrap_or("sum") {
-        "sum" if val.2 != "text" => "sum",
-        "avg" if val.2 != "text" => "avg",
+        "sum" if val.kind != "text" => "sum",
+        "avg" if val.kind != "text" => "avg",
         "count" | "sum" | "avg" => "count",
         _ => return rule("A pivot can total, average or count."),
     };
     let (binds, wheres) = filters_sql(def, plan)?;
     let sql = format!("select to_jsonb(x) from (select {row_sql} as r, {col_sql} as k, {fun}({val_sql}) as v from {}{wheres} group by 1, 2 order by 1 nulls last, 2 nulls last limit 5000) x", plan.from(def)?);
-    let cols = vec![json!({"key": "r", "label": row.1, "kind": row.2})];
+    let cols = vec![json!({"key": "r", "label": row.label, "kind": row.kind})];
     Ok((sql, binds, cols, plan.base().module))
 }
 
@@ -571,10 +729,23 @@ pub fn compile(def: &Definition) -> Result<(String, Vec<String>, Vec<Value>, &'s
     let mut select = vec![];
     let mut group = vec![];
     let mut cols = vec![];
-    let any_agg = def.columns.iter().any(|c| c.agg.is_some());
+    let founds: Vec<Found> = def.columns.iter().map(|c| plan.find(&c.key)).collect::<Result<_>>()?;
+    let any_agg = def.columns.iter().any(|c| c.agg.is_some()) || founds.iter().any(|f| f.total);
     for (i, choice) in def.columns.iter().enumerate() {
-        let (_, c, sql) = plan.col(&choice.key)?;
+        let found = &founds[i];
+        let (c, sql) = ((choice.key.as_str(), found.label.as_str(), found.kind), found.sql.as_str());
+        // A figure worked out from totals is already one for each group, however it was asked to be shown.
+        if found.total {
+            select.push(format!("{sql} as c{i}"));
+            cols.push(json!({"key": format!("c{i}"), "label": c.1, "kind": c.2, "no_total": found.lone}));
+            continue;
+        }
         match choice.agg.as_deref() {
+            None if found.lone => {
+                select.push(format!("{sql} as c{i}"));
+                group.push(format!("{}", i + 1));
+                cols.push(json!({"key": format!("c{i}"), "label": c.1, "kind": c.2, "no_total": true}));
+            }
             None => {
                 select.push(format!("{sql} as c{i}"));
                 group.push(format!("{}", i + 1));
@@ -643,7 +814,7 @@ fn with_subtotals(def: &Definition, rows: Vec<Value>, cols: &[Value]) -> Vec<Val
     let summable: Vec<&str> = cols
         .iter()
         .enumerate()
-        .filter(|(i, c)| matches!(c["kind"].as_str(), Some("money" | "qty")) && matches!(def.columns.get(*i).and_then(|x| x.agg.as_deref()), None | Some("sum" | "count")))
+        .filter(|(i, c)| matches!(c["kind"].as_str(), Some("money" | "qty")) && c["no_total"] != true && matches!(def.columns.get(*i).and_then(|x| x.agg.as_deref()), None | Some("sum" | "count")))
         .filter_map(|(_, c)| c["key"].as_str())
         .collect();
     // A total under a single row says the same thing twice.
@@ -855,7 +1026,8 @@ pub async fn export_saved_xlsx(ctx: Ctx, State(st): State<AppState>, Path(id): P
 /// A report on its own designed page. The rows are the ones the report gave this person, and nothing else is read.
 async fn designed_pdf(c: &mut PgConnection, ctx: &Ctx, def: &Definition, l: &crate::layout::Layout, out: &Value, title: &str) -> Result<Vec<u8>> {
     let l = &l.placed(&def.columns.iter().map(|c| c.key.as_str()).collect::<Vec<_>>(), &[])?;
-    let columns: Vec<(String, String, String)> = out["columns"].as_array().into_iter().flatten().map(|c| (c["key"].as_str().unwrap_or("").to_string(), c["label"].as_str().unwrap_or("").to_string(), c["kind"].as_str().unwrap_or("text").to_string())).collect();
+    // A percentage is shown as a figure but never added up at the foot of a group.
+    let columns: Vec<(String, String, String)> = out["columns"].as_array().into_iter().flatten().map(|c| (c["key"].as_str().unwrap_or("").to_string(), c["label"].as_str().unwrap_or("").to_string(), if c["no_total"] == true { "ratio".to_string() } else { c["kind"].as_str().unwrap_or("text").to_string() })).collect();
     // Subtotals worked out for the screen are left out: the page adds up its own, where its design asks for them.
     let rows: Vec<Value> = out["rows"].as_array().into_iter().flatten().filter(|r| r.get("_style").is_none()).cloned().collect();
     let group = def.group_by.first().and_then(|g| def.columns.iter().position(|c| c.key == *g)).map(|i| format!("c{i}"));

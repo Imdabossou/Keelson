@@ -1567,7 +1567,7 @@ fn all() -> Vec<Res> {
             long("email_body", "Email text if there's no template. {{status}} fills in a field"),
             boolean("active", "Active").def("true").ls(),
         ],
-        ..base("automation_rules", "Business events", "Business event", "admin", "automation_rules", "name", "name")
+        ..base("automation_rules", "Triggers", "Trigger", "admin", "automation_rules", "name", "name")
     });
     v.push(Res {
         search: vec!["name", "url"],

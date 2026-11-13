@@ -183,6 +183,30 @@ async fn the_assistant_drafts_a_report_only_from_what_the_person_could_build_the
     let a = w.c.post("/api/assistant", json!({"question":"Give me a list of sales orders with their customer reference"})).await;
     assert_eq!(a["report"]["columns"], json!([{"key":"number"},{"key":"reference"}]), "{a}");
 
+    // Asked for something only the customer's record holds, the draft brings that record in beside the order…
+    let with_email = json!({"title":"Orders","columns":[{"key":"number","show":"each"},{"key":"j1.email","show":"each"}],"period":"none","date_column":"none","filters":[],"sort_by":"none","largest_first":false});
+    *plan.lock().unwrap() = ("screen:sales_orders".into(), with_email.clone());
+    seen.lock().unwrap().clear();
+    w.c.make("sales_orders", json!({"party_id":w.customer,"lines":[{"item_id":w.service,"qty":"1","unit_price":"20"}]})).await;
+    let wants = json!({"question":"Give me a list of sales orders with the customer email"});
+    let a = w.c.post("/api/assistant", wants.clone()).await;
+    assert_eq!(a["report"]["joins"], json!([{"dataset":"screen:customers","left":"party_id","right":"_id","keep_unmatched":true}]), "{a}");
+    assert_eq!(a["report"]["columns"], json!([{"key":"number"},{"key":"j1.email"}]));
+    assert!(seen.lock().unwrap().join("\n").contains("j1.email: Customer: Email"));
+    assert_eq!(w.c.call("POST", "/api/designer/run", Some(a["report"].clone())).await.0, StatusCode::OK);
+    // …but never for someone whose role keeps customers shut: the model isn't told of them, and naming them gets nothing.
+    let mut no_customers = someone(&st, &mut w, vec!["sales.*", "ar.*", "reports.read", "screen:customers=none"]).await;
+    seen.lock().unwrap().clear();
+    let a = no_customers.post("/api/assistant", wants).await;
+    let shown = seen.lock().unwrap().join("\n");
+    assert!(!shown.contains("Customer: ") && !shown.contains("screen:customers"), "nothing of the customers screen is offered");
+    // Another record the order points at may stand in where their role allows it (a delivery site has an email
+    // too), but the customers screen itself is never what gets brought in, and the draft runs as them.
+    assert!(!a["report"].to_string().contains("screen:customers"), "{a}");
+    if !a["report"].is_null() {
+        assert_eq!(no_customers.call("POST", "/api/designer/run", Some(a["report"].clone())).await.0, StatusCode::OK);
+    }
+
     // Without the right to reports at all, nothing is drafted and the model is only asked for directions.
     seen.lock().unwrap().clear();
     *plan.lock().unwrap() = ("sales_invoices".into(), build.clone());
