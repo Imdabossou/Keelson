@@ -465,6 +465,7 @@ fn order_lines(ar: bool) -> Lines {
         fields.push(boolean("drop_ship", "Drop ship"));
         fields.push(rf("vendor_id", "Drop ship vendor", "vendors"));
     }
+    fields.push(date("due_date", if ar { "Wanted by, if not the order's date" } else { "Expected, if not the order's date" }));
     fields.push(if ar { qty("shipped_qty", "Shipped").ro() } else { qty("received_qty", "Received").ro() });
     Lines { table: if ar { "sales_order_lines" } else { "purchase_order_lines" }, fk: "order_id", show_when: None, title: "Lines", fixed: false, fields }
 }
@@ -2015,7 +2016,7 @@ fn all() -> Vec<Res> {
     v.push(doc_status_only(Res {
         search: vec!["number", "reference"],
         // The order's own columns on the shared table, which mean nothing on a quote.
-        hidden: vec!["order_type", "priority", "from_portal", "quote_id"],
+        hidden: vec!["order_type", "priority", "from_portal", "quote_id", "due_date"],
         fixed: vec![("order_type", "quote")],
         number: Some(("sales_quote", "Q-")),
         recalc: Some("so"),
@@ -2065,6 +2066,7 @@ fn all() -> Vec<Res> {
             text("number", "Number").ro().ls(),
             rf("party_id", "Customer", "customers").req().ls(),
             date("date", "Date").req().def("today").ls(),
+            date("due_date", "Wanted by"),
             rf("currency", "Currency", "currencies"),
             rf("ship_to_id", "Deliver to site", "customer_sites"),
             rf("warehouse_id", "Ship from", "warehouses"),
@@ -2251,6 +2253,7 @@ fn all() -> Vec<Res> {
             text("number", "Number").ro().ls(),
             rf("party_id", "Vendor", "vendors").req().ls(),
             date("date", "Date").req().def("today").ls(),
+            date("due_date", "Expected"),
             rf("currency", "Currency", "currencies"),
             dec("rate", "Exchange rate"),
             rf("warehouse_id", "Deliver to", "warehouses"),
@@ -3605,6 +3608,8 @@ pub static REPORTS: LazyLock<Vec<Report>> = LazyLock::new(|| {
         rep("sales_by_item", "Sales by item", "sales", range()),
         rep("open_purchase_lines", "Open purchase lines", "purchasing", vec![]),
         rep("received_not_billed", "Received, not yet billed", "purchasing", asof()),
+        rep("purchases_due", "Purchases expected", "purchasing", asof()),
+        rep("orders_due", "Orders to ship", "sales", asof()),
         rep("project_profitability", "Project profitability", "projects", vec![]),
         rep("bom_costs", "Cost to make", "manufacturing", vec![]),
         rep("where_used", "Where used", "manufacturing", vec![rf("item_id", "Item", "items").req()]),

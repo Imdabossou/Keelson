@@ -98,9 +98,12 @@ pub async fn report(ctx: Ctx, State(st): State<AppState>, Query(q): Query<HashMa
         ty: String,
         by_company: BTreeMap<usize, Decimal>,
         intercompany: bool,
+        /// The companies that mark this account as between group companies, for equity, which is theirs alone.
+        marked: Vec<usize>,
     }
     let mut accts: BTreeMap<String, Acct> = BTreeMap::new();
     let mut names = vec![];
+    let mut owned_by: Vec<Decimal> = vec![];
     let mut translation = Decimal::ZERO;
     let mut minority = Decimal::ZERO;
     for (i, id) in ids.iter().enumerate() {
@@ -114,6 +117,7 @@ pub async fn report(ctx: Ctx, State(st): State<AppState>, Query(q): Query<HashMa
         let name: String = sqlx::query_scalar("select name from tenants where id = $1").bind(id).fetch_one(&mut *tx).await?;
         let owned: Decimal = sqlx::query_scalar("select ownership_percent from tenants where id = $1").bind(id).fetch_one(&mut *tx).await?;
         names.push(json!({"id": id, "name": name, "currency": other.base_currency, "rate": n(rate)}));
+        owned_by.push(owned);
         let rows = sqlx::query(
             "select a.code, a.name, a.type, a.intercompany, coalesce(sum(l.debit - l.credit), 0)::numeric as bal,
                     coalesce(sum(l.debit - l.credit) filter (where j.date >= $2), 0)::numeric as period
@@ -148,8 +152,11 @@ pub async fn report(ctx: Ctx, State(st): State<AppState>, Query(q): Query<HashMa
                 let v = round_dp(bal * rate, ctx.base_dp);
                 translated_total += v;
                 let code: String = r.get("code");
-                let e = accts.entry(code).or_insert_with(|| Acct { name: r.get("name"), ty: ty.clone(), by_company: BTreeMap::new(), intercompany: false });
+                let e = accts.entry(code).or_insert_with(|| Acct { name: r.get("name"), ty: ty.clone(), by_company: BTreeMap::new(), intercompany: false, marked: vec![] });
                 e.intercompany |= r.get::<bool, _>("intercompany");
+                if r.get::<bool, _>("intercompany") {
+                    e.marked.push(i);
+                }
                 *e.by_company.entry(i).or_default() += v;
             } else if is_pnl {
                 let period: Decimal = r.get("period");
@@ -158,14 +165,14 @@ pub async fn report(ctx: Ctx, State(st): State<AppState>, Query(q): Query<HashMa
                 }
                 let v = round_dp(period * rate, ctx.base_dp);
                 let code: String = r.get("code");
-                let e = accts.entry(code).or_insert_with(|| Acct { name: r.get("name"), ty: ty.clone(), by_company: BTreeMap::new(), intercompany: false });
+                let e = accts.entry(code).or_insert_with(|| Acct { name: r.get("name"), ty: ty.clone(), by_company: BTreeMap::new(), intercompany: false, marked: vec![] });
                 e.intercompany |= r.get::<bool, _>("intercompany");
                 *e.by_company.entry(i).or_default() += v;
             }
         }
         if kind == "balance_sheet" {
             let earnings = round_dp(local_earnings * rate, ctx.base_dp);
-            let e = accts.entry("zzz-earnings".into()).or_insert_with(|| Acct { name: "Earnings to date".into(), ty: "equity".into(), by_company: BTreeMap::new(), intercompany: false });
+            let e = accts.entry("zzz-earnings".into()).or_insert_with(|| Acct { name: "Earnings to date".into(), ty: "equity".into(), by_company: BTreeMap::new(), intercompany: false, marked: vec![] });
             *e.by_company.entry(i).or_default() += earnings;
             // Translating at one rate must still balance per company. Rounding is all that can differ.
             translation -= translated_total + earnings;
@@ -196,10 +203,17 @@ pub async fn report(ctx: Ctx, State(st): State<AppState>, Query(q): Query<HashMa
                 sum += *v * *sign;
             }
             // Balances between group companies are not owed to anyone outside. Any left over is shown, not hidden.
-            let elim = if a.intercompany { -sum } else { Decimal::ZERO };
-            if a.intercompany {
-                outstanding += *sign * sum;
-            }
+            // Share capital a group company holds in another goes out against the investment, but only the share
+            // the group owns, and only for the company that marked it: the rest belongs to outside shareholders, and
+            // the same account in the parent is the group's own capital.
+            let elim = if !a.intercompany {
+                Decimal::ZERO
+            } else if a.ty == "equity" {
+                -a.marked.iter().map(|i| round_dp(a.by_company.get(i).copied().unwrap_or_default() * *sign * owned_by[*i] / Decimal::ONE_HUNDRED, ctx.base_dp)).sum::<Decimal>()
+            } else {
+                -sum
+            };
+            outstanding -= *sign * elim;
             row["elim"] = n(elim);
             row["total"] = n(sum + elim);
             sec_total += sum + elim;

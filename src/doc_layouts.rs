@@ -90,6 +90,8 @@ fn doc_fields(doc: &str) -> Vec<(&'static str, &'static str)> {
             match doc {
                 "ar_invoice" => v.extend([("doc.due_date", "Due date"), ("doc.still_to_pay", "Still to pay, when part is paid")]),
                 "sales_quote" => v.push(("doc.valid_until", "Valid until")),
+                "sales_order" => v.push(("doc.due_date", "Wanted by")),
+                "purchase_order" => v.push(("doc.due_date", "Deliver by")),
                 _ => {}
             }
             v.extend([
@@ -365,7 +367,7 @@ async fn data(c: &mut PgConnection, tenant: Uuid, doc: &str, of: Of) -> Result<V
         let (hdr, lines_table) = if sales { ("sales_orders", "sales_order_lines") } else { ("purchase_orders", "purchase_order_lines") };
         let (kind, valid) = if sales { ("o.order_type", "o.valid_until") } else { ("'order'", "null::date") };
         let h = sqlx::query(AssertSqlSafe(format!(
-            "select o.number, o.date, o.currency, o.reference, o.notes, o.subtotal, o.tax_total, o.total, {kind} as kind, {valid} as valid_until, b.name as party, b.address, ks_dp(o.currency) as dp
+            "select o.number, o.date, o.currency, o.reference, o.notes, o.subtotal, o.tax_total, o.total, {kind} as kind, {valid} as valid_until, o.due_date, b.name as party, b.address, ks_dp(o.currency) as dp
              from {hdr} o join business_accounts b on b.id = o.party_id where o.id = $1"
         )))
         .bind(id)
@@ -377,6 +379,7 @@ async fn data(c: &mut PgConnection, tenant: Uuid, doc: &str, of: Of) -> Result<V
         number = h.get("number");
         notice = String::new();
         put("doc.valid_until", h.get::<Option<NaiveDate>, _>("valid_until").map(fmt_date).unwrap_or_default());
+        put("doc.due_date", h.get::<Option<NaiveDate>, _>("due_date").map(fmt_date).unwrap_or_default());
         put("doc.date", fmt_date(h.get("date")));
         put("doc.reference", text(h.get("reference")));
         put("doc.currency", h.get("currency"));

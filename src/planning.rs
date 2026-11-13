@@ -139,10 +139,10 @@ pub async fn plan(c: &mut PgConnection, from: NaiveDate, months: u32) -> Result<
         let item: Uuid = it.get("id");
         let per_month = |rows: Vec<sqlx::postgres::PgRow>| -> HashMap<NaiveDate, Decimal> { rows.iter().map(|r| (r.get::<NaiveDate, _>("m"), r.get::<Decimal, _>("q"))).collect() };
         let forecast = per_month(sqlx::query("select month as m, qty as q from demand_forecasts where item_id = $1").bind(item).fetch_all(&mut *c).await?);
-        let orders = per_month(sqlx::query("select greatest(date_trunc('month', o.date)::date, $2::date) as m, sum((l.qty - l.shipped_qty) * l.uom_factor)::numeric as q from sales_order_lines l join sales_orders o on o.id = l.order_id where l.item_id = $1 and o.status = 'open' and not l.drop_ship and l.qty > l.shipped_qty group by 1").bind(item).bind(start).fetch_all(&mut *c).await?);
+        let orders = per_month(sqlx::query("select greatest(date_trunc('month', coalesce(l.due_date, o.due_date, o.date))::date, $2::date) as m, sum((l.qty - l.shipped_qty) * l.uom_factor)::numeric as q from sales_order_lines l join sales_orders o on o.id = l.order_id where l.item_id = $1 and o.status = 'open' and not l.drop_ship and l.qty > l.shipped_qty group by 1").bind(item).bind(start).fetch_all(&mut *c).await?);
         let supply = per_month(sqlx::query(
             "select m, sum(q)::numeric as q from (
-               select greatest(date_trunc('month', o.date)::date, $2::date) as m, (l.qty - l.received_qty) * l.uom_factor as q from purchase_order_lines l join purchase_orders o on o.id = l.order_id where l.item_id = $1 and o.status = 'open' and l.qty > l.received_qty and l.so_line_id is null
+               select greatest(date_trunc('month', coalesce(l.due_date, o.due_date, o.date))::date, $2::date) as m, (l.qty - l.received_qty) * l.uom_factor as q from purchase_order_lines l join purchase_orders o on o.id = l.order_id where l.item_id = $1 and o.status = 'open' and l.qty > l.received_qty and l.so_line_id is null
                union all select greatest(date_trunc('month', p.date)::date, $2::date), p.qty from production_orders p join boms b on b.id = p.bom_id where b.item_id = $1 and p.status = 'draft') x group by m",
         )
         .bind(item)

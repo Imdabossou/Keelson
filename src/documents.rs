@@ -353,7 +353,7 @@ async fn order_pdf(c: &mut PgConnection, tenant: Uuid, id: Uuid, sales: bool) ->
     let (hdr, lines_table) = if sales { ("sales_orders", "sales_order_lines") } else { ("purchase_orders", "purchase_order_lines") };
     let (kind, valid) = if sales { ("o.order_type", "o.valid_until") } else { ("'order'", "null::date") };
     let h = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "select o.number, o.date, o.currency, o.reference, o.notes, o.subtotal, o.tax_total, o.total, {kind} as kind, {valid} as valid_until, b.name as party, b.address, ks_dp(o.currency) as dp
+        "select o.number, o.date, o.currency, o.reference, o.notes, o.subtotal, o.tax_total, o.total, {kind} as kind, {valid} as valid_until, o.due_date, b.name as party, b.address, ks_dp(o.currency) as dp
          from {hdr} o join business_accounts b on b.id = o.party_id where o.id = $1"
     )))
     .bind(id)
@@ -372,6 +372,9 @@ async fn order_pdf(c: &mut PgConnection, tenant: Uuid, id: Uuid, sales: bool) ->
     if let Some(v) = h.get::<Option<NaiveDate>, _>("valid_until") {
         facts.push(("Valid until".to_string(), fmt_date(v)));
     }
+    if let Some(v) = h.get::<Option<NaiveDate>, _>("due_date") {
+        facts.push((if sales { "Wanted by" } else { "Deliver by" }.to_string(), fmt_date(v)));
+    }
     if let Some(r) = h.get::<Option<String>, _>("reference").filter(|r| !r.is_empty()) {
         facts.push(("Reference".to_string(), r));
     }
@@ -386,7 +389,7 @@ async fn order_pdf(c: &mut PgConnection, tenant: Uuid, id: Uuid, sales: bool) ->
     s.table_head(&cols);
     // A vendor looks things up by their own code.
     let their_code = if sales { "''" } else { "coalesce((select ' (' || v.vendor_sku || ')' from vendor_items v where v.item_id = l.item_id and v.party_id = (select party_id from purchase_orders where id = l.order_id) and v.vendor_sku is not null limit 1), '')" };
-    let lines = sqlx::query(sqlx::AssertSqlSafe(format!("select coalesce(l.description, i.name, '') || {their_code} as description, l.qty, l.uom, coalesce(l.unit_price, 0) as price, l.tax_amount, l.amount from {lines_table} l join items i on i.id = l.item_id where l.order_id = $1 order by l.line_no"))).bind(id).fetch_all(&mut *c).await?;
+    let lines = sqlx::query(sqlx::AssertSqlSafe(format!("select coalesce(l.description, i.name, '') || {their_code} || coalesce(' (by ' || to_char(l.due_date, 'FMDD Mon YYYY') || ')', '') as description, l.qty, l.uom, coalesce(l.unit_price, 0) as price, l.tax_amount, l.amount from {lines_table} l join items i on i.id = l.item_id where l.order_id = $1 order by l.line_no"))).bind(id).fetch_all(&mut *c).await?;
     for l in &lines {
         let qty = fmt_qty(l.get("qty"));
         let qty = match l.get::<Option<String>, _>("uom").filter(|u| u != "each") {

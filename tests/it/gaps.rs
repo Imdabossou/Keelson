@@ -315,6 +315,32 @@ async fn group_reports_show_what_belongs_to_outside_shareholders() {
     assert_eq!(num(&row("Net profit")["total"]), d("80"));
     assert_eq!(num(&row("Of the profit, for outside shareholders")["total"]), d("20"));
     assert_eq!(num(&row("Of the profit, for the group's owners")["total"]), d("60"));
+
+    // The parent paid GBP 600 for its three quarters of the EUR 1,000 share capital (GBP 800). Marked as between
+    // group companies on both sides, the investment goes out against three quarters of the capital, and the quarter
+    // left is the outside shareholders'. The parent's own capital, on the same code, is untouched.
+    let (cash, own_capital) = (c.lookup_id("accounts", "1000").await, c.lookup_id("accounts", "3000").await);
+    let invest = c.make("accounts", json!({"code":"1257","name":"Investment in subsidiary","type":"asset","intercompany":true})).await;
+    for (dr, cr, amount) in [(&cash, &own_capital, "5000"), (&invest, &cash, "600")] {
+        let j = c.make("journals", json!({"lines":[{"account_id":dr,"debit":amount},{"account_id":cr,"credit":amount}]})).await;
+        c.act("journals", &j, "post", json!({})).await;
+    }
+    c.post("/api/auth/switch", json!({"tenant_id":sub})).await;
+    let capital = c.lookup_id("accounts", "3000").await;
+    let mut cap = c.read("accounts", &capital).await;
+    cap["intercompany"] = json!(true);
+    assert_eq!(c.call("PUT", &format!("/api/r/accounts/{capital}"), Some(cap)).await.0, StatusCode::OK);
+    c.post("/api/auth/switch", json!({"tenant_id":parent})).await;
+    let g = c.get(&format!("/api/group/report?report=balance_sheet&companies={parent},{sub}")).await;
+    let rows = g["rows"].as_array().unwrap();
+    let row = |name: &str| rows.iter().find(|r| r["name"] == name).unwrap_or_else(|| panic!("{name}: {rows:?}")).clone();
+    assert_eq!((num(&row("Investment in subsidiary")["elim"]), num(&row("Investment in subsidiary")["total"])), (d("-600"), d("0")));
+    let capital_row = rows.iter().find(|r| r["code"] == "3000").unwrap();
+    assert_eq!((num(&capital_row["c0"]), num(&capital_row["c1"]), num(&capital_row["elim"]), num(&capital_row["total"])), (d("5000"), d("800"), d("-600"), d("5200")), "{capital_row}");
+    assert_eq!(num(&row("Intercompany out of balance")["total"]), d("0"), "nothing left over");
+    assert_eq!(num(&row("Total assets")["total"]), num(&row("Total liabilities and equity")["total"]));
+    // 5,000 of the parent's own, 200 of capital held outside, and 80 earned by the subsidiary: 5,280, of which 220 is outside.
+    assert_eq!((num(&row("Total equity")["total"]), num(&row("Of the equity, held by outside shareholders")["total"]), num(&row("Of the equity, held by the group's owners")["total"])), (d("5280"), d("220"), d("5060")));
 }
 
 async fn stock_up(w: &mut World, sku: &str, qty: &str) -> String {
