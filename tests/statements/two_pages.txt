@@ -1,0 +1,56 @@
+Northwind Timber Ltd
+VAT Reg No: GB 123 4567 89                                      Statement
+                                                                Statement Date: 31/10/2026
+                                                                Account: HARB01
+
+Date              Type       No      Details            Debit       Credit       Balance
+02/10/2026        SI         61001   Goods order 701    43.15                      43.15
+03/10/2026        SI         61002   Goods order 702    46.30                      89.45
+04/10/2026        SI         61003   Goods order 703    49.45                     138.90
+05/10/2026        SI         61004   Goods order 704    52.60                     191.50
+06/10/2026        SI         61005   Goods order 705    55.75                     247.25
+07/10/2026        SI         61006   Goods order 706    58.90                     306.15
+08/10/2026        SI         61007   Goods order 707    62.05                     368.20
+09/10/2026        SI         61008   Goods order 708    65.20                     433.40
+10/10/2026        SI         61009   Goods order 709    68.35                     501.75
+11/10/2026        SI         61010   Goods order 710    71.50                     573.25
+12/10/2026        SI         61011   Goods order 711    74.65                     647.90
+13/10/2026        SI         61012   Goods order 712    77.80                     725.70
+14/10/2026        SI         61013   Goods order 713    80.95                     806.65
+15/10/2026        SI         61014   Goods order 714    84.10                     890.75
+16/10/2026        SI         61015   Goods order 715    87.25                     978.00
+17/10/2026        SI         61016   Goods order 716    90.40                   1,068.40
+18/10/2026        SI         61017   Goods order 717    93.55                   1,161.95
+19/10/2026        SI         61018   Goods order 718    96.70                   1,258.65
+20/10/2026        SI         61019   Goods order 719    99.85                   1,358.50
+21/10/2026        SI         61020   Goods order 720   103.00                   1,461.50
+22/10/2026        SI         61021   Goods order 721   106.15                   1,567.65
+23/10/2026        SI         61022   Goods order 722   109.30                   1,676.95
+24/10/2026        SI         61023   Goods order 723   112.45                   1,789.40
+25/10/2026        SI         61024   Goods order 724   115.60                   1,905.00
+26/10/2026        SI         61025   Goods order 725   118.75                   2,023.75
+27/10/2026        SI         61026   Goods order 726   121.90                   2,145.65
+28/10/2026        SI         61027   Goods order 727   125.05                   2,270.70
+01/10/2026        SI         61028   Goods order 728   128.20                   2,398.90
+02/10/2026        SI         61029   Goods order 729   131.35                   2,530.25
+03/10/2026        SI         61030   Goods order 730   134.50                   2,664.75
+04/10/2026        SI         61031   Goods order 731   137.65                   2,802.40
+05/10/2026        SI         61032   Goods order 732   140.80                   2,943.20
+06/10/2026        SI         61033   Goods order 733   143.95                   3,087.15
+07/10/2026        SI         61034   Goods order 734   147.10                   3,234.25
+08/10/2026        SI         61035   Goods order 735   150.25                   3,384.50
+09/10/2026        SI         61036   Goods order 736   153.40                   3,537.90
+Date         Type   No      Details            Debit     Credit     Balance
+10/10/2026   SI     61037   Goods order 737   156.55                3,694.45
+11/10/2026   SI     61038   Goods order 738   159.70                3,854.15
+12/10/2026   SI     61039   Goods order 739   162.85                4,017.00
+13/10/2026   SI     61040   Goods order 740   166.00                4,183.00
+14/10/2026   SI     61041   Goods order 741   169.15                4,352.15
+15/10/2026   SI     61042   Goods order 742   172.30                4,524.45
+16/10/2026   SI     61043   Goods order 743   175.45                4,699.90
+17/10/2026   SI     61044   Goods order 744   178.60                4,878.50
+18/10/2026   SI     61045   Goods order 745   181.75                5,060.25
+19/10/2026   SI     61046   Goods order 746   184.90                5,245.15
+
+                                                Balance Outstanding £5,245.15
+

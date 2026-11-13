@@ -581,10 +581,61 @@ async fn vendor_statement_check(c: &mut PgConnection, q: &Q) -> Result<Value> {
         out.push(json!({"reference": b.get::<Option<String>, _>("reference").unwrap_or_default(), "date": b.get::<NaiveDate, _>("date").to_string(), "bill": b.get::<String, _>("number"), "we": n(we), "difference": n(-we), "result": "Not on their statement"}));
     }
     out.push(json!({"reference": "Total", "they": n(they_total), "we": n(we_total), "difference": n(they_total - we_total), "result": if they_total == we_total { "Agrees" } else { "Does not agree" }, "_style": "total"}));
-    if let Some(closing) = s.get::<Option<Decimal>, _>("closing_balance").filter(|c| *c != they_total) {
-        out.push(json!({"reference": "Balance the statement shows", "they": n(closing), "difference": n(closing - they_total), "result": "The lines entered do not add up to the statement's balance", "_style": "total"}));
+    // The balance is the last word: a statement that lists payments, or an amount brought forward, won't add up line by
+    // line, but what they say is owed in all can still be set against what the books say is owed in all.
+    if let Some(closing) = s.get::<Option<Decimal>, _>("closing_balance") {
+        let owed: Decimal = bills.iter().filter(|b| b.get::<NaiveDate, _>("date") <= as_of).map(|b| b.get::<Decimal, _>("open")).sum();
+        out.push(json!({"reference": "Balance the statement shows", "they": n(closing), "we": n(owed), "difference": n(closing - owed), "result": if closing == owed { "Agrees with what the books say is owed" } else { "Does not agree with what the books say is owed" }, "_style": "total"}));
+        if closing != they_total {
+            out.push(json!({"reference": "Lines entered", "they": n(they_total), "difference": n(closing - they_total), "result": "Do not add up to the statement's balance: it may list payments or a balance brought forward, or a line is missing"}));
+        }
     }
     Ok(json!({"columns": [col("reference","Their invoice number","text"), col("date","Date","date"), col("they","They say","money"), col("bill","Our bill","text"), col("we","We say","money"), col("difference","Difference","money"), col("result","Result","text")], "rows": out}))
+}
+
+/// Goods and services received on a purchase order that no bill has yet been matched to, as at a date, with what the
+/// ledger's own account for them says beside the total. It answers "they say we owe it: did we get it?", and at a
+/// period end it is the list behind the accrual.
+async fn received_not_billed(c: &mut PgConnection, q: &Q) -> Result<Value> {
+    let d = p_date(q, "as_of", today())?;
+    let rows = sqlx::query(
+        "select b.name as vendor, r.number as receipt, r.date, o.number as order_no, i.sku, i.name as item, rl.qty,
+                coalesce(x.qty, 0) as billed, coalesce(rl.value, 0) - coalesce(x.value, 0) as value
+         from receipt_lines rl join receipts r on r.id = rl.receipt_id join purchase_orders o on o.id = r.order_id
+         join items i on i.id = rl.item_id join business_accounts b on b.id = r.party_id
+         left join lateral (select sum(l.qty) as qty, sum(l.grni_amount) as value from invoice_lines l join invoices v on v.id = l.invoice_id
+                            where l.receipt_line_id = rl.id and v.status = 'released' and v.date <= $1) x on true
+         where r.status = 'released' and r.date <= $1 and (rl.qty > coalesce(x.qty, 0) or coalesce(rl.value, 0) <> coalesce(x.value, 0))
+         order by b.name, r.date, r.number, rl.line_no",
+    )
+    .bind(d)
+    .fetch_all(&mut *c)
+    .await?;
+    let mut out = vec![];
+    let mut total = Decimal::ZERO;
+    for x in &rows {
+        let (qty, billed, value, date): (Decimal, Decimal, Decimal, NaiveDate) = (x.get("qty"), x.get("billed"), x.get("value"), x.get("date"));
+        total += value;
+        out.push(json!({"vendor": x.get::<String,_>("vendor"), "receipt": x.get::<String,_>("receipt"), "date": date.to_string(), "order_no": x.get::<String,_>("order_no"), "sku": x.get::<Option<String>,_>("sku"), "item": x.get::<String,_>("item"),
+            "qty": n(qty), "billed": n(billed), "waiting": n(qty - billed), "value": n(value), "days": (d - date).num_days()}));
+    }
+    out.push(json!({"vendor": "Total", "value": n(total), "_style": "total"}));
+    // The ledger's account for goods received not invoiced should say the same. If it doesn't, something was posted
+    // to it by hand, or a bill matched to a receipt has been voided since the date asked for.
+    let account: Option<Uuid> = sqlx::query_scalar("select account_id from account_defaults where role = 'grni'").fetch_optional(&mut *c).await?;
+    if let Some(account) = account {
+        let ledger: Decimal = sqlx::query_scalar(AssertSqlSafe(format!("select coalesce(sum(l.credit - l.debit), 0) from journal_lines l join journals j on j.id = l.journal_id where {NOT_DRAFT} and l.account_id = $1 and j.date <= $2")))
+            .bind(account)
+            .bind(d)
+            .fetch_one(&mut *c)
+            .await?;
+        out.push(json!({"vendor": "In the ledger", "value": n(ledger), "_style": "total"}));
+        if ledger != total {
+            out.push(json!({"vendor": "Difference", "item": "Look for a journal posted straight to the account, or a matched bill voided since this date", "value": n(ledger - total), "_style": "total"}));
+        }
+    }
+    Ok(json!({"columns": [col("vendor","Vendor","text"), col("receipt","Receipt","text"), col("date","Received","date"), col("order_no","Order","text"), col("sku","SKU","text"), col("item","Item","text"),
+        col("qty","Received","qty"), col("billed","Billed","qty"), col("waiting","Not yet billed","qty"), col("value","Value","money"), col("days","Days waiting","qty")], "rows": out}))
 }
 
 async fn bank_reconciliation(c: &mut PgConnection, q: &Q) -> Result<Value> {
@@ -1125,6 +1176,7 @@ pub async fn build(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
         "tax_summary" => tax_summary(c, q).await,
         "ar_aging" => aging(c, q, "ar").await,
         "ap_aging" => aging(c, q, "ap").await,
+        "received_not_billed" => received_not_billed(c, q).await,
         "customer_statement" => customer_statement(c, q).await,
         "vendor_statement_check" => vendor_statement_check(c, q).await,
         "bank_reconciliation" => bank_reconciliation(c, q).await,

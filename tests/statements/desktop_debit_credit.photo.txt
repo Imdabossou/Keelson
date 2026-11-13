@@ -1,0 +1,20 @@
+R R R R
+Northwind Timber Ltd
+12 Mill Lane                                               Statement
+Leeds
+LS1 2aB
+VAT Reg No: 123 4567 89
+Harbour Joinery Ltd                                    Account Ref: HARBO1
+Unit 4, Quay Road                                     Date: 30/11/2026
+Bristol                                       Page: 1
+BS1 4QA
+All values are shown in Pound Sterling
+03/11/2026             20417         Goods/Services                                                        627.60
+06/11/2026      BACS     Payment on Account                               310.00
+10/11/2026             20455         Goods/Services                                                   1,200.00
+14/11/2026     CR31    Credit - damaged boards                     60.00
+18/11/2026              Sales Receipt                                  400.00
+21/11/2026      20502    Carriage 2 pallets                     84.30
+Current     Period 1     Period 2     Period 3     Older      Amount Due
+£ 1,141.90       £ 0.00       £ 0.00       £ 0.00    £ 0.00      £ 1,141.90
+—_——_'

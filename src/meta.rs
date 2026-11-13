@@ -3597,6 +3597,7 @@ pub static REPORTS: LazyLock<Vec<Report>> = LazyLock::new(|| {
         rep("sales_by_customer", "Sales by customer", "sales", range()),
         rep("sales_by_item", "Sales by item", "sales", range()),
         rep("open_purchase_lines", "Open purchase lines", "purchasing", vec![]),
+        rep("received_not_billed", "Received, not yet billed", "purchasing", asof()),
         rep("project_profitability", "Project profitability", "projects", vec![]),
         rep("bom_costs", "Cost to make", "manufacturing", vec![]),
         rep("where_used", "Where used", "manufacturing", vec![rf("item_id", "Item", "items").req()]),

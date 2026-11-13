@@ -1,0 +1,18 @@
+NORTHWIND TIMBER LTD                                           STATEMENT OF ACCOUNT
+12 MILL LANE                                                   Statement Date : 30-Nov-26
+LEEDS LS1 2AB                                                  Customer No : 100482
+                                                               Page 1 of 1
+
+HARBOUR JOINERY LTD, UNIT 4 QUAY ROAD, BRISTOL BS1 4QA
+
+Doc Date    Doc No         Type   Your Ref    Due Date      Original Amt   Remaining Amt
+03-Nov-26   9000020417     IN     PO1188      03-Dec-26           627.60          627.60
+10-Nov-26   9000020455     IN     PO1201      10-Dec-26         1,200.00          800.00
+14-Nov-26   9100000031     CM     PO1188      14-Nov-26           60.00-          60.00-
+18-Nov-26   1400007712     PY     BACS        18-Nov-26           25.00-          25.00-
+21-Nov-26   9000020502     IN                 21-Dec-26            84.30           84.30
+
+Total Amount Due GBP      1,426.90
+
+Not Due 1,426.90     1-30 Days 0.00      31-60 Days 0.00   Over 60 Days 0.00
+
