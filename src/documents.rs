@@ -292,6 +292,10 @@ async fn invoice_sheet(c: &mut PgConnection, tenant: Uuid, id: Uuid, pro_forma: 
         (false, true) => "Vendor credit",
         (false, false) => "Bill",
     };
+    // A company that has laid out its own invoice prints on that, wherever the invoice is asked for.
+    if ar && let Some(l) = crate::doc_layouts::saved(c, "ar_invoice").await? {
+        return crate::doc_layouts::render(c, tenant, "ar_invoice", id, &l, pro_forma).await;
+    }
     let number: String = h.get("number");
     let mut s = Sheet::new(brand, title, &number);
     if pro_forma {
@@ -357,6 +361,10 @@ async fn order_pdf(c: &mut PgConnection, tenant: Uuid, id: Uuid, sales: bool) ->
     let dp = h.get::<i32, _>("dp") as u32;
     let brand = branding(c, tenant).await?;
     let title = if !sales { "Purchase order" } else if h.get::<String, _>("kind") == "quote" { "Quotation" } else { "Order confirmation" };
+    let doc = if !sales { "purchase_order" } else if h.get::<String, _>("kind") == "quote" { "sales_quote" } else { "sales_order" };
+    if let Some(l) = crate::doc_layouts::saved(c, doc).await? {
+        return crate::doc_layouts::render(c, tenant, doc, id, &l, false).await;
+    }
     let number: String = h.get("number");
     let mut s = Sheet::new(brand, title, &number);
     let mut facts = vec![("Date".to_string(), fmt_date(h.get("date"))), ("Currency".to_string(), h.get::<String, _>("currency"))];

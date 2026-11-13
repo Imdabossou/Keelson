@@ -293,7 +293,7 @@ async function act(page, label, { dialog = false } = {}) {
   await page.locator('.nav-area[data-area=reports]').click();
   await page.waitForSelector('.area-panel .area-tile');
   const makerTiles = await page.locator('.area-panel .area-tile').allInnerTexts();
-  for (const want of ['New report', 'Home screen', 'Themes', 'Custom fields', 'Email templates', 'Workflows', 'Approval rules', 'Business events', 'Data imports']) assert.ok(makerTiles.some((t) => t.includes(want)), `${want} is under Customise: ${makerTiles}`);
+  for (const want of ['New report', 'New dashboard', 'Printed documents', 'Home screen', 'Themes', 'Custom fields', 'Email templates', 'Workflows', 'Approval rules', 'Business events', 'Data imports']) assert.ok(makerTiles.some((t) => t.includes(want)), `${want} is under Customise: ${makerTiles}`);
   await page.locator('.area-panel .area-tile', { hasText: 'Email templates' }).click();
   await page.waitForFunction(() => location.hash === '#/r/email_templates' && !document.querySelector('.area-panel'));
   await page.waitForSelector('.nav-area[data-area=reports].on'); // and the area you are in is marked
@@ -835,6 +835,31 @@ async function act(page, label, { dialog = false } = {}) {
   assert.ok(await page.locator('.dash-chart svg').count() === 1 && await page.locator('.dash-table table').count() === 1);
   assert.ok(!(await page.locator('.content').innerText()).includes('[object'));
   assert.strictEqual(await page.locator('.nav-favs a', { hasText: 'Smoke overview' }).count(), 1, 'and it is in the menu');
+  // A company lays out its own invoice, and the invoice then prints on it; taking it away puts the standard page back.
+  await page.goto(BASE + '/#/doc-layouts');
+  await page.waitForSelector('.content table tbody tr');
+  assert.strictEqual(await page.locator('.content table tbody tr').count(), 4);
+  await page.locator('.content table tbody tr', { hasText: 'Invoices and credit notes' }).locator('a').click();
+  await page.getByRole('button', { name: 'Lay out your own page' }).click();
+  await page.waitForSelector('.lay-page .lay-item');
+  assert.deepStrictEqual(await page.locator('.lay-band-head span').allInnerTexts(), ['Top of every page', 'Before the first line, once', 'Each line', 'After the last line', 'Foot of every page']);
+  assert.ok(await page.locator('.lay-item', { hasText: '[Customer]' }).count() >= 1 && await page.locator('.lay-item', { hasText: '[Total]' }).count() >= 1, 'it starts from the standard look, to be moved about');
+  await page.locator('.lay-band[data-band="report_header"]').evaluate((b) => b.previousElementSibling.querySelector('input').focus());
+  await page.keyboard.press('Control+A');
+  await page.keyboard.type('20');
+  await page.keyboard.press('Tab');
+  await page.locator('.lay-band[data-band="report_header"]').click({ position: { x: 200, y: 6 } });
+  await page.getByRole('button', { name: 'Add words' }).click();
+  await page.fill('.lay-props input[aria-label="Says"]', 'Thank you for your order');
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await page.waitForFunction(() => document.getElementById('msg').textContent.includes('Saved'));
+  const anInvoice = await page.evaluate(() => fetch('/api/r/ar_invoices?limit=1').then((r) => r.json()).then((d) => d.rows[0].id));
+  const pdfSays = async (words) => (await (await page.context().request.get(BASE + `/api/pdf/ar_invoices/${anInvoice}`)).body()).toString('latin1').includes(Buffer.from(words).toString('hex').toUpperCase());
+  assert.ok(await pdfSays('Thank you for your order'), 'the invoice prints on the company\'s own page');
+  await page.locator('.bar-actions button', { hasText: 'Use the standard page' }).click();
+  await page.locator('dialog button[type=submit]').click();
+  await page.waitForFunction(() => location.hash === '#/doc-layouts');
+  assert.ok(!(await pdfSays('Thank you for your order')) && await pdfSays('Bill to'), 'and on the standard page again once that is taken away');
   // The monitor opens, and a role can be narrowed screen by screen.
   await page.goto(BASE + '/#/system');
   await page.waitForSelector('text=Signed in');

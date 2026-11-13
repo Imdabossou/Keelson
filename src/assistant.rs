@@ -58,6 +58,7 @@ const TOOLS: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("page:group", "#/group", "Group accounts and intercompany", "gl", "gl.read", "combined balance sheet and income statement across several companies, and payments between them"),
     ("page:designer", "#/designer/new", "New custom report", "reports", "reports.read", "build your own report: combine data from several places, groups, subtotals, charts, pivots, and a printed page laid out by hand"),
     ("page:dash-new", "#/dash/new", "New dashboard", "reports", "reports.write", "make a dashboard of your own: panels showing a figure, a chart or a table from your saved reports, shared with everyone or one role"),
+    ("page:doc-layouts", "#/doc-layouts", "Printed documents", "admin", "admin.read", "lay out your own page for invoices, credit notes, quotations, order confirmations and purchase orders: move the logo, addresses, columns and totals"),
     ("page:arrange", "#/arrange", "Home screen", "", "", "arrange your home screen dashboard: choose and order its panels, tiles, charts and saved reports"),
     ("page:assistant", "#/assistant", "Assistant", "admin", "admin.read", "switch Ask Keelson on or off for the company, and download or remove the model it uses"),
     ("page:settings", "#/settings", "Settings", "", "", "your password, two-factor sign-in, light or dark, the menu layout, animations; and the company's details for documents, VAT scheme, financial year, usual tax code and which areas are in the menu"),
@@ -164,7 +165,7 @@ pub fn catalogue(can: &dyn Fn(&str) -> bool, can_res: &dyn Fn(&meta::Res) -> boo
             continue;
         }
         let text = format!("{title} {title} {title} {what} {}", area(module));
-        let found_under = if matches!(*id, "page:themes" | "page:arrange") { meta::MAKER_TITLE.to_string() } else if module.is_empty() { "Your account".into() } else { area(module) };
+        let found_under = if matches!(*id, "page:themes" | "page:arrange" | "page:doc-layouts") { meta::MAKER_TITLE.to_string() } else if module.is_empty() { "Your account".into() } else { area(module) };
         out.push(Entry { id: id.to_string(), href: href.to_string(), title: title.to_string(), area: found_under, about: what.to_string(), words: tokens(&text) });
     }
     out

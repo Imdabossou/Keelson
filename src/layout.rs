@@ -51,6 +51,9 @@ pub struct Band {
 pub struct Bands {
     #[serde(default)]
     pub page_header: Band,
+    /// Once, before the first row: who a document is for, or an opening note.
+    #[serde(default)]
+    pub report_header: Band,
     #[serde(default)]
     pub group_header: Band,
     #[serde(default)]
@@ -80,29 +83,30 @@ impl Layout {
         if self.landscape { (842.0, 595.0) } else { (595.0, 842.0) }
     }
 
-    fn all(&self) -> [(&'static str, &Band); 6] {
+    fn all(&self) -> [(&'static str, &Band); 7] {
         let b = &self.bands;
-        [("The top of each page", &b.page_header), ("The group heading", &b.group_header), ("The row", &b.detail), ("The group total", &b.group_footer), ("The end of the report", &b.report_footer), ("The foot of each page", &b.page_footer)]
+        [("The top of each page", &b.page_header), ("The start", &b.report_header), ("The group heading", &b.group_header), ("The row", &b.detail), ("The group total", &b.group_footer), ("The end of the report", &b.report_footer), ("The foot of each page", &b.page_footer)]
     }
 
     /// The same layout with each field naming its column by where it comes in the report, as the rows do.
     /// A layout is kept with the report's own names for its columns, so adding or removing one never points
     /// a field at the wrong column.
-    pub fn placed(&self, column_keys: &[&str]) -> Result<Layout> {
+    pub fn placed(&self, column_keys: &[&str], extras: &[&str]) -> Result<Layout> {
         let mut l = self.clone();
         let b = &mut l.bands;
-        for band in [&mut b.page_header, &mut b.group_header, &mut b.detail, &mut b.group_footer, &mut b.report_footer, &mut b.page_footer] {
+        for band in [&mut b.page_header, &mut b.report_header, &mut b.group_header, &mut b.detail, &mut b.group_footer, &mut b.report_footer, &mut b.page_footer] {
             for i in band.items.iter_mut().filter(|i| i.kind == "field" && !i.key.starts_with('@')) {
                 let n = column_keys.iter().position(|k| *k == i.key).ok_or_else(|| crate::error::AppError::Rule("The page shows a column that is no longer in the report. Take it off the page, or put the column back.".into()))?;
                 i.key = format!("c{n}");
             }
         }
-        l.check(column_keys.len())?;
+        l.check(column_keys.len(), extras)?;
         Ok(l)
     }
 
     /// Checked before a layout is saved or drawn, so a page can always be made from it.
-    pub fn check(&self, columns: usize) -> Result<()> {
+    /// `extras` are the other things this page may show by name, such as a document's number or its customer.
+    pub fn check(&self, columns: usize, extras: &[&str]) -> Result<()> {
         let (pw, ph) = self.page();
         if !self.margin.is_finite() || !(0.0..=120.0).contains(&self.margin) {
             return rule("The page margin is between 0 and 120 points.");
@@ -129,7 +133,7 @@ impl Layout {
                         if i.text.chars().count() > 500 {
                             return rule("A piece of text on the page is at most 500 characters.");
                         }
-                        let known = SPECIAL.contains(&i.key.as_str()) || i.key.strip_prefix('c').and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| n < columns);
+                        let known = SPECIAL.contains(&i.key.as_str()) || i.key.strip_prefix('@').is_some_and(|k| extras.contains(&k)) || i.key.strip_prefix('c').and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| n < columns);
                         if i.kind == "field" && !known {
                             return rule("The page shows a column that is no longer in the report. Take it off the page, or put the column back.");
                         }
@@ -144,7 +148,7 @@ impl Layout {
         for band in [&self.bands.page_header, &self.bands.page_footer] {
             fixed += band.height;
         }
-        let tallest = [&self.bands.group_header, &self.bands.detail, &self.bands.group_footer, &self.bands.report_footer].iter().map(|b| b.height).fold(0.0, f32::max);
+        let tallest = [&self.bands.report_header, &self.bands.group_header, &self.bands.detail, &self.bands.group_footer, &self.bands.report_footer].iter().map(|b| b.height).fold(0.0, f32::max);
         if fixed + tallest > inner_h {
             return rule("The top and foot of the page leave no room for the rows between them.");
         }
@@ -172,6 +176,11 @@ pub struct Source<'a> {
     pub title: &'a str,
     pub company: &'a str,
     pub date: &'a str,
+    /// Other things the page may show by name, as (name, what it says): a document's number, its customer, its totals.
+    pub extras: &'a [(String, String)],
+    /// Words that must be on every page whatever the design, such as that a document is only a draft. Left blank
+    /// for none. A design that places `@doc.notice` itself decides where they go.
+    pub notice: &'a str,
 }
 
 fn dec(v: &Value) -> Option<Decimal> {
@@ -235,6 +244,7 @@ fn value(i: &Item, src: &Source, a: &Around) -> String {
         "@date" => src.date.to_string(),
         "@page" => a.page.map(|(n, of)| format!("Page {n} of {of}")).unwrap_or_default(),
         "@count" => a.sums.map(|(_, n)| n.to_string()).unwrap_or_else(|| src.rows.len().to_string()),
+        key if key.starts_with('@') => src.extras.iter().find(|e| e.0 == key[1..]).map(|e| e.1.clone()).unwrap_or_default(),
         key => {
             let Some((_, _, kind)) = src.columns.iter().find(|c| c.0 == key) else { return String::new() };
             // In a total, a figure is the sum of its rows; anything else is what the last row said.
@@ -299,6 +309,7 @@ pub fn lay_out(l: &Layout, src: &Source) -> Vec<Vec<Draw>> {
     let limit = ph - l.margin - b.page_footer.height;
     let figures: Vec<&str> = src.columns.iter().filter(|c| matches!(c.2.as_str(), "money" | "qty")).map(|c| c.0.as_str()).collect();
     let mut f = Flow { pages: vec![vec![]], firsts: vec![src.rows.first()], y: top, top, limit, left: l.margin };
+    f.put(&b.report_header, 0.0, src, &Around { row: src.rows.first(), sums: None, page: None });
     let mut grand: BTreeMap<&str, Decimal> = BTreeMap::new();
     let mut part: BTreeMap<&str, Decimal> = BTreeMap::new();
     let mut in_group = 0usize;
@@ -335,6 +346,11 @@ pub fn lay_out(l: &Layout, src: &Source) -> Vec<Vec<Draw>> {
     for (n, page) in pages.iter_mut().enumerate() {
         let a = Around { row: firsts[n], sums: None, page: Some((n + 1, total)) };
         band(page, &b.page_header, l.margin, l.margin, src, &a);
+        // What must be said is said on every page, unless the design has given it a place of its own.
+        let placed = l.all().iter().any(|(_, band)| band.items.iter().any(|i| i.key == "@doc.notice"));
+        if !src.notice.is_empty() && !placed {
+            page.push(Draw::Text { x: l.margin, y: (l.margin - 6.0).max(12.0), s: fit(src.notice, l.page().0 - 2.0 * l.margin, 8.0, true), size: 8.0, bold: true });
+        }
         band(page, &b.page_footer, l.margin, ph - l.margin - b.page_footer.height, src, &a);
     }
     pages
@@ -403,8 +419,8 @@ mod tests {
     #[test]
     fn rows_flow_onto_pages_with_groups_totalled_and_pages_numbered() {
         let (l, c, r) = (basic(), cols(), rows());
-        l.check(c.len()).unwrap();
-        let src = Source { columns: &c, rows: &r, group: Some("c0"), title: "Sales", company: "Harbour", date: "1 Jan 2026" };
+        l.check(c.len(), &[]).unwrap();
+        let src = Source { columns: &c, rows: &r, group: Some("c0"), title: "Sales", company: "Harbour", date: "1 Jan 2026", extras: &[], notice: "" };
         let pages = lay_out(&l, &src);
         // 770 points of page, less 40 at the top and 20 at the foot: 710 for rows of 100 with headings and totals of 20.
         assert_eq!(pages.len(), 2, "{pages:?}");
@@ -439,16 +455,41 @@ mod tests {
         let (mut l, c, r) = (basic(), cols(), rows());
         // 710 points for rows: the first group takes 20 + 4 x 160 + 20 = 680, leaving room for a heading but not a row.
         l.bands.detail.height = 160.0;
-        let pages = lay_out(&l, &Source { columns: &c, rows: &r, group: Some("c0"), title: "Sales", company: "", date: "" });
+        let pages = lay_out(&l, &Source { columns: &c, rows: &r, group: Some("c0"), title: "Sales", company: "", date: "", extras: &[], notice: "" });
         assert!(!texts(&pages[0]).contains(&"Brook".to_string()), "{:?}", texts(&pages[0]));
         let second = texts(&pages[1]);
         assert!(second.contains(&"Brook".to_string()) && second.contains(&"INV-4".to_string()));
     }
 
     #[test]
+    fn a_document_shows_its_own_details_once_and_what_must_be_said_on_every_page() {
+        let c = vec![("c0".to_string(), "Description".to_string(), "text".to_string())];
+        let r: Vec<Value> = (0..30).map(|i| json!({"c0": format!("Line {i}")})).collect();
+        let l = layout(json!({"bands": {
+            "page_header": {"height": 30, "items": [{"kind":"field","key":"@doc.title","x":0,"y":0,"w":200,"h":16,"size":14}]},
+            "report_header": {"height": 60, "items": [{"kind":"field","key":"@doc.address","x":0,"y":0,"w":200,"h":50}]},
+            "detail": {"height": 40, "items": [{"kind":"field","key":"c0","x":0,"y":0,"w":200,"h":12}]},
+            "report_footer": {"height": 20, "items": [{"kind":"field","key":"@doc.total","x":300,"y":0,"w":100,"h":12,"align":"right"}]}}}));
+        l.check(1, &["doc.title", "doc.address", "doc.total"]).unwrap();
+        assert!(l.check(1, &["doc.title"]).is_err(), "a page can only show what the document has");
+        let extras = vec![("doc.title".to_string(), "Invoice".to_string()), ("doc.address".to_string(), "1 Quay Street\nHarbour Town\nHT1 1AA".to_string()), ("doc.total".to_string(), "1,234.50".to_string())];
+        let pages = lay_out(&l, &Source { columns: &c, rows: &r, group: None, title: "Invoice", company: "", date: "", extras: &extras, notice: "DRAFT: this document has not been issued." });
+        assert!(pages.len() > 1);
+        let all: Vec<String> = pages.iter().flat_map(|p| texts(p)).collect();
+        assert_eq!(all.iter().filter(|t| *t == "Invoice").count(), pages.len(), "the top of the page is on each");
+        for line in ["1 Quay Street", "Harbour Town", "HT1 1AA"] {
+            assert_eq!(all.iter().filter(|t| *t == line).count(), 1, "an address is set out line by line, once: {line}");
+        }
+        assert!(texts(&pages[0]).contains(&"1 Quay Street".to_string()));
+        assert_eq!(all.iter().filter(|t| *t == "1,234.50").count(), 1);
+        assert!(texts(pages.last().unwrap()).contains(&"1,234.50".to_string()), "the total comes after the last line");
+        assert_eq!(all.iter().filter(|t| t.starts_with("DRAFT")).count(), pages.len(), "and a draft says so on every page, whatever the design");
+    }
+
+    #[test]
     fn a_report_with_no_rows_still_makes_one_page() {
         let (l, c) = (basic(), cols());
-        let pages = lay_out(&l, &Source { columns: &c, rows: &[], group: Some("c0"), title: "Sales", company: "", date: "" });
+        let pages = lay_out(&l, &Source { columns: &c, rows: &[], group: Some("c0"), title: "Sales", company: "", date: "", extras: &[], notice: "" });
         assert_eq!(pages.len(), 1);
         assert!(texts(&pages[0]).contains(&"0.00".to_string()), "the total of nothing");
     }
@@ -458,8 +499,8 @@ mod tests {
         let c = cols();
         let r = vec![json!({"c0": "A very long customer name that will not fit in a narrow box at all", "c1": "x", "c2": "1"})];
         let l = layout(json!({"bands": {"detail": {"height": 60, "items": [{"kind":"field","key":"c0","x":0,"y":0,"w":80,"h":12}, {"kind":"field","key":"c0","x":100,"y":0,"w":80,"h":40}]}}}));
-        l.check(3).unwrap();
-        let pages = lay_out(&l, &Source { columns: &c, rows: &r, group: None, title: "", company: "", date: "" });
+        l.check(3, &[]).unwrap();
+        let pages = lay_out(&l, &Source { columns: &c, rows: &r, group: None, title: "", company: "", date: "", extras: &[], notice: "" });
         let t = texts(&pages[0]);
         assert!(t[0].ends_with('…') && width(&t[0], 9.0, false) <= 80.0);
         assert_eq!(t.len(), 1 + 3, "three lines fit in forty points: {t:?}");
@@ -479,7 +520,7 @@ mod tests {
             json!({"bands": {"page_header": {"height": 40}}}),
             json!({"margin": 5000, "bands": {"detail": {"height": 20}}}),
         ] {
-            assert!(layout(bad.clone()).check(3).is_err(), "{bad}");
+            assert!(layout(bad.clone()).check(3, &[]).is_err(), "{bad}");
         }
         assert!(serde_json::from_value::<Layout>(json!({"bands": {"detail": {"height": 20, "items": [{"kind":"text","x":"NaN","y":0,"w":1,"h":1}]}}})).is_err());
     }

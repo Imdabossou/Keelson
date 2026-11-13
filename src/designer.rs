@@ -854,14 +854,14 @@ pub async fn export_saved_xlsx(ctx: Ctx, State(st): State<AppState>, Path(id): P
 
 /// A report on its own designed page. The rows are the ones the report gave this person, and nothing else is read.
 async fn designed_pdf(c: &mut PgConnection, ctx: &Ctx, def: &Definition, l: &crate::layout::Layout, out: &Value, title: &str) -> Result<Vec<u8>> {
-    let l = &l.placed(&def.columns.iter().map(|c| c.key.as_str()).collect::<Vec<_>>())?;
+    let l = &l.placed(&def.columns.iter().map(|c| c.key.as_str()).collect::<Vec<_>>(), &[])?;
     let columns: Vec<(String, String, String)> = out["columns"].as_array().into_iter().flatten().map(|c| (c["key"].as_str().unwrap_or("").to_string(), c["label"].as_str().unwrap_or("").to_string(), c["kind"].as_str().unwrap_or("text").to_string())).collect();
     // Subtotals worked out for the screen are left out: the page adds up its own, where its design asks for them.
     let rows: Vec<Value> = out["rows"].as_array().into_iter().flatten().filter(|r| r.get("_style").is_none()).cloned().collect();
     let group = def.group_by.first().and_then(|g| def.columns.iter().position(|c| c.key == *g)).map(|i| format!("c{i}"));
     let brand = crate::documents::branding(c, ctx.tenant_id).await?;
     let date = crate::documents::fmt_date(chrono::Local::now().date_naive());
-    let src = crate::layout::Source { columns: &columns, rows: &rows, group: group.as_deref(), title, company: &brand.name, date: &date };
+    let src = crate::layout::Source { columns: &columns, rows: &rows, group: group.as_deref(), title, company: &brand.name, date: &date, extras: &[], notice: "" };
     Ok(crate::layout::to_pdf(l, &src, brand.logo.as_deref().and_then(crate::pdf::read_jpeg)))
 }
 
@@ -978,7 +978,7 @@ pub fn validate_saved(ctx: &Ctx, body: &serde_json::Map<String, Value>) -> Resul
     let plan = Plan::of(&def)?;
     plan.used(&def)?;
     if let Some(l) = &def.layout {
-        l.placed(&def.columns.iter().map(|c| c.key.as_str()).collect::<Vec<_>>())?;
+        l.placed(&def.columns.iter().map(|c| c.key.as_str()).collect::<Vec<_>>(), &[])?;
     }
     if plan.sources.iter().all(|s| may_use(ctx, s.1)) { Ok(()) } else { Err(AppError::Forbidden("Your role does not allow that data.".into())) }
 }

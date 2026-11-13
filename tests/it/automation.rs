@@ -33,15 +33,19 @@ async fn schedules_run_when_due_as_the_person_who_set_them_up() {
     let report = saved_report(&mut w).await;
     let soon = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
 
+    // The pass covers every company, and a database used by earlier runs still holds their schedules, which come
+    // due again a day later. So this run's mail goes to an address of its own, and only that is counted.
+    let boss = format!("boss-{}@t.example", uuid::Uuid::new_v4());
+    let mine = |box_: &Arc<Mutex<Vec<keelson::mail::Sent>>>| box_.lock().unwrap().iter().filter(|m| m.to == boss).cloned().collect::<Vec<_>>();
     // An alert stays quiet until the report finds something.
-    let alert = w.c.make("automation_schedules", json!({"name":"Any invoices","what":"report_alert","saved_report_id":report,"email_to":"boss@t.example","frequency":"daily","next_run_at":soon})).await;
+    let alert = w.c.make("automation_schedules", json!({"name":"Any invoices","what":"report_alert","saved_report_id":report,"email_to":boss,"frequency":"daily","next_run_at":soon})).await;
     keelson::scenarios::schedules_due(&st, &owner).await.unwrap();
     assert_eq!(w.c.read("automation_schedules", &alert).await["last_run_at"], Value::Null, "not due yet");
     due_now(&owner, &alert).await;
     keelson::scenarios::schedules_due(&st, &owner).await.unwrap();
     let row = w.c.read("automation_schedules", &alert).await;
     assert_eq!(row["last_message"], "Nothing to report.");
-    assert!(outbox.lock().unwrap().is_empty());
+    assert!(mine(&outbox).is_empty());
     assert!(row["next_run_at"].as_str().unwrap() > chrono::Utc::now().to_rfc3339().as_str(), "moves on");
 
     let inv = w.c.make("ar_invoices", json!({"party_id":w.customer,"lines":[{"description":"x","qty":"1","unit_price":"10"}]})).await;
@@ -49,9 +53,8 @@ async fn schedules_run_when_due_as_the_person_who_set_them_up() {
     due_now(&owner, &alert).await;
     keelson::scenarios::schedules_due(&st, &owner).await.unwrap();
     {
-        let sent = outbox.lock().unwrap();
+        let sent = mine(&outbox);
         assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].to, "boss@t.example");
         assert!(sent[0].attachment.as_ref().unwrap().0.ends_with(".csv"));
     }
     // A job runs, and leaves a record.
