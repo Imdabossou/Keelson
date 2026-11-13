@@ -368,6 +368,7 @@ pub async fn dispatch(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action
             sqlx::query("update cases set status = 'closed', version = version + 1 where id = $1").bind(id).execute(&mut *c).await?;
         }
         ("ar_invoices" | "ap_bills", "void") => subledger::void_invoice(c, ctx, id, p_date(p, "date")?).await?,
+        ("ar_invoices", "cis_suffered") => subledger::cis_suffered(c, ctx, id, p_dec(p, "amount")?.unwrap_or_default(), p_date(p, "date")?).await?,
         ("ar_invoices" | "ap_bills", "undo_refund") => subledger::undo_refund(c, ctx, id, p_date(p, "date")?).await?,
         ("ar_invoices" | "ap_bills", "refund") => subledger::refund_credit(c, ctx, id, p_uuid(p, "bank_account_id")?, p_dec(p, "amount")?, p_date(p, "date")?, p_dec(p, "rate")?).await?,
         ("ap_bills", "deduct_cis") => {

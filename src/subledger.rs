@@ -567,6 +567,17 @@ pub async fn deduct_cis(c: &mut PgConnection, ctx: &Ctx, bill: Uuid, paying: Opt
     Ok(amount)
 }
 
+/// Tax a contractor held back from what they paid us. It settles that much of the invoice, as money would, and
+/// sits as an asset until it is set against what the company owes HMRC or reclaimed.
+pub async fn cis_suffered(c: &mut PgConnection, ctx: &Ctx, invoice: Uuid, amount: Decimal, date: NaiveDate) -> Result<()> {
+    let side: String = sqlx::query_scalar("select side from invoices where id = $1").bind(invoice).fetch_one(&mut *c).await?;
+    if side != "ar" {
+        return rule("This is for an invoice to a customer who held tax back.");
+    }
+    let account = crate::treasury::account_for(c, "cis_suffered", "1320", "CIS tax held back by customers", "asset", "Other current assets").await?;
+    Box::pin(adjust(c, ctx, invoice, "cis_suffered", amount, date, Some(account), None)).await
+}
+
 /// Money can't reach a subcontractor ahead of the deduction that belongs with it.
 async fn check_cis_kept_up(c: &mut PgConnection, ctx: &Ctx, bill: Uuid, after: Decimal) -> Result<()> {
     let Some((whole, held, total)) = cis_position(c, ctx, bill).await? else { return Ok(()) };
@@ -588,8 +599,8 @@ pub async fn sync_cash_vat(c: &mut PgConnection, ctx: &Ctx, invoice: Uuid, date:
     let h = sqlx::query(
         "select i.side, i.number, i.party_id, i.total, i.status,
                 coalesce((select sum(a.amount) from applications a where a.invoice_id = i.id or a.credit_id = i.id), 0) + coalesce((select sum(r.amount) from credit_refunds r where r.invoice_id = i.id and r.undone_on is null), 0)
-                  + coalesce((select sum(a.amount) from invoice_adjustments a where a.invoice_id = i.id and a.kind = 'cis'), 0) as paid,
-                coalesce((select sum(a.amount) from invoice_adjustments a where a.invoice_id = i.id and a.kind not in ('retention','cis')), 0) as lost
+                  + coalesce((select sum(a.amount) from invoice_adjustments a where a.invoice_id = i.id and a.kind in ('cis','cis_suffered')), 0) as paid,
+                coalesce((select sum(a.amount) from invoice_adjustments a where a.invoice_id = i.id and a.kind not in ('retention','cis','cis_suffered')), 0) as lost
          from invoices i where i.id = $1",
     )
     .bind(invoice)
@@ -611,7 +622,7 @@ pub async fn sync_cash_vat(c: &mut PgConnection, ctx: &Ctx, invoice: Uuid, date:
     let sign = if ar { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
     let clear_to: Option<Uuid> = sqlx::query_scalar(
         "select l.account_id from invoice_adjustments a join journal_lines l on l.journal_id = a.journal_id join accounts x on x.id = l.account_id
-         where a.invoice_id = $1 and a.kind not in ('retention','cis') and x.control is null order by a.date desc limit 1",
+         where a.invoice_id = $1 and a.kind not in ('retention','cis','cis_suffered') and x.control is null order by a.date desc limit 1",
     )
     .bind(invoice)
     .fetch_optional(&mut *c)
@@ -741,6 +752,7 @@ pub async fn adjust(c: &mut PgConnection, ctx: &Ctx, invoice: Uuid, kind: &str, 
         "discount" => "Settlement discount",
         "retention" => "Retention held",
         "cis" => "CIS deduction",
+        "cis_suffered" => "CIS deducted by the customer",
         _ => "Written off",
     };
     let j = gl::post(c, ctx, Journal { date, description: format!("{label}: {}", inv.number), source: "invoice_adjustments", source_id: Some(invoice), lines: vec![Line::new(control, control_amt).party(inv.party_id).desc(inv.number.clone()), Line::new(other, -control_amt).desc(format!("{label}: {}", inv.number))] }).await?;

@@ -360,7 +360,7 @@ fn invoice(side: &'static str) -> Res {
             vec![Link { label: "PDF", path: "/api/pdf/ap_bills/{id}", when: vec!["draft", "released", "void"] }]
         },
         actions: if ar {
-            vec![release, act("send_to_printer", "Send to printer", &["released"], "ar.post").params(vec![rf("printer_id", "Printer", "printers").req(), int("copies", "Copies").def("1")]), act("email", "Email", &["released"], "ar.post").params(vec![text("to", "Send to")]), act("pay_link", "Card payment link", &["released"], "ar.post"), apply, refund, undo_refund.clone(), write_off, undo, release_held, void, duplicate, repeat]
+            vec![release, act("send_to_printer", "Send to printer", &["released"], "ar.post").params(vec![rf("printer_id", "Printer", "printers").req(), int("copies", "Copies").def("1")]), act("email", "Email", &["released"], "ar.post").params(vec![text("to", "Send to")]), act("pay_link", "Card payment link", &["released"], "ar.post"), apply, refund, undo_refund.clone(), act("cis_suffered", "CIS held back by the customer", &["released"], "ar.post").params(vec![money("amount", "Tax they held back").req(), date("date", "Date they paid").req().def("today")]), write_off, undo, release_held, void, duplicate, repeat]
         } else {
             vec![release, act("deduct_cis", "Make CIS deduction", &["released"], "ap.post").params(vec![money("paying", "Paying this much now, blank for the whole bill"), date("date", "Date of payment").req().def("today")]), apply, refund, undo_refund.clone(), write_off, undo, release_held, void, duplicate, repeat]
         },
@@ -465,7 +465,7 @@ fn order_lines(ar: bool) -> Lines {
         fields.push(boolean("drop_ship", "Drop ship"));
         fields.push(rf("vendor_id", "Drop ship vendor", "vendors"));
     }
-    fields.push(date("due_date", if ar { "Wanted by, if not the order's date" } else { "Expected, if not the order's date" }));
+    fields.push(date("due_date", if ar { "Wanted by" } else { "Expected" }));
     fields.push(if ar { qty("shipped_qty", "Shipped").ro() } else { qty("received_qty", "Received").ro() });
     Lines { table: if ar { "sales_order_lines" } else { "purchase_order_lines" }, fk: "order_id", show_when: None, title: "Lines", fixed: false, fields }
 }
@@ -3594,6 +3594,7 @@ pub static REPORTS: LazyLock<Vec<Report>> = LazyLock::new(|| {
         rep("open_cases", "Open cases", "crm", vec![]),
         rep("contract_renewals", "Contracts coming to an end", "ar", vec![]),
         rep("cis_return", "CIS monthly return figures", "ap", range()),
+        rep("cis_suffered", "CIS held back by customers", "ar", range()),
         rep("holiday_balances", "Holiday balances", "projects", asof()),
         rep("possible_duplicates", "Possible duplicates", "crm", vec![]),
         rep("by_reason", "Adjustments by reason", "gl", range()),

@@ -69,7 +69,7 @@ const res = (n) => state.meta.resources.find((r) => r.name === n);
 const NUMERIC = new Set(['money', 'qty', 'decimal', 'int']);
 // A company's own fields on a screen, shaped like built-in ones, reading and writing rec.custom.
 const customFields = (r) => (state.meta.custom_fields || []).filter((c) => c.resource === r.name).map((c) => ({
-  name: c.name, label: c.label, required: c.required, list: c.show_in_list, custom: true,
+  name: c.name, label: c.label, required: c.required && !c.readonly, readonly: !!c.readonly, list: c.show_in_list, custom: true,
   kind: { number: 'decimal', bool: 'bool', date: 'date', enum: 'enum' }[c.kind] || 'text',
   options: (c.options || '').split(',').map((x) => x.trim()).filter(Boolean),
 }));
@@ -3783,7 +3783,7 @@ async function roleEditor(r, which, query) {
       h('td', {}, rowSelect(`Rights on ${x.title}`, rightOf('screen', x.name), inherited, options, (v) => setRight('screen', x.name, v))),
       h('td', { class: 'n' }, m.key === 'admin' ? null : h('button', { class: 'mini', type: 'button', 'aria-expanded': String(fieldsFor === x.name), onclick: () => { fieldsFor = fieldsFor === x.name ? null : x.name; draw(); } }, fieldCount ? `Fields (${fieldCount} set)` : 'Fields'))),
     fieldsFor === x.name ? h('tr', { class: 'role-fields' }, h('td', { colspan: 3 }, h('table', {}, h('tbody', {},
-      [...x.fields, ...(x.lines ? x.lines.fields.map((l) => ({ ...l, label: `${l.label} (on lines)` })) : [])].map((f) => h('tr', {}, h('td', {}, f.label),
+      [...x.fields, ...(x.lines ? x.lines.fields.map((l) => ({ ...l, label: `${l.label} (on lines)` })) : []), ...customFields(x).map((c) => ({ name: `custom.${c.name}`, label: `${c.label} (your own field)` }))].map((f) => h('tr', {}, h('td', {}, f.label),
         h('td', {}, h('select', { 'aria-label': `Rights on ${f.label}`, disabled: !editable || everything(), onchange: (e) => { setRight('field', `${x.name}.${f.name}`, e.target.value); changed(); drawRail(); } },
           [['', 'Same as the screen'], ['none', 'Hidden'], ['view', 'Can see, not change']].map(([v, t]) => h('option', { value: v, selected: rightOf('field', `${x.name}.${f.name}`) === v }, t)))))))))) : null].filter(Boolean);
   };
@@ -4682,6 +4682,8 @@ async function fetchSession() {
     r.fields = r.fields.filter((f) => rule(f) !== 'none').map((f) => (rule(f) === 'view' ? { ...f, readonly: true, required: false } : f));
     if (r.lines) r.lines.fields = r.lines.fields.filter((f) => rule(f) !== 'none').map((f) => (rule(f) === 'view' ? { ...f, readonly: true, required: false } : f));
   });
+  const ownRule = (c) => (meta.field_rules || {})[`${c.resource}.custom.${c.name}`];
+  if (meta.custom_fields) meta.custom_fields = meta.custom_fields.filter((c) => ownRule(c) !== 'none').map((c) => (ownRule(c) === 'view' ? { ...c, readonly: true } : c));
   state.me = me;
   state.meta = meta;
   try { if (me.motion) localStorage.setItem('ks-motion', me.motion); else localStorage.removeItem('ks-motion'); } catch { /* private mode */ }

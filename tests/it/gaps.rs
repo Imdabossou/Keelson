@@ -964,3 +964,43 @@ async fn a_payment_run_pays_a_subcontractor_net_and_cash_accounting_counts_the_d
     assert_eq!(num(&ret["box4"]), d("260"));
     assert_books_balance(&mut c.c).await;
 }
+
+#[tokio::test]
+async fn tax_a_contractor_holds_back_from_us_settles_the_invoice_and_is_kept_to_reclaim() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let today = chrono::Local::now().date_naive();
+    let inv = w.c.make("ar_invoices", json!({"party_id":w.customer,"lines":[{"description":"Labour on site","qty":"1","unit_price":"1000"}]})).await;
+    assert_eq!(w.c.act_raw("ar_invoices", &inv, "cis_suffered", json!({"amount":"200","date":today})).await.0, StatusCode::UNPROCESSABLE_ENTITY, "not while a draft");
+    w.c.act("ar_invoices", &inv, "release", json!({})).await;
+    let total = num(&w.c.read("ar_invoices", &inv).await["total"]);
+    let ar0 = gl(&mut w.c, "1100").await;
+    assert_eq!(w.c.act_raw("ar_invoices", &inv, "cis_suffered", json!({"date":today})).await.0, StatusCode::UNPROCESSABLE_ENTITY, "an amount is needed");
+    // They hold back 20% of the 1,000 of labour and pay the rest.
+    w.c.act("ar_invoices", &inv, "cis_suffered", json!({"amount":"200","date":today})).await;
+    assert_eq!(num(&w.c.read("ar_invoices", &inv).await["open_balance"]), total - d("200"));
+    assert_eq!((gl(&mut w.c, "1320").await, gl(&mut w.c, "1100").await - ar0), (d("200"), d("-200")), "an asset to reclaim, and that much less owed by the customer");
+    assert_books_balance(&mut w.c).await;
+    let pay = w.c.make("ar_payments", json!({"party_id":w.customer,"bank_account_id":w.bank,"amount":(total - d("200")).to_string(),"lines":[{"invoice_id":inv,"amount":(total - d("200")).to_string()}]})).await;
+    w.c.act("ar_payments", &pay, "release", json!({})).await;
+    assert_eq!(num(&w.c.read("ar_invoices", &inv).await["open_balance"]), d("0"));
+    // The report gives it by tax month, which starts on the 6th.
+    use chrono::Datelike;
+    let month = if today.day() >= 6 { today.with_day(6).unwrap() } else { (today.with_day(1).unwrap() - chrono::Duration::days(1)).with_day(6).unwrap() };
+    let rows = w.c.report("cis_suffered", "from=2000-01-01&to=2100-01-01").await;
+    assert_eq!((rows[0]["month"].as_str().map(str::to_string), num(&rows[0]["held"]), num(&rows[1]["held"])), (Some(month.to_string()), d("200"), d("200")), "{rows:?}");
+    let statement = w.c.get(&format!("/api/reports/customer_statement?party_id={}&from=2000-01-01", w.customer)).await;
+    assert!(statement["rows"].as_array().unwrap().iter().any(|r| r["kind"] == "CIS held back"), "{statement}");
+    // Taken back, it leaves the report and the invoice is owed in full again.
+    w.c.act("ar_invoices", &inv, "undo", json!({"date":today})).await;
+    assert_eq!(num(&w.c.read("ar_invoices", &inv).await["open_balance"]), total);
+    assert_eq!(gl(&mut w.c, "1320").await, d("0"));
+    let rows = w.c.report("cis_suffered", "from=2000-01-01&to=2100-01-01").await;
+    assert_eq!((rows.len(), num(&rows[0]["held"])), (1, d("0")), "{rows:?}");
+    assert_books_balance(&mut w.c).await;
+    // Not for a vendor's bill.
+    let v = w.c.make("vendors", json!({"code":"VC","name":"A vendor"})).await;
+    let bill = w.c.make("ap_bills", json!({"party_id":v,"lines":[{"description":"X","qty":"1","unit_price":"30"}]})).await;
+    w.c.act("ap_bills", &bill, "release", json!({})).await;
+    assert_ne!(w.c.act_raw("ap_bills", &bill, "cis_suffered", json!({"amount":"5","date":today})).await.0, StatusCode::OK);
+}
