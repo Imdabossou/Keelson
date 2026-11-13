@@ -406,20 +406,39 @@ async fn order_pdf(c: &mut PgConnection, tenant: Uuid, id: Uuid, sales: bool) ->
 /// A delivery note doubling as a pick list: where to find each thing, and space to tick it.
 /// A letter about the workplace pension. The words are a plain starting point: The Pensions Regulator publishes the information that must be given.
 async fn pension_letter_pdf(c: &mut PgConnection, tenant: Uuid, id: Uuid) -> Result<(String, Vec<u8>)> {
-    let l = sqlx::query("select p.kind, p.date, e.name, e.address, e.pension_postponed_until from pension_letters p join employees e on e.id = p.employee_id where p.id = $1").bind(id).fetch_one(&mut *c).await?;
+    let p = pension_letter(c, tenant, id).await?;
+    if let Some(l) = crate::doc_layouts::saved(c, "pension_letter").await? {
+        return crate::doc_layouts::render(c, tenant, "pension_letter", Of::Record(id), &l).await;
+    }
     let brand = branding(c, tenant).await?;
-    let company = brand.name.clone();
+    let mut s = Sheet::new(brand, PENSION_TITLE, &p.reference);
+    s.parties("To", &p.name, p.address.as_deref(), &[("Date".to_string(), fmt_date(p.date))]);
+    s.paragraph(Some(PENSION_HEADING), &p.body);
+    Ok((format!("pension-{}.pdf", p.reference), s.done()))
+}
+
+pub const PENSION_TITLE: &str = "Workplace pension";
+pub const PENSION_HEADING: &str = "Your workplace pension";
+
+/// What a pension letter says. The words are what the law asks an employer to tell someone, so they are the same on any page.
+pub struct PensionLetter {
+    pub reference: String,
+    pub date: NaiveDate,
+    pub name: String,
+    pub address: Option<String>,
+    pub body: String,
+}
+
+pub async fn pension_letter(c: &mut PgConnection, tenant: Uuid, id: Uuid) -> Result<PensionLetter> {
+    let l = sqlx::query("select p.kind, p.date, e.name, e.address, e.pension_postponed_until from pension_letters p join employees e on e.id = p.employee_id where p.id = $1").bind(id).fetch_optional(&mut *c).await?.ok_or(AppError::NotFound)?;
+    let company = branding(c, tenant).await?.name;
     let date: NaiveDate = l.get("date");
-    let reference = date.format("%Y%m%d").to_string();
-    let mut s = Sheet::new(brand, "Workplace pension", &reference);
-    s.parties("To", &l.get::<String, _>("name"), l.get::<Option<String>, _>("address").as_deref(), &[("Date".to_string(), fmt_date(date))]);
     let body = match l.get::<String, _>("kind").as_str() {
         "enrolled" => format!("{company} has enrolled you into its workplace pension from {}. You pay 5% of your qualifying earnings, including tax relief, and {company} pays 3%. You can opt out within one month of this letter and get back what you have paid. After that you can still stop, and what has been paid stays in your pension.", fmt_date(date)),
         "postponed" => format!("{company} is postponing your enrolment into its workplace pension until {}. You can ask to join sooner at any time, and {company} will then enrol you.", l.get::<Option<NaiveDate>, _>("pension_postponed_until").map(fmt_date).unwrap_or_default()),
         _ => format!("You do not currently meet the age and earnings rules to be enrolled automatically into {company}'s workplace pension. You can ask to join at any time."),
     };
-    s.paragraph(Some("Your workplace pension"), &body);
-    Ok((format!("pension-{reference}.pdf"), s.done()))
+    Ok(PensionLetter { reference: date.format("%Y%m%d").to_string(), date, name: l.get("name"), address: l.get("address"), body })
 }
 
 /// Any report as a printed page, in the company's letterhead. Columns share the width, and text wraps inside its own.
@@ -721,6 +740,47 @@ pub async fn email_payment(ctx: &Ctx, st: &AppState, r: &crate::meta::Res, id: U
         AppError::Rule(crate::mailbox::refusal(&e))
     })?;
     Ok(Json(json!({"message": format!("Sent to {to}.")})))
+}
+
+/// Every vendor paid in a run is sent their remittance advice. Those with no email address are named, not skipped in silence.
+pub async fn email_run_remittances(ctx: &Ctx, st: &AppState, run: Uuid) -> Result<Json<Value>> {
+    if !crate::mailbox::enabled(st, ctx.tenant_id).await {
+        return rule("Email is not set up on this server.");
+    }
+    let payments = crud::res("ap_payments")?;
+    ctx.need_res(payments, "read")?;
+    let mut tx = ctx.begin(st).await?;
+    let paid: Vec<(Uuid, String, Option<String>, String)> = sqlx::query_as(
+        "select distinct p.id, b.name, nullif(trim(b.email), ''), p.number from payment_run_lines l join payments p on p.id = l.payment_id join business_accounts b on b.id = p.party_id
+         where l.run_id = $1 and p.status = 'released' order by b.name, p.number",
+    )
+    .bind(run)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    if paid.is_empty() {
+        return rule("This run has no payments to tell anyone about.");
+    }
+    let (mut sent, mut without, mut failed) = (0, vec![], vec![]);
+    for (id, name, email, _) in paid {
+        if email.is_none() {
+            without.push(name);
+            continue;
+        }
+        match email_payment(ctx, st, payments, id, &Value::Null).await {
+            Ok(_) => sent += 1,
+            Err(AppError::Rule(why)) => failed.push(format!("{name} ({why})")),
+            Err(e) => return Err(e),
+        }
+    }
+    let mut message = format!("Sent {sent} remittance {}.", if sent == 1 { "advice" } else { "advices" });
+    if !without.is_empty() {
+        message.push_str(&format!(" No email address for: {}.", without.join(", ")));
+    }
+    if !failed.is_empty() {
+        message.push_str(&format!(" Could not send to: {}.", failed.join("; ")));
+    }
+    Ok(Json(json!({"message": message})))
 }
 
 pub const REMINDER_SUBJECT: &str = "Overdue account";

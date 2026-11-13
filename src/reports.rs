@@ -517,6 +517,64 @@ pub async fn customer_statement(c: &mut PgConnection, q: &Q) -> Result<Value> {
     Ok(json!({"columns": [col("date","Date","date"), col("number","Number","text"), col("kind","Type","text"), col("amount","Amount","money"), col("balance","Balance","money")], "rows": out}))
 }
 
+/// A vendor's statement set against the bills on the books, as they stand now. Each line of the statement is matched
+/// to the bills carrying the vendor's own invoice number; anything of ours they did not list comes after.
+async fn vendor_statement_check(c: &mut PgConnection, q: &Q) -> Result<Value> {
+    let id = p_uuid(q, "statement_id")?;
+    let s = sqlx::query("select party_id, date, closing_balance from vendor_statements where id = $1").bind(id).fetch_optional(&mut *c).await?.ok_or(AppError::NotFound)?;
+    let party: Uuid = s.get("party_id");
+    let as_of: NaiveDate = s.get("date");
+    let theirs = sqlx::query("select reference, date, amount from vendor_statement_lines where statement_id = $1 order by line_no, id").bind(id).fetch_all(&mut *c).await?;
+    // A credit note is money owed back, so it counts against what is owed.
+    let bills = sqlx::query(
+        "select id, number, lower(trim(coalesce(reference, ''))) as ref, reference, date, case when doc_type = 'credit' then -open_balance else open_balance end as open
+         from invoices where side = 'ap' and party_id = $1 and status = 'released' order by date, number",
+    )
+    .bind(party)
+    .fetch_all(&mut *c)
+    .await?;
+    let mut seen: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
+    let (mut they_total, mut we_total) = (Decimal::ZERO, Decimal::ZERO);
+    let mut out = vec![];
+    for t in &theirs {
+        let reference: String = t.get("reference");
+        let key = reference.trim().to_lowercase();
+        let they: Decimal = t.get("amount");
+        they_total += they;
+        let date = t.get::<Option<NaiveDate>, _>("date").map(|d| d.to_string());
+        let found: Vec<_> = bills.iter().filter(|b| !key.is_empty() && b.get::<String, _>("ref") == key).collect();
+        if found.is_empty() {
+            out.push(json!({"reference": reference, "date": date, "they": n(they), "difference": n(they), "result": "Not on our books"}));
+            continue;
+        }
+        // A line listed twice is only matched to our bill once: the second is theirs alone.
+        if found.iter().all(|b| seen.contains(&b.get::<Uuid, _>("id"))) {
+            out.push(json!({"reference": reference, "date": date, "they": n(they), "difference": n(they), "result": "Listed twice on the statement"}));
+            continue;
+        }
+        let we: Decimal = found.iter().map(|b| b.get::<Decimal, _>("open")).sum();
+        we_total += we;
+        for b in &found {
+            seen.insert(b.get("id"));
+        }
+        let result = if we == they { "Agrees" } else if we.is_zero() { "Paid or settled on our books" } else { "Amounts differ" };
+        out.push(json!({"reference": reference, "date": date, "they": n(they), "bill": found.iter().map(|b| b.get::<String, _>("number")).collect::<Vec<_>>().join(", "), "we": n(we), "difference": n(they - we), "result": result}));
+    }
+    for b in bills.iter().filter(|b| !seen.contains(&b.get::<Uuid, _>("id")) && b.get::<NaiveDate, _>("date") <= as_of) {
+        let we: Decimal = b.get("open");
+        if we.is_zero() {
+            continue;
+        }
+        we_total += we;
+        out.push(json!({"reference": b.get::<Option<String>, _>("reference").unwrap_or_default(), "date": b.get::<NaiveDate, _>("date").to_string(), "bill": b.get::<String, _>("number"), "we": n(we), "difference": n(-we), "result": "Not on their statement"}));
+    }
+    out.push(json!({"reference": "Total", "they": n(they_total), "we": n(we_total), "difference": n(they_total - we_total), "result": if they_total == we_total { "Agrees" } else { "Does not agree" }, "_style": "total"}));
+    if let Some(closing) = s.get::<Option<Decimal>, _>("closing_balance").filter(|c| *c != they_total) {
+        out.push(json!({"reference": "Balance the statement shows", "they": n(closing), "difference": n(closing - they_total), "result": "The lines entered do not add up to the statement's balance", "_style": "total"}));
+    }
+    Ok(json!({"columns": [col("reference","Their invoice number","text"), col("date","Date","date"), col("they","They say","money"), col("bill","Our bill","text"), col("we","We say","money"), col("difference","Difference","money"), col("result","Result","text")], "rows": out}))
+}
+
 async fn bank_reconciliation(c: &mut PgConnection, q: &Q) -> Result<Value> {
     let bank = p_uuid(q, "bank_account_id")?;
     let d = p_date(q, "as_of", today())?;
@@ -1056,6 +1114,7 @@ pub async fn build(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
         "ar_aging" => aging(c, q, "ar").await,
         "ap_aging" => aging(c, q, "ap").await,
         "customer_statement" => customer_statement(c, q).await,
+        "vendor_statement_check" => vendor_statement_check(c, q).await,
         "bank_reconciliation" => bank_reconciliation(c, q).await,
         o => simple(c, o, q).await,
     }

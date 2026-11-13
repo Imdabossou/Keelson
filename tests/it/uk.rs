@@ -236,13 +236,15 @@ async fn tracking_goes_back_to_the_shop_once_the_whole_order_has_shipped() {
     assert_eq!(rows["total"], 1);
     let f_id = rows["rows"][0]["id"].as_str().unwrap().to_string();
     // The shop is down: kept, and tried again later.
+    let before: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("select now()").fetch_one(&owner).await.unwrap();
     keelson::shop::send_due(&st, &owner).await.unwrap();
     let row = w.c.read("shop_fulfilments", &f_id).await;
     assert_eq!(row["status"], "pending");
     assert!(row["last_error"].as_str().unwrap().contains("503"), "{row}");
-    // Not due yet: its next try is ahead of now. Asked of this one row, since a pass covers every company and
-    // another test's shipment may be going out at the same moment.
-    let ahead: bool = sqlx::query_scalar("select next_at > now() from shop_fulfilments where id = $1::uuid").bind(&f_id).fetch_one(&owner).await.unwrap();
+    // Not due yet: its next try is put a minute on from when it failed. Measured from before the attempt on the
+    // database's own clock, not against the time now, so a slow machine can't make a minute pass in between; and
+    // asked of this one row, since a pass covers every company.
+    let ahead: bool = sqlx::query_scalar("select next_at >= $2 + interval '59 seconds' from shop_fulfilments where id = $1::uuid").bind(&f_id).bind(before).fetch_one(&owner).await.unwrap();
     assert!(ahead, "not due yet");
     sqlx::query("update shop_fulfilments set next_at = now() where id = $1::uuid").bind(&f_id).execute(&owner).await.unwrap();
     assert_eq!(keelson::shop::send_due(&st, &owner).await.unwrap(), 1);

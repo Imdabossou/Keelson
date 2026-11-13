@@ -49,7 +49,7 @@ pub const COPIED: &[&str] = &[
     "skills", "statutory_rates", "stock_balances", "stock_count_lines", "stock_counts", "stock_doc_lines", "stock_docs",
     "stock_layers", "stock_locations", "stock_move_lots", "stock_moves", "tax_codes", "tax_components", "tax_returns",
     "tax_zone_rules", "tax_zones", "time_entries", "transfer_order_lines", "transfer_orders", "vehicles", "vendor_classes",
-    "vendor_items", "vendor_quote_lines", "vendor_quotes", "vendor_return_lines", "vendor_returns", "warehouses", "work_center_load",
+    "vendor_items", "vendor_statement_lines", "vendor_statements", "vendor_quote_lines", "vendor_quotes", "vendor_return_lines", "vendor_returns", "warehouses", "work_center_load",
     "work_center_shifts", "work_centers", "workflow_positions", "workflow_states", "workflow_transitions", "workflows",
 ];
 

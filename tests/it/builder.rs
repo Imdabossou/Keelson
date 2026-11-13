@@ -459,7 +459,7 @@ async fn a_company_lays_out_its_own_invoice_and_every_copy_prints_on_it() {
     assert!(pdf_text(before).contains(&hex("Bill to")), "the standard page until a company makes its own");
     let listed = w.c.get("/api/admin/document-layouts").await;
     let kinds: Vec<&str> = listed["documents"].as_array().unwrap().iter().map(|d| d["key"].as_str().unwrap()).collect();
-    assert_eq!(kinds, ["ar_invoice", "sales_quote", "sales_order", "purchase_order", "delivery_note", "statement", "reminder_letter", "remittance", "receipt", "payslip"]);
+    assert_eq!(kinds, ["ar_invoice", "sales_quote", "sales_order", "purchase_order", "delivery_note", "statement", "reminder_letter", "remittance", "receipt", "payslip", "pension_letter"]);
     assert!(listed["documents"][0]["layout"].is_null());
 
     let layout = json!({"margin": 40, "bands": {
@@ -796,4 +796,111 @@ async fn payslips_print_on_the_companys_own_page_one_person_to_a_page() {
     let (_, _, bytes) = crate::external::get_bytes(&w.c, &format!("/api/pdf/pay_runs/{run}")).await;
     let text = pdf_text(bytes);
     assert!(!text.contains(&hex("Our payslip heading")) && text.contains(&hex("Net pay")), "the standard payslip again");
+}
+
+#[tokio::test]
+async fn a_payment_run_emails_every_vendor_what_it_paid_them() {
+    let mut st = state().await;
+    let outbox = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    st.mailer = keelson::mail::Mailer::Capture(outbox.clone());
+    let mut w = world(&st).await;
+    let today = chrono::Local::now().date_naive();
+    let with = w.c.make("vendors", json!({"code":"VE","name":"Emailed Vendor","email":"ledger@emailed.example"})).await;
+    let without = w.c.make("vendors", json!({"code":"VN","name":"Silent Vendor"})).await;
+    for (v, what, price) in [(&with, "Paint", "80"), (&with, "Brushes", "20"), (&without, "Rags", "30")] {
+        let b = w.c.make("ap_bills", json!({"party_id":v,"date":today,"due_date":today,"reference":format!("REF-{what}"),"lines":[{"description":what,"qty":"1","unit_price":price}]})).await;
+        w.c.act("ap_bills", &b, "release", json!({})).await;
+    }
+    let bank = w.bank.clone();
+    w.c.post("/api/r/payment_runs/actions/propose", json!({"bank_account_id":bank,"date":today,"through":today})).await;
+    let id = w.c.get("/api/r/payment_runs?limit=1").await["rows"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(w.c.act_raw("payment_runs", &id, "email_remittances", json!({})).await.0, StatusCode::UNPROCESSABLE_ENTITY, "nothing has been paid until the run is released");
+    w.c.act("payment_runs", &id, "release", json!({})).await;
+    let before = outbox.lock().unwrap().len();
+    let m = w.c.act("payment_runs", &id, "email_remittances", json!({})).await;
+    assert_eq!(m["message"], "Sent 1 remittance advice. No email address for: Silent Vendor.");
+    let mail = outbox.lock().unwrap().clone();
+    assert_eq!(mail.len(), before + 1);
+    let sent = mail.last().unwrap();
+    // One payment covers both of that vendor's bills: 80 + 20.
+    assert_eq!(sent.to, "ledger@emailed.example");
+    assert!(sent.body.contains("100.00"), "{}", sent.body);
+    let page = String::from_utf8_lossy(&sent.attachment.as_ref().unwrap().1).to_string();
+    assert!(page.contains(&hex("REF-Paint")) && page.contains(&hex("REF-Brushes")) && !page.contains(&hex("REF-Rags")), "a vendor is told about their own bills only");
+    // Someone who may not post payments can't send them.
+    let (mut seller, _) = join(&st, &mut w.c, "Sales").await;
+    assert_eq!(seller.act_raw("payment_runs", &id, "email_remittances", json!({})).await.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_pension_letter_keeps_its_words_on_the_companys_own_page() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let pdf_text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).to_string();
+    w.c.post("/api/r/payroll_rates/actions/load_uk", json!({})).await;
+    w.c.make("payroll_employees", json!({"code":"E1","name":"Morag Bell","annual_salary":"36000","tax_code":"1257L","date_of_birth":"1990-01-01"})).await;
+    let m = w.c.post("/api/r/pension_letters/actions/enrol_due", json!({"date":"2026-04-10"})).await;
+    assert!(m["message"].as_str().unwrap().contains("Enrolled 1"), "{m}");
+    let id = w.c.get("/api/r/pension_letters?limit=1").await["rows"][0]["id"].as_str().unwrap().to_string();
+    let (_, _, standard) = crate::external::get_bytes(&w.c, &format!("/api/pdf/pension_letters/{id}")).await;
+    assert!(pdf_text(standard).contains(&hex("Your workplace pension")));
+    let layout = json!({"margin": 40, "bands": {
+        "page_header": {"height": 40, "items": [{"kind":"text","text":"Our pension heading","x":0,"y":0,"w":300,"h":16,"size":12}, {"kind":"field","key":"@doc.party","x":0,"y":20,"w":300,"h":12}]},
+        "report_header": {"height": 60, "items": [{"kind":"field","key":"@doc.body","x":0,"y":0,"w":500,"h":12,"grow":true}, {"kind":"text","text":"Ask the office if anything is unclear","x":0,"y":20,"w":400,"h":12}]},
+        "report_footer": {"height": 20, "items": []}}});
+    let mut with_lines = layout.clone();
+    with_lines["bands"]["detail"] = json!({"height": 16, "items": [{"kind":"field","key":"amount","x":0,"y":0,"w":50,"h":10}]});
+    assert_eq!(w.c.call("PUT", "/api/admin/document-layouts/pension_letter", Some(json!({"layout":with_lines}))).await.0, StatusCode::UNPROCESSABLE_ENTITY, "a letter has no lines");
+    let (s, m) = w.c.call("PUT", "/api/admin/document-layouts/pension_letter", Some(json!({"layout":layout.clone()}))).await;
+    assert_eq!(s, StatusCode::OK, "{m}");
+    let (s, _, bytes) = crate::external::get_bytes(&w.c, &format!("/api/pdf/pension_letters/{id}")).await;
+    assert_eq!(s, StatusCode::OK);
+    let text = pdf_text(bytes);
+    for want in ["Our pension heading", "Morag Bell", "has enrolled you into its workplace pension", "You can opt out within one month", "Ask the office if anything is unclear"] {
+        assert!(text.contains(&hex(want)), "the pension letter says {want}");
+    }
+    assert_eq!(w.c.call("POST", "/api/admin/document-layouts/pension_letter/preview.pdf", Some(json!({"layout":layout}))).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_vendors_statement_is_checked_against_the_bills_on_the_books() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let today = chrono::Local::now().date_naive();
+    let mut bill = async |reference: &str, price: &str, date: chrono::NaiveDate| {
+        let b = w.c.make("ap_bills", json!({"party_id":w.vendor,"date":date,"reference":reference,"lines":[{"description":"Goods","qty":"1","unit_price":price}]})).await;
+        w.c.act("ap_bills", &b, "release", json!({})).await;
+        b
+    };
+    bill("INV-1", "100", today).await;
+    bill("INV-2", "250", today).await;
+    let paid = bill("INV-3", "40", today).await;
+    bill("INV-4", "60", today).await;
+    bill("INV-5", "999", today + chrono::Duration::days(5)).await;
+    let pay = w.c.make("ap_payments", json!({"party_id":w.vendor,"bank_account_id":w.bank,"amount":"40","lines":[{"invoice_id":paid,"amount":"40","discount":0}]})).await;
+    w.c.act("ap_payments", &pay, "release", json!({})).await;
+    // Their statement: one right (typed loosely), one 25 more than our bill, one we have paid, one we have never seen.
+    // They did not list INV-4, and their balance of 500 is not what the lines add up to (430).
+    let s = w.c.make("vendor_statements", json!({"party_id":w.vendor,"date":today,"closing_balance":"500","lines":[
+        {"reference":" inv-1","amount":"100"}, {"reference":"INV-2","amount":"275"}, {"reference":"INV-3","amount":"40"}, {"reference":"INV-9","amount":"15"}]})).await;
+    let rows = w.c.report("vendor_statement_check", &format!("statement_id={s}")).await;
+    let row = |r: &str| rows.iter().find(|x| x["reference"].as_str().map(str::trim) == Some(r)).unwrap_or_else(|| panic!("{r} in {rows:?}"));
+    assert_eq!(row("inv-1")["result"], "Agrees");
+    assert_eq!((row("INV-2")["result"].as_str().unwrap(), num(&row("INV-2")["we"]), num(&row("INV-2")["difference"])), ("Amounts differ", d("250"), d("25")));
+    assert_eq!((row("INV-3")["result"].as_str().unwrap(), num(&row("INV-3")["difference"])), ("Paid or settled on our books", d("40")));
+    assert_eq!((row("INV-9")["result"].as_str().unwrap(), num(&row("INV-9")["difference"])), ("Not on our books", d("15")));
+    assert_eq!((row("INV-4")["result"].as_str().unwrap(), num(&row("INV-4")["we"]), num(&row("INV-4")["difference"])), ("Not on their statement", d("60"), d("-60")));
+    assert!(!rows.iter().any(|x| x["reference"] == "INV-5"), "a bill dated after the statement isn't expected on it");
+    // They say 430; we say 100 + 250 + 0 + 60 = 410; the differences above come to the same 20.
+    let total = row("Total");
+    assert_eq!((num(&total["they"]), num(&total["we"]), num(&total["difference"]), total["result"].as_str().unwrap()), (d("430"), d("410"), d("20"), "Does not agree"));
+    assert_eq!(num(&row("Balance the statement shows")["difference"]), d("70"), "and the lines keyed in fall 70 short of the statement's own balance");
+    // Nothing was posted by looking.
+    assert_books_balance(&mut w.c).await;
+    // Only people who can see payables, and only this company.
+    let (mut seller, _) = join(&st, &mut w.c, "Sales").await;
+    assert_eq!(seller.call("GET", &format!("/api/reports/vendor_statement_check?statement_id={s}"), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(seller.call("GET", "/api/r/vendor_statements", None).await.0, StatusCode::FORBIDDEN);
+    let mut other = world(&st).await;
+    assert_eq!(other.c.call("GET", &format!("/api/reports/vendor_statement_check?statement_id={s}"), None).await.0, StatusCode::NOT_FOUND);
 }
