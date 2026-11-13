@@ -410,7 +410,13 @@ fn payment(side: &'static str) -> Res {
                 money("discount", "Discount taken").def("0"),
             ],
         }),
-        collection_actions: vec![act("auto_apply", "Apply to oldest automatically", &[], post).confirm("Set unapplied payments and credits against each party's oldest open documents?").params(vec![date("date", "Date").req().def("today")])],
+        collection_actions: {
+            let mut v = vec![act("auto_apply", "Apply to oldest automatically", &[], post).confirm("Set unapplied payments and credits against each party's oldest open documents?").params(vec![date("date", "Date").req().def("today")])];
+            if ar {
+                v.push(act("email_receipts", "Email receipts for a day", &[], post).confirm("Email a receipt to every customer whose payment was received on this date?").params(vec![date("date", "Payments dated").req().def("today")]));
+            }
+            v
+        },
         actions: vec![
             act("release", "Release", &["draft"], post).primary(),
             act("apply", "Apply", &["released"], post).params(vec![
@@ -3561,7 +3567,7 @@ pub static REPORTS: LazyLock<Vec<Report>> = LazyLock::new(|| {
             p
         }),
         rep("ap_aging", "Payables aging", "ap", asof()),
-        rep("vendor_statement_check", "Vendor statement check", "ap", vec![rf("statement_id", "Vendor statement", "vendor_statements").req()]),
+        rep("vendor_statement_check", "Vendor statement check", "ap", vec![rf("statement_id", "Vendor statement", "vendor_statements").req(), boolean("today", "Compare with our books as they stand today, not on the statement's date")]),
         rep("bank_reconciliation", "Bank reconciliation", "cash", vec![rf("bank_account_id", "Bank account", "bank_accounts").req(), date("as_of", "As of").req().def("today")]),
         rep("stock_valuation", "Stock valuation", "inventory", vec![]),
         rep("stock_on_date", "Stock on a past date", "inventory", asof()),

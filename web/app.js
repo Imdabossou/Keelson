@@ -1711,7 +1711,7 @@ async function recordScreen(r, id) {
   ];
   if (isNew && saveBtn) saveBtn.classList.add('primary');
   // Bills can be read from a photo or PDF of the paper one.
-  const readable = isNew && editable && r.name === 'ap_bills';
+  const readable = isNew && editable && (r.name === 'ap_bills' || r.name === 'vendor_statements');
   if (readable) {
     const pick = h('input', { type: 'file', accept: 'application/pdf,image/*', hidden: true, onchange: guard(async (e) => {
       const file = e.target.files[0];
@@ -1725,7 +1725,7 @@ async function recordScreen(r, id) {
         await render();
       } finally { readBtn.disabled = false; readBtn.textContent = 'Read a document'; }
     }) });
-    var readBtn = h('button', { type: 'button', title: 'Fill this bill in from a photo, scan or PDF of it', onclick: () => pick.click() }, 'Read a document');
+    var readBtn = h('button', { type: 'button', title: `Fill this ${r.singular.toLowerCase()} in from a photo, scan or PDF of it`, onclick: () => pick.click() }, 'Read a document');
     actions.unshift(pick, readBtn);
   }
 
@@ -1766,13 +1766,14 @@ async function recordScreen(r, id) {
 }
 
 // What the reader found, laid out to check against the document. It never saves anything by itself.
-function readNotice({ file, read }) {
+function readNotice({ file, read, res }) {
+  const what = res === 'vendor_statements' ? 'statement' : 'bill';
   const url = URL.createObjectURL(file);
   window.addEventListener('hashchange', () => URL.revokeObjectURL(url), { once: true });
   return h('div', { class: 'panel read-note', role: 'status' },
     h('div', { class: 'panel-head' }, h('h2', {}, `Read from ${file.name}`), h('a', { class: 'btn', href: url, target: '_blank', rel: 'noopener' }, 'Open the document')),
     h('div', { class: 'panel-body' },
-      h('p', { class: 'read-warn' }, h('strong', {}, 'Check every value against the document before you create the bill.'), ' Reading gets most bills right, but not all of them, and a wrong figure is easy to miss. What was filled in is marked.'),
+      h('p', { class: 'read-warn' }, h('strong', {}, `Check every value against the document before you create the ${what}.`), what === 'statement' ? ' Reading a statement is less sure than reading a bill: layouts vary, a row can be missed, and only the first three pages are read. Count the lines against the document.' : ' Reading gets most bills right, but not all of them, and a wrong figure is easy to miss. What was filled in is marked.'),
       read.found.length ? h('dl', { class: 'read-found' }, read.found.flatMap((x) => [h('dt', {}, x.label), h('dd', {}, x.value)])) : null,
       read.missing.length ? h('p', { class: 'when' }, `Not found, so fill these in yourself: ${read.missing.join(', ').toLowerCase()}.`) : null));
 }

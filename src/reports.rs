@@ -517,8 +517,9 @@ pub async fn customer_statement(c: &mut PgConnection, q: &Q) -> Result<Value> {
     Ok(json!({"columns": [col("date","Date","date"), col("number","Number","text"), col("kind","Type","text"), col("amount","Amount","money"), col("balance","Balance","money")], "rows": out}))
 }
 
-/// A vendor's statement set against the bills on the books, as they stand now. Each line of the statement is matched
-/// to the bills carrying the vendor's own invoice number; anything of ours they did not list comes after.
+/// A vendor's statement set against the bills on the books as they stood on the statement's date, so a payment made
+/// since doesn't show as a difference; or as they stand today, if asked. Each line of the statement is matched to
+/// the bills carrying the vendor's own invoice number; anything of ours they did not list comes after.
 async fn vendor_statement_check(c: &mut PgConnection, q: &Q) -> Result<Value> {
     let id = p_uuid(q, "statement_id")?;
     let s = sqlx::query("select party_id, date, closing_balance from vendor_statements where id = $1").bind(id).fetch_optional(&mut *c).await?.ok_or(AppError::NotFound)?;
@@ -526,11 +527,21 @@ async fn vendor_statement_check(c: &mut PgConnection, q: &Q) -> Result<Value> {
     let as_of: NaiveDate = s.get("date");
     let theirs = sqlx::query("select reference, date, amount from vendor_statement_lines where statement_id = $1 order by line_no, id").bind(id).fetch_all(&mut *c).await?;
     // A credit note is money owed back, so it counts against what is owed.
+    let now = q.get("today").is_some_and(|v| v == "true" || v == "1");
+    // What was still open on a date is the total less everything set against it up to then, as the aged report works it out.
     let bills = sqlx::query(
-        "select id, number, lower(trim(coalesce(reference, ''))) as ref, reference, date, case when doc_type = 'credit' then -open_balance else open_balance end as open
-         from invoices where side = 'ap' and party_id = $1 and status = 'released' order by date, number",
+        "select i.id, i.number, lower(regexp_replace(coalesce(i.reference, ''), '[^A-Za-z0-9]', '', 'g')) as ref, i.reference, i.date,
+                case when i.doc_type = 'credit' then -1 else 1 end * case when $3 then i.open_balance else
+                  i.total
+                  - coalesce((select sum(a.amount) from applications a where a.invoice_id = i.id and a.date <= $2), 0)
+                  - coalesce((select sum(a.amount) from invoice_adjustments a where a.invoice_id = i.id and a.date <= $2), 0)
+                  - coalesce((select sum(a.amount) from applications a where a.credit_id = i.id and a.date <= $2), 0)
+                  - coalesce((select sum(a.amount) from credit_refunds a where a.invoice_id = i.id and a.date <= $2), 0) end as open
+         from invoices i where i.side = 'ap' and i.party_id = $1 and i.status = 'released' order by i.date, i.number",
     )
     .bind(party)
+    .bind(as_of)
+    .bind(now)
     .fetch_all(&mut *c)
     .await?;
     let mut seen: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
@@ -538,7 +549,8 @@ async fn vendor_statement_check(c: &mut PgConnection, q: &Q) -> Result<Value> {
     let mut out = vec![];
     for t in &theirs {
         let reference: String = t.get("reference");
-        let key = reference.trim().to_lowercase();
+        // Matched on letters and digits alone, so INV-0042, inv 0042 and INV0042 are the same invoice.
+        let key: String = reference.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
         let they: Decimal = t.get("amount");
         they_total += they;
         let date = t.get::<Option<NaiveDate>, _>("date").map(|d| d.to_string());

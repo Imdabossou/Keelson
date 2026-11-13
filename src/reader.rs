@@ -105,6 +105,96 @@ fn date_for(lines: &[String], i: usize) -> Option<NaiveDate> {
     dates_in(&lines[i]).first().copied().or_else(|| lines.get(i + 1).and_then(|n| dates_in(n).first().copied()))
 }
 
+/// What a vendor's statement lists, as far as it could be read.
+#[derive(Debug, Default, PartialEq)]
+pub struct Statement {
+    pub date: Option<NaiveDate>,
+    pub balance: Option<Decimal>,
+    /// Each invoice or credit listed: its number, its date and the amount, credits as minus.
+    pub lines: Vec<(String, Option<NaiveDate>, Decimal)>,
+    /// Payments listed. They aren't things owed, so they are counted and left out.
+    pub payments: usize,
+}
+
+static ANY_DATE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}[/.\-]\d{1,2}[/.\-](?:\d{4}|\d{2})\b|\b\d{1,2}(?:st|nd|rd|th)?\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?,?\s+\d{4}\b|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}\b").unwrap()
+});
+
+/// Finds the rows of a statement: a line with a date, something that looks like an invoice number, and an amount.
+/// Kept apart from reading the file so it can be checked on its own.
+pub fn parse_statement(text: &str) -> Statement {
+    let lines: Vec<String> = text.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|l| !l.is_empty()).collect();
+    let low: Vec<String> = lines.iter().map(|l| l.to_lowercase()).collect();
+    let mut s = Statement::default();
+    // Where the columns end in a running balance, the amount is the figure before it.
+    let running = low.iter().any(|l| l.contains("date") && amounts_in(l).is_empty() && l.trim_end().ends_with("balance") && has_any(l, &["amount", "debit", "value", "invoice"]));
+    for (i, l) in low.iter().enumerate() {
+        if l.contains("statement date") || (l.starts_with("date") && dates_in(&lines[i]).len() == 1 && amounts_in(l).is_empty()) {
+            s.date = s.date.or(date_for(&lines, i));
+        }
+        if has_any(l, &["balance due", "total due", "amount due", "total outstanding", "closing balance", "balance outstanding", "account balance", "total balance", "balance owing"]) {
+            s.balance = amount_for(&lines, i).or(s.balance);
+        }
+        let dates = dates_in(&lines[i]);
+        let bare = ANY_DATE.replace_all(&lines[i], " ").into_owned();
+        let amounts = amounts_in(&bare);
+        if dates.is_empty() || amounts.is_empty() || has_any(l, &["balance", "total", "brought forward", "b/f", "statement", "page "]) {
+            continue;
+        }
+        if has_any(l, &["payment", "receipt", "remittance", "bacs", "paid", "thank you"]) {
+            s.payments += 1;
+            continue;
+        }
+        // The number: the first word left, once dates and amounts are taken out, that holds a digit.
+        let words = AMOUNT.replace_all(&bare, " ").into_owned();
+        let Some(reference) = words.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric())).find(|w| w.len() >= 3 && w.chars().any(|c| c.is_ascii_digit())) else { continue };
+        let mut amount = if running && amounts.len() >= 2 { amounts[amounts.len() - 2] } else { amounts[amounts.len() - 1] };
+        let credit = l.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| matches!(w, "credit" | "cn" | "crn" | "cr"));
+        if credit && amount > Decimal::ZERO {
+            amount = -amount;
+        }
+        s.lines.push((reference.to_string(), dates.first().copied(), amount));
+    }
+    s
+}
+
+fn statement_answer(s: &Statement, vendor: Option<(Uuid, String, Option<String>, &'static str)>, ocr: bool, text: &str) -> Value {
+    let mut header = serde_json::Map::new();
+    let mut found: Vec<Value> = vec![];
+    let mut note = |field: &str, label: &str, shown: String| found.push(json!({"field": field, "label": label, "value": shown}));
+    if let Some((id, name, _, how)) = &vendor {
+        header.insert("party_id".into(), json!(id));
+        header.insert("party_id__label".into(), json!(name));
+        note("party_id", "Vendor", format!("{name}, matched by {how}"));
+    }
+    if let Some(d) = s.date {
+        header.insert("date".into(), json!(d));
+        note("date", "Statement date", d.format("%-d %b %Y").to_string());
+    }
+    if let Some(b) = s.balance {
+        header.insert("closing_balance".into(), json!(b.to_string()));
+        note("closing_balance", "Balance the statement shows", b.to_string());
+    }
+    let total: Decimal = s.lines.iter().map(|l| l.2).sum();
+    if !s.lines.is_empty() {
+        note("lines", "Invoices and credits listed", format!("{}, adding up to {total}", s.lines.len()));
+    }
+    if s.payments > 0 {
+        note("payments", "Payments listed", format!("{}, left out: a statement is checked on what it says is still owed", s.payments));
+    }
+    let missing: Vec<&str> = [("Vendor", vendor.is_none()), ("Statement date", s.date.is_none()), ("The invoices it lists", s.lines.is_empty())].iter().filter(|(_, m)| *m).map(|(l, _)| *l).collect();
+    json!({
+        "fields": header,
+        "lines": s.lines.iter().map(|(r, d, a)| json!({"reference": r, "date": d, "amount": a.to_string()})).collect::<Vec<_>>(),
+        "found": found,
+        "missing": missing,
+        "total": null,
+        "tax": null,
+        "ocr": ocr,
+        "text": text.chars().take(20000).collect::<String>(),
+    })
+}
+
 /// Finds what a bill usually says, from its text. Kept apart from reading the file so it can be checked on its own.
 pub fn parse(text: &str) -> Found {
     let lines: Vec<String> = text.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|l| !l.is_empty()).collect();
@@ -288,30 +378,14 @@ pub async fn text_of(bytes: &[u8]) -> Result<(String, bool)> {
     out
 }
 
-/// Reads a bill and answers with what to fill in. Nothing is saved: the person checks it, then saves the bill as usual.
-pub async fn read_bill(ctx: Ctx, State(st): State<AppState>, Path(name): Path<String>, body: Bytes) -> Result<Json<Value>> {
-    if name != "ap_bills" {
-        return Err(AppError::NotFound);
-    }
-    let r = crud::res(&name)?;
-    ctx.need_res(r, "write")?;
-    if body.is_empty() {
-        return rule("That file is empty.");
-    }
-    if body.len() > MAX_FILE {
-        return rule("Files can be up to 5 MB.");
-    }
-    st.limiter.hit(&format!("read:{}", ctx.user_id), 30, Duration::from_secs(600))?;
-    let (text, ocr) = text_of(&body).await?;
-    let f = parse(&text);
-    let mut tx = ctx.begin(&st).await?;
-
-    // Who it's from: their VAT number is the surest sign, then their email's domain, then their name in the text.
+/// Who a document is from: their VAT number is the surest sign, then their email's domain, then their name in the text.
+/// Gives the vendor's id, name, currency and how they were matched.
+async fn who_from(tx: &mut sqlx::PgConnection, f: &Found, text: &str) -> Result<Option<(Uuid, String, Option<String>, &'static str)>> {
     let vendors = sqlx::query("select id, name, code, tax_number, email, currency from business_accounts where is_vendor and active").fetch_all(&mut *tx).await?;
     let squash = |s: &str| s.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_uppercase();
     let whole = text.to_lowercase();
     let public_mail = ["gmail.com", "outlook.com", "hotmail.com", "yahoo.com", "icloud.com", "live.com", "btinternet.com", "aol.com"];
-    let mut vendor: Option<(Uuid, String, Option<String>, &str)> = None;
+    let mut vendor: Option<(Uuid, String, Option<String>, &'static str)> = None;
     for v in &vendors {
         if let Some(t) = v.get::<Option<String>, _>("tax_number").map(|t| squash(&t)).filter(|t| t.len() >= 6)
             && f.tax_numbers.iter().any(|n| n.ends_with(&t) || t.ends_with(n.as_str()))
@@ -331,6 +405,33 @@ pub async fn read_bill(ctx: Ctx, State(st): State<AppState>, Path(name): Path<St
             .max_by_key(|v| v.get::<String, _>("name").len())
             .map(|v| (v.get("id"), v.get("name"), v.get("currency"), "their name"));
     }
+    Ok(vendor)
+}
+
+/// Reads a bill and answers with what to fill in. Nothing is saved: the person checks it, then saves the bill as usual.
+pub async fn read_bill(ctx: Ctx, State(st): State<AppState>, Path(name): Path<String>, body: Bytes) -> Result<Json<Value>> {
+    if name != "ap_bills" && name != "vendor_statements" {
+        return Err(AppError::NotFound);
+    }
+    let r = crud::res(&name)?;
+    ctx.need_res(r, "write")?;
+    if body.is_empty() {
+        return rule("That file is empty.");
+    }
+    if body.len() > MAX_FILE {
+        return rule("Files can be up to 5 MB.");
+    }
+    st.limiter.hit(&format!("read:{}", ctx.user_id), 30, Duration::from_secs(600))?;
+    let (text, ocr) = text_of(&body).await?;
+    let f = parse(&text);
+    let mut tx = ctx.begin(&st).await?;
+    if name == "vendor_statements" {
+        let vendor = who_from(&mut tx, &f, &text).await?;
+        tx.commit().await?;
+        return Ok(Json(statement_answer(&parse_statement(&text), vendor, ocr, &text)));
+    }
+
+    let vendor = who_from(&mut tx, &f, &text).await?;
 
     // The line: the amount before tax, on the account and tax code this vendor's last bill used, or the tax code whose rate fits.
     let last = match &vendor {
@@ -432,6 +533,27 @@ mod tests {
     use super::*;
     fn d(s: &str) -> Decimal {
         Decimal::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn a_statement_with_a_running_balance_and_a_payment() {
+        let s = parse_statement(
+            "Northwind Timber Ltd\nSTATEMENT\nStatement date: 30/11/2026\nAccount: HARB01\n\nDate        Reference   Type      Amount     Balance\n03/11/2026  NT-20417   Invoice    627.60     627.60\n10/11/2026  NT-20455   Invoice  1,200.00   1,827.60\n14/11/2026  CN-0031    Credit      60.00   1,767.60\n20/11/2026  BACS       Payment    627.60   1,140.00\n\nCurrent 1,140.00   30 days 0.00   60 days 0.00\nBalance due   £1,140.00\n",
+        );
+        assert_eq!(s.date, NaiveDate::from_ymd_opt(2026, 11, 30));
+        assert_eq!(s.balance, Some(d("1140.00")));
+        assert_eq!(s.payments, 1, "a payment isn't something owed");
+        // The amount, not the running balance beside it; and a credit counts against what is owed.
+        assert_eq!(s.lines, vec![("NT-20417".to_string(), NaiveDate::from_ymd_opt(2026, 11, 3), d("627.60")), ("NT-20455".to_string(), NaiveDate::from_ymd_opt(2026, 11, 10), d("1200.00")), ("CN-0031".to_string(), NaiveDate::from_ymd_opt(2026, 11, 14), d("-60.00"))]);
+    }
+
+    #[test]
+    fn a_statement_of_open_items_with_dates_in_words_and_dots() {
+        let s = parse_statement("Outstanding invoices as at 30 November 2026\nDate Invoice Details Outstanding\n3 Nov 2026 INV 4471 Hinges 96.00\n05.11.2026 4502 Screws, box of 200 18.50\nNo date here 4999 12.00\nTotal outstanding 114.50\n");
+        assert_eq!(s.lines, vec![("4471".to_string(), NaiveDate::from_ymd_opt(2026, 11, 3), d("96.00")), ("4502".to_string(), NaiveDate::from_ymd_opt(2026, 11, 5), d("18.50"))], "a dotted date isn't read as an amount, and a row with no date is left for a person");
+        assert_eq!(s.balance, Some(d("114.50")));
+        assert_eq!(s.date, None, "not guessed");
+        assert_eq!(parse_statement("nothing like a statement"), Statement::default());
     }
 
     #[test]

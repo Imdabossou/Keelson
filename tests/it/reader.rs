@@ -58,3 +58,51 @@ async fn a_photo_of_a_bill_fills_in_the_bill() {
     assert!(r["fields"]["party_id"].is_null(), "another company's vendors are never matched");
     let _ = &mut other;
 }
+
+/// One company's statement to its customer, read by that customer as a vendor's statement.
+#[tokio::test]
+async fn a_vendors_statement_pdf_fills_in_the_statement() {
+    if std::process::Command::new("pdftotext").arg("-v").output().is_err() {
+        eprintln!("skipped: no pdftotext here");
+        return;
+    }
+    let st = state().await;
+    // The vendor's side: two invoices and a payment of the first.
+    let mut v = world(&st).await;
+    let today = chrono::Local::now().date_naive();
+    let mut numbers = vec![];
+    for price in ["120", "75.50"] {
+        let inv = v.c.make("ar_invoices", json!({"party_id":v.customer,"date":today,"lines":[{"description":"Goods","qty":"1","unit_price":price}]})).await;
+        v.c.act("ar_invoices", &inv, "release", json!({})).await;
+        numbers.push(v.c.read("ar_invoices", &inv).await["number"].as_str().unwrap().to_string());
+    }
+    let (_, _, pdf) = crate::external::get_bytes(&v.c, &format!("/api/pdf/statement/{}", v.customer)).await;
+    let name: String = v.c.get("/api/me").await["tenant"]["name"].as_str().unwrap().to_string();
+
+    // Our side: that company is one of our vendors, known by name.
+    let mut w = world(&st).await;
+    let vendor = w.c.make("vendors", json!({"code":"STM","name":name})).await;
+    let req = |uri: &str| axum::http::Request::builder().method("POST").uri(uri.to_string()).header("cookie", w.c.cookie.clone().unwrap()).header("host", "erp.test").body(axum::body::Body::from(pdf.clone())).unwrap();
+    use tower::ServiceExt;
+    let res = w.c.app.clone().oneshot(req("/api/read/vendor_statements")).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let r: Value = serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(r["fields"]["party_id"], vendor.as_str(), "{r}");
+    assert_eq!(num(&serde_json::from_str::<Value>(r["fields"]["closing_balance"].as_str().unwrap()).unwrap()), d("195.50"), "120 + 75.50: {r}");
+    let lines = r["lines"].as_array().unwrap();
+    // The amount of each invoice, not the running balance printed beside it.
+    let got: Vec<(String, String)> = lines.iter().map(|l| (l["reference"].as_str().unwrap().to_string(), l["amount"].as_str().unwrap().to_string())).collect();
+    assert_eq!(got, vec![(numbers[0].clone(), "120.00".to_string()), (numbers[1].clone(), "75.50".to_string())], "{r}");
+    assert_eq!(lines[0]["date"], today.to_string());
+    // What was read saves as a statement, and nothing was saved by reading.
+    assert_eq!(w.c.get("/api/r/vendor_statements").await["total"], 0);
+    let mut body = r["fields"].clone();
+    body["lines"] = r["lines"].clone();
+    let s = w.c.make("vendor_statements", body).await;
+    let rows = w.c.report("vendor_statement_check", &format!("statement_id={s}")).await;
+    assert_eq!(rows.iter().filter(|x| x["result"] == "Not on our books").count(), 2, "we hold neither bill yet: {rows:?}");
+    // Someone who can't enter payables can't have documents read as them.
+    let (seller, _) = crate::builder::join(&st, &mut w.c, "Sales").await;
+    let req = axum::http::Request::builder().method("POST").uri("/api/read/vendor_statements").header("cookie", seller.cookie.clone().unwrap()).header("host", "erp.test").body(axum::body::Body::from(pdf.clone())).unwrap();
+    assert_eq!(seller.app.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+}
