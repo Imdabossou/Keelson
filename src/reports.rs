@@ -608,6 +608,38 @@ async fn vendor_statement_check(c: &mut PgConnection, q: &Q) -> Result<Value> {
 
 /// Goods and services received on a purchase order that no bill has yet been matched to, as at a date, with what the
 /// ledger's own account for them says beside the total. It answers "they say we owe it: did we get it?", and at a
+/// What is still to ship on sales orders, or still to arrive on purchase orders, in the order it is due: a line's
+/// own date, else the order's, else the day the order was placed. Late means due before the date asked about.
+async fn orders_due(c: &mut PgConnection, q: &Q, sales: bool) -> Result<Value> {
+    let d = p_date(q, "as_of", today())?;
+    let (orders, lines, done, extra) = if sales { ("sales_orders", "sales_order_lines", "shipped_qty", "and o.order_type = 'order'") } else { ("purchase_orders", "purchase_order_lines", "received_qty", "") };
+    let rows = sqlx::query(AssertSqlSafe(format!(
+        "select coalesce(l.due_date, o.due_date, o.date) as due, o.number, b.name as party, i.sku, coalesce(i.name, l.description) as item, l.qty, l.{done} as done,
+                round((l.qty - l.{done}) * coalesce(l.unit_price, 0) * (1 - coalesce({disc}, 0) / 100), ks_dp(o.currency)) as value, o.currency
+         from {lines} l join {orders} o on o.id = l.order_id join business_accounts b on b.id = o.party_id left join items i on i.id = l.item_id
+         where o.status = 'open' and l.qty > l.{done} {extra}
+         order by 1, o.number, l.line_no",
+        disc = if sales { "l.discount_percent" } else { "null::numeric" }
+    )))
+    .fetch_all(&mut *c)
+    .await?;
+    let mut out = vec![];
+    let mut late = 0;
+    for x in &rows {
+        let (due, qty, done): (NaiveDate, Decimal, Decimal) = (x.get("due"), x.get("qty"), x.get("done"));
+        let days = (d - due).num_days();
+        if days > 0 {
+            late += 1;
+        }
+        out.push(json!({"due": due.to_string(), "number": x.get::<String,_>("number"), "party": x.get::<String,_>("party"), "sku": x.get::<Option<String>,_>("sku"), "item": x.get::<Option<String>,_>("item"),
+            "qty": n(qty), "done": n(done), "left": n(qty - done), "value": n(x.get::<Option<Decimal>,_>("value").unwrap_or_default()), "currency": x.get::<String,_>("currency"),
+            "late": if days > 0 { Some(days) } else { None }}));
+    }
+    out.push(json!({"party": format!("{late} late of {}", rows.len()), "_style": "total"}));
+    Ok(json!({"columns": [col("due", if sales { "Wanted by" } else { "Expected" }, "date"), col("number","Order","text"), col("party", if sales { "Customer" } else { "Vendor" }, "text"), col("sku","SKU","text"), col("item","Item","text"),
+        col("qty","Ordered","qty"), col("done", if sales { "Shipped" } else { "Received" }, "qty"), col("left", if sales { "To ship" } else { "To come" }, "qty"), col("value","Value of what is left","money"), col("currency","Currency","text"), col("late","Days late","qty")], "rows": out}))
+}
+
 /// period end it is the list behind the accrual.
 async fn received_not_billed(c: &mut PgConnection, q: &Q) -> Result<Value> {
     let d = p_date(q, "as_of", today())?;
@@ -1191,6 +1223,8 @@ pub async fn build(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
         "ar_aging" => aging(c, q, "ar").await,
         "ap_aging" => aging(c, q, "ap").await,
         "received_not_billed" => received_not_billed(c, q).await,
+        "orders_due" => orders_due(c, q, true).await,
+        "purchases_due" => orders_due(c, q, false).await,
         "customer_statement" => customer_statement(c, q).await,
         "vendor_statement_check" => vendor_statement_check(c, q).await,
         "bank_reconciliation" => bank_reconciliation(c, q).await,

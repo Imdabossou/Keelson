@@ -182,6 +182,14 @@ async fn invoices_go_out_from_the_companys_mailbox_with_the_pdf() {
     let pdf = base64::engine::general_purpose::STANDARD.decode(a["contentBytes"].as_str().unwrap()).unwrap();
     assert!(pdf.starts_with(b"%PDF"));
     assert_eq!(fake.0.lock().unwrap().token_calls.len(), 1, "the access still good is used");
+    // Someone in this one company who forgets their password hears from the company's own address too.
+    let email = w.c.get("/api/me").await["email"].as_str().unwrap().to_string();
+    crate::support::anon(&st).post("/api/auth/forgot", json!({"email":email})).await;
+    let sent = fake.0.lock().unwrap().sent.clone();
+    assert_eq!(sent.len(), 2);
+    let m = &sent[1].2["message"];
+    assert_eq!(m["toRecipients"][0]["emailAddress"]["address"], email.as_str());
+    assert!(m["body"]["content"].as_str().unwrap().contains("https://erp.example/#/reset/"), "{m}");
 }
 
 #[tokio::test]

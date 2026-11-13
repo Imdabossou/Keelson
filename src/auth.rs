@@ -929,7 +929,7 @@ pub async fn forgot(State(state): State<AppState>, headers: HeaderMap, Json(b): 
     state.limiter.hit(&format!("forgot:{email}"), 3, Duration::from_secs(3600))?;
     let reply = Json(json!({"ok": true, "email_enabled": state.mailer.enabled()}));
     // The link must use the configured address: a Host header is attacker-controlled.
-    let Some(origin) = state.cfg.public_origin.clone().filter(|_| state.mailer.enabled()) else { return Ok(reply) };
+    let Some(origin) = state.cfg.public_origin.clone() else { return Ok(reply) };
     let user: Option<Uuid> = sqlx::query_scalar("select id from users where lower(email) = $1 and not disabled and password_hash <> '!sso-only'").bind(&email).fetch_optional(&state.pool).await?;
     // Someone who only signs in through their company's provider has no password to reset, or leavers could keep access.
     if let Some(user) = user {
@@ -940,7 +940,17 @@ pub async fn forgot(State(state): State<AppState>, headers: HeaderMap, Json(b): 
             .execute(&state.pool)
             .await?;
         let body = format!("Use this link within an hour to choose a new Keelson password:\n\n{origin}/#/reset/{token}\n\nIf you did not ask for this, you can ignore this email.");
-        if let Err(e) = state.mailer.send(&email, "Reset your Keelson password", body).await {
+        // Someone in one company hears from that company's own address, where it has one. With several there is no
+        // telling which they mean, so the server's address is used.
+        let mut tx = db::user_tx(&state.pool, Some(user)).await?;
+        let companies: Vec<Uuid> = sqlx::query_scalar("select tenant_id from memberships where user_id = $1 and active order by created_at limit 2").bind(user).fetch_all(&mut *tx).await?;
+        tx.commit().await?;
+        let sent = match companies[..] {
+            [only] => crate::mailbox::send(&state, only, "notices", &email, "Reset your Keelson password", body, None).await,
+            _ if state.mailer.enabled() => state.mailer.send(&email, "Reset your Keelson password", body).await,
+            _ => Ok(()),
+        };
+        if let Err(e) = sent {
             tracing::error!("password reset email failed: {e:#}");
         }
     }

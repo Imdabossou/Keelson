@@ -204,3 +204,36 @@ async fn scheduling_keeps_to_the_working_week_bank_holidays_and_shifts() {
     assert_eq!(booked(&st, &mut w, &bom, "2026-12-18").await, [("2026-12-19".to_string(), d("6")), ("2026-12-21".to_string(), d("10")), ("2026-12-26".to_string(), d("4"))]);
     assert_books_balance(&mut w.c).await;
 }
+
+#[tokio::test]
+async fn an_order_is_planned_and_chased_by_when_it_is_wanted_not_when_it_was_placed() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let s = shop(&mut w).await;
+    let (p, wh) = (w.customer.clone(), w.wh.clone());
+    w.c.make("demand_forecasts", json!({"item_id":s.top,"month":"2026-12-01","qty":"1"})).await;
+    // Placed in December, wanted on 20 January, except one line wanted on 3 February.
+    let so = w.c.make("sales_orders", json!({"party_id":p,"warehouse_id":wh,"date":"2026-12-10","due_date":"2027-01-20","lines":[
+        {"item_id":s.top,"qty":"5","unit_price":"100"},
+        {"item_id":s.top,"qty":"3","unit_price":"100","discount_percent":"10","due_date":"2027-02-03"}]})).await;
+    w.c.act("sales_orders", &so, "confirm", json!({})).await;
+    let rows = schedule(&mut w, "2026-12-05", 3).await;
+    assert_eq!(rows.iter().map(|r| num(&r["orders"])).collect::<Vec<_>>(), vec![d("0"), d("5"), d("3")], "{rows:?}");
+    // On 25 January the first line is five days late and the second isn't due yet.
+    let due = w.c.report("orders_due", "as_of=2027-01-25").await;
+    assert_eq!((due[0]["due"].as_str(), num(&due[0]["left"]), num(&due[0]["value"]), due[0]["late"].as_i64()), (Some("2027-01-20"), d("5"), d("500"), Some(5)), "{due:?}");
+    assert_eq!((due[1]["due"].as_str(), num(&due[1]["left"]), num(&due[1]["value"]), due[1]["late"].as_i64()), (Some("2027-02-03"), d("3"), d("270"), None), "{due:?}");
+    assert_eq!(due[2]["party"], "1 late of 2");
+    // A purchase order with no date of its own is expected the day it was placed.
+    let po = w.c.make("purchase_orders", json!({"party_id":w.vendor,"warehouse_id":wh,"date":"2026-12-01","lines":[{"item_id":s.top,"qty":"4","unit_price":"20"},{"item_id":s.top,"qty":"1","unit_price":"20","due_date":"2026-12-20"}]})).await;
+    w.c.act("purchase_orders", &po, "approve", json!({})).await;
+    let due = w.c.report("purchases_due", "as_of=2026-12-11").await;
+    assert_eq!((due[0]["due"].as_str(), num(&due[0]["left"]), due[0]["late"].as_i64()), (Some("2026-12-01"), d("4"), Some(10)), "{due:?}");
+    assert_eq!((due[1]["due"].as_str(), due[1]["late"].as_i64()), (Some("2026-12-20"), None));
+    // A quote is not an order to ship.
+    let quote = w.c.make("sales_quotes", json!({"party_id":p,"date":"2026-12-10","lines":[{"item_id":s.top,"qty":"9","unit_price":"100"}]})).await;
+    let _ = quote;
+    assert_eq!(w.c.report("orders_due", "as_of=2027-01-25").await.len(), 3);
+    let (mut seller, _) = crate::builder::join(&st, &mut w.c, "Sales").await;
+    assert_eq!(seller.call("GET", "/api/reports/purchases_due", None).await.0, StatusCode::FORBIDDEN);
+}
