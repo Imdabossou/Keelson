@@ -2236,6 +2236,8 @@ function layoutEditor(L, cols, preview, restart, opts) {
       i.kind === 'text' || i.kind === 'field' ? h('div', { class: 'lay-pair' }, num('size', 'Size', 5, 48),
         h('div', { class: 'field' }, h('label', {}, 'Sits'), h('select', { 'aria-label': 'Sits', onchange: (e) => { i.align = e.target.value; redrawItem(); } }, [['left', 'Left'], ['center', 'Centre'], ['right', 'Right']].map(([k, t]) => h('option', { value: k, selected: (i.align || 'left') === k }, t))))) : null,
       i.kind === 'text' || i.kind === 'field' ? h('label', { class: 'keep-check' }, h('input', { type: 'checkbox', checked: !!i.bold, onchange: (e) => { i.bold = e.target.checked; redrawItem(); } }), ' Bold') : null,
+      // The top and foot of the page stay one size, so nothing in them can grow.
+      (i.kind === 'text' || i.kind === 'field') && sel.band !== 'page_header' && sel.band !== 'page_footer' ? h('label', { class: 'keep-check', title: 'Long words take as many lines as they need, and what is below moves down' }, h('input', { type: 'checkbox', checked: !!i.grow, onchange: (e) => { i.grow = e.target.checked; redrawItem(); } }), ' Grows to fit long words') : null,
       h('div', { class: 'lay-pair' }, num('x', 'From the left', 0, W), num('y', 'From the top', 0, band.height)),
       h('div', { class: 'lay-pair' }, num('w', 'Width', 0, W), i.kind === 'line' ? null : num('h', 'Height', 0, band.height)),
       h('button', { type: 'button', class: 'danger', onclick: () => remove() }, 'Take off the page')].filter(Boolean));
@@ -2335,34 +2337,55 @@ function docStart(doc) {
   const has = (k) => doc.fields.some(([key]) => key === k);
   const t = (text, x, y, w, more) => ({ kind: 'text', text, x, y, w, h: 12, size: 9, bold: false, align: 'left', ...more });
   const f = (key, x, y, w, more) => ({ kind: 'field', key, x, y, w, h: 12, size: 9, bold: false, align: 'left', ...more });
-  const facts = [['Date', '@doc.date'], has('@doc.due_date') ? ['Due', '@doc.due_date'] : null, has('@doc.valid_until') ? ['Valid until', '@doc.valid_until'] : null, ['Reference', '@doc.reference'], ['Currency', '@doc.currency']].filter(Boolean);
-  // Where each column of lines sits: the description takes what the figures leave.
+  const facts = [['Date', '@doc.date'], ['Due', '@doc.due_date'], ['Valid until', '@doc.valid_until'], ['From', '@doc.from'], ['To', '@doc.to'], [doc.key === 'delivery_note' ? 'Your order' : 'Reference', '@doc.reference'],
+    ['Sent from', '@doc.warehouse'], ['Currency', '@doc.currency']].filter(([, k]) => has(k)).slice(0, 5);
+  // Where each column of lines sits: the figures take a fixed share and the words share what is left.
   const figures = doc.columns.filter((c) => c.kind !== 'text');
-  const fw = Math.min(70, Math.floor((W * 0.55) / Math.max(1, figures.length)));
-  let x = W - figures.length * fw;
-  const at = doc.columns.map((c) => { if (c.kind === 'text') return { c, x: 0, w: W - figures.length * fw - 8 }; const o = { c, x, w: fw - 6 }; x += fw; return o; });
-  L.bands.page_header = { height: 214, items: [
+  const words = doc.columns.filter((c) => c.kind === 'text');
+  const fw = Math.min(doc.key === 'reminder_letter' ? 95 : 70, Math.floor((W * 0.55) / Math.max(1, figures.length)));
+  const weight = (c) => (c.key === 'description' ? 3 : c.key === 'place' || c.key === 'kind' ? 1.6 : 1);
+  const left = W - figures.length * fw;
+  const share = words.reduce((a, c) => a + weight(c), 0) || 1;
+  let wx = 0;
+  let x = left;
+  const at = doc.columns.map((c) => {
+    if (c.kind === 'text') { const w = Math.floor((left * weight(c)) / share); const o = { c, x: wx, w: w - 8 }; wx += w; return o; }
+    const o = { c, x, w: fw - 6 }; x += fw; return o;
+  });
+  const heads = (y) => [...at.map((o) => t(o.c.label, o.x, y, o.w, { bold: true, align: o.c.kind === 'text' ? 'left' : 'right' })), { kind: 'line', x: 0, y: y + 15, w: W, h: 0 }];
+  // A letter says its piece before the list, so the headings over the list come after the words, once.
+  const letter = has('@doc.body');
+  const to = { purchase_order: 'To', reminder_letter: 'To', ar_invoice: 'Bill to', delivery_note: 'Deliver to', statement: 'Account' }[doc.key] || 'For';
+  L.bands.page_header = { height: letter ? 196 : 214, items: [
     { kind: 'logo', x: 0, y: 0, w: 150, h: 48 },
     f('@doc.title', W - 240, 2, 240, { h: 24, size: 20, bold: true, align: 'right' }),
     f('@doc.number', W - 240, 28, 240, { size: 10, align: 'right' }),
     f('@co.name', 0, 54, 280, { size: 8.5, bold: true }), f('@co.address', 0, 65, 280, { h: 34, size: 8.5 }),
     f('@co.phone', W - 240, 54, 240, { size: 8.5, align: 'right' }), f('@co.email', W - 240, 65, 240, { size: 8.5, align: 'right' }), f('@co.tax_number', W - 240, 76, 240, { size: 8.5, align: 'right' }),
     { kind: 'line', x: 0, y: 104, w: W, h: 0 },
-    t(doc.key === 'purchase_order' ? 'To' : doc.key === 'ar_invoice' ? 'Bill to' : 'For', 0, 114, 120, { size: 8.5 }),
+    t(to, 0, 114, 120, { size: 8.5 }),
     f('@doc.party', 0, 126, 290, { h: 14, size: 11, bold: true }), f('@doc.address', 0, 142, 290, { h: 48, size: 9.5 }),
     ...facts.flatMap(([label, key], i) => [t(label, W - 215, 114 + i * 14, 90, { size: 9.5 }), f(key, W - 120, 114 + i * 14, 120, { size: 9.5, bold: true, align: 'right' })]),
-    ...at.map((o) => t(o.c.label, o.x, 196, o.w, { bold: true, align: o.c.kind === 'text' ? 'left' : 'right' })),
-    { kind: 'line', x: 0, y: 211, w: W, h: 0 }] };
-  L.bands.detail = { height: 16, items: at.map((o) => f(o.c.key, o.x, 2, o.w, { align: o.c.kind === 'text' ? 'left' : 'right' })) };
-  L.bands.report_footer = { height: 170, items: [
-    { kind: 'line', x: 0, y: 4, w: W, h: 0 },
-    t('Subtotal', W - 215, 12, 90), f('@doc.subtotal', W - 120, 12, 120, { align: 'right' }),
-    t('VAT', W - 215, 26, 90), f('@doc.tax_total', W - 120, 26, 120, { align: 'right' }),
-    { kind: 'line', x: W - 215, y: 42, w: 215, h: 0 },
-    t('Total', W - 215, 47, 50, { h: 14, size: 11, bold: true }), f('@doc.currency', W - 165, 47, 40, { h: 14, size: 11, bold: true }), f('@doc.total', W - 120, 47, 120, { h: 14, size: 11, bold: true, align: 'right' }),
-    ...(has('@doc.still_to_pay') ? [f('@doc.still_to_pay', W - 215, 66, 215, { bold: true, align: 'right' })] : []),
-    f('@doc.notes', 0, 88, W, { h: 36 }),
-    ...(doc.key === 'ar_invoice' ? [f('@co.bank_details', 0, 128, W, { h: 38 })] : [])] };
+    ...(letter ? [] : heads(196))] };
+  if (letter) L.bands.report_header = { height: 72, items: [f('@doc.subject', 0, 0, W, { h: 14, size: 11, bold: true }), f('@doc.body', 0, 20, W, { h: 24, size: 9.5, grow: true }), ...heads(54)] };
+  // A long description takes the lines it needs and the row gets taller for it.
+  L.bands.detail = { height: 16, items: at.map((o) => f(o.c.key, o.x, 2, o.w, { align: o.c.kind === 'text' ? 'left' : 'right', ...(o.c.key === 'description' || o.c.key === 'place' ? { grow: true } : {}) })) };
+  const foot = [{ kind: 'line', x: 0, y: 4, w: W, h: 0 }];
+  let y = 12;
+  if (has('@doc.subtotal')) {
+    foot.push(t('Subtotal', W - 215, 12, 90), f('@doc.subtotal', W - 120, 12, 120, { align: 'right' }), t('VAT', W - 215, 26, 90), f('@doc.tax_total', W - 120, 26, 120, { align: 'right' }), { kind: 'line', x: W - 215, y: 42, w: 215, h: 0 },
+      t('Total', W - 215, 47, 50, { h: 14, size: 11, bold: true }), f('@doc.currency', W - 165, 47, 40, { h: 14, size: 11, bold: true }), f('@doc.total', W - 120, 47, 120, { h: 14, size: 11, bold: true, align: 'right' }));
+    y = 66;
+    if (has('@doc.still_to_pay')) { foot.push(f('@doc.still_to_pay', W - 215, y, 215, { bold: true, align: 'right' })); }
+    y = 88;
+  } else if (has('@doc.total')) {
+    foot.push(t(doc.key === 'statement' ? 'Balance due' : 'Total overdue', W - 255, 12, 90, { h: 14, size: 11, bold: true }), f('@doc.currency', W - 165, 12, 40, { h: 14, size: 11, bold: true }), f('@doc.total', W - 120, 12, 120, { h: 14, size: 11, bold: true, align: 'right' }));
+    y = 38;
+  }
+  if (has('@doc.notes')) { foot.push(f('@doc.notes', 0, y, W, { h: 24, grow: true })); y += 30; }
+  if (has('@co.bank_details') && ['ar_invoice', 'statement', 'reminder_letter'].includes(doc.key)) { foot.push(t('How to pay', 0, y, 200, { bold: true }), f('@co.bank_details', 0, y + 14, W, { h: 24, grow: true })); y += 44; }
+  if (doc.key === 'delivery_note') { foot.push(t('Received by: ______________________________', 0, y + 22, 300, { size: 9.5 }), t('Date: ______________', W - 180, y + 22, 180, { size: 9.5 })); y += 44; }
+  L.bands.report_footer = { height: Math.max(y, 24), items: foot };
   L.bands.page_footer = { height: 28, items: [f('@co.footer', 0, 4, W - 120, { h: 22, size: 8 }), f('@page', W - 110, 4, 110, { size: 8, align: 'right' })] };
   return L;
 }
@@ -2394,7 +2417,7 @@ async function docLayoutsScreen(key) {
     box.replaceChildren(h('div', { class: 'panel' }, h('div', { class: 'panel-body' },
       layoutEditor(own.layout, () => doc.columns, guard(() => openPdf(`/admin/document-layouts/${doc.key}/preview.pdf`, { layout: own.layout })), () => { own.layout = docStart(doc); draw(); },
         { bands: DOC_BANDS, specials, specialsLabel: 'About the document', columnsLabel: 'Each line', restartLabel: 'Start again from the standard look' }),
-      h('p', { class: 'when' }, 'Preview uses your newest document of this kind. A draft or pro forma always says so at the top of each page, unless you place that notice yourself.'))));
+      h('p', { class: 'when' }, doc.key === 'statement' ? 'Preview shows the last three months for the customer you invoiced most recently.' : doc.key === 'delivery_note' ? 'Preview uses your newest shipment. A shipment still being picked prints as a pick list on the standard page; your page is used once it has shipped.' : 'Preview uses your newest document of this kind. A draft or pro forma always says so at the top of each page, unless you place that notice yourself.'))));
   };
   draw();
   shell([box], { title: doc.title, back: '#/doc-layouts', actions: [

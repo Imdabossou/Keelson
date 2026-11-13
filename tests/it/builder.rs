@@ -459,7 +459,7 @@ async fn a_company_lays_out_its_own_invoice_and_every_copy_prints_on_it() {
     assert!(pdf_text(before).contains(&hex("Bill to")), "the standard page until a company makes its own");
     let listed = w.c.get("/api/admin/document-layouts").await;
     let kinds: Vec<&str> = listed["documents"].as_array().unwrap().iter().map(|d| d["key"].as_str().unwrap()).collect();
-    assert_eq!(kinds, ["ar_invoice", "sales_quote", "sales_order", "purchase_order"]);
+    assert_eq!(kinds, ["ar_invoice", "sales_quote", "sales_order", "purchase_order", "delivery_note", "statement", "reminder_letter"]);
     assert!(listed["documents"][0]["layout"].is_null());
 
     let layout = json!({"margin": 40, "bands": {
@@ -593,4 +593,93 @@ async fn a_column_can_be_worked_out_from_others_row_by_row_or_from_their_totals(
     let (mut no_total, _) = crate::access::with_perms(&st, &mut w.c, json!(["sales.*","reports.*","field:sales_orders.total=none"])).await;
     assert_eq!(no_total.call("POST", "/api/designer/run", Some(json!({"dataset":"screen:sales_orders","columns":[{"key":"number"}]}))).await.0, StatusCode::OK);
     assert_eq!(no_total.call("POST", "/api/designer/run", Some(hidden)).await.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn delivery_notes_statements_and_reminders_print_on_the_companys_own_page_too() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let pdf_text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).to_string();
+    let page = |heading: &str, top: Value, cols: [&str; 3], foot: Value| json!({"margin": 40, "bands": {
+        "page_header": {"height": 60, "items": [{"kind":"text","text":heading,"x":0,"y":0,"w":300,"h":16,"size":12,"bold":true}, {"kind":"field","key":"@doc.title","x":0,"y":20,"w":200,"h":12},
+            {"kind":"field","key":"@doc.number","x":300,"y":0,"w":200,"h":12,"align":"right"}, {"kind":"field","key":"@doc.party","x":0,"y":36,"w":300,"h":12}]},
+        "report_header": {"height": 40, "items": top},
+        "detail": {"height": 16, "items": [{"kind":"field","key":cols[0],"x":0,"y":2,"w":150,"h":12}, {"kind":"field","key":cols[1],"x":160,"y":2,"w":150,"h":12,"grow":true}, {"kind":"field","key":cols[2],"x":400,"y":2,"w":100,"h":12,"align":"right"}]},
+        "report_footer": {"height": 30, "items": foot}}});
+    let put = |doc: &str, l: &Value| (format!("/api/admin/document-layouts/{doc}"), json!({"layout": l}));
+
+    // A delivery note. While the shipment is being picked it is the warehouse's pick list, on the standard page.
+    let (widget, wh) = (w.widget.clone(), w.wh.clone());
+    w.stock_in(&widget, "10", "10").await;
+    let so = w.c.make("sales_orders", json!({"party_id":w.customer,"warehouse_id":wh,"reference":"THEIR-55","lines":[{"item_id":widget,"qty":"3"}]})).await;
+    w.c.act("sales_orders", &so, "confirm", json!({})).await;
+    let sh = w.c.act("sales_orders", &so, "create_shipment", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    let note = page("Our delivery heading", json!([{"kind":"field","key":"@doc.reference","x":0,"y":0,"w":200,"h":12}, {"kind":"field","key":"@doc.warehouse","x":250,"y":0,"w":200,"h":12}]), ["sku", "description", "qty"], json!([{"kind":"text","text":"Signed for","x":0,"y":4,"w":100,"h":12}]));
+    let (path, body) = put("delivery_note", &note);
+    let (s, m) = w.c.call("PUT", &path, Some(body)).await;
+    assert_eq!(s, StatusCode::OK, "{m}");
+    let (_, _, picking) = crate::external::get_bytes(&w.c, &format!("/api/pdf/shipments/{sh}")).await;
+    let picking = pdf_text(picking);
+    assert!(picking.contains(&hex("Pick list")) && !picking.contains(&hex("Our delivery heading")), "a pick list stays as it was");
+    w.c.act("shipments", &sh, "release", json!({})).await;
+    let (s, _, sent) = crate::external::get_bytes(&w.c, &format!("/api/pdf/shipments/{sh}")).await;
+    assert_eq!(s, StatusCode::OK);
+    let sent = pdf_text(sent);
+    let sku = w.c.read("items", &widget).await["sku"].as_str().unwrap().to_string();
+    for want in ["Our delivery heading", "Delivery note", "Customer One", "THEIR-55", sku.as_str(), "Signed for"] {
+        assert!(sent.contains(&hex(want)), "the delivery note says {want}");
+    }
+    assert!(!sent.contains(&hex("Received by")), "and the standard page is gone");
+    // A delivery note has no prices to show, whatever the page asks for.
+    let mut priced = note.clone();
+    priced["bands"]["detail"]["items"][2]["key"] = json!("amount");
+    let (path, body) = put("delivery_note", &priced);
+    assert_eq!(w.c.call("PUT", &path, Some(body)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // A statement: the same figures as the standard one, on the company's page.
+    let today = chrono::Local::now().date_naive();
+    let due = today - chrono::Duration::days(40);
+    let inv = w.c.make("ar_invoices", json!({"party_id":w.customer,"date":due,"due_date":due,"lines":[{"description":"Oak shelf","qty":"2","unit_price":"50"}]})).await;
+    w.c.act("ar_invoices", &inv, "release", json!({})).await;
+    let invoice = w.c.read("ar_invoices", &inv).await;
+    let (number, total) = (invoice["number"].as_str().unwrap().to_string(), crate::support::num(&invoice["total"]));
+    let owed = keelson::documents::fmt_money(total, 2);
+    let (_, _, standard) = crate::external::get_bytes(&w.c, &format!("/api/pdf/statement/{}", w.customer)).await;
+    let standard = pdf_text(standard);
+    assert!(standard.contains(&hex(&owed)) && standard.contains(&hex("Balance due")), "the standard statement");
+    let stmt = page("Our statement heading", json!([{"kind":"field","key":"@doc.from","x":0,"y":0,"w":100,"h":12}, {"kind":"field","key":"@doc.to","x":120,"y":0,"w":100,"h":12}]), ["number", "kind", "balance"],
+        json!([{"kind":"text","text":"You owe","x":300,"y":4,"w":90,"h":12}, {"kind":"field","key":"@doc.total","x":400,"y":4,"w":100,"h":12,"align":"right"}]));
+    let (path, body) = put("statement", &stmt);
+    let (s, m) = w.c.call("PUT", &path, Some(body)).await;
+    assert_eq!(s, StatusCode::OK, "{m}");
+    let (s, _, own) = crate::external::get_bytes(&w.c, &format!("/api/pdf/statement/{}", w.customer)).await;
+    assert_eq!(s, StatusCode::OK);
+    let own = pdf_text(own);
+    for want in ["Our statement heading", "Statement", "Customer One", number.as_str(), "Opening balance", "Closing balance", "You owe", owed.as_str()] {
+        assert!(own.contains(&hex(want)), "the statement says {want}");
+    }
+    assert!(!own.contains(&hex("Balance due")));
+    assert_eq!(w.c.call("POST", "/api/admin/document-layouts/statement/preview.pdf", Some(json!({"layout":stmt}))).await.0, StatusCode::OK);
+
+    // A reminder letter: its words take the room they need, and the list of what is late follows them.
+    assert_eq!(w.c.call("POST", "/api/admin/document-layouts/reminder_letter/preview.pdf", Some(json!({"layout":stmt.clone()}))).await.0, StatusCode::UNPROCESSABLE_ENTITY, "a statement's page isn't a letter's, and there is no letter yet");
+    let letter = page("Our reminder heading", json!([{"kind":"field","key":"@doc.subject","x":0,"y":0,"w":400,"h":12,"bold":true}, {"kind":"field","key":"@doc.body","x":0,"y":14,"w":60,"h":12,"grow":true}, {"kind":"text","text":"What is late","x":0,"y":28,"w":200,"h":12}]),
+        ["number", "due_date", "days_late"], json!([{"kind":"field","key":"@doc.total","x":400,"y":4,"w":100,"h":12,"align":"right"}]));
+    let (path, body) = put("reminder_letter", &letter);
+    let (s, m) = w.c.call("PUT", &path, Some(body)).await;
+    assert_eq!(s, StatusCode::OK, "{m}");
+    w.c.post("/api/r/dunning_letters/actions/run", json!({"date":today})).await;
+    let list = w.c.get("/api/r/dunning_letters").await;
+    let id = list["rows"][0]["id"].as_str().unwrap().to_string();
+    let (s, _, bytes) = crate::external::get_bytes(&w.c, &format!("/api/pdf/dunning_letters/{id}")).await;
+    assert_eq!(s, StatusCode::OK);
+    let text = pdf_text(bytes);
+    for want in ["Our reminder heading", "Reminder", "Customer One", "What is late", number.as_str(), "40", owed.as_str()] {
+        assert!(text.contains(&hex(want)), "the reminder says {want}");
+    }
+    assert!(!text.contains(&hex("How to pay")));
+    assert_eq!(w.c.call("POST", "/api/admin/document-layouts/reminder_letter/preview.pdf", Some(json!({"layout":letter}))).await.0, StatusCode::OK);
+    assert_eq!(w.c.call("DELETE", "/api/admin/document-layouts/reminder_letter", None).await.0, StatusCode::OK);
+    let (_, _, bytes) = crate::external::get_bytes(&w.c, &format!("/api/pdf/dunning_letters/{id}")).await;
+    assert!(!pdf_text(bytes).contains(&hex("Our reminder heading")), "and taking the page away puts the standard letter back");
 }

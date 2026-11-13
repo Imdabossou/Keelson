@@ -37,6 +37,10 @@ pub struct Item {
     pub bold: bool,
     #[serde(default)]
     pub align: String,
+    /// Words that need more lines than the box has are given them: the band gets taller for that row, and
+    /// whatever sits below the box moves down with it. Not at the top or foot of the page, which stay one size.
+    #[serde(default)]
+    pub grow: bool,
 }
 
 #[derive(Deserialize, Clone, Default, Debug)]
@@ -227,13 +231,14 @@ impl<'r> Flow<'r> {
         if b.height <= 0.0 {
             return;
         }
-        if self.y + b.height + with > self.limit + 0.01 && self.y > self.top {
+        let set = set(b, src, a, Some(self.limit - self.top));
+        if self.y + set.height + with > self.limit + 0.01 && self.y > self.top {
             self.pages.push(vec![]);
             self.firsts.push(a.row);
             self.y = self.top;
         }
-        band(self.pages.last_mut().expect("always a page"), b, self.left, self.y, src, a);
-        self.y += b.height;
+        band(self.pages.last_mut().expect("always a page"), b, &set, self.left, self.y);
+        self.y += set.height;
     }
 }
 
@@ -270,24 +275,79 @@ fn fit(s: &str, max: f32, size: f32, bold: bool) -> String {
     format!("{}…", out.trim_end())
 }
 
-fn band(out: &mut Vec<Draw>, b: &Band, left: f32, top: f32, src: &Source, a: &Around) {
-    for i in &b.items {
-        let (x, y) = (left + i.x, top + i.y);
+/// A band as it prints for one row: each thing's words set into lines, how far each has moved down to make
+/// room for what grew above it, and how tall the band came out.
+struct Set {
+    lines: Vec<Vec<String>>,
+    down: Vec<f32>,
+    height: f32,
+}
+
+/// `most` is the tallest the band may become, or nothing where it may not grow at all.
+fn set(b: &Band, src: &Source, a: &Around, most: Option<f32>) -> Set {
+    let n = b.items.len();
+    let step = |i: &Item| i.size * 1.25;
+    let room = |i: &Item| ((i.h / step(i)).floor() as usize).max(1);
+    let grows = |i: &Item| i.grow && most.is_some() && matches!(i.kind.as_str(), "text" | "field");
+    let mut lines: Vec<Vec<String>> = b
+        .items
+        .iter()
+        .map(|i| {
+            if !matches!(i.kind.as_str(), "text" | "field") {
+                return vec![];
+            }
+            let s = if i.kind == "field" { value(i, src, a) } else { i.text.clone() };
+            if s.trim().is_empty() {
+                return vec![];
+            }
+            // A box tall enough for several lines wraps into them; otherwise the words are cut to fit.
+            let mut l = if room(i) > 1 || grows(i) { wrap(&s, i.w, i.size, i.bold) } else { vec![s] };
+            if !grows(i) {
+                l.truncate(room(i));
+            }
+            l
+        })
+        .collect();
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|x, y| b.items[*x].y.total_cmp(&b.items[*y].y));
+    let mut cut = vec![false; n];
+    loop {
+        let extra: Vec<f32> = b.items.iter().zip(&lines).map(|(i, l)| l.len().saturating_sub(room(i)) as f32 * step(i)).collect();
+        let mut down = vec![0.0f32; n];
+        for (at, &j) in order.iter().enumerate() {
+            // Whatever starts below the foot of a box that grew moves down by as much, and so on down the band.
+            down[j] = order[..at].iter().filter(|&&i| extra[i] > 0.0 && b.items[i].y + b.items[i].h <= b.items[j].y + 0.5).map(|&i| down[i] + extra[i]).fold(0.0, f32::max);
+        }
+        let height = b.height + (0..n).map(|i| down[i] + extra[i]).fold(0.0, f32::max);
+        // Taller than a whole page can't be printed: the longest piece loses lines until it can.
+        let longest = (0..n).filter(|&i| extra[i] > 0.0).max_by_key(|&i| lines[i].len());
+        match (most, longest) {
+            (Some(m), Some(i)) if height > m + 0.01 => {
+                lines[i].pop();
+                cut[i] = true;
+            }
+            _ => {
+                for i in (0..n).filter(|&i| cut[i]) {
+                    if let Some(last) = lines[i].last_mut() {
+                        last.push('…');
+                    }
+                }
+                return Set { lines, down, height };
+            }
+        }
+    }
+}
+
+fn band(out: &mut Vec<Draw>, b: &Band, set: &Set, left: f32, top: f32) {
+    for (n, i) in b.items.iter().enumerate() {
+        let (x, y) = (left + i.x, top + i.y + set.down[n]);
         match i.kind.as_str() {
             "line" => out.push(if i.w >= i.h { Draw::Line { x1: x, y1: y, x2: x + i.w, y2: y } } else { Draw::Line { x1: x, y1: y, x2: x, y2: y + i.h } }),
             "logo" => out.push(Draw::Logo { x, y, w: i.w, h: i.h }),
             _ => {
-                let s = if i.kind == "field" { value(i, src, a) } else { i.text.clone() };
-                if s.trim().is_empty() {
-                    continue;
-                }
                 let step = i.size * 1.25;
-                // A box tall enough for several lines wraps into them; otherwise the words are cut to fit.
-                let room = ((i.h / step).floor() as usize).max(1);
-                let mut lines = if room > 1 { wrap(&s, i.w, i.size, i.bold) } else { vec![s] };
-                lines.truncate(room);
-                for (n, line) in lines.iter().enumerate() {
-                    let line = fit(line, i.w, i.size, i.bold);
+                for (n, line) in set.lines[n].iter().enumerate() {
+                    let line = if line.ends_with('…') { format!("{}…", fit(line.trim_end_matches('…'), i.w - width("…", i.size, i.bold), i.size, i.bold).trim_end_matches('…')) } else { fit(line, i.w, i.size, i.bold) };
                     let wide = width(&line, i.size, i.bold);
                     let at = match i.align.as_str() {
                         "right" => x + i.w - wide,
@@ -345,13 +405,13 @@ pub fn lay_out(l: &Layout, src: &Source) -> Vec<Vec<Draw>> {
     let total = pages.len();
     for (n, page) in pages.iter_mut().enumerate() {
         let a = Around { row: firsts[n], sums: None, page: Some((n + 1, total)) };
-        band(page, &b.page_header, l.margin, l.margin, src, &a);
+        band(page, &b.page_header, &set(&b.page_header, src, &a, None), l.margin, l.margin);
         // What must be said is said on every page, unless the design has given it a place of its own.
         let placed = l.all().iter().any(|(_, band)| band.items.iter().any(|i| i.key == "@doc.notice"));
         if !src.notice.is_empty() && !placed {
             page.push(Draw::Text { x: l.margin, y: (l.margin - 6.0).max(12.0), s: fit(src.notice, l.page().0 - 2.0 * l.margin, 8.0, true), size: 8.0, bold: true });
         }
-        band(page, &b.page_footer, l.margin, ph - l.margin - b.page_footer.height, src, &a);
+        band(page, &b.page_footer, &set(&b.page_footer, src, &a, None), l.margin, ph - l.margin - b.page_footer.height);
     }
     pages
 }
@@ -505,6 +565,58 @@ mod tests {
         assert!(t[0].ends_with('…') && width(&t[0], 9.0, false) <= 80.0);
         assert_eq!(t.len(), 1 + 3, "three lines fit in forty points: {t:?}");
         assert!(t.iter().all(|x| width(x, 9.0, false) <= 80.0));
+    }
+
+    #[test]
+    fn a_box_that_grows_takes_the_lines_it_needs_and_moves_what_is_below_it() {
+        let c = vec![("c0".to_string(), "Description".to_string(), "text".to_string()), ("c1".to_string(), "Amount".to_string(), "money".to_string())];
+        let long = "A very long description of the work that was done which will not fit on one line of a narrow column";
+        let r = vec![json!({"c0": "Short", "c1": "1"}), json!({"c0": long, "c1": "2"}), json!({"c0": "After", "c1": "3"})];
+        let l = layout(json!({"bands": {
+            "detail": {"height": 16, "items": [{"kind":"field","key":"c0","x":0,"y":2,"w":120,"h":12,"grow":true}, {"kind":"field","key":"c1","x":400,"y":2,"w":100,"h":12,"align":"right"}]},
+            "report_footer": {"height": 60, "items": [{"kind":"field","key":"@doc.notes","x":0,"y":0,"w":120,"h":12,"grow":true}, {"kind":"text","text":"Beside","x":300,"y":0,"w":100,"h":12},
+                {"kind":"line","x":0,"y":20,"w":500,"h":0}, {"kind":"text","text":"Below","x":0,"y":30,"w":100,"h":12}]},
+            "page_footer": {"height": 20, "items": [{"kind":"text","text":long,"x":0,"y":0,"w":120,"h":12,"grow":true}]}}}));
+        l.check(2, &["doc.notes"]).unwrap();
+        let extras = vec![("doc.notes".to_string(), format!("First line\nSecond line\n{long}"))];
+        let pages = lay_out(&l, &Source { columns: &c, rows: &r, group: None, title: "", company: "", date: "", extras: &extras, notice: "" });
+        assert_eq!(pages.len(), 1);
+        let at = |want: &str| pages[0].iter().find_map(|d| if let Draw::Text { s, y, .. } = d { (s == want).then_some(*y) } else { None }).unwrap_or_else(|| panic!("{want} is on the page: {:?}", texts(&pages[0])));
+        let step = 9.0 * 1.25;
+        let words: Vec<String> = texts(&pages[0]);
+        // Nothing of the long description is lost, and no line is wider than its box.
+        let said: Vec<&str> = words.iter().skip_while(|t| *t != "Short").skip(2).take_while(|t| *t != "2.00").map(|t| t.as_str()).collect();
+        assert_eq!(said.join(" "), long, "{words:?}");
+        assert!(said.len() > 2 && said.iter().all(|t| width(t, 9.0, false) <= 120.0));
+        // The row is as much taller as the lines it gained, so the next row starts that much lower.
+        assert!((at("After") - at("Short") - (32.0 + (said.len() - 1) as f32 * step)).abs() < 0.01);
+        // A figure beside it stays level with its first line.
+        assert!((at("2.00") - at(said[0])).abs() < 0.01);
+        // In the footer the notes keep their own line breaks; what is beside them stays put and what is below moves.
+        assert!((at("Second line") - at("First line") - step).abs() < 0.01);
+        assert!((at("Beside") - at("First line")).abs() < 0.01);
+        let lines_of_notes = 2 + said.len();
+        assert!((at("Below") - at("First line") - (30.0 + (lines_of_notes - 1) as f32 * step)).abs() < 0.01);
+        let Some(Draw::Line { y1, .. }) = pages[0].iter().find(|d| matches!(d, Draw::Line { .. })) else { panic!() };
+        assert!((y1 - (at("First line") - 9.0) - (20.0 + (lines_of_notes - 1) as f32 * step)).abs() < 0.01, "a line under the notes moves with them");
+        // The foot of the page never grows: it is cut to its one line.
+        assert!(words.last().unwrap().ends_with('…'));
+    }
+
+    #[test]
+    fn a_box_that_would_grow_past_a_whole_page_is_cut_with_a_mark() {
+        let c = vec![("c0".to_string(), "Description".to_string(), "text".to_string())];
+        let r = vec![json!({"c0": "word ".repeat(4000)})];
+        let l = layout(json!({"bands": {"page_header": {"height": 30}, "detail": {"height": 16, "items": [{"kind":"field","key":"c0","x":0,"y":2,"w":200,"h":12,"grow":true}]}}}));
+        let pages = lay_out(&l, &Source { columns: &c, rows: &r, group: None, title: "", company: "", date: "", extras: &[], notice: "" });
+        assert_eq!(pages.len(), 1);
+        let t = texts(&pages[0]);
+        assert!(t.last().unwrap().ends_with('…'), "{:?}", t.last());
+        for d in &pages[0] {
+            if let Draw::Text { y, s, .. } = d {
+                assert!(*y <= 842.0 - 36.0 + 0.01 && width(s, 9.0, false) <= 200.0 + 0.01, "{d:?}");
+            }
+        }
     }
 
     #[test]
