@@ -1077,6 +1077,13 @@ async fn what_was_received_and_not_yet_billed_is_listed_as_at_a_date_and_agrees_
     w.c.act("ap_bills", &id, "release", json!({})).await;
     let rows = w.c.report("received_not_billed", "").await;
     assert_eq!((rows.len(), named(&rows, "Total"), named(&rows, "In the ledger")), (2, Some(d("0")), Some(d("0"))));
+    // Voiding that bill tomorrow puts the two back on the list from tomorrow, and leaves today as it was.
+    let tomorrow = today + chrono::Duration::days(1);
+    w.c.act("ap_bills", &id, "void", json!({"date": tomorrow})).await;
+    let rows = w.c.report("received_not_billed", "").await;
+    assert_eq!((rows.len(), named(&rows, "Total"), named(&rows, "In the ledger"), named(&rows, "Difference")), (2, Some(d("0")), Some(d("0")), None));
+    let rows = w.c.report("received_not_billed", &format!("as_of={tomorrow}")).await;
+    assert_eq!((num(&rows[0]["waiting"]), named(&rows, "Total"), named(&rows, "In the ledger"), named(&rows, "Difference")), (d("2"), Some(d("66.67")), Some(d("66.67")), None));
     let (mut seller, _) = crate::builder::join(&st, &mut w.c, "Sales").await;
     assert_eq!(seller.call("GET", "/api/reports/received_not_billed", None).await.0, StatusCode::FORBIDDEN);
 }

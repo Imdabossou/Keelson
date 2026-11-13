@@ -1,5 +1,6 @@
 //! Keelson: a multi-tenant cloud ERP.
 pub mod actions;
+pub mod bill_lines;
 pub mod statement_read;
 pub mod assistant;
 pub mod bank_holidays;

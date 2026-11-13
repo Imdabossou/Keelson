@@ -580,10 +580,9 @@ pub fn parse_statement(text: &str) -> Statement {
         if v.is_zero() {
             continue;
         }
-        let Some(reference) = r.reference.clone() else {
-            continue;
-        };
-        s.lines.push((reference, r.date, v));
+        // A row with a date and a figure but no number is still something the vendor says is owed: it is kept with
+        // the number left blank for a person to fill in, not dropped.
+        s.lines.push((r.reference.clone().unwrap_or_default(), r.date, v));
     }
     s
 }
@@ -633,6 +632,10 @@ mod tests {
         assert_eq!(s.date, day(30, 11), "said outright");
         assert_eq!(parse_statement("03/11/2026 4471 Hinges 96.00\n").date, None, "a row's date is never taken for the statement's");
         assert_eq!(parse_statement("nothing like a statement"), Statement::default());
+        // A charge with no number is still owed: kept, with the number left for a person to fill in.
+        let s = parse_statement("Date Invoice Details Outstanding\n03/11/2026 4471 Hinges 96.00\n04/11/2026 Carriage 12.00\nTotal outstanding 108.00\n");
+        assert_eq!(s.lines, vec![("4471".to_string(), day(3, 11), d("96.00")), (String::new(), day(4, 11), d("12.00"))]);
+        assert_eq!(s.adds_up(), Some(true));
     }
 
     // The files in tests/statements are statements laid out the way the common accounting packages print them, turned

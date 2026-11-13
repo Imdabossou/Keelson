@@ -444,13 +444,10 @@ pub async fn release_payment(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resul
 
 /// Hands the money for a credit note back, from a bank account, instead of setting it against another invoice.
 /// Company currency only: a foreign one would have an exchange difference that nobody has yet decided how to treat.
-pub async fn refund_credit(c: &mut PgConnection, ctx: &Ctx, id: Uuid, bank: Uuid, amount: Option<Decimal>, date: NaiveDate) -> Result<()> {
+pub async fn refund_credit(c: &mut PgConnection, ctx: &Ctx, id: Uuid, bank: Uuid, amount: Option<Decimal>, date: NaiveDate, rate: Option<Decimal>) -> Result<()> {
     let h: Inv = sqlx::query_as(INV).bind(id).fetch_one(&mut *c).await?;
     if h.doc_type != "credit" || h.status != "released" {
         return rule("Only a released credit note can be refunded.");
-    }
-    if h.currency != ctx.base_currency {
-        return rule("Only a credit note in the company's own currency can be refunded here. Use a journal for this one.");
     }
     let amount = amount.unwrap_or(h.open_balance);
     if amount <= Decimal::ZERO {
@@ -463,15 +460,43 @@ pub async fn refund_credit(c: &mut PgConnection, ctx: &Ctx, id: Uuid, bank: Uuid
     if b.get::<String, _>("currency") != h.currency {
         return rule("Choose a bank account in the same currency.");
     }
+    // The credit note comes off the books at what it has been carried at; the bank moves at the day's rate. In
+    // another currency the two differ, and the difference is an exchange gain or loss.
+    let rate = gl::resolve_rate(c, ctx, &h.currency, date, rate).await?;
+    let at_bank = round_dp(amount * rate, ctx.base_dp);
+    let carried = carrying_base(h.open_balance, h.open_base, amount, ctx.base_dp);
     let sign = control_sign(&h.side, false);
     let control = gl::default_account(c, control_role(&h.side)).await?;
-    let lines = vec![
-        Line::new(control, sign * amount).desc(format!("Refund of {}", h.number)).party(h.party_id),
-        Line::new(b.get("account_id"), -sign * amount).desc(format!("Refund of {}", h.number)).party(h.party_id),
+    let mut lines = vec![
+        Line::new(control, sign * carried).desc(format!("Refund of {}", h.number)).party(h.party_id).txn(&h.currency, sign * amount),
+        Line::new(b.get("account_id"), -sign * at_bank).desc(format!("Refund of {}", h.number)).party(h.party_id).txn(&h.currency, -sign * amount),
     ];
+    if at_bank != carried {
+        lines.push(Line::new(gl::default_account(c, "fx").await?, sign * (at_bank - carried)).desc(format!("Exchange difference on refund of {}", h.number)).party(h.party_id));
+    }
     let journal = gl::post(c, ctx, Journal { date, description: format!("Refund of {}", h.number), source: "credit_refunds", source_id: Some(id), lines }).await?;
-    sqlx::query("update invoices set open_balance = open_balance - $2, open_base = open_base - $2, version = version + 1 where id = $1").bind(id).bind(amount).execute(&mut *c).await?;
-    sqlx::query("insert into credit_refunds (invoice_id, bank_account_id, date, amount, journal_id) values ($1,$2,$3,$4,$5)").bind(id).bind(bank).bind(date).bind(amount).bind(journal).execute(&mut *c).await?;
+    sqlx::query("update invoices set open_balance = open_balance - $2, open_base = open_base - $3, version = version + 1 where id = $1").bind(id).bind(amount).bind(carried).execute(&mut *c).await?;
+    sqlx::query("insert into credit_refunds (invoice_id, bank_account_id, date, amount, base_amount, journal_id) values ($1,$2,$3,$4,$5,$6)").bind(id).bind(bank).bind(date).bind(amount).bind(carried).bind(journal).execute(&mut *c).await?;
+    sync_cash_vat(c, ctx, id, date).await?;
+    Ok(())
+}
+
+/// Takes back the latest refund against a credit note: its journal is reversed and the credit is open again.
+pub async fn undo_refund(c: &mut PgConnection, ctx: &Ctx, id: Uuid, date: NaiveDate) -> Result<()> {
+    let Some(r) = sqlx::query("select id, date, amount, coalesce(base_amount, amount) as base, journal_id from credit_refunds where invoice_id = $1 and undone_on is null order by date desc, created_at desc limit 1 for update")
+        .bind(id)
+        .fetch_optional(&mut *c)
+        .await?
+    else {
+        return rule("No refund has been made against this credit note.");
+    };
+    let (refund, made, amount, base): (Uuid, NaiveDate, Decimal, Decimal) = (r.get("id"), r.get("date"), r.get("amount"), r.get("base"));
+    if date < made {
+        return rule(format!("The refund was made on {made}. It cannot be undone before then."));
+    }
+    let back = gl::reverse(c, ctx, r.get("journal_id"), date).await?;
+    sqlx::query("update credit_refunds set undone_on = $2, undo_journal_id = $3 where id = $1").bind(refund).bind(date).bind(back).execute(&mut *c).await?;
+    sqlx::query("update invoices set open_balance = open_balance + $2, open_base = open_base + $3, version = version + 1 where id = $1").bind(id).bind(amount).bind(base).execute(&mut *c).await?;
     sync_cash_vat(c, ctx, id, date).await?;
     Ok(())
 }
@@ -562,7 +587,7 @@ pub async fn sync_cash_vat(c: &mut PgConnection, ctx: &Ctx, invoice: Uuid, date:
     }
     let h = sqlx::query(
         "select i.side, i.number, i.party_id, i.total, i.status,
-                coalesce((select sum(a.amount) from applications a where a.invoice_id = i.id or a.credit_id = i.id), 0) + coalesce((select sum(r.amount) from credit_refunds r where r.invoice_id = i.id), 0)
+                coalesce((select sum(a.amount) from applications a where a.invoice_id = i.id or a.credit_id = i.id), 0) + coalesce((select sum(r.amount) from credit_refunds r where r.invoice_id = i.id and r.undone_on is null), 0)
                   + coalesce((select sum(a.amount) from invoice_adjustments a where a.invoice_id = i.id and a.kind = 'cis'), 0) as paid,
                 coalesce((select sum(a.amount) from invoice_adjustments a where a.invoice_id = i.id and a.kind not in ('retention','cis')), 0) as lost
          from invoices i where i.id = $1",

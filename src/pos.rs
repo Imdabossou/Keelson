@@ -272,7 +272,7 @@ pub async fn refund(ctx: Ctx, State(st): State<AppState>, Json(b): Json<Refund>)
     Box::pin(actions::dispatch(&mut tx, &ctx, invoices, credit, "release", &Value::Null)).await?;
     let total: Decimal = sqlx::query_scalar("select total from invoices where id = $1").bind(credit).fetch_one(&mut *tx).await?;
     let bank: Uuid = s.get(if b.method == "cash" { "cash_account_id" } else { "card_account_id" });
-    crate::subledger::refund_credit(&mut tx, &ctx, credit, bank, Some(total), today).await?;
+    crate::subledger::refund_credit(&mut tx, &ctx, credit, bank, Some(total), today, None).await?;
     let (cash, card) = if b.method == "cash" { (total, Decimal::ZERO) } else { (Decimal::ZERO, total) };
     let id: Uuid = sqlx::query_scalar("insert into pos_refunds (session_id, sale_id, invoice_id, total, cash, card) values ($1,$2,$3,$4,$5,$6) returning id").bind(b.session_id).bind(b.sale_id).bind(credit).bind(total).bind(cash).bind(card).fetch_one(&mut *tx).await?;
     for l in &b.lines {
