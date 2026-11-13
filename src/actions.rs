@@ -510,6 +510,9 @@ pub async fn run_collection(ctx: Ctx, State(st): State<AppState>, Path((name, ac
     if r.name == "rti_submissions" && action == "submit_eps" {
         return Ok(Json(crate::rti::submit(&ctx, &st, "eps", None, Some(p_date(&p, "date")?)).await?));
     }
+    if r.name == "ar_payments" && action == "email_receipts" {
+        return crate::documents::email_receipts(&ctx, &st, p_date(&p, "date")?).await;
+    }
     if r.name == "customers" && action == "email_statements" {
         return statement_run(&ctx, &st, &p).await;
     }

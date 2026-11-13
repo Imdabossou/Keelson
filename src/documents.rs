@@ -742,6 +742,51 @@ pub async fn email_payment(ctx: &Ctx, st: &AppState, r: &crate::meta::Res, id: U
     Ok(Json(json!({"message": format!("Sent to {to}.")})))
 }
 
+/// A receipt to every customer whose payment is dated that day. Those with no email address are named.
+pub async fn email_receipts(ctx: &Ctx, st: &AppState, date: NaiveDate) -> Result<Json<Value>> {
+    if !crate::mailbox::enabled(st, ctx.tenant_id).await {
+        return rule("Email is not set up on this server.");
+    }
+    let mut tx = ctx.begin(st).await?;
+    let paid: Vec<(Uuid, String, Option<String>)> = sqlx::query_as(
+        "select p.id, b.name, nullif(trim(b.email), '') from payments p join business_accounts b on b.id = p.party_id where p.side = 'ar' and p.status = 'released' and p.date = $1 order by b.name, p.number",
+    )
+    .bind(date)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    if paid.is_empty() {
+        return rule(format!("No customer payments are dated {}.", fmt_date(date)));
+    }
+    send_each(ctx, st, crud::res("ar_payments")?, paid, "receipt", "receipts").await
+}
+
+/// Each goes on its own, so one bad address does not stop the rest.
+async fn send_each(ctx: &Ctx, st: &AppState, r: &crate::meta::Res, paid: Vec<(Uuid, String, Option<String>)>, one: &str, many: &str) -> Result<Json<Value>> {
+    let (mut sent, mut without, mut failed) = (0, vec![], vec![]);
+    for (id, name, email) in paid {
+        if email.is_none() {
+            if !without.contains(&name) {
+                without.push(name);
+            }
+            continue;
+        }
+        match email_payment(ctx, st, r, id, &Value::Null).await {
+            Ok(_) => sent += 1,
+            Err(AppError::Rule(why)) => failed.push(format!("{name} ({why})")),
+            Err(e) => return Err(e),
+        }
+    }
+    let mut message = format!("Sent {sent} {}.", if sent == 1 { one } else { many });
+    if !without.is_empty() {
+        message.push_str(&format!(" No email address for: {}.", without.join(", ")));
+    }
+    if !failed.is_empty() {
+        message.push_str(&format!(" Could not send to: {}.", failed.join("; ")));
+    }
+    Ok(Json(json!({"message": message})))
+}
+
 /// Every vendor paid in a run is sent their remittance advice. Those with no email address are named, not skipped in silence.
 pub async fn email_run_remittances(ctx: &Ctx, st: &AppState, run: Uuid) -> Result<Json<Value>> {
     if !crate::mailbox::enabled(st, ctx.tenant_id).await {
@@ -761,26 +806,7 @@ pub async fn email_run_remittances(ctx: &Ctx, st: &AppState, run: Uuid) -> Resul
     if paid.is_empty() {
         return rule("This run has no payments to tell anyone about.");
     }
-    let (mut sent, mut without, mut failed) = (0, vec![], vec![]);
-    for (id, name, email, _) in paid {
-        if email.is_none() {
-            without.push(name);
-            continue;
-        }
-        match email_payment(ctx, st, payments, id, &Value::Null).await {
-            Ok(_) => sent += 1,
-            Err(AppError::Rule(why)) => failed.push(format!("{name} ({why})")),
-            Err(e) => return Err(e),
-        }
-    }
-    let mut message = format!("Sent {sent} remittance {}.", if sent == 1 { "advice" } else { "advices" });
-    if !without.is_empty() {
-        message.push_str(&format!(" No email address for: {}.", without.join(", ")));
-    }
-    if !failed.is_empty() {
-        message.push_str(&format!(" Could not send to: {}.", failed.join("; ")));
-    }
-    Ok(Json(json!({"message": message})))
+    send_each(ctx, st, payments, paid.into_iter().map(|(id, name, email, _)| (id, name, email)).collect(), "remittance advice", "remittance advices").await
 }
 
 pub const REMINDER_SUBJECT: &str = "Overdue account";

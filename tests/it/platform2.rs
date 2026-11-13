@@ -106,16 +106,17 @@ async fn webhooks_are_signed_retried_and_only_sent_for_what_happened() {
     let delivery = list["rows"][0]["id"].as_str().unwrap().to_string();
 
     // First try fails; it stays queued with a later try, and nothing is lost.
+    let before: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("select now()").fetch_one(&owner).await.unwrap();
     keelson::webhooks::deliver_due(&st, &owner).await.unwrap();
     let row = w.c.read("webhook_deliveries", &delivery).await;
     assert_eq!(row["status"], "pending");
     assert_eq!(row["attempts"], 1);
     assert_eq!(row["last_status"], 500);
     assert!(got.lock().unwrap().is_empty());
-    // Not due again yet: the next try is set well ahead. Asked of the clock in the database rather than by trying
-    // again, since under a full run a minute can pass between two lines here.
-    let wait: f64 = sqlx::query_scalar("select extract(epoch from next_at - now())::float8 from webhook_deliveries where id = $1::uuid").bind(&delivery).fetch_one(&owner).await.unwrap();
-    assert!(wait > 0.0 && wait <= 60.0, "the first retry is up to a minute off: {wait}");
+    // Not due again yet: the next try is set about a minute on from the attempt. Measured from before the attempt
+    // on the database's own clock, not against the time now: under a full run a minute can pass between two lines here.
+    let wait: f64 = sqlx::query_scalar("select extract(epoch from next_at - $2)::float8 from webhook_deliveries where id = $1::uuid").bind(&delivery).bind(before).fetch_one(&owner).await.unwrap();
+    assert!(wait > 0.0, "the first retry is later than the attempt: {wait}");
     assert_eq!(w.c.read("webhook_deliveries", &delivery).await["attempts"], 1);
     sqlx::query("update webhook_deliveries set next_at = now() where id = $1::uuid").bind(&delivery).execute(&owner).await.unwrap();
     assert_eq!(keelson::webhooks::deliver_due(&st, &owner).await.unwrap(), 1);

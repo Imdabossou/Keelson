@@ -128,7 +128,7 @@ async fn saved_reports_ask_their_questions_and_go_out_as_pdf_and_excel() {
     assert!(pdf.starts_with(b"%PDF"));
 }
 
-async fn join(st: &keelson::AppState, c: &mut Client, role: &str) -> (Client, Value) {
+pub(crate) async fn join(st: &keelson::AppState, c: &mut Client, role: &str) -> (Client, Value) {
     let id = c.get("/api/r/roles?limit=100").await["rows"].as_array().unwrap().iter().find(|r| r["name"] == role).unwrap()["id"].clone();
     let inv = c.post("/api/admin/invites", json!({"email":format!("{}@t.example", uuid::Uuid::new_v4()),"role_id":id})).await;
     let mut t = anon(st);
@@ -872,18 +872,27 @@ async fn a_vendors_statement_is_checked_against_the_bills_on_the_books() {
         w.c.act("ap_bills", &b, "release", json!({})).await;
         b
     };
-    bill("INV-1", "100", today).await;
-    bill("INV-2", "250", today).await;
-    let paid = bill("INV-3", "40", today).await;
-    bill("INV-4", "60", today).await;
+    let then = today - chrono::Duration::days(20);
+    let stated = today - chrono::Duration::days(10);
+    bill("INV-1", "100", then).await;
+    bill("INV-2", "250", then).await;
+    let paid = bill("INV-3", "40", then).await;
+    bill("INV-4", "60", then).await;
     bill("INV-5", "999", today + chrono::Duration::days(5)).await;
     let pay = w.c.make("ap_payments", json!({"party_id":w.vendor,"bank_account_id":w.bank,"amount":"40","lines":[{"invoice_id":paid,"amount":"40","discount":0}]})).await;
     w.c.act("ap_payments", &pay, "release", json!({})).await;
-    // Their statement: one right (typed loosely), one 25 more than our bill, one we have paid, one we have never seen.
+    // Their statement, dated ten days ago: one right (typed loosely), one 25 more than our bill, one we have paid since, one we have never seen.
     // They did not list INV-4, and their balance of 500 is not what the lines add up to (430).
-    let s = w.c.make("vendor_statements", json!({"party_id":w.vendor,"date":today,"closing_balance":"500","lines":[
+    let s = w.c.make("vendor_statements", json!({"party_id":w.vendor,"date":stated,"closing_balance":"500","lines":[
         {"reference":" inv-1","amount":"100"}, {"reference":"INV-2","amount":"275"}, {"reference":"INV-3","amount":"40"}, {"reference":"INV-9","amount":"15"}]})).await;
-    let rows = w.c.report("vendor_statement_check", &format!("statement_id={s}")).await;
+    // On the statement's date INV-3 was still unpaid, so it agrees: they say 430, we say 100 + 250 + 40 + 60 = 450.
+    let then_rows = w.c.report("vendor_statement_check", &format!("statement_id={s}")).await;
+    let at = |r: &str| then_rows.iter().find(|x| x["reference"].as_str().map(str::trim) == Some(r)).unwrap_or_else(|| panic!("{r} in {then_rows:?}"));
+    assert_eq!((at("INV-3")["result"].as_str().unwrap(), num(&at("INV-3")["we"])), ("Agrees", d("40")));
+    assert_eq!((num(&at("Total")["they"]), num(&at("Total")["we"]), num(&at("Total")["difference"])), (d("430"), d("450"), d("-20")));
+    assert_eq!(at("INV-2")["result"], "Amounts differ");
+    // As things stand today, the payment made since shows.
+    let rows = w.c.report("vendor_statement_check", &format!("statement_id={s}&today=true")).await;
     let row = |r: &str| rows.iter().find(|x| x["reference"].as_str().map(str::trim) == Some(r)).unwrap_or_else(|| panic!("{r} in {rows:?}"));
     assert_eq!(row("inv-1")["result"], "Agrees");
     assert_eq!((row("INV-2")["result"].as_str().unwrap(), num(&row("INV-2")["we"]), num(&row("INV-2")["difference"])), ("Amounts differ", d("250"), d("25")));
@@ -903,4 +912,31 @@ async fn a_vendors_statement_is_checked_against_the_bills_on_the_books() {
     assert_eq!(seller.call("GET", "/api/r/vendor_statements", None).await.0, StatusCode::FORBIDDEN);
     let mut other = world(&st).await;
     assert_eq!(other.c.call("GET", &format!("/api/reports/vendor_statement_check?statement_id={s}"), None).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn receipts_for_a_day_go_to_everyone_who_paid_that_day() {
+    let mut st = state().await;
+    let outbox = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    st.mailer = keelson::mail::Mailer::Capture(outbox.clone());
+    let mut w = world(&st).await;
+    let today = chrono::Local::now().date_naive();
+    let yesterday = today - chrono::Duration::days(1);
+    let with = w.c.make("customers", json!({"code":"CE","name":"Emailed Customer","email":"pay@emailed.example"})).await;
+    let without = w.c.make("customers", json!({"code":"CN","name":"Silent Customer"})).await;
+    for (who, amount, date) in [(&with, "70", today), (&without, "15", today), (&with, "999", yesterday)] {
+        let p = w.c.make("ar_payments", json!({"party_id":who,"bank_account_id":w.bank,"date":date,"amount":amount})).await;
+        w.c.act("ar_payments", &p, "release", json!({})).await;
+    }
+    w.c.make("ar_payments", json!({"party_id":with,"bank_account_id":w.bank,"date":today,"amount":"5"})).await;
+    let before = outbox.lock().unwrap().len();
+    let m = w.c.post("/api/r/ar_payments/actions/email_receipts", json!({"date":today})).await;
+    assert_eq!(m["message"], "Sent 1 receipt. No email address for: Silent Customer.");
+    let mail = outbox.lock().unwrap().clone();
+    assert_eq!(mail.len(), before + 1, "not yesterday's, and not the one still a draft");
+    assert_eq!(mail.last().unwrap().to, "pay@emailed.example");
+    assert!(mail.last().unwrap().body.contains("70.00"));
+    let (s, m) = w.c.call("POST", "/api/r/ar_payments/actions/email_receipts", Some(json!({"date":today - chrono::Duration::days(30)}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{m}");
+    assert_eq!(w.c.call("POST", "/api/r/ap_payments/actions/email_receipts", Some(json!({"date":today}))).await.0, StatusCode::NOT_FOUND, "vendors are told by remittance advice");
 }

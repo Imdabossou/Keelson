@@ -902,6 +902,8 @@ async function act(page, label, { dialog = false } = {}) {
   await page.goto(BASE + `/#/report/vendor_statement_check?statement_id=${aStatement}`);
   await page.locator('.content td', { hasText: 'Not on our books' }).first().waitFor();
   assert.ok((await page.locator('.content').innerText()).includes('Paid or settled on our books'), 'what was paid and what never arrived are told apart');
+  await page.goto(BASE + '/#/r/vendor_statements/new');
+  await page.getByRole('button', { name: 'Read a document' }).waitFor();
   // The monitor opens, and a role can be narrowed screen by screen.
   await page.goto(BASE + '/#/system');
   await page.waitForSelector('text=Signed in');
