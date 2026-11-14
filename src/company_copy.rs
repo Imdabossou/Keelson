@@ -71,7 +71,7 @@ pub const BLANKED: &[(&str, &[&str])] = &[
     ("bank_accounts", &["iban", "feed_requisition_id", "feed_account_id", "feed_synced_at"]),
     ("business_accounts", &["bank_name", "sort_code", "account_number", "iban", "bic", "bank_changed_by", "bank_changed_at", "bank_confirmed_by", "bank_confirmed_at", "cis_utr", "cis_verification"]),
     ("employees", &["annual_salary", "hourly_wage", "tax_code", "tax_reference", "date_of_birth", "gender", "address", "postcode", "student_loan_plan", "postgraduate_loan"]),
-    ("time_entries", &["pay_line_id"]),
+    ("time_entries", &["pay_line_id", "wage_run_id"]),
     ("holiday_requests", &["pay_line_id"]),
     ("automation_schedules", &["data_export_id", "email_to"]),
 ];

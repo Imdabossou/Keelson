@@ -228,6 +228,7 @@ Figures come from official sources, and match hand-worked examples, but **this i
 - Auto-enrolment assesses by age and pay, using 22 to 65, on the salary rather than each pay period. Letters are a plain starting point: The Pensions Regulator sets what they must say. Opt-out refunds go through the next pay run, and do not check when the scheme itself was told.
 - Retention takes its share of the total including VAT, and the VAT is reported when the invoice is released. HMRC's rules on when VAT falls due on retentions may mean it should wait. Check this before using it for construction work.
 - A customer return of a FIFO or serial item comes back at what the last matching shipment left at. Lots and serials do not carry their own cost.
+- Time released on a project charges the job at the employee's cost rate and is set down as wages owed. The pay run covering that time clears it, so the same labour is not an expense twice, and a cost rate above actual pay shows as lower wages, not as a balance left owing. Time from before someone's first pay run here stays owed until a journal clears it.
 - Apprenticeship Levy is 0.5% of pay on any letter but X, less the allowance by tax month, from GOV.UK. It does not leave out under-16s, and connected companies must share the allowance by hand under Settings.
 
 ## Known gaps

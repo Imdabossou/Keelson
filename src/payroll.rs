@@ -428,6 +428,40 @@ async fn average_hourly(c: &mut PgConnection, employee: Uuid, date: NaiveDate, p
     Ok((hours > Decimal::ZERO).then(|| r.get::<Decimal, _>("pay") / hours))
 }
 
+/// Marks the project time this run pays for and returns what it cost the jobs. It takes each person's time up to the
+/// end of the period, back to the start of their first pay run here: time from before payroll was run here was paid
+/// some other way, and is left for the company to clear.
+async fn clear_project_time(c: &mut PgConnection, run: Uuid, to: NaiveDate) -> Result<Decimal> {
+    let rows = sqlx::query(
+        "select l.employee_id, r.pay_date, r.periods_per_year, r.period_start, r.period_end from pay_run_lines l join pay_runs r on r.id = l.run_id
+         where l.employee_id in (select employee_id from pay_run_lines where run_id = $1) and (r.id = $1 or r.status in ('released','paid'))",
+    )
+    .bind(run)
+    .fetch_all(&mut *c)
+    .await?;
+    let mut first: HashMap<Uuid, NaiveDate> = HashMap::new();
+    for r in &rows {
+        let (start, _) = period_dates(r.get("pay_date"), r.get("periods_per_year"), r.get("period_start"), r.get("period_end"));
+        first.entry(r.get("employee_id")).and_modify(|d| *d = (*d).min(start)).or_insert(start);
+    }
+    let mut total = Decimal::ZERO;
+    for (employee, from) in first {
+        let cost: Decimal = sqlx::query_scalar(
+            "with done as (update time_entries set wage_run_id = $1 where employee_id = $2 and status in ('released','billed') and wage_run_id is null
+                             and journal_id is not null and date >= $3 and date <= $4 returning cost_amount)
+             select coalesce(sum(cost_amount), 0)::numeric from done",
+        )
+        .bind(run)
+        .bind(employee)
+        .bind(from)
+        .bind(to)
+        .fetch_one(&mut *c)
+        .await?;
+        total += cost;
+    }
+    Ok(total)
+}
+
 /// Posts the run: wages and employer costs as expense; net pay and each tax as owed.
 pub async fn release(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
     calculate(c, ctx, id).await?;
@@ -453,7 +487,14 @@ pub async fn release(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
     .await?;
     let wages = gl::default_account(c, "wages").await?;
     let net_pay = gl::default_account(c, "net_pay").await?;
-    let mut lines = vec![Line::new(wages, h.get("gross")).desc(format!("Gross pay {number}")), Line::new(net_pay, -h.get::<Decimal, _>("net")).desc(format!("Net pay {number}"))];
+    // Time on projects has already cost the job and been set down as wages owed. This run is what pays for it, so
+    // that much clears what is owed and only the rest is a new expense: the same labour is never counted twice.
+    let on_jobs = clear_project_time(c, id, to).await?;
+    let gross: Decimal = h.get("gross");
+    let mut lines = vec![Line::new(wages, gross - on_jobs).desc(format!("Gross pay {number}")), Line::new(net_pay, -h.get::<Decimal, _>("net")).desc(format!("Net pay {number}"))];
+    if !on_jobs.is_zero() {
+        lines.push(Line::new(gl::default_account(c, "labor_accrual").await?, on_jobs).desc(format!("Time on projects paid by {number}")));
+    }
     let by_rate = sqlx::query(
         "select r.name, r.paid_by, r.expense_account_id, r.liability_account_id, sum(a.amount) as amount
          from pay_run_amounts a join pay_run_lines l on l.id = a.line_id join payroll_rates r on r.id = a.rate_id
