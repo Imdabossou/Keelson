@@ -145,7 +145,7 @@ fn qty_with_unit(qty: Decimal, uom: Option<String>) -> String {
 /// Everything one document says, already in the words and figures it prints: the same as the standard page shows.
 /// One for each person paid in a run, with the same figures as the standard payslip.
 async fn payslips(c: &mut PgConnection, tenant: Uuid, run: Uuid) -> Result<Vec<Data>> {
-    let r = sqlx::query("select number, pay_date, period_no, status, app_base_dp() as dp from pay_runs where id = $1").bind(run).fetch_optional(&mut *c).await?.ok_or(AppError::NotFound)?;
+    let r = sqlx::query("select number, pay_date, period_no, status, (select app_base_dp()) as dp from pay_runs where id = $1").bind(run).fetch_optional(&mut *c).await?.ok_or(AppError::NotFound)?;
     if r.get::<String, _>("status") == "draft" {
         return rule("Release the pay run first.");
     }
@@ -300,7 +300,7 @@ async fn data(c: &mut PgConnection, tenant: Uuid, doc: &str, of: Of) -> Result<V
         rows = p.lines.iter().map(|l| json!({"c0": l[0], "c1": l[1], "c2": l[2], "c3": l[3], "c4": l[4], "c5": l[5]})).collect();
     } else if doc == "statement" {
         let Of::Statement { party, from, to } = of else { return Err(AppError::NotFound) };
-        let p = sqlx::query("select b.code, b.name, b.address, t.base_currency, app_base_dp() as dp from business_accounts b join tenants t on t.id = b.tenant_id where b.id = $1 and b.is_customer").bind(party).fetch_optional(&mut *c).await?.ok_or(AppError::NotFound)?;
+        let p = sqlx::query("select b.code, b.name, b.address, t.base_currency, (select app_base_dp()) as dp from business_accounts b join tenants t on t.id = b.tenant_id where b.id = $1 and b.is_customer").bind(party).fetch_optional(&mut *c).await?.ok_or(AppError::NotFound)?;
         let dp = p.get::<i32, _>("dp") as u32;
         let mut q = std::collections::HashMap::new();
         q.insert("party_id".to_string(), party.to_string());
@@ -334,7 +334,7 @@ async fn data(c: &mut PgConnection, tenant: Uuid, doc: &str, of: Of) -> Result<V
         put("co.bank_details", brand.bank_details.clone().unwrap_or_default());
     } else if doc == "reminder_letter" {
         let h = sqlx::query(
-            "select d.number, d.date, d.party_id, d.total_overdue, b.name, b.address, v.subject, v.body, t.base_currency, app_base_dp() as dp
+            "select d.number, d.date, d.party_id, d.total_overdue, b.name, b.address, v.subject, v.body, t.base_currency, (select app_base_dp()) as dp
              from dunning_letters d join business_accounts b on b.id = d.party_id join tenants t on t.id = d.tenant_id left join dunning_levels v on v.level = d.level where d.id = $1",
         )
         .bind(id)
