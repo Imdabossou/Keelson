@@ -195,9 +195,15 @@ pub struct Move {
 pub async fn move_stock(ctx: Ctx, State(st): State<AppState>, Json(b): Json<Move>) -> Result<Json<Value>> {
     ctx.need("inventory.post")?;
     let mut tx = ctx.begin(&st).await?;
-    let c: &mut PgConnection = &mut tx;
+    let done = move_between(&mut tx, &ctx, &b).await?;
+    tx.commit().await?;
+    Ok(Json(done))
+}
+
+/// The move itself, in the caller's transaction.
+pub async fn move_between(c: &mut PgConnection, ctx: &Ctx, b: &Move) -> Result<Value> {
     if seen(c, b.scan_id).await? {
-        return Ok(Json(json!({"duplicate": true})));
+        return Ok(json!({"duplicate": true}));
     }
     let s = sqlx::query("select item_id, warehouse_id, bin, lot, qty, expires_on from stock_locations where id = $1 for update").bind(b.location_id).fetch_optional(&mut *c).await?.ok_or(AppError::NotFound)?;
     let (item, wh, from, lot, have): (Uuid, Uuid, String, String, Decimal) = (s.get("item_id"), s.get("warehouse_id"), s.get("bin"), s.get("lot"), s.get("qty"));
@@ -220,7 +226,6 @@ pub async fn move_stock(ctx: Ctx, State(st): State<AppState>, Json(b): Json<Move
     sqlx::query("update stock_locations set qty = qty - $2 where id = $1").bind(b.location_id).bind(qty).execute(&mut *c).await?;
     sqlx::query("insert into stock_locations (item_id, warehouse_id, bin, lot, qty, expires_on) values ($1,$2,$3,$4,$5,$6) on conflict (tenant_id, item_id, warehouse_id, bin, lot) do update set qty = stock_locations.qty + $5").bind(item).bind(wh).bind(to).bind(&lot).bind(qty).bind(s.get::<Option<chrono::NaiveDate>, _>("expires_on")).execute(&mut *c).await?;
     sqlx::query("insert into bin_moves (item_id, warehouse_id, from_bin, to_bin, lot, qty, moved_by) values ($1,$2,$3,$4,$5,$6,$7)").bind(item).bind(wh).bind(&from).bind(to).bind(&lot).bind(qty).bind(&ctx.user_name).execute(&mut *c).await?;
-    gl::audit(c, &ctx, "stock_locations", Some(b.location_id), "moved", None, Some(&json!({"to": to, "qty": qty}))).await?;
-    tx.commit().await?;
-    Ok(Json(json!({"moved": qty, "to": to})))
+    gl::audit(c, ctx, "stock_locations", Some(b.location_id), "moved", None, Some(&json!({"to": to, "qty": qty}))).await?;
+    Ok(json!({"moved": qty, "to": to}))
 }

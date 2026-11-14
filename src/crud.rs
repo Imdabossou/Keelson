@@ -1193,6 +1193,16 @@ pub async fn import_text(ctx: &Ctx, st: &AppState, r: &'static Res, body: String
             };
             m.insert(fld.name.to_string(), v);
         }
+        // A file is the form in bulk, so a row that says nothing about tax takes the company's usual tax, as the form
+        // would show it. Without it, a line with no item to an imported customer would carry no VAT at all.
+        for fld in r.fields.iter().filter(|f| f.default == Some("company_tax") && !f.readonly) {
+            if !m.contains_key(fld.name) {
+                let usual: Option<Uuid> = sqlx::query_scalar("select default_tax_code_id from tenants where id = app_tenant()").fetch_one(&mut *tx).await?;
+                if let Some(code) = usual {
+                    m.insert(fld.name.to_string(), json!(code));
+                }
+            }
+        }
         let custom: Map<String, Value> = rec.iter().zip(custom_cols.iter()).filter_map(|(cell, c)| c.as_ref().filter(|_| !cell.is_empty()).map(|c| (c.clone(), json!(cell)))).collect();
         if !custom.is_empty() {
             m.insert("custom".into(), Value::Object(custom));

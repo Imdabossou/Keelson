@@ -89,11 +89,15 @@ cp .env.example .env     # then change the two passwords
 docker compose up -d --build
 ```
 
-Open <http://localhost:8080> and start a free trial. For a company already filled with a year of history:
+Open <http://localhost:8080> and start a free trial. For a company already filled with a year of history, and
+something on every screen to try, from budgets and bank statements to a till, a pick wave and a VAT return:
 
 ```sh
 docker compose exec app keelson seed-demo you@example.com 'choose-a-password'
 ```
+
+A demo company made by an older version can be topped up with whatever its screens are missing, leaving everything
+already there alone: `keelson demo-fill <company id>`, with the id from `keelson tenants`.
 
 `.env.example` keeps cookies usable over plain `http://localhost`. On a real address, serve it over HTTPS,
 set `SECURE_COOKIES=true`, and set `PUBLIC_ORIGIN` to that address.

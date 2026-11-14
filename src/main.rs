@@ -19,7 +19,7 @@ async fn main() -> Result<()> {
             let email = args.get(1).context("usage: keelson seed-demo <email> <password>")?;
             let password = args.get(2).context("usage: keelson seed-demo <email> <password>")?;
             let state = state(cfg).await?;
-            demo::seed(&state, email, password).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            demo::seed(&state, email, password).await.map_err(|e| anyhow::anyhow!("{}", keelson::demo_more::detail(&e)))?;
             println!("Demo company created. Sign in as {email}.");
         }
         // Operator commands. They run as the database owner, across all companies.
@@ -52,6 +52,25 @@ async fn main() -> Result<()> {
                 bail!("no company with id {id}");
             }
             println!("Company is now {status}.");
+        }
+        // Sample records on every screen of a company that has the demo year, leaving anything already there alone.
+        "demo-fill" => {
+            let id: uuid::Uuid = args.get(1).context("usage: keelson demo-fill <company id>").and_then(|s| s.parse().context("that is not a company id"))?;
+            let pool = owner_pool(&cfg).await?;
+            let admin: Option<(uuid::Uuid, String)> = sqlx::query_as(
+                "select u.id, u.name from memberships m join users u on u.id = m.user_id join roles r on r.id = m.role_id and r.tenant_id = m.tenant_id
+                 where m.tenant_id = $1 and m.active and r.name = 'Administrator' order by m.created_at limit 1",
+            )
+            .bind(id)
+            .fetch_optional(&pool)
+            .await?;
+            let (user, name) = admin.context("no active administrator in that company")?;
+            let state = state(cfg).await?;
+            let problems = keelson::demo_more::fill(&state, id, user, &name).await.map_err(|e| anyhow::anyhow!("{}", keelson::demo_more::detail(&e)))?;
+            for p in &problems {
+                println!("skipped {p}");
+            }
+            println!("Filled what was empty; {} part(s) skipped.", problems.len());
         }
         "set-password" => {
             let email = args.get(1).context("usage: keelson set-password <email>, with the new password in NEW_PASSWORD")?;
@@ -124,7 +143,7 @@ async fn main() -> Result<()> {
             tracing::info!("listening on {bind}");
             axum::serve(listener, app).with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; }).await?;
         }
-        other => bail!("unknown command '{other}'. Commands: serve, migrate, seed-demo, tenants, set-plan, suspend, unsuspend, set-password"),
+        other => bail!("unknown command '{other}'. Commands: serve, migrate, seed-demo, demo-fill, tenants, set-plan, suspend, unsuspend, set-password"),
     }
     Ok(())
 }
