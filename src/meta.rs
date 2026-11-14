@@ -373,6 +373,7 @@ fn invoice(side: &'static str) -> Res {
             vec![]
         },
         computed: vec![("retained", "(select coalesce(sum(a.amount), 0) from invoice_adjustments a where a.invoice_id = t.id and a.kind = 'retention')")],
+        hidden: vec!["cash_vat_closed"],
         ..base(name, title, singular, module, "invoices", "number", "date desc, number desc")
     })
 }

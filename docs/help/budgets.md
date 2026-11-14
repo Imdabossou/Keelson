@@ -1,5 +1,5 @@
 # Budgets
-pages: r:budgets report:budget_vs_actual r:project_budgets report:income_statement page:settings
+pages: r:budgets report:budget_vs_actual ~r:project_budgets ~report:income_statement ~page:settings
 
 A budget is for one income or expense account and one financial year, named by the year it starts in: with a year starting in April, 2026 is April 2026 to March 2027. Set when the year starts in Settings.
 Spread evenly divides the amount for the year into twelve equal months, the last month taking any pennies. Choose By month to enter each month yourself; the amount for the year is then what the months add up to. If the budget's year or the company's year start changes, the months move to match when the budget is next saved, keeping their amounts in order.

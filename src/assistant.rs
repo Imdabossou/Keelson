@@ -36,6 +36,8 @@ pub struct Article {
     pub key: &'static str,
     pub title: String,
     pub pages: Vec<String>,
+    /// Pages the guide only mentions, marked `~` in its pages line. Help beside a page shows a guide about it first.
+    pub mentioned: Vec<String>,
     pub body: String,
     words: Vec<String>,
 }
@@ -89,10 +91,12 @@ static ARTICLES: LazyLock<Vec<Article>> = LazyLock::new(|| {
         .map(|(key, text)| {
             let mut lines = text.lines();
             let title = lines.next().unwrap_or("").trim_start_matches("# ").to_string();
-            let pages = lines.next().unwrap_or("").trim_start_matches("pages:").split_whitespace().map(str::to_string).collect();
+            let listed: Vec<&str> = lines.next().unwrap_or("").trim_start_matches("pages:").split_whitespace().collect();
+            let pages = listed.iter().map(|p| p.trim_start_matches('~').to_string()).collect();
+            let mentioned = listed.iter().filter_map(|p| p.strip_prefix('~')).map(str::to_string).collect();
             let body = lines.collect::<Vec<_>>().join("\n").trim().to_string();
             let words = tokens(&format!("{title} {title} {body}"));
-            Article { key, title, pages, body, words }
+            Article { key, title, pages, mentioned, body, words }
         })
         .collect()
 });
@@ -103,7 +107,9 @@ macro_rules! help {
 const HELP: &[(&str, &str)] = help!(
     "getting-started", "selling", "quotes", "buying", "paying-vendors", "getting-paid", "bank", "vat", "month-end", "stock", "payroll",
     "people-and-access", "reports-and-exports", "companies-and-look", "reading-bills", "expenses-and-approvals", "projects-and-service", "customers-and-crm", "making-things",
-    "fixed-assets", "service-contracts", "tills", "web-shops-and-edi", "budgets", "printing", "custom-fields-and-workflows"
+    "fixed-assets", "service-contracts", "tills", "web-shops-and-edi", "budgets", "printing", "custom-fields-and-workflows",
+    "ledger-setup", "prices-and-classes", "returns-and-blanket-orders", "warehouse-work", "construction", "field-service", "employees-and-holidays",
+    "estimates-and-engineering", "running-the-system"
 );
 
 fn stem(w: &str) -> String {
@@ -207,6 +213,26 @@ pub(crate) fn rank<'a, T>(items: &'a [T], words_of: impl Fn(&T) -> &[String], qu
         .collect();
     scored.sort_by(|a, b| b.0.total_cmp(&a.0));
     scored
+}
+
+/// The guides, to read in the app. Each keeps only the pages this person can open, and a guide with none of those
+/// is left out, so help matches their menu. Needs no assistant: the guides are written by hand.
+pub async fn guides(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>> {
+    if ctx.party_id.is_some() {
+        return Err(AppError::Forbidden("Help is for staff.".into()));
+    }
+    let mut tx = ctx.begin(&st).await?;
+    let hidden: Vec<String> = sqlx::query_scalar("select hidden_modules from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    let cat = catalogue(&|p| ctx.can(p), &|r| ctx.can_res(r, "read"), &|r| ctx.can_report(r.name, r.module), &hidden);
+    let out: Vec<Value> = ARTICLES
+        .iter()
+        .filter_map(|a| {
+            let pages: Vec<Value> = a.pages.iter().filter_map(|p| cat.iter().find(|e| &e.id == p)).map(|e| json!({"id": e.id, "href": e.href, "title": e.title, "area": e.area, "mention": a.mentioned.contains(&e.id)})).collect();
+            (!pages.is_empty()).then(|| json!({"key": a.key, "title": a.title, "body": a.body, "pages": pages}))
+        })
+        .collect();
+    Ok(Json(json!({"guides": out})))
 }
 
 /// What the model is shown: the best matching places, the screen they're on, and the articles that fit.
@@ -718,6 +744,13 @@ mod tests {
             let name = file.trim_end_matches(".gguf");
             assert!(presets.contains(&format!("[{name}]")) && presets.contains(&format!("model = /models/{file}")), "{file} is missing from deploy/ai-models.ini");
         }
+    }
+
+    #[test]
+    fn every_page_in_the_menu_has_a_guide() {
+        let covered: HashSet<&str> = ARTICLES.iter().flat_map(|a| a.pages.iter().map(String::as_str)).collect();
+        let missing: Vec<String> = catalogue(&|_| true, &|_| true, &|_| true, &[]).into_iter().map(|e| e.id).filter(|id| !covered.contains(id.as_str())).collect();
+        assert!(missing.is_empty(), "{} pages have no guide: {}", missing.len(), missing.join(" "));
     }
 
     #[test]

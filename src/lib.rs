@@ -111,6 +111,7 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/motion", axum::routing::put(auth::motion))
         .route("/read/{res}", post(reader::read_bill))
         .route("/assistant", post(assistant::answer))
+        .route("/help", get(assistant::guides))
         .route("/admin/assistant", get(assistant::status).put(assistant::switch))
         .route("/admin/assistant/download", post(assistant::download))
         .route("/admin/assistant/choose", post(assistant::choose))
