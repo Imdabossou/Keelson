@@ -996,12 +996,12 @@ pub async fn run_saved(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid
     Ok(Json(out))
 }
 
-async fn saved_table(ctx: &Ctx, st: &AppState, id: Uuid, q: &HashMap<String, String>) -> Result<(crate::scenarios::Table, String, Value)> {
+async fn saved_table(ctx: &Ctx, st: &AppState, id: Uuid, q: &HashMap<String, String>) -> Result<(crate::data_io::Table, String, Value)> {
     let mut tx = ctx.begin(st).await?;
     let (def, name) = saved(&mut tx, ctx, id).await?;
     let out = execute(&mut tx, ctx, &with_answers(def, q)).await?;
     tx.commit().await?;
-    let table = crate::scenarios::Table {
+    let table = crate::data_io::Table {
         columns: out["columns"].as_array().into_iter().flatten().map(|c| (c["key"].as_str().unwrap_or("").to_string(), c["label"].as_str().unwrap_or("").to_string(), c["kind"].as_str().unwrap_or("text").to_string())).collect(),
         rows: out["rows"].as_array().cloned().unwrap_or_default(),
     };
@@ -1015,12 +1015,12 @@ fn attachment(name: &str, ext: &str, media: &str, bytes: Vec<u8>) -> Response {
 
 pub async fn export_saved(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>, Query(q): Query<HashMap<String, String>>) -> Result<Response> {
     let (table, name, _) = saved_table(&ctx, &st, id, &q).await?;
-    Ok(attachment(&name, "csv", "text/csv; charset=utf-8", crate::scenarios::to_csv(&table)?))
+    Ok(attachment(&name, "csv", "text/csv; charset=utf-8", crate::data_io::to_csv(&table)?))
 }
 
 pub async fn export_saved_xlsx(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>, Query(q): Query<HashMap<String, String>>) -> Result<Response> {
     let (table, name, _) = saved_table(&ctx, &st, id, &q).await?;
-    Ok(attachment(&name, "xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", crate::scenarios::to_xlsx(&table)?))
+    Ok(attachment(&name, "xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", crate::data_io::to_xlsx(&table)?))
 }
 
 /// A report on its own designed page. The rows are the ones the report gave this person, and nothing else is read.
@@ -1046,7 +1046,7 @@ pub async fn export_saved_pdf(ctx: Ctx, State(st): State<AppState>, Path(id): Pa
     let bytes = match def.layout.as_ref().filter(|_| def.pivot.is_none()) {
         Some(l) => designed_pdf(&mut tx, &ctx, &def, l, &out, &title).await?,
         None => {
-            let table = crate::scenarios::Table {
+            let table = crate::data_io::Table {
                 columns: out["columns"].as_array().into_iter().flatten().map(|c| (c["key"].as_str().unwrap_or("").to_string(), c["label"].as_str().unwrap_or("").to_string(), c["kind"].as_str().unwrap_or("text").to_string())).collect(),
                 rows: out["rows"].as_array().cloned().unwrap_or_default(),
             };

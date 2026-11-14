@@ -134,15 +134,15 @@ pub async fn run(ctx: Ctx, State(st): State<AppState>, Path((name, id, action)):
             _ => {}
         }
     }
-    if r.name == "export_scenarios" {
+    if r.name == "data_exports" {
         match action.as_str() {
-            "run" => return Ok(Json(json!({"message": crate::scenarios::run_export(&ctx, &st, id).await?}))),
-            "set_export_secret" => return crate::scenarios::set_export_secret(&ctx, &st, id, params.get("secret").and_then(Value::as_str).unwrap_or("")).await,
+            "run" => return Ok(Json(json!({"message": crate::data_io::run_export(&ctx, &st, id).await?}))),
+            "set_export_secret" => return crate::data_io::set_export_secret(&ctx, &st, id, params.get("secret").and_then(Value::as_str).unwrap_or("")).await,
             _ => {}
         }
     }
-    if r.name == "import_scenarios" && action == "run" {
-        return Ok(Json(json!({"message": crate::scenarios::run_import(&ctx, &st, id, params.get("csv").and_then(Value::as_str).unwrap_or("")).await?})));
+    if r.name == "data_imports" && action == "run" {
+        return Ok(Json(json!({"message": crate::data_io::run_import(&ctx, &st, id, params.get("csv").and_then(Value::as_str).unwrap_or("")).await?})));
     }
     if action == "submit_fps" {
         return Ok(Json(crate::rti::submit(&ctx, &st, "fps", Some(id), None).await?));

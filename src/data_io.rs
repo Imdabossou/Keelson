@@ -121,10 +121,10 @@ fn file_name(name: &str, ext: &str) -> String {
     format!("{}-{}.{ext}", clean.trim_matches('-'), Utc::now().format("%Y%m%d-%H%M%S"))
 }
 
-/// Runs one scenario through to where it goes.
+/// Runs one export through to where it goes.
 pub async fn run_export(ctx: &Ctx, st: &AppState, id: Uuid) -> Result<String> {
     let mut tx = ctx.begin(st).await?;
-    let e = sqlx::query("select * from export_scenarios where id = $1").bind(id).fetch_optional(&mut *tx).await?.ok_or(AppError::NotFound)?;
+    let e = sqlx::query("select * from data_exports where id = $1").bind(id).fetch_optional(&mut *tx).await?.ok_or(AppError::NotFound)?;
     let table = gather(&mut tx, ctx, e.get("source_kind"), e.get::<Option<String>, _>("source").as_deref(), e.get("saved_report_id")).await?;
     tx.commit().await?;
     let (bytes, ext, media) = encode(&table, e.get("format"))?;
@@ -134,10 +134,10 @@ pub async fn run_export(ctx: &Ctx, st: &AppState, id: Uuid) -> Result<String> {
     let outcome: std::result::Result<String, String> = match e.get::<String, _>("destination").as_str() {
         "email" => match e.get::<Option<String>, _>("email_to").filter(|t| t.contains('@')) {
             Some(to) => crate::mailbox::send(st, ctx.tenant_id, "reports", &to, &format!("{name}: {rows} rows"), format!("{name} is attached.\n"), Some((file.clone(), bytes))).await.map(|_| format!("Emailed {rows} rows to {to}.")).map_err(|_| "The mail server did not accept this.".to_string()),
-            None => Err("This scenario has no email address.".to_string()),
+            None => Err("This export has no email address.".to_string()),
         },
         "sftp" => {
-            let secret = e.get::<Option<String>, _>("secret_enc").ok_or("This scenario has no saved password or key.".to_string());
+            let secret = e.get::<Option<String>, _>("secret_enc").ok_or("This export has no saved password or key.".to_string());
             match secret.and_then(|enc| st.vault.decrypt(&enc).map_err(|_| "The saved password cannot be read.".to_string())) {
                 Ok(secret) => {
                     let target = edi_transport::SftpTarget { host: e.get::<Option<String>, _>("sftp_host").unwrap_or_default(), port: e.get::<i32, _>("sftp_port") as u16, user: e.get::<Option<String>, _>("sftp_user").unwrap_or_default(), pin: e.get("sftp_host_key"), secret };
@@ -157,7 +157,7 @@ pub async fn run_export(ctx: &Ctx, st: &AppState, id: Uuid) -> Result<String> {
         Ok(m) => ("ok", m.clone()),
         Err(m) => ("failed", m.clone()),
     };
-    sqlx::query("update export_scenarios set last_run_at = now(), last_status = $2, last_message = $3 where id = $1").bind(id).bind(status).bind(&message).execute(&mut *tx).await?;
+    sqlx::query("update data_exports set last_run_at = now(), last_status = $2, last_message = $3 where id = $1").bind(id).bind(status).bind(&message).execute(&mut *tx).await?;
     crate::system::record_job(&mut tx, "export", &name, outcome.clone()).await?;
     tx.commit().await?;
     outcome.map_err(AppError::Rule)
@@ -166,7 +166,7 @@ pub async fn run_export(ctx: &Ctx, st: &AppState, id: Uuid) -> Result<String> {
 pub async fn download(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>) -> Result<Response> {
     ctx.need("admin.read")?;
     let mut tx = ctx.begin(&st).await?;
-    let e = sqlx::query("select name, source_kind, source, saved_report_id, format from export_scenarios where id = $1").bind(id).fetch_optional(&mut *tx).await?.ok_or(AppError::NotFound)?;
+    let e = sqlx::query("select name, source_kind, source, saved_report_id, format from data_exports where id = $1").bind(id).fetch_optional(&mut *tx).await?.ok_or(AppError::NotFound)?;
     let table = gather(&mut tx, &ctx, e.get("source_kind"), e.get::<Option<String>, _>("source").as_deref(), e.get("saved_report_id")).await?;
     tx.commit().await?;
     let (bytes, ext, media) = encode(&table, e.get("format"))?;
@@ -177,8 +177,8 @@ pub async fn download(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>
 /// Turns someone else's file into the columns a screen's import expects: their column under our field, or a fixed value.
 pub async fn run_import(ctx: &Ctx, st: &AppState, id: Uuid, text: &str) -> Result<String> {
     let mut tx = ctx.begin(st).await?;
-    let s = sqlx::query("select name, resource from import_scenarios where id = $1").bind(id).fetch_optional(&mut *tx).await?.ok_or(AppError::NotFound)?;
-    let lines = sqlx::query("select field, source_column, constant from import_mappings where scenario_id = $1 order by line_no").bind(id).fetch_all(&mut *tx).await?;
+    let s = sqlx::query("select name, resource from data_imports where id = $1").bind(id).fetch_optional(&mut *tx).await?.ok_or(AppError::NotFound)?;
+    let lines = sqlx::query("select field, source_column, constant from import_mappings where import_id = $1 order by line_no").bind(id).fetch_all(&mut *tx).await?;
     tx.commit().await?;
     if lines.is_empty() {
         return rule("Add the column mapping first.");
@@ -232,7 +232,7 @@ async fn run_schedule(ctx: &Ctx, st: &AppState, row: &sqlx::postgres::PgRow) -> 
     let name: String = row.get("name");
     match row.get::<String, _>("what").as_str() {
         "export" => {
-            let id: Option<Uuid> = row.get("export_scenario_id");
+            let id: Option<Uuid> = row.get("data_export_id");
             let id = id.ok_or("Choose the export to run.")?;
             run_export(ctx, st, id).await.map_err(|e| e.to_string())
         }
@@ -309,11 +309,11 @@ pub async fn set_export_secret(ctx: &Ctx, st: &AppState, id: Uuid, secret: &str)
     }
     let enc = st.vault.encrypt(secret)?;
     let mut tx = ctx.begin(st).await?;
-    let done = sqlx::query("update export_scenarios set secret_enc = $2, version = version + 1 where id = $1").bind(id).bind(enc).execute(&mut *tx).await?;
+    let done = sqlx::query("update data_exports set secret_enc = $2, version = version + 1 where id = $1").bind(id).bind(enc).execute(&mut *tx).await?;
     if done.rows_affected() == 0 {
         return Err(AppError::NotFound);
     }
-    crate::gl::audit(&mut tx, ctx, "export_scenarios", Some(id), "set secret", None, None).await?;
+    crate::gl::audit(&mut tx, ctx, "data_exports", Some(id), "set secret", None, None).await?;
     tx.commit().await?;
     Ok(Json(json!({"message": "Saved."})))
 }

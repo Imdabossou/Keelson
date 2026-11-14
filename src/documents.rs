@@ -445,7 +445,7 @@ pub async fn pension_letter(c: &mut PgConnection, tenant: Uuid, id: Uuid) -> Res
 }
 
 /// Any report as a printed page, in the company's letterhead. Columns share the width, and text wraps inside its own.
-pub async fn report_pdf(c: &mut PgConnection, tenant: Uuid, title: &str, period: Option<String>, t: &crate::scenarios::Table) -> Result<Vec<u8>> {
+pub async fn report_pdf(c: &mut PgConnection, tenant: Uuid, title: &str, period: Option<String>, t: &crate::data_io::Table) -> Result<Vec<u8>> {
     let brand = branding(c, tenant).await?;
     let today = chrono::Local::now().date_naive();
     // What period a report covers is the first thing anyone asks of it.

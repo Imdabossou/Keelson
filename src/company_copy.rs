@@ -34,7 +34,7 @@ pub const COPIED: &[&str] = &[
     "daily_reports", "dashboard_layouts", "dashboards", "deferral_entries", "deferrals", "demand_forecasts", "depreciation_entries", "disassemblies", "document_layouts",
     "dunning_letters", "dunning_levels", "email_templates", "employee_skills", "employees", "engineering_change_lines", "engineering_changes",
     "equipment", "exchange_rates", "expense_claim_lines", "expense_claims", "fiscal_periods", "fx_revaluation_lines", "fx_revaluations",
-    "holiday_requests", "import_mappings", "import_scenarios", "invoice_adjustments", "invoice_interest", "invoice_lines", "invoice_tax_lines",
+    "holiday_requests", "import_mappings", "data_imports", "invoice_adjustments", "invoice_interest", "invoice_lines", "invoice_tax_lines",
     "invoices", "item_classes", "item_substitutes", "item_uoms", "items", "journal_lines", "journals",
     "kb_articles", "kit_components", "landed_costs", "leads", "ledger_adjustment_lines", "ledger_adjustments", "ledgers",
     "machine_events", "machines", "maintenance_plans", "mfg_estimate_lines", "mfg_estimates", "minimum_wages", "non_working_days", "notes",
@@ -58,7 +58,7 @@ pub const LEFT_OUT: &[&str] = &[
     "scim_settings", "scim_groups", "scim_group_members", "scim_role_maps",
     "domain_claims", "ldap_configs", "ldap_role_maps",
     "api_tokens", "approval_delegates", "attachments", "audit_log", "branch_access", "custom_themes", "edi_messages",
-    "edi_partners", "email_log", "email_routes", "export_scenarios", "holiday_adjustments", "intercompany_links", "invites",
+    "edi_partners", "email_log", "email_routes", "data_exports", "holiday_adjustments", "intercompany_links", "invites",
     "job_runs", "mailboxes", "memberships", "online_payment_settings", "online_payments", "pay_run_amounts", "pay_run_lines",
     "pay_run_statutory", "pay_runs", "pension_letters", "print_agents", "print_jobs", "print_rules", "printers",
     "rti_submissions", "shop_connections", "shop_fulfilments", "shop_orders", "sso_configs", "sso_identities", "statutory_absences",
@@ -73,7 +73,7 @@ pub const BLANKED: &[(&str, &[&str])] = &[
     ("employees", &["annual_salary", "hourly_wage", "tax_code", "tax_reference", "date_of_birth", "gender", "address", "postcode", "student_loan_plan", "postgraduate_loan"]),
     ("time_entries", &["pay_line_id"]),
     ("holiday_requests", &["pay_line_id"]),
-    ("automation_schedules", &["export_scenario_id", "email_to"]),
+    ("automation_schedules", &["data_export_id", "email_to"]),
 ];
 
 /// Copied from the company itself. Everything else about it, billing, filing logins, bank details on documents and

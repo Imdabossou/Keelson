@@ -1476,7 +1476,7 @@ fn all() -> Vec<Res> {
     v.push(Res {
         search: vec!["name"],
         hidden: vec!["secret_enc"],
-        links: vec![Link { label: "Download", path: "/api/export-scenarios/{id}/download", when: vec![""] }],
+        links: vec![Link { label: "Download", path: "/api/data-exports/{id}/download", when: vec![""] }],
         fields: vec![
             text("name", "Name").req().ls(),
             en("source_kind", "From", &["screen", "report", "saved"]).def("saved").ls(),
@@ -1499,21 +1499,21 @@ fn all() -> Vec<Res> {
             act("run", "Run now", &[], "admin.write").primary(),
             act("set_export_secret", "Set password, key or secret", &[], "admin.write").params(vec![long("secret", "Password, private key or signing secret").req()]),
         ],
-        ..base("export_scenarios", "Data exports", "Data export", "admin", "export_scenarios", "name", "name")
+        ..base("data_exports", "Data exports", "Data export", "admin", "data_exports", "name", "name")
     });
     v.push(Res {
         search: vec!["name"],
         fields: vec![text("name", "Name").req().ls(), text("resource", "Screen to import into, like customers").req().ls()],
         lines: Some(Lines {
             table: "import_mappings",
-            fk: "scenario_id",
+            fk: "import_id",
             show_when: None,
             title: "Columns",
             fixed: false,
             fields: vec![text("field", "Our field").req(), text("source_column", "Their column"), text("constant", "Or always this value")],
         }),
         actions: vec![act("run", "Import a file", &[], "admin.write").primary().params(vec![long("csv", "Paste the CSV file").req()])],
-        ..base("import_scenarios", "Data imports", "Data import", "admin", "import_scenarios", "name", "name")
+        ..base("data_imports", "Data imports", "Data import", "admin", "data_imports", "name", "name")
     });
     v.push(Res {
         search: vec!["name"],
@@ -1521,7 +1521,7 @@ fn all() -> Vec<Res> {
         fields: vec![
             text("name", "Name").req().ls(),
             en("what", "Does", &["export", "report_email", "report_alert", "action"]).req().ls(),
-            rf("export_scenario_id", "Export to run", "export_scenarios"),
+            rf("data_export_id", "Export to run", "data_exports"),
             rf("saved_report_id", "Saved report", "custom_reports"),
             text("email_to", "Email to"),
             en("action_key", "Job to run", &["recurring_templates.run_due", "contracts.run_due", "maintenance_plans.run_due", "deferrals.recognize", "assets.depreciate", "fx_revaluations.run", "dunning_letters.run", "production_orders.schedule_plant", "pension_letters.enrol_due", "requisitions.replenish"]),
@@ -3654,7 +3654,7 @@ pub const MAKER_TITLE: &str = "Customise";
 pub const MAKER: &[(&str, &[&str])] = &[
     ("Fields and wording", &["custom_fields", "email_templates"]),
     ("How work flows", &["workflows", "workflow_states", "workflow_transitions", "approval_rules", "automation_rules", "automation_schedules"]),
-    ("Data in and out", &["import_scenarios", "export_scenarios"]),
+    ("Data in and out", &["data_imports", "data_exports"]),
 ];
 
 /// The menu area a screen is found under.
