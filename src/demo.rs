@@ -288,8 +288,9 @@ pub async fn seed(state: &AppState, email: &str, password: &str) -> Result<()> {
         {"kind":"material","item_id":oak,"qty":"14"},{"kind":"material","item_id":oil,"qty":"0.5"},{"kind":"labour","work_center_id":bench,"description":"Build","qty":"9"}]})).await?;
     let _ = shop_job;
     // Budgets for the year.
+    let fy = crate::reports::financial_year_start(c, today).await?.year();
     for (code,amount) in [("4000","620000"),("5000","260000"),("6000","93600"),("6100","38400")] {
-        mk(c,&ctx,"budgets",json!({"account_id":a(code),"year":today.year(),"amount":amount})).await?;
+        mk(c,&ctx,"budgets",json!({"account_id":a(code),"year":fy,"amount":amount})).await?;
     }
     tx.commit().await?;
     Ok(())

@@ -27,7 +27,7 @@ pub const COPIED: &[&str] = &[
     "approval_requests", "approval_rules", "asset_book_classes", "asset_book_entries", "asset_books", "asset_classes", "assets",
     "assignment_rule_people", "assignment_rules", "automation_rules", "automation_schedules", "bank_accounts", "bank_rules", "bank_statement_lines",
     "bank_transfers", "bin_moves", "bins", "blanket_lines", "blanket_orders", "bom_lines", "bom_revisions",
-    "boms", "branches", "budgets", "business_accounts", "campaign_members", "campaigns", "cases",
+    "boms", "branches", "budget_months", "budgets", "business_accounts", "campaign_members", "campaigns", "cases",
     "cash_txns", "commission_entries", "configurator_options", "configurator_rules", "configurators", "contacts", "contract_bill_lines",
     "contract_bills", "contract_lines", "contract_usage", "contracts", "cost_centers", "cost_codes", "credit_refunds",
     "custom_fields", "custom_reports", "custom_values", "customer_classes", "customer_return_lines", "customer_returns", "customer_sites",

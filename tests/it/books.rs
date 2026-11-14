@@ -292,3 +292,63 @@ async fn the_income_statement_compares_with_last_year_or_the_period_before() {
         assert!(bytes.len() > 500, "{kind}");
     }
 }
+
+#[tokio::test]
+async fn budgets_follow_the_financial_year_month_by_month() {
+    let st = state().await;
+    let mut c = company(&st, "GBP").await;
+    c.post("/api/admin/company", json!({"year_start_month":4})).await;
+    let bank = c.lookup_id("accounts", "1000").await;
+    let (sales, rent) = (c.lookup_id("accounts", "4000").await, c.lookup_id("accounts", "6100").await);
+    // Rent, 1200 over the year from April 2026: 100 a month.
+    let rb = c.make("budgets", json!({"account_id":rent,"year":2026,"amount":"1200"})).await;
+    let r = c.read("budgets", &rb).await;
+    assert_eq!(r["spread"], "evenly");
+    // Sales, 1000 at first: 83.33 for eleven months and 83.37 for the last.
+    let sb = c.make("budgets", json!({"account_id":sales,"year":2026,"amount":"1000"})).await;
+    let s = c.read("budgets", &sb).await;
+    let lines = s["lines"].as_array().unwrap().clone();
+    assert_eq!(lines.len(), 12);
+    assert_eq!(lines[0]["month_label"], "April 2026");
+    assert_eq!(lines[11]["month_label"], "March 2027");
+    assert_eq!(num(&lines[0]["amount"]), d("83.33"));
+    assert_eq!(num(&lines[11]["amount"]), d("83.37"));
+    // Then entered by month: 500 in April, 300 in May, nothing else. The year becomes 800.
+    let by_month: Vec<Value> = lines.iter().enumerate().map(|(i, l)| json!({"id": l["id"], "amount": match i { 0 => "500", 1 => "300", _ => "0" }})).collect();
+    let (st_, body) = c.call("PUT", &format!("/api/r/budgets/{sb}"), Some(json!({"spread":"by_month","version":s["version"],"lines":by_month}))).await;
+    assert!(st_.is_success(), "{body}");
+    assert_eq!(num(&c.read("budgets", &sb).await["amount"]), d("800"));
+
+    for (date, acct, amount, income) in [("2026-03-15", &rent, "50", false), ("2026-04-10", &rent, "90", false), ("2026-05-10", &rent, "120", false), ("2026-04-20", &sales, "450", true)] {
+        let lines = if income { json!([{"account_id":bank,"debit":amount},{"account_id":acct,"credit":amount}]) } else { json!([{"account_id":acct,"debit":amount},{"account_id":bank,"credit":amount}]) };
+        let j = c.make("journals", json!({"date":date,"description":"Budget check","lines":lines})).await;
+        c.act("journals", &j, "post", json!({})).await;
+    }
+    let line = |rows: &[Value], code: &str| rows.iter().find(|r| r["code"] == code).map(|r| (num(&r["budget"]), num(&r["actual"]), num(&r["variance"]), num(&r["year_budget"])));
+    // April and May: the March rent belongs to the year before.
+    let two = c.report("budget_vs_actual", "from=2026-04-01&to=2026-05-31").await;
+    assert_eq!(line(&two, "6100"), Some((d("200"), d("210"), d("10"), d("1200"))));
+    assert_eq!(line(&two, "4000"), Some((d("800"), d("450"), d("-350"), d("800"))));
+    // Part way through May, May's budget counts in full.
+    let part = c.report("budget_vs_actual", "from=2026-04-01&to=2026-05-10").await;
+    assert_eq!(line(&part, "6100"), Some((d("200"), d("210"), d("10"), d("1200"))));
+    // The year before has no budgets, so nothing to set against.
+    assert!(c.report("budget_vs_actual", "from=2025-04-01&to=2026-03-31").await.is_empty());
+
+    // Moving a budget to another year moves its months; entered amounts keep their order.
+    let r = c.read("budgets", &rb).await;
+    c.call("PUT", &format!("/api/r/budgets/{rb}"), Some(json!({"year":2027,"version":r["version"]}))).await;
+    assert_eq!(c.read("budgets", &rb).await["lines"][0]["month_label"], "April 2027");
+    let s = c.read("budgets", &sb).await;
+    c.call("PUT", &format!("/api/r/budgets/{sb}"), Some(json!({"year":2027,"version":s["version"]}))).await;
+    let s = c.read("budgets", &sb).await;
+    assert_eq!((s["lines"][0]["month_label"].as_str(), num(&s["lines"][0]["amount"])), (Some("April 2027"), d("500")));
+    // A new year start lines them up again when the budget is next saved.
+    c.post("/api/admin/company", json!({"year_start_month":1})).await;
+    c.call("PUT", &format!("/api/r/budgets/{sb}"), Some(json!({"version":s["version"]}))).await;
+    let s = c.read("budgets", &sb).await;
+    assert_eq!((s["lines"][0]["month_label"].as_str(), num(&s["lines"][0]["amount"])), (Some("January 2027"), d("500")));
+    assert_eq!((s["lines"][1]["month_label"].as_str(), num(&s["lines"][1]["amount"])), (Some("February 2027"), d("300")));
+    assert_eq!(num(&s["amount"]), d("800"));
+    assert_eq!(c.call("POST", "/api/r/budgets", Some(json!({"account_id":rent,"year":1800,"amount":"1"}))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+}

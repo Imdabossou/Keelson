@@ -559,11 +559,25 @@ fn all() -> Vec<Res> {
         collection_actions: vec![act("close_year", "Close a year", &[], "gl.post").confirm("Close every period of this financial year? Nothing can post into it until a period is reopened.").params(vec![date("year_end", "Last day of the year").req()]), act("generate_year", "Generate year", &[], "gl.post").params(vec![int("year", "Calendar year").req()])],
         ..base("fiscal_periods", "Financial periods", "Financial period", "gl", "fiscal_periods", "name", "start_date desc")
     });
-    v.push(master(
-        base("budgets", "Budgets", "Budget", "gl", "budgets", "year::text", "year desc"),
-        &[],
-        vec![rf("account_id", "Account", "accounts").req().ls(), int("year", "Year").req().ls(), money("amount", "Annual amount").req().ls()],
-    ));
+    v.push(Res {
+        importable: true,
+        fields: vec![
+            rf("account_id", "Account", "accounts").req().ls(),
+            int("year", "Financial year starting in").req().def("fy_now").ls(),
+            en("spread", "Spread", &["evenly", "by_month"]).req().def("evenly").ls(),
+            money("amount", "Amount for the year").req().ls(),
+        ],
+        lines: Some(Lines {
+            table: "budget_months",
+            fk: "budget_id",
+            show_when: Some(("spread", "by_month")),
+            title: "Each month, adding up to the year",
+            fixed: true,
+            fields: vec![text("month_label", "Month").ro(), money("amount", "Amount").req()],
+        }),
+        recalc: Some("bud"),
+        ..base("budgets", "Budgets", "Budget", "gl", "budgets", "year::text", "year desc")
+    });
     v.push(master(
         base("branches", "Branches", "Branch", "gl", "branches", "code || ' ' || name", "code"),
         &["code", "name"],
@@ -3617,7 +3631,7 @@ pub static REPORTS: LazyLock<Vec<Report>> = LazyLock::new(|| {
             p.extend(range());
             p
         }),
-        rep("budget_vs_actual", "Budget against actual", "gl", vec![int("year", "Year").req().def("this_year")]),
+        rep("budget_vs_actual", "Budget against actual", "gl", range()),
         rep("tax_summary", "Tax summary", "gl", range()),
         rep("tax_detail", "Tax detail", "gl", range()),
         rep("deferred_schedule", "Deferred amounts by month", "gl", vec![]),
