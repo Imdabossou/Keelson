@@ -685,6 +685,9 @@ fn all() -> Vec<Res> {
             act("finalise", "Finalise", &["draft"], "gl.post").confirm("Lock this return? Its figures can no longer change."),
             act("file", "File with HMRC", &["final"], "gl.post").primary().confirm("Send this return to HMRC? This is a legal declaration and cannot be undone."),
         ],
+        collection_actions: vec![act("leave_cash_accounting", "Leave cash accounting", &[], "gl.post")
+            .confirm("Leave VAT cash accounting? VAT still waiting on unpaid invoices and bills becomes due on the date you give, and the company moves to invoice accounting.")
+            .params(vec![date("date", "VAT still waiting falls due on").req().def("today")])],
         ..base("tax_returns", "Tax returns", "Tax return", "gl", "tax_returns", "number", "to_date desc")
     });
     v.push(Res {

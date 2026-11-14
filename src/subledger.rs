@@ -88,6 +88,22 @@ async fn release_invoice_core(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resu
     }
     let res_name = if h.side == "ar" { "ar_invoices" } else { "ap_bills" };
     crud::recalc(c, meta::find(res_name).expect("defined"), id).await?;
+    let due = match h.due_date {
+        Some(d) => d,
+        None => {
+            let days: Option<i32> = sqlx::query_scalar(
+                "select coalesce((select net_days from payment_terms where id = $2), (select t.net_days from business_accounts b join payment_terms t on t.id = b.terms_id where b.id = $1))",
+            )
+            .bind(h.party_id)
+            .bind(h.terms_id)
+            .fetch_one(&mut *c)
+            .await?;
+            h.date + chrono::Duration::days(days.unwrap_or(0) as i64)
+        }
+    };
+    // Cash accounting is not for an invoice whose payment is not due in full within six months (VAT Notice 731, 2.7).
+    let on_cash_scheme = on_cash_scheme && h.date.checked_add_months(chrono::Months::new(6)).is_some_and(|limit| due <= limit);
+
     let ar = h.side == "ar";
     let credit = h.doc_type == "credit";
     let rate = gl::resolve_rate(c, ctx, &h.currency, h.date, h.rate).await?;
@@ -279,19 +295,6 @@ async fn release_invoice_core(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resu
     lines.push(Line::new(control, -line_sign * total_base).desc(h.number.clone()).party(h.party_id).branch(h.branch_id).txn(&h.currency, -line_sign * total));
 
     let journal = gl::post(c, ctx, Journal { date: h.date, description: format!("{} {}", if ar { "Invoice" } else { "Bill" }, h.number), source: res_name, source_id: Some(id), lines }).await?;
-    let due = match h.due_date {
-        Some(d) => d,
-        None => {
-            let days: Option<i32> = sqlx::query_scalar(
-                "select coalesce((select net_days from payment_terms where id = $2), (select t.net_days from business_accounts b join payment_terms t on t.id = b.terms_id where b.id = $1))",
-            )
-            .bind(h.party_id)
-            .bind(h.terms_id)
-            .fetch_one(&mut *c)
-            .await?;
-            h.date + chrono::Duration::days(days.unwrap_or(0) as i64)
-        }
-    };
     // Early settlement terms, from the document's terms or the party's usual ones.
     let terms = sqlx::query("select discount_days, discount_percent from payment_terms where id = coalesce($1, (select terms_id from business_accounts where id = $2))").bind(h.terms_id).bind(h.party_id).fetch_optional(&mut *c).await?;
     let (discount_date, discount_amount) = match terms.filter(|t| !credit && t.get::<Decimal, _>("discount_percent") > Decimal::ZERO) {
@@ -605,6 +608,15 @@ async fn check_cis_kept_up(c: &mut PgConnection, ctx: &Ctx, bill: Uuid, after: D
 /// undoing and paying again can't drift: only the difference is booked, on the date it happened. VAT on an amount
 /// written off or discounted never becomes due, so it leaves the holding account for wherever the adjustment went.
 pub async fn sync_cash_vat(c: &mut PgConnection, ctx: &Ctx, invoice: Uuid, date: NaiveDate) -> Result<()> {
+    settle_cash_vat(c, ctx, invoice, date, false).await
+}
+
+/// With `whole`, everything not lost is treated as paid: on leaving the scheme, VAT still waiting falls due at once.
+async fn settle_cash_vat(c: &mut PgConnection, ctx: &Ctx, invoice: Uuid, date: NaiveDate, whole: bool) -> Result<()> {
+    let closed: bool = sqlx::query_scalar("select cash_vat_closed from invoices where id = $1").bind(invoice).fetch_one(&mut *c).await?;
+    if closed {
+        return Ok(());
+    }
     let held = sqlx::query("select id, tax_code_id, component, net_base, tax_base, account_id from invoice_tax_lines where invoice_id = $1 and held and source_line is null and kind = 'normal' and tax_base + net_base <> 0 order by date, id").bind(invoice).fetch_all(&mut *c).await?;
     if held.is_empty() {
         return Ok(());
@@ -629,6 +641,7 @@ pub async fn sync_cash_vat(c: &mut PgConnection, ctx: &Ctx, invoice: Uuid, date:
         return Ok(());
     }
     let (paid, lost): (Decimal, Decimal) = (h.get("paid"), h.get("lost"));
+    let paid = if whole { total - lost } else { paid };
     let number: String = h.get("number");
     let pending = pending_vat_account(c, ar).await?;
     // Sales VAT is a credit when it falls due; purchase VAT is a debit.
@@ -688,6 +701,28 @@ pub async fn sync_cash_vat(c: &mut PgConnection, ctx: &Ctx, invoice: Uuid, date:
         gl::post(c, ctx, Journal { date, description: format!("Cash accounting VAT: {number}"), source: "cash_vat", source_id: Some(invoice), lines }).await?;
     }
     Ok(())
+}
+
+/// Leaves VAT cash accounting (VAT Notice 731, 6.4): VAT still waiting on unpaid documents is accounted for on the
+/// date given, the company moves to invoice accounting, and those documents' later payments leave their VAT alone.
+pub async fn leave_cash_accounting(c: &mut PgConnection, ctx: &Ctx, date: NaiveDate) -> Result<String> {
+    let scheme: String = sqlx::query_scalar("select vat_scheme from tenants where id = app_tenant()").fetch_one(&mut *c).await?;
+    if scheme != "cash" {
+        return rule("The company is not on cash accounting.");
+    }
+    let docs: Vec<Uuid> = sqlx::query_scalar(
+        "select distinct l.invoice_id from invoice_tax_lines l join invoices i on i.id = l.invoice_id
+         where l.held and l.source_line is null and l.kind = 'normal' and i.status = 'released' and not i.cash_vat_closed",
+    )
+    .fetch_all(&mut *c)
+    .await?;
+    for d in &docs {
+        settle_cash_vat(c, ctx, *d, date, true).await?;
+        sqlx::query("update invoices set cash_vat_closed = true where id = $1").bind(d).execute(&mut *c).await?;
+    }
+    sqlx::query("update tenants set vat_scheme = 'invoice' where id = app_tenant()").execute(&mut *c).await?;
+    gl::audit(c, ctx, "tenants", Some(ctx.tenant_id), "left vat cash accounting", None, Some(&serde_json::json!({"date": date, "documents": docs.len()}))).await?;
+    Ok(format!("Left cash accounting. VAT still waiting on {} documents is due on {date}.", docs.len()))
 }
 
 pub async fn void_payment(c: &mut PgConnection, ctx: &Ctx, id: Uuid, date: NaiveDate) -> Result<()> {

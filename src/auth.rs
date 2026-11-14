@@ -527,6 +527,19 @@ pub async fn company_settings(ctx: Ctx, State(state): State<AppState>, Json(b): 
         if !matches!(scheme.as_str(), "invoice" | "cash") {
             return rule("Choose invoice or cash accounting.");
         }
+        // Leaving cash accounting has to settle what is still waiting, so it has its own action.
+        let now: String = sqlx::query_scalar("select vat_scheme from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
+        if now == "cash" && scheme == "invoice" {
+            let waiting: bool = sqlx::query_scalar(
+                "select exists(select 1 from invoice_tax_lines l join invoices i on i.id = l.invoice_id
+                 where l.held and l.source_line is null and l.kind = 'normal' and i.status = 'released' and not i.cash_vat_closed and i.open_balance <> 0)",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            if waiting {
+                return rule("VAT is still waiting on unpaid invoices or bills. Use Leave cash accounting on Tax returns, which makes it due.");
+            }
+        }
         // Only documents released from now on follow it, so what is already on the books stays as it was.
         sqlx::query("update tenants set vat_scheme = $2 where id = $1").bind(ctx.tenant_id).bind(scheme).execute(&mut *tx).await?;
         crate::gl::audit(&mut tx, &ctx, "tenants", Some(ctx.tenant_id), "vat scheme", None, Some(&json!({"vat_scheme": scheme}))).await?;
