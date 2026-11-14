@@ -562,7 +562,7 @@ async fn aging(c: &mut PgConnection, q: &Q, side: &str) -> Result<Value> {
            from invoices i where i.side = $1 and i.status = 'released' and i.date <= $2
            union all
            select p.party_id, p.date,
-             -(round(p.amount * p.rate, app_base_dp())
+             -(round(p.amount * p.rate, (select app_base_dp()))
                + coalesce((select sum(f.adjustment) from fx_revaluation_lines f where f.payment_id = p.id and f.date <= $2), 0)
                - coalesce((select sum(a.base_source) from applications a where a.payment_id = p.id and a.date <= $2), 0))
            from payments p where p.side = $1 and p.status = 'released' and p.date <= $2
@@ -635,7 +635,7 @@ pub async fn customer_statement(c: &mut PgConnection, q: &Q) -> Result<Value> {
         "select * from (
            select date, number, case when doc_type='credit' then 'Credit note' else 'Invoice' end as kind, case when doc_type='credit' then -total_base else total_base end as amount
            from invoices where side='ar' and status='released' and party_id=$1
-           union all select date, number, 'Payment', -round(amount*rate, app_base_dp()) from payments where side='ar' and status='released' and party_id=$1
+           union all select date, number, 'Payment', -round(amount*rate, (select app_base_dp())) from payments where side='ar' and status='released' and party_id=$1
            union all select a.date, i.number, 'Exchange difference', a.fx_diff from applications a join invoices i on i.id = a.invoice_id where a.side='ar' and i.party_id=$1 and a.fx_diff <> 0
            union all select a.date, i.number, case a.kind when 'discount' then 'Settlement discount' when 'retention' then 'Retention held' when 'cis_suffered' then 'CIS held back' else 'Written off' end, -a.base from invoice_adjustments a join invoices i on i.id = a.invoice_id where i.side='ar' and i.party_id=$1
            union all select f.date, i.number, 'Revaluation', case when i.doc_type='credit' then -f.adjustment else f.adjustment end from fx_revaluation_lines f join invoices i on i.id = f.invoice_id where i.side='ar' and i.party_id=$1
@@ -956,7 +956,7 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
             (
                 vec![col("sku","SKU","text"), col("name","Item","text"), col("net","Net sales","money"), col("cost","Cost of sales","money"), col("margin","Margin","money"), col("margin_percent","Margin %","qty")],
                 format!("with sold as (
-                     select l.item_id, sum((case when i.doc_type='credit' then -1 else 1 end) * round(l.amount * i.rate, app_base_dp())) as net
+                     select l.item_id, sum((case when i.doc_type='credit' then -1 else 1 end) * round(l.amount * i.rate, (select app_base_dp()))) as net
                      from invoices i join invoice_lines l on l.invoice_id = i.id where i.side='ar' and i.status='released' and l.item_id is not null and i.date between '{from}' and '{to}' group by l.item_id),
                    cost as (select m.item_id, sum(-m.value) as cost from stock_moves m where m.source in ('shipment','customer_returns') and m.date between '{from}' and '{to}' group by m.item_id)
                    select t.sku, t.name, coalesce(s.net, 0) as net, coalesce(c.cost, 0) as cost, coalesce(s.net, 0) - coalesce(c.cost, 0) as margin,
@@ -968,7 +968,7 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
             let (from, to) = (p_date(q, "from", year_start())?, p_date(q, "to", today())?);
             (
                 vec![col("name","Salesperson","text"), col("invoices","Invoices","qty"), col("net","Net sales","money")],
-                format!("select coalesce(e.name, 'Nobody') as name, count(*) as invoices, sum((case when i.doc_type='credit' then -1 else 1 end) * round((i.total - i.tax_total) * i.rate, app_base_dp())) as net
+                format!("select coalesce(e.name, 'Nobody') as name, count(*) as invoices, sum((case when i.doc_type='credit' then -1 else 1 end) * round((i.total - i.tax_total) * i.rate, (select app_base_dp()))) as net
                    from invoices i left join employees e on e.id = i.salesperson_id where i.side='ar' and i.status='released' and i.date between '{from}' and '{to}' group by e.name order by net desc"),
             )
         }
@@ -976,7 +976,7 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
             let (from, to) = (p_date(q, "from", year_start())?, p_date(q, "to", today())?);
             (
                 vec![col("code","Code","text"), col("name","Vendor","text"), col("bills","Bills","qty"), col("net","Net purchases","money")],
-                format!("select b.code, b.name, count(*) as bills, sum((case when i.doc_type='credit' then -1 else 1 end) * round((i.total - i.tax_total) * i.rate, app_base_dp())) as net
+                format!("select b.code, b.name, count(*) as bills, sum((case when i.doc_type='credit' then -1 else 1 end) * round((i.total - i.tax_total) * i.rate, (select app_base_dp()))) as net
                    from invoices i join business_accounts b on b.id = i.party_id where i.side='ap' and i.status='released' and i.date between '{from}' and '{to}' group by b.code, b.name order by net desc"),
             )
         }
@@ -1039,13 +1039,13 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
         ),
         "sales_by_customer" => (
             vec![col("code","Code","text"), col("name","Customer","text"), col("invoices","Invoices","qty"), col("net","Net sales","money")],
-            format!("select b.code, b.name, count(distinct i.id) as invoices, sum((case when i.doc_type='credit' then -1 else 1 end) * round(l.amount * i.rate, app_base_dp())) as net
+            format!("select b.code, b.name, count(distinct i.id) as invoices, sum((case when i.doc_type='credit' then -1 else 1 end) * round(l.amount * i.rate, (select app_base_dp()))) as net
              from invoices i join invoice_lines l on l.invoice_id = i.id join business_accounts b on b.id = i.party_id
              where i.side='ar' and i.status='released' and i.date between '{from}' and '{to}' group by b.code, b.name order by net desc"),
         ),
         "sales_by_item" => (
             vec![col("sku","SKU","text"), col("name","Item","text"), col("qty","Quantity","qty"), col("net","Net sales","money")],
-            format!("select coalesce(t.sku,'') as sku, coalesce(t.name, 'No item') as name, sum((case when i.doc_type='credit' then -1 else 1 end) * l.qty) as qty, sum((case when i.doc_type='credit' then -1 else 1 end) * round(l.amount * i.rate, app_base_dp())) as net
+            format!("select coalesce(t.sku,'') as sku, coalesce(t.name, 'No item') as name, sum((case when i.doc_type='credit' then -1 else 1 end) * l.qty) as qty, sum((case when i.doc_type='credit' then -1 else 1 end) * round(l.amount * i.rate, (select app_base_dp()))) as net
              from invoices i join invoice_lines l on l.invoice_id = i.id left join items t on t.id = l.item_id
              where i.side='ar' and i.status='released' and i.date between '{from}' and '{to}' group by t.sku, t.name order by net desc"),
         ),
@@ -1064,7 +1064,7 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
                      select l.cost_code_id as code, sum(l.debit - l.credit) as actual from journal_lines l join journals j on j.id = l.journal_id join accounts a on a.id = l.account_id
                      where l.project_id = '{p}' and a.type = 'expense' and {NOT_DRAFT} group by l.cost_code_id),
                    promised as (
-                     select pl.cost_code_id as code, sum(round((pl.qty - pl.received_qty) * coalesce(pl.unit_price, 0) * coalesce(o.rate, 1), app_base_dp())) as committed
+                     select pl.cost_code_id as code, sum(round((pl.qty - pl.received_qty) * coalesce(pl.unit_price, 0) * coalesce(o.rate, 1), (select app_base_dp()))) as committed
                      from purchase_order_lines pl join purchase_orders o on o.id = pl.order_id where o.project_id = '{p}' and o.status = 'open' and pl.qty > pl.received_qty group by pl.cost_code_id),
                    codes as (select cost_code_id as code from project_budgets where project_id = '{p}' union select code from spent union select code from promised),
                    x as (
@@ -1539,13 +1539,17 @@ pub async fn dashboard(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Valu
     let mut chart = Value::Null;
     if ctx.can("gl.read") {
         let rows: Vec<Value> = sqlx::query_scalar(
-            "with months as (select generate_series(date_trunc('month', current_date) - interval '11 months', date_trunc('month', current_date), interval '1 month')::date as m)
-             select jsonb_build_object('month', to_char(m,'YYYY-MM'),
-               'revenue', coalesce((select sum(l.credit - l.debit) from journal_lines l join journals j on j.id = l.journal_id join accounts a on a.id = l.account_id
-                  where j.status <> 'draft' and a.type = 'income' and a.section = 'Revenue' and date_trunc('month', j.date) = m), 0),
-               'expenses', coalesce((select sum(l.debit - l.credit) from journal_lines l join journals j on j.id = l.journal_id join accounts a on a.id = l.account_id
-                  where j.status <> 'draft' and a.type = 'expense' and date_trunc('month', j.date) = m), 0))
-             from months order by m",
+            // One pass over the year's lines, by month: asking month by month read the whole ledger twenty-four times.
+            "with months as (select generate_series(date_trunc('month', current_date) - interval '11 months', date_trunc('month', current_date), interval '1 month')::date as m),
+             sums as (
+               select date_trunc('month', j.date)::date as m,
+                 sum(l.credit - l.debit) filter (where a.type = 'income' and a.section = 'Revenue') as revenue,
+                 sum(l.debit - l.credit) filter (where a.type = 'expense') as expenses
+               from journal_lines l join journals j on j.id = l.journal_id join accounts a on a.id = l.account_id
+               where j.status <> 'draft' and j.date >= date_trunc('month', current_date) - interval '11 months' and j.date < date_trunc('month', current_date) + interval '1 month'
+               group by 1)
+             select jsonb_build_object('month', to_char(months.m,'YYYY-MM'), 'revenue', coalesce(sums.revenue, 0), 'expenses', coalesce(sums.expenses, 0))
+             from months left join sums on sums.m = months.m order by months.m",
         )
         .fetch_all(&mut *tx)
         .await?;

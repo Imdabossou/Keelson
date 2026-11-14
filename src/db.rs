@@ -41,7 +41,9 @@ pub async fn migrate(admin_url: &str, app_url: &str) -> anyhow::Result<()> {
 }
 
 pub async fn connect(url: &str, max: u32) -> anyhow::Result<PgPool> {
-    let opts = PgConnectOptions::from_str(url)?.disable_statement_logging();
+    // Postgres compiles a query to machine code once its estimated cost is high. Keelson's queries are many and short,
+    // and the compiling cost more than it saved: half a second on the aged report of a three-year ledger.
+    let opts = PgConnectOptions::from_str(url)?.disable_statement_logging().options([("jit", "off")]);
     let pool = PgPoolOptions::new().max_connections(max).connect_with(opts).await.context("connect to database")?;
     // RLS is the tenant boundary: a privileged role would silently bypass it, so refuse to run.
     let (sup, bypass): (bool, bool) =

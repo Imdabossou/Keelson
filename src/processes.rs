@@ -427,7 +427,7 @@ pub async fn recalc_budget(c: &mut PgConnection, id: Uuid) -> Result<()> {
 // ---------- expense claims
 
 pub async fn recalc_claim(c: &mut PgConnection, id: Uuid) -> Result<()> {
-    sqlx::query("update expense_claim_lines set tax_amount = ks_line_tax(tax_code_id, amount, app_base_dp()) where claim_id = $1").bind(id).execute(&mut *c).await?;
+    sqlx::query("update expense_claim_lines set tax_amount = ks_line_tax(tax_code_id, amount, (select app_base_dp())) where claim_id = $1").bind(id).execute(&mut *c).await?;
     sqlx::query(
         "update expense_claims h set subtotal = s.a, tax_total = s.t, total = s.a + s.t
          from (select coalesce(sum(amount),0) a, coalesce(sum(tax_amount),0) t from expense_claim_lines where claim_id = $1) s where h.id = $1",
@@ -460,7 +460,7 @@ pub async fn release_claim(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<
         gl::refuse_control(c, l.get("account_id")).await?;
         lines.push(Line::new(l.get("account_id"), amount).desc(desc.clone()).project(project).cost_code(l.get("cost_code_id")));
         total += amount;
-        let parts = sqlx::query("select part_name, purchase_account, tax, reverse_charge from ks_tax_parts($1, $2, app_base_dp())").bind(code).bind(amount).fetch_all(&mut *c).await?;
+        let parts = sqlx::query("select part_name, purchase_account, tax, reverse_charge from ks_tax_parts($1, $2, (select app_base_dp()))").bind(code).bind(amount).fetch_all(&mut *c).await?;
         let mut net = amount;
         for p in &parts {
             let tax: Decimal = p.get("tax");
