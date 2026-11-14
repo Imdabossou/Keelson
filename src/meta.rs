@@ -3602,6 +3602,7 @@ pub static REPORTS: LazyLock<Vec<Report>> = LazyLock::new(|| {
             p.push(rf("branch_id", "Branch", "branches"));
             p.push(rf("cost_center_id", "Cost centre", "cost_centers"));
             p.push(rf("ledger_id", "With the adjustments of this ledger", "ledgers"));
+            p.push(en("compare", "Compare with", &["same_period_last_year", "previous_period"]));
             p
         }),
         rep("balance_sheet", "Balance sheet", "gl", {
