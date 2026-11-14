@@ -84,6 +84,8 @@ const SAME: &[(&str, &str)] = &[
     ("special price", "price list"), ("customer price", "price list"), ("prices for", "price list"),
     ("posting", "general ledger"), ("transactions on", "general ledger"), ("one account", "general ledger"),
     ("statement", "customer statement"), ("in one go", "payment run"), ("all the bills", "payment run"), ("technician", "appointment service"),
+    ("product", "item"), ("order stock", "purchase order"), ("order from", "purchase order"), ("to be bought", "requisition purchase"),
+    ("we owe", "payables aging"), ("paye", "payroll p32"), ("move stock", "transfer order"), ("other warehouse", "transfer order"), ("between warehouses", "transfer order"),
 ];
 
 static ARTICLES: LazyLock<Vec<Article>> = LazyLock::new(|| {
@@ -95,7 +97,7 @@ static ARTICLES: LazyLock<Vec<Article>> = LazyLock::new(|| {
             let pages = listed.iter().map(|p| p.trim_start_matches('~').to_string()).collect();
             let mentioned = listed.iter().filter_map(|p| p.strip_prefix('~')).map(str::to_string).collect();
             let body = lines.collect::<Vec<_>>().join("\n").trim().to_string();
-            let words = tokens(&format!("{title} {title} {body}"));
+            let words = tokens(&format!("{title} {title} {title} {title} {body}"));
             Article { key, title, pages, mentioned, body, words }
         })
         .collect()
@@ -179,6 +181,13 @@ pub fn catalogue(can: &dyn Fn(&str) -> bool, can_res: &dyn Fn(&meta::Res) -> boo
     out
 }
 
+/// The question's words for choosing guides. A word with a one-word synonym counts as that synonym only: the guides say
+/// "vendor", so "supplier", rare in them, would otherwise count for a lot and pick whichever guide used it in passing.
+fn guide_words(q: &[String]) -> Vec<String> {
+    let swapped: Vec<String> = SAME.iter().filter(|(from, to)| !from.contains(' ') && !to.contains(' ') && from != to).map(|(from, _)| stem(from)).collect();
+    q.iter().filter(|w| !swapped.contains(w)).cloned().collect()
+}
+
 /// Plain keyword search with rarer words counting for more, which is plenty for a few hundred short entries.
 pub(crate) fn rank<'a, T>(items: &'a [T], words_of: impl Fn(&T) -> &[String], question: &[String]) -> Vec<(f64, &'a T)> {
     let n = items.len() as f64;
@@ -245,7 +254,7 @@ pub struct Found<'a> {
 pub fn retrieve<'a>(cat: &'a [Entry], question: &str, here: Option<&str>) -> Found<'a> {
     let q = tokens(question);
     let here = here.and_then(|h| cat.iter().find(|e| e.href == h || h.starts_with(&format!("{}/", e.href)) || h.starts_with(&format!("{}?", e.href))));
-    let articles: Vec<&Article> = rank(&ARTICLES, |a| &a.words, &q).into_iter().take(2).map(|(_, a)| a).collect();
+    let articles: Vec<&Article> = rank(&ARTICLES, |a| &a.words, &guide_words(&q)).into_iter().take(2).map(|(_, a)| a).collect();
     let mut pages: Vec<&Entry> = rank(cat, |e| &e.words, &q).into_iter().take(14).map(|(_, e)| e).collect();
     // The pages an article names come along too, if this person can open them.
     for a in &articles {
