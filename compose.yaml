@@ -62,6 +62,10 @@ services:
       GOCARDLESS_SECRET_ID: ${GOCARDLESS_SECRET_ID:-}
       GOCARDLESS_SECRET_KEY: ${GOCARDLESS_SECRET_KEY:-}
       MAIL_FROM: ${MAIL_FROM:-}
+      API_RATE_PER_MINUTE: ${API_RATE_PER_MINUTE:-}
+      # Payroll submissions to HMRC's live service, once HMRC has given a vendor ID. Otherwise they go to its test service.
+      RTI_LIVE: ${RTI_LIVE:-}
+      RTI_VENDOR_ID: ${RTI_VENDOR_ID:-}
       # Ask Keelson. Left empty, there is no assistant. See "The assistant" in the README.
       AI_URL: ${AI_URL:-}
       AI_KEY: ${AI_KEY:-}

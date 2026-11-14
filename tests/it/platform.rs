@@ -19,6 +19,29 @@ async fn every_tenant_table_has_forced_row_level_security() {
 }
 
 #[tokio::test]
+async fn every_link_between_a_companys_rows_has_an_index() {
+    // Without one, following a link reads every row the company has, and grows with it.
+    let st = state().await;
+    let bad: Vec<String> = sqlx::query_scalar(
+        "with fk as (
+           select c.conrelid, c.conrelid::regclass::text as tbl, array_agg(a.attname::text order by k.ord) as cols
+           from pg_constraint c cross join lateral unnest(c.conkey) with ordinality k(attnum, ord)
+           join pg_attribute a on a.attrelid = c.conrelid and a.attnum = k.attnum
+           where c.contype = 'f' and c.connamespace = 'public'::regnamespace group by c.oid, c.conrelid)
+         select tbl || '(' || array_to_string(cols, ', ') || ')' from fk
+         where cols[1] = 'tenant_id' and array_length(cols, 1) > 1
+           and not exists (select 1 from pg_index i where i.indrelid = fk.conrelid
+             and (select array_agg(a.attname::text order by k.ord) from unnest(i.indkey) with ordinality k(attnum, ord)
+                  join pg_attribute a on a.attrelid = i.indrelid and a.attnum = k.attnum where k.ord <= array_length(fk.cols, 1)) = fk.cols)
+         order by 1",
+    )
+    .fetch_all(&st.pool)
+    .await
+    .unwrap();
+    assert!(bad.is_empty(), "links with no index: {bad:?}");
+}
+
+#[tokio::test]
 async fn every_defined_resource_lists_without_error() {
     let st = state().await;
     let mut c = company(&st, "GBP").await;
