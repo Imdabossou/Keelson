@@ -125,7 +125,7 @@ pub async fn sale(ctx: Ctx, State(st): State<AppState>, Json(b): Json<Sale>) -> 
 
 /// What should be in the drawer: the float, plus the cash taken, less the cash given back.
 async fn expected(c: &mut PgConnection, session: Uuid) -> Result<Decimal> {
-    Ok(sqlx::query_scalar("select s.opening_float + coalesce((select sum(x.cash) from pos_sales x where x.session_id = s.id), 0) - coalesce((select sum(r.cash) from pos_refunds r where r.session_id = s.id), 0) from pos_sessions s where s.id = $1").bind(session).fetch_one(&mut *c).await?)
+    Ok(sqlx::query_scalar("select s.opening_float + coalesce((select sum(x.cash) from pos_sales x where x.session_id = s.id), 0) - coalesce((select sum(r.cash) from pos_refunds r where r.session_id = s.id and r.undone_at is null), 0) from pos_sessions s where s.id = $1").bind(session).fetch_one(&mut *c).await?)
 }
 
 /// Counts the drawer and closes the till. Any difference goes to the ledger as cash over or short, as its own cash entry.
@@ -171,7 +171,7 @@ pub async fn register_state(ctx: Ctx, State(st): State<AppState>, Path(id): Path
     let r = sqlx::query("select code, name from pos_registers where id = $1 and active").bind(id).fetch_optional(&mut *tx).await?.ok_or(AppError::NotFound)?;
     let session: Option<Uuid> = sqlx::query_scalar("select id from pos_sessions where register_id = $1 and status = 'open'").bind(id).fetch_optional(&mut *tx).await?;
     let (expected_cash, takings) = match session {
-        Some(s) => (Some(expected(&mut tx, s).await?), sqlx::query_scalar::<_, Decimal>("select coalesce((select sum(total) from pos_sales where session_id = $1), 0) - coalesce((select sum(total) from pos_refunds where session_id = $1), 0)").bind(s).fetch_one(&mut *tx).await?),
+        Some(s) => (Some(expected(&mut tx, s).await?), sqlx::query_scalar::<_, Decimal>("select coalesce((select sum(total) from pos_sales where session_id = $1), 0) - coalesce((select sum(total) from pos_refunds where session_id = $1 and undone_at is null), 0)").bind(s).fetch_one(&mut *tx).await?),
         None => (None, Decimal::ZERO),
     };
     tx.commit().await?;
@@ -201,7 +201,7 @@ struct Left {
 async fn refundable(c: &mut PgConnection, sale: Uuid, invoice: Uuid) -> Result<Vec<Left>> {
     let rows = sqlx::query(
         "select l.item_id, coalesce(l.description, i.name) as label, sum(l.qty) as qty, max(l.unit_price) as price, max(l.discount_percent) as discount, (array_agg(l.tax_code_id))[1] as tax, i.type in ('stock','kit') as stock,
-                coalesce((select sum(r.qty) from pos_refund_lines r join pos_refunds f on f.id = r.refund_id where f.sale_id = $2 and r.item_id = l.item_id), 0) as back
+                coalesce((select sum(r.qty) from pos_refund_lines r join pos_refunds f on f.id = r.refund_id where f.sale_id = $2 and f.undone_at is null and r.item_id = l.item_id), 0) as back
          from invoice_lines l join items i on i.id = l.item_id where l.invoice_id = $1 group by l.item_id, l.description, i.name, i.type order by min(l.line_no)",
     )
     .bind(invoice)

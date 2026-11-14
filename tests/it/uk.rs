@@ -77,6 +77,42 @@ async fn each_national_insurance_letter_charges_what_the_tables_say() {
     assert_ne!(bad.0, StatusCode::OK);
 }
 
+// 2,100 a month gives up 79 (5% of 2,100 less 520), leaving 2,021. Five days of 7.5 hours is 162.5 hours a month,
+// which at 12.71 is 2,065.38: too little is left. At 35 hours a week it is 151.67 hours and 1,927.68, which is fine.
+#[tokio::test]
+async fn pay_given_up_for_a_pension_cannot_take_what_is_left_below_the_minimum_wage() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    w.c.post("/api/r/payroll_rates/actions/load_uk", json!({})).await;
+    let rates = w.c.get("/api/r/minimum_wages").await;
+    assert_eq!(rates["rows"].as_array().unwrap().len(), 3, "{rates}");
+    let e = w.c.make("payroll_employees", json!({"code":"LOW","name":"Low Paid","pay_basis":"salary","annual_salary":"25200","tax_code":"1257L","pension_member":true,"pension_method":"salary_sacrifice"})).await;
+    let run = w.c.make("pay_runs", json!({"tax_year_start":"2026-04-06","period_no":1,"bank_account_id":w.bank})).await;
+    let (s, m) = w.c.act_raw("pay_runs", &run, "calculate", json!({})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{m}");
+    assert!(m.to_string().contains("Low Paid") && m.to_string().contains("12.71") && m.to_string().contains("12.44"), "{m}");
+    // Fewer contracted hours, and the same pay clears it.
+    w.c.call("PUT", &format!("/api/r/payroll_employees/{e}"), Some(json!({"hours_per_week":"35"}))).await;
+    w.c.act("pay_runs", &run, "calculate", json!({})).await;
+    // Back on full hours but aged 19, the lower rate applies: 162.5 hours at 10.85 is 1,763.13.
+    w.c.call("PUT", &format!("/api/r/payroll_employees/{e}"), Some(json!({"hours_per_week":null,"date_of_birth":"2007-01-15"}))).await;
+    w.c.act("pay_runs", &run, "calculate", json!({})).await;
+    // Paid another way, nothing is given up, so there is nothing to check.
+    w.c.call("PUT", &format!("/api/r/payroll_employees/{e}"), Some(json!({"date_of_birth":null,"pension_method":"net_pay"}))).await;
+    w.c.act("pay_runs", &run, "calculate", json!({})).await;
+    // By the hour: 100 hours at 12.80 is 1,280, giving up 38 leaves 12.42 an hour.
+    w.c.call("PUT", &format!("/api/r/payroll_employees/{e}"), Some(json!({"payroll_active":false}))).await;
+    let h = w.c.make("payroll_employees", json!({"code":"HR","name":"Hourly Low","pay_basis":"hourly","hourly_wage":"12.80","tax_code":"1257L","pension_member":true,"pension_method":"salary_sacrifice"})).await;
+    w.c.act("pay_runs", &run, "calculate", json!({})).await;
+    let r0 = w.c.read("pay_runs", &run).await;
+    let lines: Vec<Value> = r0["lines"].as_array().unwrap().iter().map(|l| { let mut l = l.clone(); if l["employee_id"] == json!(h) { l["hours"] = json!("100"); } l }).collect();
+    let (s, m) = w.c.call("PUT", &format!("/api/r/pay_runs/{run}"), Some(json!({"version": r0["version"], "lines": lines}))).await;
+    assert_eq!(s, StatusCode::OK, "{m}");
+    let (s, m) = w.c.act_raw("pay_runs", &run, "calculate", json!({})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{m}");
+    assert!(m.to_string().contains("12.42"), "{m}");
+}
+
 // 3,000 a month, pension on 3,000 less 520 at 5%: 124. On code 1257L, 1,048.25 a month is free of tax.
 #[tokio::test]
 async fn the_three_pension_methods_each_come_out_right() {

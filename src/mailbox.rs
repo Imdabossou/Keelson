@@ -414,22 +414,29 @@ async fn sender(st: &AppState, tenant: Uuid, id: Uuid, refresh_anyway: bool) -> 
     Ok(Sender { provider, directory, address, access })
 }
 
-pub fn graph_body(to: &str, subject: &str, body: &str, html: Option<&str>, attachment: Option<&(String, Vec<u8>)>) -> Value {
+pub fn graph_body(to: &str, subject: &str, body: &str, page: Option<&crate::mail::Page>, attachment: Option<&(String, Vec<u8>)>) -> Value {
     // Graph takes one body, not both: the page when emails are formatted, otherwise the text.
-    let mut message = json!({"subject": subject, "body": {"contentType": if html.is_some() { "HTML" } else { "Text" }, "content": html.unwrap_or(body)}, "toRecipients": [{"emailAddress": {"address": to}}]});
+    let mut message = json!({"subject": subject, "body": {"contentType": if page.is_some() { "HTML" } else { "Text" }, "content": page.map_or(body, |p| p.html.as_str())}, "toRecipients": [{"emailAddress": {"address": to}}]});
+    let mut files = vec![];
+    if let Some(jpeg) = page.and_then(|p| p.logo.as_ref()) {
+        files.push(json!({"@odata.type": "#microsoft.graph.fileAttachment", "name": "logo.jpg", "contentType": "image/jpeg", "contentBytes": STANDARD.encode(jpeg), "contentId": crate::mail::LOGO_ID, "isInline": true}));
+    }
     if let Some((name, bytes)) = attachment {
-        message["attachments"] = json!([{"@odata.type": "#microsoft.graph.fileAttachment", "name": name, "contentType": mime_guess::from_path(name).first_or_octet_stream().essence_str(), "contentBytes": STANDARD.encode(bytes)}]);
+        files.push(json!({"@odata.type": "#microsoft.graph.fileAttachment", "name": name, "contentType": mime_guess::from_path(name).first_or_octet_stream().essence_str(), "contentBytes": STANDARD.encode(bytes)}));
+    }
+    if !files.is_empty() {
+        message["attachments"] = Value::Array(files);
     }
     json!({"message": message})
 }
 
-async fn deliver(st: &AppState, s: &Sender, to: &str, subject: &str, body: &str, html: Option<&str>, attachment: Option<&(String, Vec<u8>)>) -> anyhow::Result<reqwest::Response> {
+async fn deliver(st: &AppState, s: &Sender, to: &str, subject: &str, body: &str, html: Option<&crate::mail::Page>, attachment: Option<&(String, Vec<u8>)>) -> anyhow::Result<reqwest::Response> {
     let req = http().post(urls(st, &s.provider, &s.directory).send).bearer_auth(&s.access);
     let req = if s.provider == "microsoft" {
         req.json(&graph_body(to, subject, body, html, attachment))
     } else {
         let from = s.address.parse().context("the mailbox's address")?;
-        let msg = crate::mail::build(from, to, subject, body.to_string(), html.map(str::to_string), attachment.cloned())?;
+        let msg = crate::mail::build(from, to, subject, body.to_string(), html.cloned(), attachment.cloned())?;
         req.json(&json!({"raw": URL_SAFE.encode(msg.formatted())}))
     };
     req.send().await.context("the mail service could not be reached")
@@ -437,7 +444,7 @@ async fn deliver(st: &AppState, s: &Sender, to: &str, subject: &str, body: &str,
 
 /// Over SMTP to the company's own server. It's an address someone typed, so it has to be a public one, and encryption isn't optional.
 #[allow(clippy::too_many_arguments)]
-async fn send_smtp(st: &AppState, tenant: Uuid, id: Uuid, to: &str, subject: &str, body: String, html: Option<String>, attachment: Option<(String, Vec<u8>)>) -> anyhow::Result<String> {
+async fn send_smtp(st: &AppState, tenant: Uuid, id: Uuid, to: &str, subject: &str, body: String, html: Option<crate::mail::Page>, attachment: Option<(String, Vec<u8>)>) -> anyhow::Result<String> {
     use lettre::transport::smtp::authentication::Credentials;
     use lettre::transport::smtp::client::{Tls, TlsParameters};
     use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
@@ -493,10 +500,10 @@ pub fn refusal(e: &anyhow::Error) -> String {
 }
 
 /// The message laid out as a page, if this company's emails are formatted and not plain text.
-async fn formatted(st: &AppState, tenant: Uuid, body: &str) -> anyhow::Result<Option<String>> {
+async fn formatted(st: &AppState, tenant: Uuid, body: &str) -> anyhow::Result<Option<crate::mail::Page>> {
     let mut tx = db::tenant_tx(&st.pool, tenant, Uuid::nil()).await.map_err(|e| anyhow!("{e}"))?;
-    let (name, format): (String, String) = sqlx::query_as("select name, email_format from tenants where id = $1").bind(tenant).fetch_one(&mut *tx).await?;
-    Ok((format == "html").then(|| crate::mail::html_of(body, &name)))
+    let (name, format, logo): (String, String, Option<Vec<u8>>) = sqlx::query_as("select name, email_format, logo_jpeg from tenants where id = $1").bind(tenant).fetch_one(&mut *tx).await?;
+    Ok((format == "html").then(|| crate::mail::Page { html: crate::mail::html_of(body, &name, logo.is_some()), logo }))
 }
 
 pub async fn send(st: &AppState, tenant: Uuid, task: &str, to: &str, subject: &str, body: String, attachment: Option<(String, Vec<u8>)>) -> anyhow::Result<()> {
@@ -544,11 +551,11 @@ async fn send_through(st: &AppState, tenant: Uuid, id: Uuid, to: &str, subject: 
         return Ok(());
     }
     let s = sender(st, tenant, id, false).await?;
-    let mut r = deliver(st, &s, to, subject, &body, html.as_deref(), attachment.as_ref()).await?;
+    let mut r = deliver(st, &s, to, subject, &body, html.as_ref(), attachment.as_ref()).await?;
     // Access can be withdrawn before its time is up. Getting fresh access once settles whether that's all it was.
     if r.status() == reqwest::StatusCode::UNAUTHORIZED {
         let again = sender(st, tenant, id, true).await?;
-        r = deliver(st, &again, to, subject, &body, html.as_deref(), attachment.as_ref()).await?;
+        r = deliver(st, &again, to, subject, &body, html.as_ref(), attachment.as_ref()).await?;
     }
     if r.status().is_success() {
         return Ok(());

@@ -322,7 +322,7 @@ fn invoice(side: &'static str) -> Res {
         date("date", "Date").req().def("today"),
         dec("rate", "Exchange rate, for another currency. Blank uses the rate for the day"),
     ]);
-    let undo_refund = act("undo_refund", "Undo last refund", &["released"], if ar { "ar.post" } else { "ap.post" }).confirm("Undo the latest refund against this credit note? Its journal is reversed and the credit is open again.").params(vec![date("date", "Date").req().def("today")]);
+    let undo_refund = act("undo_refund", "Undo last refund", &["released"], if ar { "ar.post" } else { "ap.post" }).confirm("Undo the latest refund against this credit note? Its journal is reversed and the credit is open again. A refund given at a till is undone as a whole: the credit note and the return are voided, and the goods leave stock again.").params(vec![date("date", "Date").req().def("today")]);
     let fields = vec![
         text("number", "Number").ro().ls(),
         en("doc_type", "Type", &["invoice", "credit"]).def("invoice").ls(),
@@ -531,6 +531,7 @@ fn all() -> Vec<Res> {
             text("section", "Report section").ls(),
             en("control", "Control account for", &["ar", "ap", "inventory", "grni"]).ls(),
             boolean("intercompany", "Intercompany, eliminated in group reports"),
+            boolean("group_investment", "Holds what was paid for a group company. Tick Intercompany too"),
             boolean("active", "Active").def("true").ls(),
         ],
     ));
@@ -1957,7 +1958,7 @@ fn all() -> Vec<Res> {
             date("date", "Date").req().def("today").ls(),
             rf("currency", "Currency", "currencies").def("base"),
             text("reason", "Reason").ls(),
-            status(&["draft", "released", "credited"]),
+            status(&["draft", "released", "credited", "void"]),
         ],
         lines: Some(Lines {
             table: "customer_return_lines",
@@ -1977,7 +1978,11 @@ fn all() -> Vec<Res> {
                 text("bin", "Bin"),
             ],
         }),
-        actions: vec![act("release", "Release", &["draft"], "inventory.post").primary(), act("create_credit", "Create credit note", &["released"], "ar.post").primary()],
+        actions: vec![
+            act("release", "Release", &["draft"], "inventory.post").primary(),
+            act("create_credit", "Create credit note", &["released"], "ar.post").primary(),
+            act("void", "Void", &["released"], "inventory.post").confirm("Void this return? What it put back on the shelf leaves stock again.").params(vec![date("date", "Date").req().def("today")]),
+        ],
         ..base("customer_returns", "Customer returns", "Customer return", "inventory", "customer_returns", "number", "date desc, number desc")
     }));
     v.push(doc_status_rules(Res {
@@ -2639,7 +2644,7 @@ fn all() -> Vec<Res> {
     v.push(master(
         // Everyone with a project can see who people are. Pay and personal details are for payroll only.
         Res {
-            hidden: vec!["pay_group_id", "holiday_basis", "holiday_days", "hours_per_day", "overtime_multiplier", "timesheets_from", "payroll_active", "annual_salary", "hourly_wage", "tax_code", "tax_reference", "date_of_birth", "gender", "address", "postcode", "student_loan_plan", "postgraduate_loan", "pension_member", "pay_basis", "start_date", "leave_date", "ni_category", "director", "pension_method", "hours_band", "starter_declaration", "director_from", "pension_enrolled_on", "pension_postponed_until", "pension_opted_out_on", "pension_refund_due"],
+            hidden: vec!["pay_group_id", "holiday_basis", "holiday_days", "hours_per_day", "overtime_multiplier", "overtime_after", "hours_per_week", "timesheets_from", "payroll_active", "annual_salary", "hourly_wage", "tax_code", "tax_reference", "date_of_birth", "gender", "address", "postcode", "student_loan_plan", "postgraduate_loan", "pension_member", "pay_basis", "start_date", "leave_date", "ni_category", "director", "pension_method", "hours_band", "starter_declaration", "director_from", "pension_enrolled_on", "pension_postponed_until", "pension_opted_out_on", "pension_refund_due"],
             ..base("employees", "Employees", "Employee", "projects", "employees", "code || ' ' || name", "code")
         },
         &["code", "name", "email"],
@@ -3137,6 +3142,8 @@ fn all() -> Vec<Res> {
             money("annual_salary", "Annual salary").ls(),
             money("hourly_wage", "Hourly wage"),
             f("overtime_multiplier", "Overtime pays this many times the hourly wage", "qty").def("1"),
+            f("overtime_after", "Hours in a week before timesheet hours become overtime. Blank to mark overtime by hand", "qty"),
+            f("hours_per_week", "Contracted hours a week, for a salary. Blank for five days at the hours below", "qty"),
             date("timesheets_from", "Pay from timesheets, starting"),
             en("holiday_basis", "Holiday", &["fixed", "irregular"]).def("fixed"),
             f("holiday_days", "Holiday days a year, including bank holidays unless they're days not worked", "qty").def("28"),
@@ -3264,6 +3271,10 @@ fn all() -> Vec<Res> {
             boolean("recoverable", "Can be reclaimed").ls(),
         ],
         ..base("statutory_rates", "Statutory pay rates", "Statutory pay rate", "payroll", "statutory_rates", "name", "kind")
+    });
+    v.push(Res {
+        fields: vec![int("from_age", "From this age").req().ls(), dec("hourly_rate", "An hour").req().ls()],
+        ..base("minimum_wages", "Minimum wage", "Minimum wage rate", "payroll", "minimum_wages", "from_age::text", "from_age")
     });
     // ---------- Field service
     v.push(doc_status_rules(Res {
@@ -3614,6 +3625,7 @@ pub static REPORTS: LazyLock<Vec<Report>> = LazyLock::new(|| {
         rep("project_profitability", "Project profitability", "projects", vec![]),
         rep("bom_costs", "Cost to make", "manufacturing", vec![]),
         rep("where_used", "Where used", "manufacturing", vec![rf("item_id", "Item", "items").req()]),
+        rep("capable_to_promise", "When it could be promised", "manufacturing", vec![rf("item_id", "Item", "items").req(), qty("qty", "Quantity").req().def("1"), date("from", "From").req().def("today")]),
         rep("master_schedule", "Master schedule", "manufacturing", vec![date("from", "From").req().def("today"), int("months", "Months").def("6")]),
         rep("who_can_do", "Who can do a job", "service", vec![rf("order_id", "Service order", "service_orders").req(), date("date", "On").req().def("today")]),
         rep("due_soon", "Coming due", "service", vec![int("days", "Within this many days").def("30")]),

@@ -47,6 +47,7 @@ const TOOLS: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("page:pick", "#/pick", "Pick", "inventory", "inventory.read", "pick the items for shipments in the warehouse, shipment by shipment"),
     ("page:put-away", "#/put-away", "Put away", "inventory", "inventory.read", "put received stock away into bins"),
     ("page:board", "#/board", "Technicians' board", "service", "service.read", "who is booked where each day: service appointments by technician"),
+    ("page:shop-board", "#/shop-board", "Schedule board", "manufacturing", "manufacturing.read", "what each work center is doing day by day, drag a production order to another day, plan every open order, see which will be late"),
     ("page:pos", "#/pos", "Till", "sales", "sales.post", "the till, for shop and counter sales paid on the spot by cash or card"),
     ("page:users", "#/users", "Users", "admin", "admin.read", "add people, invite staff, choose their role, reset a password, switch someone off"),
     ("page:identity", "#/identity", "Sign-in and directory", "admin", "admin.read", "single sign-on, proving an email domain, LDAP and Active Directory sync, SCIM"),
@@ -101,7 +102,7 @@ macro_rules! help {
 }
 const HELP: &[(&str, &str)] = help!(
     "getting-started", "selling", "quotes", "buying", "paying-vendors", "getting-paid", "bank", "vat", "month-end", "stock", "payroll",
-    "people-and-access", "reports-and-exports", "companies-and-look", "reading-bills", "expenses-and-approvals", "projects-and-service", "customers-and-crm"
+    "people-and-access", "reports-and-exports", "companies-and-look", "reading-bills", "expenses-and-approvals", "projects-and-service", "customers-and-crm", "making-things"
 );
 
 fn stem(w: &str) -> String {

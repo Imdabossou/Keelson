@@ -599,6 +599,7 @@ function menuSections(m, term = '') {
     if (mod.key === 'inventory' && !off.has('inventory') && can('inventory.read')) { tool('#/scan', 'Scan'); tool('#/pick', 'Pick'); tool('#/put-away', 'Put away'); }
     if (mod.key === 'service' && !off.has('service') && can('service.read')) tool('#/board', 'Technicians\u2019 board');
     if (mod.key === 'sales' && !off.has('sales') && can('sales.post')) tool('#/pos', 'Till');
+    if (mod.key === 'manufacturing' && !off.has('manufacturing') && can('manufacturing.read')) tool('#/shop-board', 'Schedule board');
     if (mod.key === 'admin' && can('admin.read')) { tool('#/users', 'Users'); tool('#/identity', 'Sign-in and directory'); tool('#/email-accounts', 'Email accounts'); tool('#/companies', 'Companies and access'); tool('#/assistant', 'Assistant'); tool('#/system', 'System monitor'); }
     if (mod.key === 'admin' && can('admin.write')) tool('#/opening', 'Opening balances');
     const isWork = (r) => r.fields.some((x) => x.name === 'number');
@@ -3067,6 +3068,42 @@ async function boardScreen(fromArg) {
   shell([h('div', { class: 'toolbar' }, h('a', { class: 'btn', href: step(-7) }, 'Last week'), h('a', { class: 'btn', href: step(7) }, 'Next week')), waiting, h('div', { class: 'panel' }, table)], { title: 'Technicians\u2019 board' });
 }
 
+// ---------- schedule board: what each work center is doing, a fortnight at a time
+async function shopBoardScreen(fromArg) {
+  const monday = (() => { const d = fromArg ? new Date(fromArg) : new Date(); const n = new Date(d - d.getTimezoneOffset() * 60000); n.setUTCDate(n.getUTCDate() - ((n.getUTCDay() + 6) % 7)); return n; })();
+  const iso = (d) => d.toISOString().slice(0, 10);
+  const d = await api('GET', `/manufacturing/board${qs({ from: iso(monday), days: 14 })}`);
+  const days = [...Array(d.days)].map((_, i) => { const x = new Date(monday); x.setUTCDate(x.getUTCDate() + i); return iso(x); });
+  const refresh = (done, said) => guard(async () => { try { const r = await done(); await render(); setMsg((r && r.message) || said, 'ok'); } catch (e) { await render(); throw e; } })();
+  const drag = (id, number) => (d.can_plan ? { draggable: 'true', ondragstart: (e) => { e.dataTransfer.setData('text/plain', JSON.stringify({ order: id, number })); } } : {});
+  const card = (j) => h('a', { class: 'board-card', href: `#/r/production_orders/${j.order_id}`, ...(j.draft ? drag(j.order_id, j.number) : {}) },
+    h('div', { class: 'board-time' }, `${qty(j.hours)} h`, j.late ? h('span', { class: 'late-flag' }, 'Late') : null), h('div', {}, j.number), h('div', { class: 'muted' }, [j.sku, j.step].filter(Boolean).join(', ')));
+  // A whole order moves together: its steps follow one another from the day it is dropped on, each at the first free hours.
+  const drop = (day) => (e) => {
+    e.preventDefault();
+    e.currentTarget.classList.remove('drop-on');
+    const got = JSON.parse(e.dataTransfer.getData('text/plain') || '{}');
+    if (got.order) refresh(() => api('POST', `/r/production_orders/${got.order}/actions/schedule`, { start: day }), `${got.number} planned from ${fmtDate(day)}.`);
+  };
+  const cell = (c, day, i) => {
+    const here = d.jobs.filter((j) => j.work_center_id === c.id && j.date === day);
+    const used = here.reduce((t, j) => t + Number(j.hours), 0);
+    const open = Number(c.hours[i]);
+    const on = d.can_plan && open > 0 ? { ondragover: (e) => { e.preventDefault(); e.currentTarget.classList.add('drop-on'); }, ondragleave: (e) => e.currentTarget.classList.remove('drop-on'), ondrop: drop(day) } : {};
+    return h('td', { class: `board-cell${open > 0 ? '' : ' board-shut'}`, 'data-day': day, 'data-center': c.id, ...on },
+      h('div', { class: 'board-load muted' }, open > 0 ? `${qty(used)} of ${qty(open)} h` : 'Closed'), here.map(card));
+  };
+  const step = (n) => { const x = new Date(monday); x.setUTCDate(x.getUTCDate() + n); return `#/shop-board/${iso(x)}`; };
+  const waiting = h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Not planned yet')), h('div', { class: 'panel-body board-waiting' },
+    d.waiting.length ? d.waiting.map((o) => h('a', { class: 'board-card', href: `#/r/production_orders/${o.order_id}`, ...drag(o.order_id, o.number) }, h('div', {}, o.number), h('div', { class: 'muted' }, `${qty(o.qty)} of ${o.sku}`), o.due_date ? h('div', { class: 'muted' }, `Due ${fmtDate(o.due_date)}`) : null)) : h('p', { class: 'when' }, 'Every open order with a routing has its hours booked.')));
+  const table = d.centers.length ? h('div', { class: 'table-wrap' }, h('table', { class: 'board' }, h('thead', {}, h('tr', {}, h('th', {}, 'Work center'), days.map((x) => h('th', {}, new Date(`${x}T12:00:00`).toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' }))))),
+    h('tbody', {}, d.centers.map((c) => h('tr', {}, h('th', { scope: 'row' }, `${c.code} ${c.name}`), days.map((x, i) => cell(c, x, i))))))) : h('div', { class: 'empty' }, 'There are no work centers yet. Add them, and routings on your bills of material, to plan work here.');
+  const everything = d.can_plan ? h('button', { class: 'btn', onclick: () => { if (confirm('Replan every open production order from today, most urgent first? Dates on open orders will change.')) refresh(() => api('POST', '/r/production_orders/actions/schedule_plant', { start: iso(new Date(Date.now() - new Date().getTimezoneOffset() * 60000)) }), 'Planned.'); } }, 'Plan everything') : null;
+  shell([h('div', { class: 'toolbar' }, h('a', { class: 'btn', href: step(-14) }, 'Earlier'), h('a', { class: 'btn', href: step(14) }, 'Later'), everything),
+    h('p', { class: 'when' }, d.can_plan ? 'Drag an order onto a day to plan it from that day. All its steps move together, each to the first free hours at its own work center.' : 'What each work center has booked, day by day.'),
+    waiting, h('div', { class: 'panel' }, table)], { title: 'Schedule board' });
+}
+
 function scanScreen() {
   const box = h('input', { type: 'text', 'aria-label': 'Barcode or SKU', autocomplete: 'off', placeholder: 'Scan or type a code' });
   const picker = h('select', { 'aria-label': 'What the scans are for' }, h('option', { value: '' }, 'Look up only'));
@@ -4354,6 +4391,7 @@ function payrollPanel() {
       field({ name: 'employment_allowance', label: 'Claims Employment Allowance', kind: 'bool' }, v, false),
       field({ name: 'levy_payer', label: 'Pays Apprenticeship Levy (pay bill over 3 million)', kind: 'bool' }, v, false),
       field({ name: 'levy_allowance', label: 'Levy allowance, shared with connected companies', kind: 'money' }, v, false),
+      field({ name: 'cis_against_paye', label: 'A limited company setting CIS tax held back by customers against PAYE', kind: 'bool' }, v, false),
       h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('button', { onclick: guard(async () => { await api('PUT', '/payroll/settings', v); setMsg('Payroll settings saved.', 'ok'); }) }, 'Save payroll settings')),
       field({ name: 'date', label: 'Employer Payment Summary for the tax month of', kind: 'date' }, eps, false),
       h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('button', { onclick: () => { location.href = '/api/payroll/eps.xml' + qs(eps); } }, 'Download EPS file'))),
@@ -4761,6 +4799,7 @@ async function render() {
     if (seg[0] === 'pick') return seg[1] ? await pickScreen(seg[1]) : await pickQueueScreen();
     if (seg[0] === 'put-away') return await putAwayScreen();
     if (seg[0] === 'board') return await boardScreen(seg[1]);
+    if (seg[0] === 'shop-board') return await shopBoardScreen(seg[1]);
     if (seg[0] === 'pos') return posScreen();
     if (seg[0] === 'opening') return openingScreen();
     if (seg[0] === 'receipt' && seg[1]) return receiptScreen(seg[1]);

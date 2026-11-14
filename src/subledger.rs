@@ -365,6 +365,8 @@ pub async fn void_invoice(c: &mut PgConnection, ctx: &Ctx, id: Uuid, date: Naive
     .execute(&mut *c)
     .await?;
     sqlx::query("update time_entries set status = 'released', invoice_id = null where invoice_id = $1").bind(id).execute(&mut *c).await?;
+    // A return this credited is released again, to be credited afresh or voided.
+    sqlx::query("update customer_returns set status = 'released', credit_id = null, version = version + 1 where credit_id = $1 and status = 'credited'").bind(id).execute(&mut *c).await?;
     sqlx::query("update project_milestones set invoice_id = null where invoice_id = $1").bind(id).execute(&mut *c).await?;
     sqlx::query("update production_operations set subcontract_bill_id = null where subcontract_bill_id = $1").bind(id).execute(&mut *c).await?;
     // Its order may have closed itself on this document. What it covered needs billing again, so reopen it.
@@ -482,6 +484,8 @@ pub async fn refund_credit(c: &mut PgConnection, ctx: &Ctx, id: Uuid, bank: Uuid
 }
 
 /// Takes back the latest refund against a credit note: its journal is reversed and the credit is open again.
+/// A refund given at a till is undone as a whole: the credit note and the return are voided too, so the goods
+/// leave stock again and the sale can be refunded afresh.
 pub async fn undo_refund(c: &mut PgConnection, ctx: &Ctx, id: Uuid, date: NaiveDate) -> Result<()> {
     let Some(r) = sqlx::query("select id, date, amount, coalesce(base_amount, amount) as base, journal_id from credit_refunds where invoice_id = $1 and undone_on is null order by date desc, created_at desc limit 1 for update")
         .bind(id)
@@ -498,6 +502,15 @@ pub async fn undo_refund(c: &mut PgConnection, ctx: &Ctx, id: Uuid, date: NaiveD
     sqlx::query("update credit_refunds set undone_on = $2, undo_journal_id = $3 where id = $1").bind(refund).bind(date).bind(back).execute(&mut *c).await?;
     sqlx::query("update invoices set open_balance = open_balance + $2, open_base = open_base + $3, version = version + 1 where id = $1").bind(id).bind(amount).bind(base).execute(&mut *c).await?;
     sync_cash_vat(c, ctx, id, date).await?;
+    let till: Option<Uuid> = sqlx::query_scalar("update pos_refunds set undone_at = now() where invoice_id = $1 and undone_at is null returning id").bind(id).fetch_optional(&mut *c).await?;
+    if till.is_some() {
+        ctx.need("inventory.post")?;
+        let ret: Option<Uuid> = sqlx::query_scalar("select id from customer_returns where credit_id = $1").bind(id).fetch_optional(&mut *c).await?;
+        Box::pin(void_invoice(c, ctx, id, date)).await?;
+        if let Some(ret) = ret {
+            crate::actions::void_customer_return(c, ctx, ret, date).await?;
+        }
+    }
     Ok(())
 }
 

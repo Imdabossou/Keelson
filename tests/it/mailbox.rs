@@ -193,13 +193,24 @@ async fn invoices_go_out_from_the_companys_mailbox_with_the_pdf() {
     let m = &sent[1].2["message"];
     assert_eq!(m["toRecipients"][0]["emailAddress"]["address"], email.as_str());
     assert!(m["body"]["content"].as_str().unwrap().contains("<a href=\"https://erp.example/#/reset/"), "the link is one to press: {m}");
+    // Once the company has a logo it heads the page, travelling inside the message, and the invoice still follows it.
+    let jpeg = vec![0xff, 0xd8, 0xff, 0xc0, 0, 11, 8, 0, 20, 0, 40, 3, 0, 0, 0, 0xff, 0xd9];
+    let req = axum::http::Request::builder().method("PUT").uri("/api/admin/branding/logo").header(axum::http::header::COOKIE, w.c.cookie.clone().unwrap()).header(axum::http::header::HOST, "erp.test").body(axum::body::Body::from(jpeg.clone())).unwrap();
+    assert_eq!(tower::ServiceExt::oneshot(w.c.app.clone(), req).await.unwrap().status(), StatusCode::OK);
+    w.c.act("ar_invoices", &inv, "email", json!({"to":"customer@example.com"})).await;
+    let sent = fake.0.lock().unwrap().sent.clone();
+    let m = &sent[2].2["message"];
+    assert!(m["body"]["content"].as_str().unwrap().contains("<img src=\"cid:company-logo\"") && m["body"]["content"].as_str().unwrap().contains(">Test Co</td>"), "{m}");
+    assert_eq!((&m["attachments"][0]["isInline"], &m["attachments"][0]["contentId"], &m["attachments"][0]["contentType"]), (&json!(true), &json!("company-logo"), &json!("image/jpeg")));
+    assert_eq!(base64::engine::general_purpose::STANDARD.decode(m["attachments"][0]["contentBytes"].as_str().unwrap()).unwrap(), jpeg);
+    assert_eq!(m["attachments"][1]["contentType"], "application/pdf");
     // A company that wants plain text gets the words alone, from then on.
     assert_eq!(w.c.call("POST", "/api/admin/company", Some(json!({"email_format":"fancy"}))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
     w.c.post("/api/admin/company", json!({"email_format":"plain"})).await;
     assert_eq!(w.c.get("/api/admin/email-accounts").await["email_format"], "plain");
     w.c.act("ar_invoices", &inv, "email", json!({"to":"customer@example.com"})).await;
     let sent = fake.0.lock().unwrap().sent.clone();
-    let m = &sent[2].2["message"];
+    let m = &sent[3].2["message"];
     assert_eq!(m["body"]["contentType"], "Text");
     assert!(!m["body"]["content"].as_str().unwrap().contains('<'), "{m}");
     assert_eq!(m["attachments"][0]["contentType"], "application/pdf");

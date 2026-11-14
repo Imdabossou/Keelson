@@ -146,6 +146,35 @@ async fn overtime_costs_the_job_more_and_timesheets_pay_exactly_once() {
 }
 
 #[tokio::test]
+async fn hours_past_the_weekly_line_become_overtime_even_when_the_week_spans_two_runs() {
+    let st = state().await;
+    let mut w = payroll(&st).await;
+    let e = hourly(&mut w, "W1", json!({"overtime_multiplier":"1.5","timesheets_from":"2026-04-01","overtime_after":"40"})).await;
+    let (p, _) = project(&mut w, "W").await;
+    // The week of Monday 20 April: 45 plain hours, so 5 are overtime. Two more were marked by hand and stay as they are.
+    time(&mut w, &e, &p, "2026-04-20", "30", false).await;
+    time(&mut w, &e, &p, "2026-04-22", "15", false).await;
+    time(&mut w, &e, &p, "2026-04-23", "2", true).await;
+    // The week of Monday 27 April: 38 in April's run and 6 in May's. The line is crossed in May, by 4.
+    time(&mut w, &e, &p, "2026-04-28", "38", false).await;
+    time(&mut w, &e, &p, "2026-05-01", "6", false).await;
+    let a = run(&mut w, 1, "2026-04-30").await;
+    let l = line(&mut w, &a, &e).await;
+    assert_eq!((num(&l["timesheet_hours"]), num(&l["timesheet_overtime"])), (d("78"), d("7")), "{l}");
+    assert_eq!(num(&l["gross"]), d("885"), "78 at 10 and 7 at 15");
+    w.c.act("pay_runs", &a, "release", json!({})).await;
+    let b = run(&mut w, 2, "2026-05-31").await;
+    let l2 = line(&mut w, &b, &e).await;
+    assert_eq!((num(&l2["timesheet_hours"]), num(&l2["timesheet_overtime"])), (d("2"), d("4")), "{l2}");
+    assert_eq!(num(&l2["gross"]), d("80"));
+    // With no line set, nothing is worked out: hours are overtime only when marked.
+    let plain = hourly(&mut w, "W2", json!({"timesheets_from":"2026-05-01"})).await;
+    time(&mut w, &plain, &p, "2026-05-04", "60", false).await;
+    let l3 = line(&mut w, &b, &plain).await;
+    assert_eq!((num(&l3["timesheet_hours"]), num(&l3["timesheet_overtime"])), (d("60"), d("0")));
+}
+
+#[tokio::test]
 async fn keyed_hours_add_to_timesheets_and_a_salary_still_gets_its_overtime() {
     let st = state().await;
     let mut w = payroll(&st).await;

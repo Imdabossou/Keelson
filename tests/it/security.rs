@@ -200,7 +200,7 @@ async fn screens_only_return_columns_someone_decided_they_should() {
         ("commission_entries", &["payment_journal_id"]),
         ("pay_runs", &["journal_id", "payment_journal_id"]),
         ("service_orders", &["journal_id", "invoice_id"]),
-        ("customer_returns", &["journal_id", "credit_id"]),
+        ("customer_returns", &["journal_id", "credit_id", "void_journal_id"]),
         ("vendor_returns", &["journal_id", "credit_id"]),
         ("landed_costs", &["journal_id"]),
         ("assets", &[]),

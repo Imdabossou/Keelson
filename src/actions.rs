@@ -490,6 +490,7 @@ pub async fn dispatch(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action
         ("items", "set_standard_cost") => set_standard_cost(c, ctx, id, p).await?,
         ("landed_costs", "release") => release_landed_cost(c, ctx, id).await?,
         ("customer_returns", "release") => release_customer_return(c, ctx, id).await?,
+        ("customer_returns", "void") => void_customer_return(c, ctx, id, p_date(p, "date")?).await?,
         ("customer_returns", "create_credit") => return Ok(go("ar_invoices", customer_return_credit(c, id).await?)),
         ("vendor_returns", "release") => release_vendor_return(c, ctx, id).await?,
         ("vendor_returns", "create_credit") => return Ok(go("ap_bills", vendor_return_credit(c, ctx, id).await?)),
@@ -1761,6 +1762,51 @@ async fn release_customer_return(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> R
     }
     let j = gl::post(c, ctx, Journal { date, description: format!("Customer return {number}"), source: "customer_returns", source_id: Some(id), lines: gl_lines }).await?;
     sqlx::query("update customer_returns set status = 'released', journal_id = $2, version = version + 1 where id = $1").bind(id).bind(j).execute(&mut *c).await?;
+    Ok(())
+}
+
+/// Takes a released return back: whatever it put on the shelf leaves again at today's cost, against cost of sales.
+pub async fn void_customer_return(c: &mut PgConnection, ctx: &Ctx, id: Uuid, date: NaiveDate) -> Result<()> {
+    let h = sqlx::query("select number, status, warehouse_id, date from customer_returns where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
+    match h.get::<String, _>("status").as_str() {
+        "released" => {}
+        "credited" => return rule("This return has a credit note. Void or delete the credit note first."),
+        _ => return rule("Only a released return can be voided."),
+    }
+    let (number, wh, made): (String, Uuid, NaiveDate) = (h.get("number"), h.get("warehouse_id"), h.get("date"));
+    if date < made {
+        return rule(format!("The return is dated {made}. It cannot be voided before then."));
+    }
+    let lines = sqlx::query("select l.item_id, l.qty, l.restock, l.lots, l.bin, l.uom, i.uom as base_uom, i.type from customer_return_lines l join items i on i.id = l.item_id where l.return_id = $1 order by l.line_no").bind(id).fetch_all(&mut *c).await?;
+    let mut gl_lines = vec![];
+    for l in &lines {
+        if !l.get::<bool, _>("restock") {
+            continue;
+        }
+        let item: Uuid = l.get("item_id");
+        let qty = l.get::<Decimal, _>("qty") * return_factor(c, item, l.get("uom"), l.get("base_uom")).await?;
+        let cogs = orders::item_gl(c, item, "cogs_account_id", "cogs").await?;
+        match l.get::<String, _>("type").as_str() {
+            "kit" => {
+                let parts = sqlx::query("select component_id, qty from kit_components where kit_id = $1 order by line_no").bind(item).fetch_all(&mut *c).await?;
+                for p in &parts {
+                    let part: Uuid = p.get("component_id");
+                    let out = stock::issue(c, ctx, part, wh, date, p.get::<Decimal, _>("qty") * qty, "customer_returns", Some(id), &stock::Loc::default()).await?;
+                    gl_lines.push(Line::new(orders::item_gl(c, part, "inventory_account_id", "inventory").await?, -out.value).desc(number.clone()));
+                    gl_lines.push(Line::new(cogs, out.value).desc(number.clone()));
+                }
+            }
+            "stock" => {
+                let loc = stock::Loc { bin: l.get("bin"), lots: l.get("lots"), expires: None };
+                let out = stock::issue(c, ctx, item, wh, date, qty, "customer_returns", Some(id), &loc).await?;
+                gl_lines.push(Line::new(orders::item_gl(c, item, "inventory_account_id", "inventory").await?, -out.value).desc(number.clone()));
+                gl_lines.push(Line::new(cogs, out.value).desc(number.clone()));
+            }
+            _ => {}
+        }
+    }
+    let j = if gl_lines.is_empty() { None } else { Some(gl::post(c, ctx, Journal { date, description: format!("Customer return {number} voided"), source: "customer_returns", source_id: Some(id), lines: gl_lines }).await?) };
+    sqlx::query("update customer_returns set status = 'void', void_journal_id = $2, version = version + 1 where id = $1").bind(id).bind(j).execute(&mut *c).await?;
     Ok(())
 }
 

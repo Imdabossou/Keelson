@@ -1129,7 +1129,8 @@ async fn lot_trace(c: &mut PgConnection, q: &Q) -> Result<Value> {
 /// What is due to HMRC each tax month, after reclaims and the Employment Allowance.
 async fn p32(c: &mut PgConnection, q: &Q) -> Result<Value> {
     let start = p_date(q, "tax_year_start", year_start())?;
-    let t = sqlx::query("select small_employer, employment_allowance from tenants where id = app_tenant()").fetch_one(&mut *c).await?;
+    let t = sqlx::query("select small_employer, employment_allowance, cis_against_paye from tenants where id = app_tenant()").fetch_one(&mut *c).await?;
+    let offsets_cis: bool = t.get("cis_against_paye");
     let pct = crate::rti::recovery_percent(t.get("small_employer")) / Decimal::ONE_HUNDRED;
     // GOV.UK: the Employment Allowance is 10,500 for 2026 to 2027, set against employer NI until used up.
     let mut allowance_left = if t.get::<bool, _>("employment_allowance") { Decimal::from(10500) } else { Decimal::ZERO };
@@ -1165,12 +1166,14 @@ async fn p32(c: &mut PgConnection, q: &Q) -> Result<Value> {
         let used = allowance_left.min(er);
         allowance_left -= used;
         let reclaimed = crate::calc::round_dp(stat * pct, 2);
-        let due = tax + ee + er + loans + levy - reclaimed - used;
+        // What customers held back under CIS in the month comes off, for a limited company that claims it this way.
+        let cis: Decimal = if offsets_cis { sqlx::query_scalar("select coalesce(sum(base), 0)::numeric from invoice_adjustments where kind = 'cis_suffered' and date between $1 and $2").bind(first).bind(end).fetch_one(&mut *c).await? } else { Decimal::ZERO };
+        let due = tax + ee + er + loans + levy - reclaimed - used - cis;
         grand += due;
-        out.push(json!({"month": month, "due_by": format!("{}", crate::rti::month_end_for(start, month) + chrono::Duration::days(17)), "levy": n(levy), "tax": n(tax), "employee_ni": n(ee), "employer_ni": n(er), "loans": n(loans), "reclaimed": n(reclaimed), "allowance": n(used), "due": n(due)}));
+        out.push(json!({"month": month, "due_by": format!("{}", crate::rti::month_end_for(start, month) + chrono::Duration::days(17)), "levy": n(levy), "tax": n(tax), "employee_ni": n(ee), "employer_ni": n(er), "loans": n(loans), "reclaimed": n(reclaimed), "allowance": n(used), "cis": n(cis), "due": n(due)}));
     }
     out.push(json!({"due_by": "Total", "due": n(grand), "_style": "total"}));
-    Ok(json!({"columns": [col("month","Tax month","qty"), col("due_by","Pay by, electronically","text"), col("tax","Income tax","money"), col("employee_ni","Employee NI","money"), col("employer_ni","Employer NI","money"), col("loans","Student loans","money"), col("reclaimed","Reclaimed","money"), col("allowance","Employment Allowance","money"), col("due","Due","money")], "rows": out}))
+    Ok(json!({"columns": [col("month","Tax month","qty"), col("due_by","Pay by, electronically","text"), col("tax","Income tax","money"), col("employee_ni","Employee NI","money"), col("employer_ni","Employer NI","money"), col("loans","Student loans","money"), col("reclaimed","Reclaimed","money"), col("allowance","Employment Allowance","money"), col("cis","CIS held back by customers","money"), col("due","Due","money")], "rows": out}))
 }
 
 /// Thirteen weeks of money in and out, from what customers and vendors are due to pay and be paid.
@@ -1211,6 +1214,10 @@ pub async fn build(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
         "branch_balances" => crate::books::branch_balances(c, p_date(q, "as_of", today())?).await,
         "bom_costs" => crate::planning::bom_costs(c).await,
         "where_used" => crate::planning::where_used(c, p_uuid(q, "item_id")?).await,
+        "capable_to_promise" => {
+            let qty = q.get("qty").and_then(|s| s.trim().parse::<Decimal>().ok()).unwrap_or(Decimal::ONE);
+            crate::promise::capable_to_promise(c, p_uuid(q, "item_id")?, qty, p_date(q, "from", today())?).await
+        }
         "master_schedule" => {
             let months = q.get("months").and_then(|m| m.parse().ok()).filter(|m| (1..=36).contains(m)).unwrap_or(6);
             crate::planning::master_schedule(c, p_date(q, "from", today())?, months).await
