@@ -1,0 +1,6 @@
+# Printing, printers and printed documents
+pages: r:print_agents r:printers r:print_rules r:print_jobs page:doc-layouts
+
+Any document can be opened as a PDF and printed from the browser. To print straight to a printer in the office or warehouse, run a print agent on a PC beside the printers. Add it under Print agents to get its key, run the agent there with Keelson's address and that key, and it collects anything waiting and passes it to the PC's own printing. Then add each printer under Printers, with the name that PC knows it by.
+Send to printer on an invoice, sales order, shipment or pick wave prints it there. Automatic printing prints without anyone asking: a pick list or copy of an order when one comes in, a shipment or a pick wave when it is made, or an invoice when it is released, for one warehouse or all, as many copies as you choose. The print queue shows everything sent, what printed, and what went wrong; try again or cancel from there.
+Printed documents, under Customise, lays out your own page for invoices and credit notes, quotations, order confirmations, purchase orders, delivery notes, statements, reminder letters, remittance advice, receipts, payslips and pension letters: place fields, lines, totals and your logo, and preview it on a real record. Without a layout the standard page is used.
