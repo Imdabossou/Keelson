@@ -416,14 +416,35 @@ async fn cash_flow(c: &mut PgConnection, q: &Q) -> Result<Value> {
         "cash_txns" => "Cash transactions",
         "manual" => "Manual journals",
         "assets" => "Asset disposals",
+        "pay_runs" => "Net pay",
+        "expense_claims" => "Expense claims paid",
+        "credit_refunds" => "Refunds of credit",
+        "customer_returns" => "Customer returns",
+        "bank_transfers" => "Transfers between accounts",
+        "intercompany" => "Group companies",
+        "opening" => "Opening balances",
+        "fx_revaluations" => "Exchange revaluation",
         _ => "Other",
     };
+    // One row a name, so everything without a name of its own is a single "Other", last.
+    let mut rows: Vec<(&str, Decimal, Decimal)> = vec![];
+    for l in &lines {
+        let name = label(l.get("source"));
+        let (i, o): (Decimal, Decimal) = (l.get("inflow"), l.get("outflow"));
+        match rows.iter_mut().find(|r| r.0 == name) {
+            Some(r) => {
+                r.1 += i;
+                r.2 += o;
+            }
+            None => rows.push((name, i, o)),
+        }
+    }
+    rows.sort_by_key(|r| r.0 == "Other");
     let mut out = vec![json!({"name": "Opening cash", "inflow": null, "outflow": null, "net": n(open), "_style": "total"})];
     let mut net_all = Decimal::ZERO;
-    for l in &lines {
-        let (i, o): (Decimal, Decimal) = (l.get("inflow"), l.get("outflow"));
+    for (name, i, o) in rows {
         net_all += i - o;
-        out.push(json!({"name": label(l.get("source")), "inflow": n(i), "outflow": n(o), "net": n(i - o)}));
+        out.push(json!({"name": name, "inflow": n(i), "outflow": n(o), "net": n(i - o)}));
     }
     out.push(json!({"name": "Closing cash", "net": n(open + net_all), "_style": "total"}));
     Ok(json!({"columns": [col("name","Source","text"), col("inflow","In","money"), col("outflow","Out","money"), col("net","Net","money")], "rows": out}))
@@ -1167,7 +1188,7 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
             )
         }
         "payroll_summary" => {
-            let start = p_date(q, "tax_year_start", year_start())?;
+            let start = p_date(q, "tax_year_start", crate::rti::tax_year_start(today()))?;
             (
                 vec![col("code","Code","text"), col("name","Employee","text"), col("gross","Gross pay","money"), col("deductions","Deductions","money"), col("net","Net pay","money"), col("employer_cost","Employer costs","money")],
                 format!("select e.code, e.name, sum(l.gross) as gross, sum(l.deductions) as deductions, sum(l.net) as net, sum(l.employer_cost) as employer_cost
@@ -1186,7 +1207,7 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
             "select description, case side when 'ar' then 'Revenue' else 'Cost' end as type, total_base, recognized, total_base - recognized as remaining, months - months_done as months_left from deferrals where status = 'active' order by start_date".into(),
         ),
         "p60" => {
-            let start = p_date(q, "tax_year_start", year_start())?;
+            let start = p_date(q, "tax_year_start", crate::rti::tax_year_start(today()))?;
             (
                 vec![col("code","Code","text"), col("name","Employee","text"), col("national_insurance","NI number","text"), col("tax_code","Tax code","text"), col("taxable","Taxable pay","money"), col("tax","Income tax","money"), col("levy","Apprenticeship Levy","money"), col("employee_ni","Employee NI","money"), col("employer_ni","Employer NI","money"), col("loans","Student loans","money"), col("statutory","Statutory pay","money")],
                 format!("select e.code, e.name, e.tax_reference as national_insurance, e.tax_code, sum(l.taxable_pay) as taxable, sum(l.statutory_pay) as statutory,
@@ -1248,7 +1269,7 @@ async fn lot_trace(c: &mut PgConnection, q: &Q) -> Result<Value> {
 
 /// What is due to HMRC each tax month, after reclaims and the Employment Allowance.
 async fn p32(c: &mut PgConnection, q: &Q) -> Result<Value> {
-    let start = p_date(q, "tax_year_start", year_start())?;
+    let start = p_date(q, "tax_year_start", crate::rti::tax_year_start(today()))?;
     let t = sqlx::query("select small_employer, employment_allowance, cis_against_paye from tenants where id = app_tenant()").fetch_one(&mut *c).await?;
     let offsets_cis: bool = t.get("cis_against_paye");
     let pct = crate::rti::recovery_percent(t.get("small_employer")) / Decimal::ONE_HUNDRED;

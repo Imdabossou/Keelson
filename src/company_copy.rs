@@ -84,7 +84,7 @@ pub const COMPANY_COPIED: &[&str] = &[
     "year_start_month", "vat_scheme", "holiday_year_month", "working_days", "timesheet_approval", "retention_years", "portal_auto_confirm", "balance_branches",
 ];
 pub const COMPANY_LEFT_OUT: &[&str] = &[
-    "id", "name", "status", "created_at", "stripe_customer_id", "stripe_subscription_id", "paye_reference", "accounts_office_ref", "doc_bank_details", "rti_sender_id", "rti_password_enc",
+    "id", "name", "status", "created_at", "stripe_customer_id", "stripe_subscription_id", "paye_reference", "accounts_office_ref", "corporation_tax_ref", "doc_bank_details", "rti_sender_id", "rti_password_enc",
     "allowed_ips", "theme", "kind", "copied_from_name", "copied_at",
 ];
 

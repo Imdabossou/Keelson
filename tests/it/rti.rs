@@ -24,7 +24,7 @@ pub(crate) fn assert_schema_valid(xml: &[u8], schema: &str) {
 
 /// HMRC's business rules, run as they publish them, on the full message.
 /// A few compare dates with today's clock, which has nothing to do with the file's shape, so those are set aside.
-fn rule_errors(message: &[u8], rules: &str) -> Vec<String> {
+pub(crate) fn rule_errors(message: &[u8], rules: &str) -> Vec<String> {
     let path = temp(message, "xml");
     let out = Command::new("xsltproc").args([&hmrc(rules), &path]).output().expect("xsltproc is installed");
     assert!(out.status.success(), "the rules did not run: {}", String::from_utf8_lossy(&out.stderr));
@@ -139,6 +139,16 @@ async fn an_fps_passes_hmrcs_own_schema_and_rules_for_every_kind_of_person() {
     assert!(text.contains(&format!("<IRmark Type=\"generic\">{mark}</IRmark>")));
 }
 
+/// The EPS, as a whole message, through HMRC's schema, envelope schema and rules.
+pub(crate) fn assert_eps_passes(xml: &[u8]) {
+    assert_schema_valid(xml, "EmployerPaymentSummary-2027-v1-0.xsd");
+    let body = String::from_utf8_lossy(xml).replace("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n", "");
+    let msg = keelson::rti::govtalk_request("HMRC-PAYE-RTI-EPS", true, "U", "p", "123", "AB456", "0000", body.trim()).into_bytes();
+    assert_schema_valid(&msg, "envelope-v2-0-HMRC.xsd");
+    let errors = rule_errors(&msg, "EmployerPaymentSummary-2027-v1-0.xslt");
+    assert!(errors.is_empty(), "HMRC's rules object:\n{}", errors.join("\n"));
+}
+
 #[tokio::test]
 async fn an_eps_passes_hmrcs_own_schema_and_rules() {
     let st = state().await;
@@ -146,12 +156,7 @@ async fn an_eps_passes_hmrcs_own_schema_and_rules() {
     employer(&mut w).await;
     let (s, _, xml) = crate::external::get_bytes(&w.c, "/api/payroll/eps.xml?date=2026-05-29").await;
     assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&xml));
-    assert_schema_valid(&xml, "EmployerPaymentSummary-2027-v1-0.xsd");
-    let body = String::from_utf8_lossy(&xml).replace("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n", "");
-    let msg = keelson::rti::govtalk_request("HMRC-PAYE-RTI-EPS", true, "U", "p", "123", "AB456", "0000", body.trim()).into_bytes();
-    assert_schema_valid(&msg, "envelope-v2-0-HMRC.xsd");
-    let errors = rule_errors(&msg, "EmployerPaymentSummary-2027-v1-0.xslt");
-    assert!(errors.is_empty(), "HMRC's rules object:\n{}", errors.join("\n"));
+    assert_eps_passes(&xml);
 }
 
 #[derive(Clone, Default)]

@@ -318,6 +318,20 @@ async fn budgets_follow_the_financial_year_month_by_month() {
     let (st_, body) = c.call("PUT", &format!("/api/r/budgets/{sb}"), Some(json!({"spread":"by_month","version":s["version"],"lines":by_month}))).await;
     assert!(st_.is_success(), "{body}");
     assert_eq!(num(&c.read("budgets", &sb).await["amount"]), d("800"));
+    // Leaving May off the lines does not lose a month: it comes back at nothing, and the year is what is left, 500.
+    let s = c.read("budgets", &sb).await;
+    let without_may: Vec<Value> = s["lines"].as_array().unwrap().iter().filter(|l| l["month_label"] != "May 2026").map(|l| json!({"id": l["id"], "amount": l["amount"]})).collect();
+    assert_eq!(without_may.len(), 11);
+    c.call("PUT", &format!("/api/r/budgets/{sb}"), Some(json!({"version":s["version"],"lines":without_may}))).await;
+    let s = c.read("budgets", &sb).await;
+    let lines = s["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 12, "{s}");
+    assert_eq!((lines[1]["month_label"].as_str(), num(&lines[1]["amount"])), (Some("May 2026"), d("0")), "{s}");
+    assert_eq!(num(&s["amount"]), d("500"));
+    // Put back as it was for the rest.
+    let back: Vec<Value> = lines.iter().map(|l| json!({"id": l["id"], "amount": if l["month_label"] == "May 2026" { json!("300") } else { l["amount"].clone() }})).collect();
+    c.call("PUT", &format!("/api/r/budgets/{sb}"), Some(json!({"version":s["version"],"lines":back}))).await;
+    assert_eq!(num(&c.read("budgets", &sb).await["amount"]), d("800"));
 
     for (date, acct, amount, income) in [("2026-03-15", &rent, "50", false), ("2026-04-10", &rent, "90", false), ("2026-05-10", &rent, "120", false), ("2026-04-20", &sales, "450", true)] {
         let lines = if income { json!([{"account_id":bank,"debit":amount},{"account_id":acct,"credit":amount}]) } else { json!([{"account_id":acct,"debit":amount},{"account_id":bank,"credit":amount}]) };
