@@ -295,8 +295,8 @@ async fn a_test_company_sends_nothing_outside() {
 
     // Inviting a colleague to try things out still works: that's for the people using it, not customers.
     let tenant: uuid::Uuid = w.c.get("/api/me").await["tenant"]["id"].as_str().unwrap().parse().unwrap();
-    keelson::mailbox::send(&st, tenant, "notices", "tester@example.com", "You are invited", "Hello".into(), None).await.unwrap();
-    assert!(keelson::mailbox::send(&st, tenant, "invoices", "customer@example.com", "Invoice", "Hello".into(), None).await.is_err());
+    keelson::mailbox::send(&st, tenant, "notices", "tester@example.com", "You are invited", "Hello".to_string(), None).await.unwrap();
+    assert!(keelson::mailbox::send(&st, tenant, "invoices", "customer@example.com", "Invoice", "Hello".to_string(), None).await.is_err());
     assert_eq!(captured.lock().unwrap().len(), 2, "only the invitation went");
 }
 

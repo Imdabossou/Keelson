@@ -1163,6 +1163,31 @@ async function act(page, label, { dialog = false } = {}) {
   await page.waitForSelector('.help-read');
   console.log('help works');
 
+  // An email template written with formatting: bold carries into a variable, lists come out as lists, and the preview shows the email.
+  await page.goto(BASE + '/#/r/email_templates/new');
+  await page.waitForSelector('.rich-text[contenteditable="true"]');
+  await page.fill('input[aria-label="Name"]', 'Smoke invoice ' + Date.now());
+  await page.selectOption('select[aria-label="For"]', 'ar_invoices');
+  await page.fill('input[aria-label="Subject"]', 'Your bill {{number}}');
+  await page.waitForSelector('.var-buttons button[aria-label="Add total"]');
+  await page.locator('.rich-text[contenteditable]').click();
+  await page.keyboard.type('Please pay ');
+  await page.locator('.rt-btn[aria-label="Bold"]').click();
+  await page.locator('.var-buttons button[aria-label="Add total"]').first().click();
+  await page.locator('.rt-btn[aria-label="Bold"]').click();
+  await page.keyboard.type('.');
+  await page.keyboard.press('Enter');
+  await page.locator('.rt-btn[aria-label="Bulleted list"]').click();
+  await page.keyboard.type('By bank transfer');
+  const written = await page.locator('.rich-text[contenteditable]').innerHTML();
+  assert.ok(written.startsWith('<p>Please pay <b>{{total}}</b>.</p><ul><li>By bank transfer</li></ul>'), written);
+  await page.locator('.bar-actions button', { hasText: 'Create' }).click();
+  await page.waitForURL(/email_templates\/[0-9a-f-]{36}/);
+  await page.locator('button', { hasText: 'Preview with the latest record' }).click();
+  await page.waitForSelector('.mail-page li');
+  assert.ok(/Please pay \d/.test(await page.locator('.mail-page').innerText()), 'the preview fills in the record');
+  console.log('email templates format');
+
   // The customer portal, in its own browser session.
   const portalLink = await page.evaluate(async () => {
     const customers = await fetch('/api/r/customers?limit=1').then((r) => r.json());

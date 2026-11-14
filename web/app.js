@@ -404,11 +404,20 @@ function fieldInput(f, rec, disabled, onChange, opts = {}) {
     }, { disabled, params: opts.pickerParams });
   }
   if (f.kind === 'bool') return h('input', { type: 'checkbox', id: opts.id, checked: !!v, disabled, onchange: (e) => set(e.target.checked) });
+  // A choice of kinds of record, such as what an email template is for, reads as the screens' own names, by area.
+  const screens = f.kind === 'enum' && f.name === 'resource' && state.meta ? f.options.map((o) => state.meta.resources.find((x) => x.name === o)) : [];
+  if (screens.length && screens.every(Boolean)) {
+    const areas = state.meta.modules.filter((m) => screens.some((x) => x.module === m.key));
+    return h('select', { disabled, id: opts.id, 'aria-label': f.label, onchange: (e) => set(e.target.value || null) },
+      v ? null : h('option', { value: '' }, ''),
+      areas.map((m) => h('optgroup', { label: m.title }, screens.filter((x) => x.module === m.key).map((x) => h('option', { value: x.name, selected: x.name === v }, x.title)))));
+  }
   if (f.kind === 'enum') {
     return h('select', { disabled, id: opts.id, 'aria-label': f.label, onchange: (e) => set(e.target.value || null) },
       (f.required && v) || f.default ? null : h('option', { value: '' }, ''),
       f.options.map((o) => h('option', { value: o, selected: String(o) === String(v) }, f.name === 'periods_per_year' ? ({ 12: 'Monthly', 52: 'Weekly', 26: 'Every two weeks', 13: 'Every four weeks' })[o] : nice(o))));
   }
+  if (f.kind === 'longtext' && opts.rich) return richEditor(f, rec, disabled, set, opts);
   if (f.kind === 'longtext') return h('textarea', { disabled, id: opts.id, 'aria-label': f.label, oninput: (e) => set(e.target.value) }, v ?? '');
   if (f.kind === 'tags') return h('input', { type: 'text', disabled, id: opts.id, value: (v || []).join(', '), placeholder: 'For example: gl.read, sales.*', onchange: (e) => set(e.target.value.split(',').map((s) => s.trim()).filter(Boolean)) });
   // An empty date that can't be changed shows nothing, rather than a pattern to type into.
@@ -540,6 +549,11 @@ const ICONS = {
   reports: ['M4 20h16', 'M7 20v-6', 'M12 20V5', 'M17 20v-9'],
   approvals: ['M12 3l7 3v5.5c0 4.5-3 7.5-7 9.5-4-2-7-5-7-9.5V6z', 'M8.8 12l2.3 2.3 4.2-4.6'],
   expenses: ['M6 3v18l2-1.3 2 1.3 2-1.3 2 1.3 2-1.3 2 1.3V3l-2 1.3L14 3l-2 1.3L10 3 8 4.3z', 'M9.5 9h5', 'M9.5 13h5'],
+  star: ['M12 3.6l2.6 5.3 5.8.8-4.2 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.2-4.1 5.8-.8z'],
+  bullets: ['M9.5 6.5H20', 'M9.5 12H20', 'M9.5 17.5H20', 'M5 6.5h.01', 'M5 12h.01', 'M5 17.5h.01'],
+  numbers: ['M10.5 6.5H20', 'M10.5 12H20', 'M10.5 17.5H20', 'M4 5l1.5-1v5', 'M3.5 14.2a1.4 1.4 0 0 1 2.8.3c0 1-2.8 2-2.8 3.5h2.9'],
+  link: ['M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1', 'M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1'],
+  clear: ['M5 7V5h11v2', 'M10.5 5L8 15', 'M14 14l6 6', 'M20 14l-6 6'],
   help: ['M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z', 'M9.5 9.2a2.5 2.5 0 1 1 3.3 2.4c-.5.2-.8.6-.8 1.1v.6', 'M12 16.6h.01'],
   ask: ['M5 5h14a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-8l-4 3.5V16H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z', 'M9.5 9a2.5 2.5 0 1 1 3.2 2.4c-.5.2-.7.6-.7 1.1', 'M12 14.2h.01'],
   admin: ['M4 7h9', 'M17 7h3', 'M15 5a2 2 0 1 1 0 4 2 2 0 0 1 0-4', 'M4 17h3', 'M11 17h9', 'M9 15a2 2 0 1 1 0 4 2 2 0 0 1 0-4'],
@@ -581,7 +595,7 @@ function favouriteStar(title) {
   return h('button', { class: 'star' + (on ? ' on' : ''), 'aria-pressed': String(on), 'aria-label': on ? 'Remove from favourites' : 'Add to favourites', title: on ? 'Remove from favourites' : 'Add to favourites', onclick: guard(async () => {
     await saveFavourites(on ? list().filter((f) => f.path !== path) : [...list(), { path, label: title }]);
     await render();
-  }) }, on ? '\u2605' : '\u2606');
+  }) }, icon('star'));
 }
 
 // The menu's areas and, in each, its pages: the day's work first, then the records and settings behind it, then reports.
@@ -1538,6 +1552,20 @@ async function recordScreen(r, id) {
     dirty();
     syncLines();
     if (helper && f && f.name === 'resource') helper.refresh();
+    // A template's wording follows it between formatted and plain text, keeping its words, and the editor changes to suit.
+    if (helper && f && f.name === 'format' && helper.body) {
+      const b = helper.body;
+      if (v === 'plain' && /<(h2|h3|ul|ol|b|strong|i|em|u|a|blockquote)\b/i.test(rec.body || '') && !confirm('Plain text keeps the words but not the headings, bold, lists or links. Carry on?')) {
+        rec.format = 'formatted';
+        const pick = document.querySelector('select[aria-label="Sent as"]');
+        if (pick) pick.value = 'formatted';
+        return;
+      }
+      rec.body = v === 'plain' ? htmlToText(rec.body || '') : textToHtml(rec.body || '');
+      const next = field(b.f, rec, b.disabled, onHeaderChange, { rich: v !== 'plain' });
+      b.box.replaceWith(next);
+      b.box = next;
+    }
     if (f && ['name', 'email', 'phone'].includes(f.name)) checkSimilar();
     // A monthly pay date decides its tax month, so the two can't drift apart while a run is being set up.
     if (r.name === 'pay_runs' && f && f.name === 'pay_date' && v && String(rec.periods_per_year) === '12') {
@@ -1574,7 +1602,9 @@ async function recordScreen(r, id) {
     if (isDoc && !editable && f.name === 'doc_type' && rec.doc_type === 'invoice') return;
     const quiet = isDoc && !isSet(rec[f.name]) && (f.kind === 'longtext' || !editable);
     const target = quiet || (f.more && !(f.name !== 'rate' && isSet(rec[f.name]))) ? extraGrid : grid;
-    const box = field(f, rec, !editable || f.readonly, onHeaderChange, { pickerParams: pickerFor(f) });
+    const rich = !!helper && f.name === 'body' && rec.format !== 'plain';
+    const box = field(f, rec, !editable || f.readonly, onHeaderChange, { pickerParams: pickerFor(f), rich });
+    if (helper && f.name === 'body') helper.body = { box, f, disabled: !editable || f.readonly };
     if (readNames.has(f.name)) box.classList.add('was-read');
     target.append(box);
   });
@@ -4181,13 +4211,7 @@ async function emailAccountsScreen() {
   const fallback = d.accounts.find((a) => a.is_default);
   const routes = d.accounts.length ? h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'What sends from where')), h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Email'), h('th', {}, 'Sends from'))), h('tbody', {}, d.tasks.map((t) => h('tr', {}, h('td', {}, t.label), h('td', {}, h('select', { disabled: !write, 'aria-label': `${t.label} sends from`, onchange: guard(async (e) => { await api('PUT', '/admin/email-routes', { task: t.key, mailbox_id: e.target.value || null }); setMsg('Saved.', 'ok'); }) },
     h('option', { value: '' }, fallback ? `Default (${fallback.name})` : 'Default'), d.accounts.map((a) => h('option', { value: a.id, selected: chosen(t.key) === a.id }, a.name)))))))))) : null;
-  // How every email from this company looks. Saved as it is chosen.
-  const look = h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'How emails look')), h('div', { class: 'panel-body' },
-    h('div', { class: 'form-grid' }, h('div', { class: 'field' }, h('label', { for: 'email-format' }, 'Format'),
-      h('select', { id: 'email-format', disabled: !write, onchange: guard(async (e) => { await api('POST', '/admin/company', { email_format: e.target.value }); setMsg('Saved.', 'ok'); }) },
-        [['html', 'Formatted'], ['plain', 'Plain text']].map(([v, t]) => h('option', { value: v, selected: d.email_format === v }, t))))),
-    h('p', { class: 'when' }, 'Formatted emails have the company name across the top, set-out paragraphs and a button for each link, and follow the reader\'s light or dark setting. Plain text sends the words alone. The words are the same either way, and a formatted email carries the plain one for mail programs that show only text.')));
-  shell([accounts, look, routes], { title: 'Email accounts' });
+  shell([accounts, routes], { title: 'Email accounts' });
 }
 
 // Beside a template: everything it can use, a click to add it, and what it looks like with a real record.
@@ -4195,8 +4219,10 @@ function templateHelper(rec) {
   const box = h('div', { class: 'var-list' });
   const preview = h('div', {});
   const insert = (key) => {
-    const area = document.querySelector('textarea[aria-label="Message"]');
     const text = `{{${key}}}`;
+    const rich = document.querySelector('.rich-text[contenteditable="true"]');
+    if (rich && rich.insertVariable) { rich.insertVariable(text); return; }
+    const area = document.querySelector('textarea[aria-label="Message"]');
     if (!area) return;
     const at = area.selectionStart ?? area.value.length;
     area.setRangeText(text, at, area.selectionEnd ?? at, 'end');
@@ -4207,14 +4233,146 @@ function templateHelper(rec) {
     if (!rec.resource) { box.replaceChildren(h('p', { class: 'when' }, 'Choose what this template is for to see what it can use.')); return; }
     const d = await api('GET', `/email-templates/variables/${rec.resource}`);
     const groups = [...new Set(d.variables.map((v) => v.group))];
-    box.replaceChildren(...groups.map((g, i) => h('details', { class: 'var-group', open: i === 0 }, h('summary', {}, g), h('div', { class: 'var-buttons' }, d.variables.filter((v) => v.group === g).map((v) => h('button', { type: 'button', class: 'mini', title: `{{${v.key}}}`, 'aria-label': `Add ${v.key}`, onclick: () => insert(v.key) }, v.label))))));
+    box.replaceChildren(...groups.map((g, i) => h('details', { class: 'var-group', open: i === 0 }, h('summary', {}, g), h('div', { class: 'var-buttons' }, d.variables.filter((v) => v.group === g).map((v) => h('button', { type: 'button', class: 'mini', title: `{{${v.key}}}`, 'aria-label': `Add ${v.key}`, onmousedown: (e) => { if (document.activeElement && document.activeElement.classList.contains('rich-text')) e.preventDefault(); }, onclick: () => insert(v.key) }, v.label))))));
   });
   load();
   const showPreview = rec.id ? h('button', { onclick: guard(async () => {
     const p = await api('GET', `/email-templates/${rec.id}/preview`);
-    preview.replaceChildren(...(p.empty ? [h('p', { class: 'when' }, 'There\u2019s no record of this kind yet to try it on.')] : [h('p', {}, `To: ${p.to || 'nobody yet'}`), h('p', {}, h('strong', {}, p.subject)), h('pre', { class: 'mail-preview' }, p.body)]));
+    preview.replaceChildren(...(p.empty ? [h('p', { class: 'when' }, 'There\u2019s no record of this kind yet to try it on.')] : [h('p', {}, `To: ${p.to || 'nobody yet'}`), h('p', {}, h('strong', {}, p.subject)), p.html ? mailPage(p.company, p.html) : h('pre', { class: 'mail-preview' }, p.body)]));
   }) }, 'Preview with the latest record') : null;
-  return { panel: h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'What it can use')), h('div', { class: 'panel-body' }, h('p', { class: 'when' }, 'Click one to add it to the message. Saving checks every one, so a typing slip can\u2019t reach a customer.'), box, showPreview, preview)), refresh: load };
+  return { panel: h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'What it can use')), h('div', { class: 'panel-body' }, h('p', { class: 'when' }, 'Click one to add it to the message where the cursor is. Saving checks every one, so a typing slip can\u2019t reach a customer.'), box, showPreview, preview)), refresh: load };
+}
+
+// A formatted email as it will arrive: the company's name across the top, then the message. Only the formatting an
+// email can carry is drawn, the same as the server keeps, so nothing in it can run or reach the page around it.
+function mailPage(company, inner) {
+  return h('div', { class: 'mail-page', role: 'region', 'aria-label': 'The email as it will look' },
+    h('div', { class: 'mail-page-head' }, company), h('div', { class: 'mail-page-body rich-text' }, tidyHtml(inner)));
+}
+
+// What formatted wording may hold, the same as the server keeps: anything else is dropped, keeping its words.
+const RICH_TAGS = new Set(['P', 'DIV', 'BR', 'STRONG', 'B', 'EM', 'I', 'U', 'H2', 'H3', 'UL', 'OL', 'LI', 'A', 'BLOCKQUOTE']);
+function tidyHtml(html) {
+  const doc = new DOMParser().parseFromString(`<body>${html}</body>`, 'text/html');
+  const copy = (from, to) => {
+    for (const n of from.childNodes) {
+      if (n.nodeType === 3) { to.append(n.textContent); continue; }
+      if (n.nodeType !== 1 || ['SCRIPT', 'STYLE', 'TEMPLATE'].includes(n.tagName)) continue;
+      if (!RICH_TAGS.has(n.tagName)) { copy(n, to); continue; }
+      const el = document.createElement(n.tagName);
+      const href = n.tagName === 'A' ? (n.getAttribute('href') || '') : '';
+      if (/^(https?:|mailto:|\{\{)/i.test(href)) el.setAttribute('href', href);
+      copy(n, el);
+      to.append(el);
+    }
+  };
+  const out = document.createDocumentFragment();
+  copy(doc.body, out);
+  return out;
+}
+
+function textToHtml(text) {
+  const esc = (t) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return text.replace(/\r\n/g, '\n').split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean).map((p) => `<p>${p.split('\n').map(esc).join('<br>')}</p>`).join('');
+}
+
+// The words of formatted wording, as the plain text email will have them.
+function htmlToText(html) {
+  const doc = new DOMParser().parseFromString(`<body>${html}</body>`, 'text/html');
+  let out = '';
+  const walk = (node, list) => {
+    for (const n of node.childNodes) {
+      if (n.nodeType === 3) { out += n.textContent.replace(/\s*\n\s*/g, ' '); continue; }
+      if (n.nodeType !== 1) continue;
+      const t = n.tagName;
+      if (t === 'BR') { out += '\n'; continue; }
+      if (t === 'UL' || t === 'OL') { walk(n, { n: t === 'OL' ? 0 : null }); out += '\n\n'; continue; }
+      if (t === 'LI') out += '\n' + (list && list.n != null ? `${++list.n}. ` : '- ');
+      walk(n, list);
+      if (t === 'A') { const href = (n.getAttribute('href') || '').replace(/^mailto:/i, ''); if (href && href !== n.textContent.trim()) out += ` (${href})`; }
+      if (['P', 'DIV', 'H2', 'H3', 'BLOCKQUOTE'].includes(t)) out += '\n\n';
+    }
+  };
+  walk(doc.body, null);
+  return out.split('\n').map((l) => l.trim()).join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+// Wording with formatting: a toolbar for the usual things an email needs, and nothing that could go wrong in a mail program.
+// Pasted text comes in as words, so formatting from elsewhere can't sneak in unseen.
+function richEditor(f, rec, disabled, set, opts) {
+  const ed = h('div', { class: 'rich-text', id: opts.id, role: 'textbox', 'aria-multiline': 'true', 'aria-label': f.label, contenteditable: disabled ? 'false' : 'true' });
+  ed.append(tidyHtml(rec[f.name] || ''));
+  // Blank wording starts as a paragraph, so the first words typed are in one like the rest.
+  if (!ed.firstChild) ed.append(h('p', {}, h('br', {})));
+  let saved = null;
+  const keep = () => { const sel = getSelection(); if (sel.rangeCount && ed.contains(sel.anchorNode)) saved = sel.getRangeAt(0).cloneRange(); };
+  const back = () => {
+    // Already typing here: the selection is left alone, so bold or italic waiting at the cursor still applies.
+    if (document.activeElement === ed && ed.contains(getSelection().anchorNode)) return;
+    ed.focus();
+    const sel = getSelection();
+    if (saved) { sel.removeAllRanges(); sel.addRange(saved); }
+    else if (!ed.contains(sel.anchorNode)) { const r = document.createRange(); r.selectNodeContents(ed); r.collapse(false); sel.removeAllRanges(); sel.addRange(r); }
+  };
+  const changed = () => set(ed.innerHTML);
+  // Browsers can leave a list inside a paragraph, which isn't allowed. It is lifted out, keeping the cursor where it was.
+  const untangle = () => {
+    const sel = getSelection();
+    const [node, at] = [sel.anchorNode, sel.anchorOffset];
+    const tangled = [...ed.querySelectorAll('p')].filter((x) => x.querySelector(':scope > ul, :scope > ol, :scope > p, :scope > h2, :scope > h3'));
+    if (!tangled.length) return;
+    for (const p of tangled) {
+      p.replaceWith(...[...p.childNodes].map((c) => (c.nodeType === 1 && ['UL', 'OL', 'P', 'H2', 'H3'].includes(c.tagName)) || !c.textContent.trim() ? c : h('p', {}, c)));
+    }
+    if (node && ed.contains(node)) sel.collapse(node, at);
+  };
+  const run = (command, value) => { back(); document.execCommand('defaultParagraphSeparator', false, 'p'); document.execCommand(command, false, value); untangle(); keep(); changed(); show(); };
+  const tool = (label, title, command, value) => h('button', { type: 'button', class: 'rt-btn', title, 'aria-label': title, 'aria-pressed': 'false', 'data-cmd': command, disabled, onmousedown: (e) => e.preventDefault(), onclick: () => run(command, value) }, label);
+  const style = h('select', { class: 'rt-style', 'aria-label': 'Paragraph style', disabled, onchange: (e) => run('formatBlock', e.target.value) }, [['p', 'Paragraph'], ['h2', 'Heading'], ['h3', 'Subheading']].map(([v, t]) => h('option', { value: v }, t)));
+  const addLink = () => {
+    keep();
+    const sel = getSelection();
+    const a = sel.anchorNode && (sel.anchorNode.nodeType === 1 ? sel.anchorNode : sel.anchorNode.parentElement).closest('a');
+    const v = { href: a && ed.contains(a) ? a.getAttribute('href') || '' : '' };
+    dialog('Link', () => [h('div', { class: 'field' }, h('label', { for: 'rt-href' }, 'Web or email address, blank to take the link off'),
+      h('input', { id: 'rt-href', type: 'text', value: v.href, placeholder: 'https://… or mailto:… or {{variable}}', oninput: (e) => { v.href = e.target.value.trim(); } }))], 'Done', async () => {
+      if (v.href && !/^(https?:\/\/|mailto:|\{\{)/i.test(v.href)) throw new Error('Start it with https://, or mailto: for an email address, or use a {{variable}}.');
+    }).then((ok) => {
+      if (!ok) return;
+      if (!v.href) { if (a) { back(); const r = document.createRange(); r.selectNodeContents(a); getSelection().removeAllRanges(); getSelection().addRange(r); saved = r; } run('unlink'); return; }
+      back();
+      if (getSelection().isCollapsed && !a) {
+        const link = document.createElement('a'); link.setAttribute('href', v.href); link.textContent = v.href.replace(/^mailto:/i, '');
+        run('insertHTML', link.outerHTML);
+      } else if (a) { a.setAttribute('href', v.href); changed(); }
+      else run('createLink', v.href);
+    });
+  };
+  const bar = h('div', { class: 'rt-bar', role: 'toolbar', 'aria-label': 'Formatting' },
+    style,
+    tool(h('b', {}, 'B'), 'Bold', 'bold'), tool(h('i', {}, 'I'), 'Italic', 'italic'), tool(h('u', {}, 'U'), 'Underline', 'underline'),
+    tool(icon('bullets'), 'Bulleted list', 'insertUnorderedList'), tool(icon('numbers'), 'Numbered list', 'insertOrderedList'),
+    h('button', { type: 'button', class: 'rt-btn', title: 'Link', 'aria-label': 'Link', disabled, onmousedown: (e) => e.preventDefault(), onclick: addLink }, icon('link')),
+    tool(icon('clear'), 'Clear formatting', 'removeFormat'));
+  // The buttons show what the text at the cursor already has.
+  const show = () => {
+    if (!ed.isConnected) { document.removeEventListener('selectionchange', show); return; }
+    if (!ed.contains(getSelection().anchorNode)) return;
+    for (const b of bar.querySelectorAll('[data-cmd]')) { let on = false; try { on = document.queryCommandState(b.dataset.cmd); } catch { /* not every command has a state */ } b.setAttribute('aria-pressed', String(on)); b.classList.toggle('on', on); }
+    const block = String(document.queryCommandValue('formatBlock') || 'p').toLowerCase();
+    style.value = ['h2', 'h3'].includes(block) ? block : 'p';
+  };
+  document.addEventListener('selectionchange', show);
+  ed.addEventListener('input', () => { if (ed.querySelector('p > ul, p > ol, p > p')) untangle(); changed(); });
+  for (const e of ['keyup', 'mouseup', 'blur']) ed.addEventListener(e, keep);
+  ed.addEventListener('paste', (e) => { e.preventDefault(); document.execCommand('insertText', false, e.clipboardData.getData('text/plain')); });
+  ed.addEventListener('keydown', (e) => {
+    if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+    const k = e.key.toLowerCase();
+    if (k === 'k') { e.preventDefault(); addLink(); }
+  });
+  ed.insertVariable = (text) => { back(); document.execCommand('insertText', false, text); keep(); changed(); };
+  return h('div', { class: 'rich-wrap' + (disabled ? ' off' : '') }, disabled ? null : bar, ed);
 }
 
 function favouritesPanel() {

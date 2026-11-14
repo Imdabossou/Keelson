@@ -204,10 +204,8 @@ async fn invoices_go_out_from_the_companys_mailbox_with_the_pdf() {
     assert_eq!((&m["attachments"][0]["isInline"], &m["attachments"][0]["contentId"], &m["attachments"][0]["contentType"]), (&json!(true), &json!("company-logo"), &json!("image/jpeg")));
     assert_eq!(base64::engine::general_purpose::STANDARD.decode(m["attachments"][0]["contentBytes"].as_str().unwrap()).unwrap(), jpeg);
     assert_eq!(m["attachments"][1]["contentType"], "application/pdf");
-    // A company that wants plain text gets the words alone, from then on.
-    assert_eq!(w.c.call("POST", "/api/admin/company", Some(json!({"email_format":"fancy"}))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
-    w.c.post("/api/admin/company", json!({"email_format":"plain"})).await;
-    assert_eq!(w.c.get("/api/admin/email-accounts").await["email_format"], "plain");
+    // An invoice template sent as plain text gets the words alone.
+    w.c.make("email_templates", json!({"name":"Plain invoice","resource":"ar_invoices","format":"plain","subject":"Invoice {{number}}","body":"Invoice {{number}} is attached."})).await;
     w.c.act("ar_invoices", &inv, "email", json!({"to":"customer@example.com"})).await;
     let sent = fake.0.lock().unwrap().sent.clone();
     let m = &sent[3].2["message"];
@@ -641,7 +639,7 @@ async fn templates_use_fields_from_the_record_and_what_it_points_to() {
     let mut typo = w.c.read("email_templates", &t).await;
     typo["body"] = json!("{{ordernumber}}");
     assert_eq!(w.c.call("PUT", &format!("/api/r/email_templates/{t}"), Some(typo)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(w.c.read("email_templates", &t).await["body"].as_str().unwrap().starts_with("Dear"));
+    assert!(w.c.read("email_templates", &t).await["body"].as_str().unwrap().starts_with("<p>Dear"));
     // Other companies can't use them.
     let mut o = world(&plain).await;
     assert_eq!(o.c.call("GET", &format!("/api/email-templates/{t}/preview"), None).await.0, StatusCode::NOT_FOUND);

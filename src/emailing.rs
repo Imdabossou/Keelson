@@ -143,12 +143,40 @@ pub fn check_template(row: &Value) -> Result<()> {
     let known: HashSet<String> = variables(crud::res(resource)?).into_iter().map(|(k, _)| k).collect();
     for key in ["subject", "body", "to_expr"] {
         for t in tokens(row[key].as_str().unwrap_or("")) {
+            if t.contains('<') {
+                return rule("Formatting has been put on part of a {{variable}}, which splits it. Take the formatting off it, or add it again from the list.");
+            }
             if !known.contains(&t) {
                 return rule(format!("There's nothing called {{{{{t}}}}} for this kind of record. The list beside the template shows what can be used."));
             }
         }
     }
     Ok(())
+}
+
+/// A formatted template's wording is kept to what an email can safely carry, and a plain one to words alone, whichever
+/// way it arrived. Then everything it uses is checked. Returns the template as it was saved.
+pub async fn settle_template(c: &mut PgConnection, r: &Res, id: Uuid) -> Result<Value> {
+    let (format, body): (String, String) = sqlx::query_as("select format, body from email_templates where id = $1").bind(id).fetch_one(&mut *c).await?;
+    let tidy = match format.as_str() {
+        "plain" if looks_formatted(&body) => crate::mail::text_of_html(&crate::mail::clean(&body, false)),
+        "plain" => body.clone(),
+        _ if !looks_formatted(&body) => crate::mail::html_of_text(&body),
+        _ => crate::mail::clean(&body, false),
+    };
+    if tidy.trim().is_empty() {
+        return rule("Write the message.");
+    }
+    if tidy != body {
+        sqlx::query("update email_templates set body = $2 where id = $1").bind(id).bind(&tidy).execute(&mut *c).await?;
+    }
+    let row = crud::read_row(c, r, id).await?;
+    check_template(&row)?;
+    Ok(row)
+}
+
+fn looks_formatted(body: &str) -> bool {
+    ["<p", "<br", "<div", "<h2", "<h3", "<ul", "<ol", "<b>", "<strong", "<em", "<i>", "<u>", "<a ", "<blockquote"].iter().any(|t| body.contains(t))
 }
 
 /// Saying a template is the usual one for its kind of record means the one before it no longer is.
@@ -203,7 +231,7 @@ pub async fn context(c: &mut PgConnection, r: &Res, id: Uuid, wording: &str) -> 
 
 pub struct Rendered {
     pub subject: String,
-    pub body: String,
+    pub body: crate::mail::Body,
     pub to: Option<String>,
     pub task: String,
     pub attach_pdf: bool,
@@ -211,7 +239,7 @@ pub struct Rendered {
 
 /// Fills a template in for a record.
 pub async fn render(c: &mut PgConnection, template: Uuid, id: Uuid, extra: &Value) -> Result<Rendered> {
-    let t = sqlx::query("select resource, subject, body, task, to_expr, attach_pdf from email_templates where id = $1").bind(template).fetch_optional(&mut *c).await?.ok_or_else(|| AppError::Rule("Choose one of this company's templates.".into()))?;
+    let t = sqlx::query("select resource, subject, body, task, to_expr, attach_pdf, format from email_templates where id = $1").bind(template).fetch_optional(&mut *c).await?.ok_or_else(|| AppError::Rule("Choose one of this company's templates.".into()))?;
     let resource: String = t.get("resource");
     let r = crud::res(&resource)?;
     let (subject, body, to_expr): (String, String, Option<String>) = (t.get("subject"), t.get("body"), t.get("to_expr"));
@@ -227,9 +255,17 @@ pub async fn render(c: &mut PgConnection, template: Uuid, id: Uuid, extra: &Valu
         }
     }
     let fill = crate::automation::fill;
+    // Formatted wording is filled in with values that can only ever be words, then made safe again as a whole,
+    // so a value can't turn into a link somewhere it shouldn't.
+    let body = if t.get::<String, _>("format") == "plain" {
+        crate::mail::Body { text: fill(&body, &ctx), html: None, plain: true }
+    } else {
+        let html = crate::mail::clean(&crate::automation::fill_html(&body, &ctx), true);
+        crate::mail::Body { text: crate::mail::text_of_html(&html), html: Some(html), plain: false }
+    };
     Ok(Rendered {
         subject: fill(&subject, &ctx).lines().next().unwrap_or("").to_string(),
-        body: fill(&body, &ctx),
+        body,
         to: to_expr.map(|e| fill(&e, &ctx).trim().to_string()).filter(|e| e.contains('@')),
         task: t.get::<Option<String>, _>("task").filter(|x| !x.is_empty()).unwrap_or_else(|| task_for(&resource).to_string()),
         attach_pdf: t.get("attach_pdf"),
@@ -241,13 +277,13 @@ pub async fn default_template(c: &mut PgConnection, resource: &str) -> Result<Op
 }
 
 /// The company's wording for a built-in email if it has any, or the built-in wording, and which account it should come from.
-pub async fn wording(c: &mut PgConnection, resource: &str, id: Uuid, subject: String, body: String, extra: &Value) -> Result<(String, String, String)> {
+pub async fn wording(c: &mut PgConnection, resource: &str, id: Uuid, subject: String, body: String, extra: &Value) -> Result<(String, crate::mail::Body, String)> {
     Ok(match default_template(c, resource).await? {
         Some(t) => {
             let r = render(c, t, id, extra).await?;
             (r.subject, r.body, r.task)
         }
-        None => (subject, body, task_for(resource).to_string()),
+        None => (subject, body.into(), task_for(resource).to_string()),
     })
 }
 
@@ -341,6 +377,10 @@ pub async fn preview(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>)
         Some(t) => Some(t),
         None => default_recipient(&mut tx, r, &row).await?,
     };
+    let company: String = sqlx::query_scalar("select name from tenants where id = app_tenant()").fetch_one(&mut *tx).await?;
     tx.commit().await?;
-    Ok(Json(json!({"subject": m.subject, "body": m.body, "to": to, "task": m.task, "from_record": latest})))
+    // The page as it will arrive, less the logo, which travels inside the message.
+    let inner = m.body.inner();
+    let page = inner.as_deref().map(|inner| crate::mail::page_of(inner, &company, false));
+    Ok(Json(json!({"subject": m.subject, "body": m.body.text, "page": page, "html": inner, "company": company, "to": to, "task": m.task, "from_record": latest})))
 }

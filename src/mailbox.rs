@@ -83,10 +83,9 @@ pub async fn list(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>> {
     let mut tx = ctx.begin(&st).await?;
     let accounts: Vec<Value> = sqlx::query_scalar("select jsonb_build_object('id', id, 'name', name, 'provider', provider, 'client_id', client_id, 'directory', directory, 'address', address, 'status', status, 'last_error', last_error, 'connected_at', connected_at, 'is_default', is_default, 'smtp_host', smtp_host, 'smtp_port', smtp_port, 'smtp_user', smtp_user) from mailboxes order by is_default desc, name").fetch_all(&mut *tx).await?;
     let routes: Vec<Value> = sqlx::query_scalar("select jsonb_build_object('task', task, 'mailbox_id', mailbox_id) from email_routes").fetch_all(&mut *tx).await?;
-    let format: String = sqlx::query_scalar("select email_format from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
     tx.commit().await?;
     let tasks: Vec<Value> = crate::emailing::TASKS.iter().map(|(k, l)| json!({"key": k, "label": l})).collect();
-    Ok(Json(json!({"accounts": accounts, "routes": routes, "tasks": tasks, "server_mail": st.mailer.enabled(), "email_format": format, "callback_url": st.cfg.public_origin.as_ref().map(|b| format!("{b}/api/mailbox/callback"))})))
+    Ok(Json(json!({"accounts": accounts, "routes": routes, "tasks": tasks, "server_mail": st.mailer.enabled(), "callback_url": st.cfg.public_origin.as_ref().map(|b| format!("{b}/api/mailbox/callback"))})))
 }
 
 #[derive(Deserialize)]
@@ -349,7 +348,7 @@ pub async fn test(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>, Js
         return Err(AppError::NotFound);
     }
     let body = "This account is connected and can send.".to_string();
-    send_from(&st, ctx.tenant_id, id, "notices", &b.to, "Test from Keelson", body, None).await.map_err(|e| AppError::Rule(format!("{e:#}")))?;
+    send_from(&st, ctx.tenant_id, id, "notices", &b.to, "Test from Keelson", body.into(), None).await.map_err(|e| AppError::Rule(format!("{e:#}")))?;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -499,14 +498,16 @@ pub fn refusal(e: &anyhow::Error) -> String {
     if e.to_string() == crate::tenants::NOT_SENT { crate::tenants::NOT_SENT.to_string() } else { "The mail server did not accept this message. Check the address and try again.".to_string() }
 }
 
-/// The message laid out as a page, if this company's emails are formatted and not plain text.
-async fn formatted(st: &AppState, tenant: Uuid, body: &str) -> anyhow::Result<Option<crate::mail::Page>> {
+/// The message laid out as a page, unless it is one to send as plain text. Each template says which it is.
+async fn formatted(st: &AppState, tenant: Uuid, body: &crate::mail::Body) -> anyhow::Result<Option<crate::mail::Page>> {
+    let Some(inner) = body.inner() else { return Ok(None) };
     let mut tx = db::tenant_tx(&st.pool, tenant, Uuid::nil()).await.map_err(|e| anyhow!("{e}"))?;
-    let (name, format, logo): (String, String, Option<Vec<u8>>) = sqlx::query_as("select name, email_format, logo_jpeg from tenants where id = $1").bind(tenant).fetch_one(&mut *tx).await?;
-    Ok((format == "html").then(|| crate::mail::Page { html: crate::mail::html_of(body, &name, logo.is_some()), logo }))
+    let (name, logo): (String, Option<Vec<u8>>) = sqlx::query_as("select name, logo_jpeg from tenants where id = $1").bind(tenant).fetch_one(&mut *tx).await?;
+    Ok(Some(crate::mail::Page { html: crate::mail::page_of(&inner, &name, logo.is_some()), logo }))
 }
 
-pub async fn send(st: &AppState, tenant: Uuid, task: &str, to: &str, subject: &str, body: String, attachment: Option<(String, Vec<u8>)>) -> anyhow::Result<()> {
+pub async fn send(st: &AppState, tenant: Uuid, task: &str, to: &str, subject: &str, body: impl Into<crate::mail::Body>, attachment: Option<(String, Vec<u8>)>) -> anyhow::Result<()> {
+    let body: crate::mail::Body = body.into();
     // Invitations and password resets are for the people using the company. Everything else would reach customers
     // and suppliers, who must never hear from a test company.
     if task != "notices" && crate::tenants::is_test(st, tenant).await {
@@ -517,7 +518,7 @@ pub async fn send(st: &AppState, tenant: Uuid, task: &str, to: &str, subject: &s
         Some(id) => send_from(st, tenant, id, task, to, subject, body, attachment).await,
         None => {
             let html = formatted(st, tenant, &body).await?;
-            let sent = st.mailer.send_with(to, subject, body, html, attachment).await;
+            let sent = st.mailer.send_with(to, subject, body.text, html, attachment).await;
             log(st, tenant, task, None, to, subject, sent.as_ref().err().map(|e| format!("{e:#}"))).await;
             sent
         }
@@ -525,7 +526,7 @@ pub async fn send(st: &AppState, tenant: Uuid, task: &str, to: &str, subject: &s
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn send_from(st: &AppState, tenant: Uuid, id: Uuid, task: &str, to: &str, subject: &str, body: String, attachment: Option<(String, Vec<u8>)>) -> anyhow::Result<()> {
+async fn send_from(st: &AppState, tenant: Uuid, id: Uuid, task: &str, to: &str, subject: &str, body: crate::mail::Body, attachment: Option<(String, Vec<u8>)>) -> anyhow::Result<()> {
     let outcome = send_through(st, tenant, id, to, subject, body, attachment).await;
     let from = {
         let mut tx = db::tenant_tx(&st.pool, tenant, Uuid::nil()).await.map_err(|e| anyhow!("{e}"))?;
@@ -540,12 +541,13 @@ async fn send_from(st: &AppState, tenant: Uuid, id: Uuid, task: &str, to: &str, 
     outcome
 }
 
-async fn send_through(st: &AppState, tenant: Uuid, id: Uuid, to: &str, subject: &str, body: String, attachment: Option<(String, Vec<u8>)>) -> anyhow::Result<()> {
+async fn send_through(st: &AppState, tenant: Uuid, id: Uuid, to: &str, subject: &str, body: crate::mail::Body, attachment: Option<(String, Vec<u8>)>) -> anyhow::Result<()> {
     let provider: String = {
         let mut tx = db::tenant_tx(&st.pool, tenant, Uuid::nil()).await.map_err(|e| anyhow!("{e}"))?;
         sqlx::query_scalar("select provider from mailboxes where id = $1").bind(id).fetch_one(&mut *tx).await?
     };
     let html = formatted(st, tenant, &body).await?;
+    let body = body.text;
     if provider == "smtp" {
         send_smtp(st, tenant, id, to, subject, body, html, attachment).await?;
         return Ok(());

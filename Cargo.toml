@@ -55,6 +55,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 ldap3 = { version = "0.12.1", default-features = false, features = ["tls-rustls-ring"] }
+ammonia = "4"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
