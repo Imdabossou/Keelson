@@ -17,7 +17,14 @@ docker compose exec -T db pg_dump -U ks_owner -Fc keelson > keelson-$(date +%F).
 ```
 
 Restore into an empty database with `pg_restore -U ks_owner -d keelson --no-owner --role=ks_owner`, then start
-the app so that it reapplies grants. Test a restore before you need one.
+the app so that it reapplies grants. Test a restore before you need one. With compose, stop the app first:
+
+```sh
+docker compose stop app
+docker compose exec -T db psql -U ks_owner -d postgres -c "drop database keelson" -c "create database keelson owner ks_owner"
+docker compose exec -T db pg_restore -U ks_owner -d keelson --no-owner --role=ks_owner < keelson-2026-01-31.dump
+docker compose start app
+```
 
 ## Upgrades
 
@@ -33,7 +40,7 @@ Back up, then `docker compose up -d --build`. Migrations run at start-up and are
 - Set `ENCRYPTION_KEY` (`openssl rand -hex 32`), and back it up apart from the database. Without it, authenticator keys and single sign-on secrets in a backup cannot be read, which is the point; lose it and people must set them up again.
 - Leave `ALLOW_PRIVATE_URLS` off. It stops a company's administrator pointing single sign-on at your internal network.
 - Rate limits are per process and in memory. Running more than one instance divides their strength; put limits at the proxy too.
-- The API has no general rate limit beyond sign-in. Add one at the proxy.
+- Each sign-in or API token may make 1,200 requests a minute, set by `API_RATE_PER_MINUTE` (zero turns it off). Like sign-in limits, it is per process, so add a limit at the proxy too.
 - Set a backup schedule and off-site copy.
 
 ## Connected services

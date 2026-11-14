@@ -3,7 +3,7 @@
 // Every step runs even when an earlier one fails, and the run ends with a list of what went wrong.
 // Usage, with a server running that allows sign-up:
 //   BASE=http://127.0.0.1:8080 CHROME=/usr/bin/chromium OUT=/tmp/walk node tests/ui/new_company.cjs
-const { chromium } = require('playwright-core');
+const { chromium, firefox } = require('playwright-core');
 const assert = require('node:assert');
 const fs = require('node:fs');
 
@@ -13,7 +13,8 @@ fs.mkdirSync(OUT, { recursive: true });
 const today = new Date().toISOString().slice(0, 10);
 
 (async () => {
-  const browser = await chromium.launch({ executablePath: process.env.CHROME || '/usr/bin/chromium', args: ['--no-sandbox'] });
+  // BROWSER=firefox runs it in Firefox; otherwise Chromium, or Chrome where CHROME points.
+  const browser = process.env.BROWSER === 'firefox' ? await firefox.launch() : await chromium.launch({ executablePath: process.env.CHROME || '/usr/bin/chromium', args: ['--no-sandbox'] });
   const ctx = await browser.newContext({ viewport: { width: 1360, height: 900 }, colorScheme: 'light' });
   const page = await ctx.newPage();
   const scriptErrors = [];

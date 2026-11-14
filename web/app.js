@@ -2813,9 +2813,11 @@ async function designerScreen(id) {
       // Onto a dashboard that is already there, or the first panel of a new one.
       const all = state.meta.dashboards || [];
       const pick = { dash: all.length ? all[0].id : '', name: '', kind: 'table' };
+      // Typing a name means a new one, so a name is never quietly dropped onto a dashboard already there.
+      const which = h('select', { 'aria-label': 'Dashboard', onchange: (e) => { pick.dash = e.target.value; } }, all.map((x) => h('option', { value: x.id }, x.name)), h('option', { value: '' }, 'A new dashboard'));
       const ok = await dialog('Add to a dashboard', () => [
-        h('div', { class: 'field' }, h('label', {}, 'Dashboard'), h('select', { 'aria-label': 'Dashboard', onchange: (e) => { pick.dash = e.target.value; } }, all.map((x) => h('option', { value: x.id }, x.name)), h('option', { value: '' }, 'A new dashboard'))),
-        h('div', { class: 'field' }, h('label', {}, 'Name, for a new one'), h('input', { type: 'text', 'aria-label': 'New dashboard name', oninput: (e) => { pick.name = e.target.value; } })),
+        h('div', { class: 'field' }, h('label', {}, 'Dashboard'), which),
+        h('div', { class: 'field' }, h('label', {}, 'Name, for a new one'), h('input', { type: 'text', 'aria-label': 'New dashboard name', oninput: (e) => { pick.name = e.target.value; if (pick.name.trim()) { pick.dash = ''; which.value = ''; } } })),
         h('div', { class: 'field' }, h('label', {}, 'Shown as'), h('select', { 'aria-label': 'Shown as', onchange: (e) => { pick.kind = e.target.value; } }, DASH_KINDS.map(([k, t]) => h('option', { value: k, selected: k === pick.kind }, t))))], 'Add', async () => {
         const panel = { kind: pick.kind, report_id: id, width: pick.kind === 'figure' ? 'quarter' : 'half' };
         if (pick.dash) { const cur2 = await api('GET', `/r/dashboards/${pick.dash}`); await api('PUT', `/r/dashboards/${pick.dash}`, { name: cur2.name, role_id: cur2.role_id || null, widgets: [...(cur2.widgets || []), panel] }); return pick.dash; }
@@ -4302,7 +4304,9 @@ function tidyHtml(html) {
 
 // The editor's wording as it is saved, with styles back where they were.
 function editorHtml(ed) {
-  return renameAttr(ed.innerHTML, 'data-style', 'style');
+  // Firefox keeps a space typed before bold or a link as a non-breaking one. Alone between words it is only a space;
+  // runs of them, or one at the start of a line, are kept, as they hold space that would otherwise close up.
+  return renameAttr(ed.innerHTML, 'data-style', 'style').replace(/([^\s;>])&nbsp;(?=[^\s&])/g, '$1 ');
 }
 
 function textToHtml(text) {
