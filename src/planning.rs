@@ -111,56 +111,124 @@ pub struct MonthPlan {
     pub opening: Decimal,
     pub forecast: Decimal,
     pub orders: Decimal,
+    /// Needed to make what is planned, or already on order, further up: parts for things, not things for customers.
+    pub dependent: Decimal,
     pub supply: Decimal,
     pub planned: Decimal,
     pub closing: Decimal,
+    /// How far down the bills of material: 0 is something forecast for sale.
+    pub level: usize,
+    /// The shortest time a vendor takes to deliver it, where one is on file.
+    pub lead_days: Option<i32>,
 }
 
 pub fn first_of_month(d: NaiveDate) -> NaiveDate {
     d.with_day(1).unwrap_or(d)
 }
 
-/// Month by month for anything with a forecast: orders use up the forecast rather than adding to it, whichever is the greater
-/// is the demand, and what stock and what's on its way can't cover has to be made or bought. Overdue orders and supply count from the first month.
+/// Month by month for anything with a forecast, and for everything that goes into it, level by level. Orders use up
+/// the forecast rather than adding to it, whichever is the greater is the demand, and what stock and what's on its
+/// way can't cover has to be made or bought. What has to be made needs its parts in the same month, so the need
+/// passes down each bill of material until it reaches what is bought. Overdue orders and supply count from the first month.
 pub async fn plan(c: &mut PgConnection, from: NaiveDate, months: u32) -> Result<Vec<MonthPlan>> {
     let start = first_of_month(from);
     let end = start.checked_add_months(Months::new(months)).unwrap_or(start);
-    let items = sqlx::query(
-        "select i.id, i.sku, i.name, coalesce((select sum(b.qty) from stock_balances b where b.item_id = i.id), 0)::numeric as on_hand,
-                (select b.id from boms b where b.item_id = i.id and b.active order by b.code limit 1) as bom
-         from items i where i.active and exists (select 1 from demand_forecasts f where f.item_id = i.id and f.month >= $1 and f.month < $2) order by i.sku",
+    let forecast_items: Vec<Uuid> = sqlx::query_scalar("select distinct f.item_id from demand_forecasts f join items i on i.id = f.item_id where i.active and f.month >= $1 and f.month < $2").bind(start).bind(end).fetch_all(&mut *c).await?;
+    // Each made item's bill: the one in use, first by code, as everywhere else.
+    let edges = sqlx::query(
+        "select b.item_id as parent, b.id as bom, l.item_id as part, sum(l.qty * coalesce(ks_unit_factor(l.item_id, l.uom), 1) / b.output_qty)::numeric as each
+         from boms b join bom_lines l on l.bom_id = b.id
+         where b.id = (select x.id from boms x where x.item_id = b.item_id and x.active order by x.code limit 1) group by b.item_id, b.id, l.item_id",
     )
-    .bind(start)
-    .bind(end)
     .fetch_all(&mut *c)
     .await?;
+    let mut parts_of: HashMap<Uuid, Vec<(Uuid, Decimal)>> = HashMap::new();
+    let mut bom_of: HashMap<Uuid, Uuid> = HashMap::new();
+    for e in &edges {
+        parts_of.entry(e.get("parent")).or_default().push((e.get("part"), e.get("each")));
+        bom_of.insert(e.get("parent"), e.get("bom"));
+    }
+    // An item is planned after everything it goes into, so its level is the deepest place it is found. A bill that
+    // ends up inside itself stops at eight levels, not for ever.
+    let mut level: HashMap<Uuid, usize> = forecast_items.iter().map(|i| (*i, 0)).collect();
+    let mut frontier: Vec<Uuid> = forecast_items.clone();
+    for depth in 1..=8 {
+        let mut next = vec![];
+        for parent in &frontier {
+            for (part, _) in parts_of.get(parent).into_iter().flatten() {
+                if level.get(part).is_none_or(|l| *l < depth) {
+                    level.insert(*part, depth);
+                    next.push(*part);
+                }
+            }
+        }
+        frontier = next;
+    }
+    // Parts that production orders already raised are waiting for, by the month the order is for.
+    let committed = sqlx::query(
+        "select bl.item_id, greatest(date_trunc('month', coalesce(p.start_date, p.due_date, p.date))::date, $1::date) as m,
+                sum(bl.qty * coalesce(ks_unit_factor(bl.item_id, bl.uom), 1) * (p.qty - coalesce(p.good_qty, 0) - p.scrap_qty) / bm.output_qty)::numeric as q
+         from production_orders p join boms bm on bm.id = p.bom_id join bom_lines bl on bl.bom_id = bm.id where p.status = 'draft' group by 1, 2",
+    )
+    .bind(start)
+    .fetch_all(&mut *c)
+    .await?;
+    let mut dependent: HashMap<(Uuid, NaiveDate), Decimal> = HashMap::new();
+    for r in &committed {
+        *dependent.entry((r.get("item_id"), r.get("m"))).or_default() += r.get::<Decimal, _>("q");
+    }
+    let mut order: Vec<(usize, Uuid)> = level.iter().map(|(i, l)| (*l, *i)).collect();
+    order.sort();
     let mut out = vec![];
-    for it in &items {
-        let item: Uuid = it.get("id");
+    for (lvl, item) in order {
+        let it = sqlx::query(
+            "select i.sku, i.name, i.type, coalesce((select sum(b.qty) from stock_balances b where b.item_id = i.id), 0)::numeric as on_hand,
+                    (select min(v.lead_days) from vendor_items v where v.item_id = i.id and v.lead_days is not null) as lead
+             from items i where i.id = $1 and i.active",
+        )
+        .bind(item)
+        .fetch_optional(&mut *c)
+        .await?;
+        let Some(it) = it.filter(|i| i.get::<String, _>("type") == "stock" || lvl == 0) else { continue };
         let per_month = |rows: Vec<sqlx::postgres::PgRow>| -> HashMap<NaiveDate, Decimal> { rows.iter().map(|r| (r.get::<NaiveDate, _>("m"), r.get::<Decimal, _>("q"))).collect() };
         let forecast = per_month(sqlx::query("select month as m, qty as q from demand_forecasts where item_id = $1").bind(item).fetch_all(&mut *c).await?);
         let orders = per_month(sqlx::query("select greatest(date_trunc('month', coalesce(l.due_date, o.due_date, o.date))::date, $2::date) as m, sum((l.qty - l.shipped_qty) * l.uom_factor)::numeric as q from sales_order_lines l join sales_orders o on o.id = l.order_id where l.item_id = $1 and o.status = 'open' and not l.drop_ship and l.qty > l.shipped_qty group by 1").bind(item).bind(start).fetch_all(&mut *c).await?);
         let supply = per_month(sqlx::query(
             "select m, sum(q)::numeric as q from (
                select greatest(date_trunc('month', coalesce(l.due_date, o.due_date, o.date))::date, $2::date) as m, (l.qty - l.received_qty) * l.uom_factor as q from purchase_order_lines l join purchase_orders o on o.id = l.order_id where l.item_id = $1 and o.status = 'open' and l.qty > l.received_qty and l.so_line_id is null
-               union all select greatest(date_trunc('month', p.date)::date, $2::date), p.qty from production_orders p join boms b on b.id = p.bom_id where b.item_id = $1 and p.status = 'draft') x group by m",
+               union all select greatest(date_trunc('month', coalesce(p.due_date, p.date))::date, $2::date), (p.qty - coalesce(p.good_qty, 0) - p.scrap_qty) from production_orders p join boms b on b.id = p.bom_id where b.item_id = $1 and p.status = 'draft') x group by m",
         )
         .bind(item)
         .bind(start)
         .fetch_all(&mut *c)
         .await?);
+        // Something only ever a part, with nothing asking for it in these months, has nothing to show.
+        let wanted = lvl == 0 || (0..months).filter_map(|n| start.checked_add_months(Months::new(n))).any(|m| !dependent.get(&(item, m)).copied().unwrap_or_default().is_zero());
+        if !wanted {
+            continue;
+        }
+        let bom = bom_of.get(&item).copied();
         let mut balance: Decimal = it.get("on_hand");
         let mut month = start;
         while month < end {
             let (f, o, s) = (forecast.get(&month).copied().unwrap_or_default(), orders.get(&month).copied().unwrap_or_default(), supply.get(&month).copied().unwrap_or_default());
-            let demand = f.max(o);
+            let dep = dependent.get(&(item, month)).copied().unwrap_or_default();
+            let demand = f.max(o) + dep;
             let planned = (demand - balance - s).max(Decimal::ZERO);
             let closing = balance + s + planned - demand;
-            out.push(MonthPlan { item, bom: it.get("bom"), sku: it.get("sku"), name: it.get("name"), month, opening: balance, forecast: f, orders: o, supply: s, planned, closing });
+            // What is planned here will need its own parts, in the same month.
+            if !planned.is_zero() && lvl < 8 {
+                for (part, each) in parts_of.get(&item).into_iter().flatten() {
+                    *dependent.entry((*part, month)).or_default() += planned * *each;
+                }
+            }
+            out.push(MonthPlan { item, bom, sku: it.get("sku"), name: it.get("name"), month, opening: balance, forecast: f, orders: o, dependent: dep, supply: s, planned, closing, level: lvl, lead_days: it.get("lead") });
             balance = closing;
             month = month.checked_add_months(Months::new(1)).unwrap_or(end);
         }
     }
+    // Forecast items first, then each level of parts, each by SKU.
+    out.sort_by(|a, b| (a.level, &a.sku, a.month).cmp(&(b.level, &b.sku, b.month)));
     Ok(out)
 }
 
@@ -168,9 +236,15 @@ pub async fn master_schedule(c: &mut PgConnection, from: NaiveDate, months: u32)
     let rows: Vec<Value> = plan(c, from, months)
         .await?
         .iter()
-        .map(|p| json!({"sku": p.sku, "name": p.name, "month": p.month, "opening": p.opening, "forecast": p.forecast, "orders": p.orders, "supply": p.supply, "planned": p.planned, "closing": p.closing, "how": if p.planned.is_zero() { "" } else if p.bom.is_some() { "Make" } else { "Buy" }}))
+        .map(|p| {
+            let buy = !p.planned.is_zero() && p.bom.is_none();
+            // Something bought has to be ordered its lead time before the month it is needed in.
+            let order_by = p.lead_days.filter(|_| buy).map(|d| p.month - chrono::Duration::days(i64::from(d)));
+            json!({"level": p.level, "sku": p.sku, "name": p.name, "month": p.month, "opening": p.opening, "forecast": p.forecast, "orders": p.orders, "dependent": p.dependent, "supply": p.supply, "planned": p.planned, "closing": p.closing,
+                "how": if p.planned.is_zero() { "" } else if p.bom.is_some() { "Make" } else { "Buy" }, "order_by": order_by})
+        })
         .collect();
-    Ok(json!({"columns": [col("sku", "SKU", "text"), col("name", "Item", "text"), col("month", "Month", "date"), col("opening", "Opening", "qty"), col("forecast", "Forecast", "qty"), col("orders", "Orders", "qty"), col("supply", "Coming in", "qty"), col("planned", "Still needed", "qty"), col("how", "How", "text"), col("closing", "Closing", "qty")], "rows": rows}))
+    Ok(json!({"columns": [col("level", "Level", "qty"), col("sku", "SKU", "text"), col("name", "Item", "text"), col("month", "Month", "date"), col("opening", "Opening", "qty"), col("forecast", "Forecast", "qty"), col("orders", "Orders", "qty"), col("dependent", "For what is made", "qty"), col("supply", "Coming in", "qty"), col("planned", "Still needed", "qty"), col("how", "How", "text"), col("order_by", "Order by", "date"), col("closing", "Closing", "qty")], "rows": rows}))
 }
 
 /// Turns what the schedule says still has to be made into draft production orders. Running it again adds nothing,

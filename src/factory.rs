@@ -214,6 +214,9 @@ pub struct MachineEvent {
     pub at: Option<DateTime<Utc>>,
     /// The production order number it has started on. It carries on with that order after a fault, until idle.
     pub order: Option<String>,
+    /// The sender's own reference for this message. One sent again with the same reference is booked once.
+    #[serde(rename = "ref")]
+    pub reference: Option<String>,
 }
 
 /// One message from a machine, or something watching it: its state changed, or it made some.
@@ -232,7 +235,7 @@ pub async fn machine_event(ctx: Ctx, State(st): State<AppState>, Json(b): Json<M
         return rule("That time is in the future.");
     }
     let mut tx = ctx.begin(&st).await?;
-    let m = sqlx::query("select id, work_center_id, current_order_id, run_started_at from machines where code = $1 and active for update").bind(&b.machine).fetch_optional(&mut *tx).await?.ok_or_else(|| AppError::Rule(format!("No machine called {}.", b.machine)))?;
+    let m = sqlx::query("select id, work_center_id, current_order_id, run_started_at, reports_output from machines where code = $1 and active for update").bind(&b.machine).fetch_optional(&mut *tx).await?.ok_or_else(|| AppError::Rule(format!("No machine called {}.", b.machine)))?;
     let machine: Uuid = m.get("id");
     let at = b.at.unwrap_or_else(Utc::now);
     let named: Option<Uuid> = match &b.order {
@@ -240,7 +243,15 @@ pub async fn machine_event(ctx: Ctx, State(st): State<AppState>, Json(b): Json<M
         None => None,
     };
     let current: Option<Uuid> = m.get("current_order_id");
-    let id: Uuid = sqlx::query_scalar("insert into machine_events (machine_id, at, state, good_qty, scrap_qty, reason, order_id) values ($1,$2,$3,$4,$5,$6,$7) returning id")
+    let reference = b.reference.as_deref().map(str::trim).filter(|r| !r.is_empty());
+    if let Some(r) = reference {
+        let seen: Option<Uuid> = sqlx::query_scalar("select id from machine_events where machine_id = $1 and ref = $2").bind(machine).bind(r).fetch_optional(&mut *tx).await?;
+        if let Some(id) = seen {
+            tx.commit().await?;
+            return Ok(Json(json!({"id": id, "repeat": true})));
+        }
+    }
+    let id: Uuid = sqlx::query_scalar("insert into machine_events (machine_id, at, state, good_qty, scrap_qty, reason, order_id, ref) values ($1,$2,$3,$4,$5,$6,$7,$8) returning id")
         .bind(machine)
         .bind(at)
         .bind(&b.state)
@@ -248,8 +259,25 @@ pub async fn machine_event(ctx: Ctx, State(st): State<AppState>, Json(b): Json<M
         .bind(b.scrap_qty)
         .bind(&b.reason)
         .bind(named.or(current))
+        .bind(reference)
         .fetch_one(&mut *tx)
         .await?;
+    // A machine trusted with it puts what it made into stock, a lot at a time. One that reports more than is left,
+    // or with no order, books nothing: the message is kept with why, for a person to sort out.
+    if m.get::<bool, _>("reports_output") && b.good_qty > Decimal::ZERO {
+        let mut sp = sqlx::Connection::begin(&mut *tx).await?;
+        let booked = match named.or(current) {
+            Some(order) => crate::actions::produce(&mut sp, &ctx, order, Some(b.good_qty), Some(b.scrap_qty), Some(at.with_timezone(&chrono::Local).date_naive()), false, Some(id)).await,
+            None => rule("The machine made some, but it is not on a production order."),
+        };
+        match booked {
+            Ok(()) => sp.commit().await?,
+            Err(e) => {
+                sp.rollback().await?;
+                sqlx::query("update machine_events set problem = $2 where id = $1").bind(id).bind(e.to_string()).execute(&mut *tx).await?;
+            }
+        }
+    }
     if let Some(state) = &b.state {
         let started: Option<DateTime<Utc>> = m.get("run_started_at");
         // The run that was going has ended, whatever comes next. A message that can't be booked is still kept, with why.

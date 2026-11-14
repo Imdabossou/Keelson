@@ -458,9 +458,15 @@ pub async fn dispatch(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action
         ("leads", "convert") => return Ok(go("customers", convert_lead(c, id, p_dec(p, "amount")?).await?)),
         ("opportunities", "create_quote") => return Ok(go("sales_quotes", create_quote(c, ctx, id).await?)),
         ("production_orders", "complete") => complete_production(c, ctx, id, p_dec(p, "good_qty")?).await?,
+        ("production_orders", "report_output") => produce(c, ctx, id, p_dec(p, "good_qty")?, p_dec(p, "scrap_qty")?, Some(p_date(p, "date")?), false, None).await?,
+        ("production_orders", "finish_short") => finish_short(c, ctx, id, p_date(p, "date")?).await?,
         ("production_orders", "bill_subcontract") => return Ok(go("ap_bills", bill_subcontract(c, ctx, id).await?)),
         ("shop_floor_logs", "clock_out") => clock_out(c, id, p_dec(p, "hours")?, p_dec(p, "scrap_qty")?).await?,
         ("production_orders", "cancel") => {
+            let made: bool = sqlx::query_scalar("select exists(select 1 from production_outputs where order_id = $1)").bind(id).fetch_one(&mut *c).await?;
+            if made {
+                return rule("Some of this order has been made, so it cannot be cancelled. Use Finish with what has been made.");
+            }
             sqlx::query("update production_orders set status = 'cancelled', version = version + 1 where id = $1 and status = 'draft'").bind(id).execute(&mut *c).await?;
         }
         ("assets", "dispose") => dispose_asset(c, ctx, id, p).await?,
@@ -956,8 +962,19 @@ async fn create_quote(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<Uuid>
 }
 
 async fn complete_production(c: &mut PgConnection, ctx: &Ctx, id: Uuid, good_param: Option<Decimal>) -> Result<()> {
+    produce(c, ctx, id, good_param, None, None, true, None).await
+}
+
+/// Books output from a production order: the whole of what is left when `finish` is set, or one lot of it.
+/// Each lot takes its own share of the components, and of the work so far in step with how much of the order is
+/// done, so the last lot brings the conversion cost up to the hours actually worked. Scrap uses components like
+/// any other unit, and its cost stays in the good units made with it.
+#[allow(clippy::too_many_arguments)]
+pub async fn produce(c: &mut PgConnection, ctx: &Ctx, id: Uuid, good_param: Option<Decimal>, scrap_param: Option<Decimal>, on: Option<NaiveDate>, finish: bool, machine_event: Option<Uuid>) -> Result<()> {
     let m = sqlx::query(
-        "select m.number, m.status, m.qty, m.warehouse_id, m.component_warehouse_id, m.date, m.output_lot, m.output_bin, b.item_id, b.output_qty, b.id as bom, i.type
+        "select m.number, m.status, m.qty, m.warehouse_id, m.component_warehouse_id, m.date, m.output_lot, m.output_bin, b.item_id, b.output_qty, b.id as bom, i.type,
+                coalesce(m.good_qty, 0) as made, m.scrap_qty as scrapped, coalesce(m.material_cost, 0) as material, coalesce(m.labor_cost, 0) as labor, coalesce(m.overhead_cost, 0) as overhead,
+                coalesce(m.subcontract_cost, 0) as subcontract, coalesce(m.total_cost, 0) as total
          from production_orders m join boms b on b.id = m.bom_id join items i on i.id = b.item_id where m.id = $1 for update of m",
     )
     .bind(id)
@@ -969,23 +986,50 @@ async fn complete_production(c: &mut PgConnection, ctx: &Ctx, id: Uuid, good_par
     if m.get::<String, _>("type") != "stock" {
         return rule("A bill of material must make a stock item.");
     }
-    let (number, qty, wh, date, output, out_qty, bom): (String, Decimal, Uuid, NaiveDate, Uuid, Decimal, Uuid) =
-        (m.get("number"), m.get("qty"), m.get("warehouse_id"), m.get("date"), m.get("item_id"), m.get("output_qty"), m.get("bom"));
+    let (number, qty, wh, output, out_qty, bom): (String, Decimal, Uuid, Uuid, Decimal, Uuid) = (m.get("number"), m.get("qty"), m.get("warehouse_id"), m.get("item_id"), m.get("output_qty"), m.get("bom"));
+    let (made, scrapped): (Decimal, Decimal) = (m.get("made"), m.get("scrapped"));
+    let done = made + scrapped;
+    // An order finished in one go is dated as the order is. Lots along the way are dated when they were made.
+    let date = on.unwrap_or(if done.is_zero() { m.get("date") } else { today() });
+    if date < m.get::<NaiveDate, _>("date") {
+        return rule("Output cannot be dated before the order.");
+    }
     let comps = sqlx::query("select l.item_id, l.qty, l.uom, ks_unit_factor(l.item_id, l.uom) as factor from bom_lines l where l.bom_id = $1 order by l.line_no").bind(bom).fetch_all(&mut *c).await?;
     if comps.is_empty() {
         return rule("This bill of material has no components.");
     }
     ensure_operations(c, id, bom, qty).await?;
-    let open: i64 = sqlx::query_scalar("select count(*) from shop_floor_logs where order_id = $1 and status = 'open'").bind(id).fetch_one(&mut *c).await?;
-    if open > 0 {
-        return rule("Someone is still clocked on to this order. Clock them off first.");
-    }
-    // Scrap's cost stays in the good units: what went in made only these.
-    let logged_scrap: Decimal = sqlx::query_scalar("select coalesce(sum(scrap_qty), 0)::numeric from shop_floor_logs where order_id = $1").bind(id).fetch_one(&mut *c).await?;
-    let good = good_param.unwrap_or(qty - logged_scrap);
-    if good <= Decimal::ZERO || good > qty {
-        return rule(format!("Good output must be more than zero and no more than the {} ordered.", qty.normalize()));
-    }
+    let left = qty - done;
+    let (good, scrap) = if finish {
+        let open: i64 = sqlx::query_scalar("select count(*) from shop_floor_logs where order_id = $1 and status = 'open'").bind(id).fetch_one(&mut *c).await?;
+        if open > 0 {
+            return rule("Someone is still clocked on to this order. Clock them off first.");
+        }
+        // Scrap logged on the shop floor and not yet reported comes off what is left, unless the good count is given.
+        let logged_scrap: Decimal = sqlx::query_scalar("select coalesce(sum(scrap_qty), 0)::numeric from shop_floor_logs where order_id = $1").bind(id).fetch_one(&mut *c).await?;
+        let good = good_param.unwrap_or(left - (logged_scrap - scrapped).max(Decimal::ZERO));
+        if good <= Decimal::ZERO || good > left {
+            return rule(if done.is_zero() {
+                format!("Good output must be more than zero and no more than the {} ordered.", qty.normalize())
+            } else {
+                format!("Good output must be more than zero and no more than the {} still to make.", left.normalize())
+            });
+        }
+        (good, left - good)
+    } else {
+        let good = good_param.unwrap_or_default();
+        let scrap = scrap_param.unwrap_or_default();
+        if good <= Decimal::ZERO || scrap < Decimal::ZERO {
+            return rule("Enter how many good ones were made, above zero. Scrap cannot be below zero.");
+        }
+        if good + scrap > left {
+            return rule(format!("That is more than the {} still to make on {number}.", left.normalize()));
+        }
+        (good, scrap)
+    };
+    let units = good + scrap;
+    let done_after = done + units;
+    let finished = done_after == qty;
     let wip = gl::default_account(c, "wip").await?;
     let mut lines = vec![];
     let mut material = Decimal::ZERO;
@@ -994,7 +1038,7 @@ async fn complete_production(c: &mut PgConnection, ctx: &Ctx, id: Uuid, good_par
         let Some(factor) = comp.get::<Option<Decimal>, _>("factor") else {
             return rule(format!("A component has no conversion for {}. Add it under Units of measure.", comp.get::<Option<String>, _>("uom").unwrap_or_default()));
         };
-        let need = comp.get::<Decimal, _>("qty") * factor * qty / out_qty;
+        let need = comp.get::<Decimal, _>("qty") * factor * units / out_qty;
         // A subcontractor's warehouse, when the work is done there: the components are still ours until they are used.
         let from = m.get::<Option<Uuid>, _>("component_warehouse_id").unwrap_or(wh);
         let value = stock::issue(c, ctx, item, from, date, need, "production_orders", Some(id), &stock::Loc::default()).await?.value;
@@ -1004,6 +1048,7 @@ async fn complete_production(c: &mut PgConnection, ctx: &Ctx, id: Uuid, good_par
         lines.push(Line::new(inv, -value).desc(number.clone()));
     }
     // Conversion cost: the hours actually worked, or as planned if none were entered, at each work center's rates.
+    // Part way through, the order has earned the share of them that matches how much of it is done.
     let ops = sqlx::query(
         "select coalesce(o.actual_hours, o.planned_hours) as hours, w.labor_rate, w.overhead_rate from production_operations o
          join work_centers w on w.id = o.work_center_id where o.order_id = $1",
@@ -1017,8 +1062,10 @@ async fn complete_production(c: &mut PgConnection, ctx: &Ctx, id: Uuid, good_par
         labor += hours * o.get::<Decimal, _>("labor_rate");
         overhead += hours * o.get::<Decimal, _>("overhead_rate");
     }
-    let labor = crate::calc::round_dp(labor, ctx.base_dp);
-    let overhead = crate::calc::round_dp(overhead, ctx.base_dp);
+    let share = if finished { Decimal::ONE } else { done_after / qty };
+    // Never taken back from a lot already in stock: if the hours were corrected downwards, later lots take less.
+    let labor = (crate::calc::round_dp(labor * share, ctx.base_dp) - m.get::<Decimal, _>("labor")).max(Decimal::ZERO);
+    let overhead = (crate::calc::round_dp(overhead * share, ctx.base_dp) - m.get::<Decimal, _>("overhead")).max(Decimal::ZERO);
     if !labor.is_zero() {
         lines.push(Line::new(wip, labor).desc(format!("Labour {number}")));
         lines.push(Line::new(gl::default_account(c, "labor_absorbed").await?, -labor).desc(format!("Labour {number}")));
@@ -1028,12 +1075,12 @@ async fn complete_production(c: &mut PgConnection, ctx: &Ctx, id: Uuid, good_par
         lines.push(Line::new(gl::default_account(c, "overhead_absorbed").await?, -overhead).desc(format!("Overhead {number}")));
     }
     // Work sent out is owed to the vendor from now, whether or not their bill has come.
-    let outside = sqlx::query("select id, unit_cost from production_operations where order_id = $1 and vendor_id is not null").bind(id).fetch_all(&mut *c).await?;
+    let outside = sqlx::query("select id, unit_cost, coalesce(subcontract_amount, 0) as so_far from production_operations where order_id = $1 and vendor_id is not null").bind(id).fetch_all(&mut *c).await?;
     let mut subcontract = Decimal::ZERO;
     for o in &outside {
-        let amount = crate::calc::round_dp(o.get::<Decimal, _>("unit_cost") * qty, ctx.base_dp);
+        let amount = crate::calc::round_dp(o.get::<Decimal, _>("unit_cost") * done_after, ctx.base_dp);
         sqlx::query("update production_operations set subcontract_amount = $2 where id = $1").bind(o.get::<Uuid, _>("id")).bind(amount).execute(&mut *c).await?;
-        subcontract += amount;
+        subcontract += amount - o.get::<Decimal, _>("so_far");
     }
     if !subcontract.is_zero() {
         lines.push(Line::new(wip, subcontract).desc(format!("Subcontract {number}")));
@@ -1047,16 +1094,99 @@ async fn complete_production(c: &mut PgConnection, ctx: &Ctx, id: Uuid, good_par
     lines.push(Line::new(gl::default_account(c, "ppv").await?, got.variance).desc(format!("Standard cost variance {number}")));
     lines.push(Line::new(wip, -total).desc(number.clone()));
     let j = gl::post(c, ctx, Journal { date, description: format!("Production {number}"), source: "production_orders", source_id: Some(id), lines }).await?;
-    sqlx::query("update production_orders set status = 'completed', total_cost = $2, material_cost = $3, labor_cost = $4, overhead_cost = $5, journal_id = $6, subcontract_cost = $7, good_qty = $8, scrap_qty = $9, version = version + 1 where id = $1")
+    sqlx::query("insert into production_outputs (order_id, date, good_qty, scrap_qty, material_cost, labor_cost, overhead_cost, subcontract_cost, total_cost, journal_id, machine_event_id) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)")
         .bind(id)
-        .bind(total)
+        .bind(date)
+        .bind(good)
+        .bind(scrap)
         .bind(material)
         .bind(labor)
         .bind(overhead)
-        .bind(j)
         .bind(subcontract)
-        .bind(good)
-        .bind(qty - good)
+        .bind(total)
+        .bind(j)
+        .bind(machine_event)
+        .execute(&mut *c)
+        .await?;
+    sqlx::query("update production_orders set status = $10, total_cost = $2, material_cost = $3, labor_cost = $4, overhead_cost = $5, journal_id = $6, subcontract_cost = $7, good_qty = $8, scrap_qty = $9, version = version + 1 where id = $1")
+        .bind(id)
+        .bind(m.get::<Decimal, _>("total") + total)
+        .bind(m.get::<Decimal, _>("material") + material)
+        .bind(m.get::<Decimal, _>("labor") + labor)
+        .bind(m.get::<Decimal, _>("overhead") + overhead)
+        .bind(j)
+        .bind(m.get::<Decimal, _>("subcontract") + subcontract)
+        .bind(made + good)
+        .bind(scrapped + scrap)
+        .bind(if finished { "completed" } else { "draft" })
+        .execute(&mut *c)
+        .await?;
+    if finished {
+        sqlx::query("delete from work_center_load where operation_id in (select id from production_operations where order_id = $1)").bind(id).execute(&mut *c).await?;
+    }
+    Ok(())
+}
+
+/// Ends an order at what has been made: the quantity comes down to that, and nothing more is taken from stock.
+/// Work done beyond the share already charged goes onto the goods made, or to the variance for a standard cost item.
+async fn finish_short(c: &mut PgConnection, ctx: &Ctx, id: Uuid, date: NaiveDate) -> Result<()> {
+    let m = sqlx::query(
+        "select m.number, m.status, m.warehouse_id, coalesce(m.good_qty, 0) as made, m.scrap_qty as scrapped, coalesce(m.labor_cost, 0) as labor, coalesce(m.overhead_cost, 0) as overhead, coalesce(m.total_cost, 0) as total, b.item_id, i.cost_method
+         from production_orders m join boms b on b.id = m.bom_id join items i on i.id = b.item_id where m.id = $1 for update of m",
+    )
+    .bind(id)
+    .fetch_one(&mut *c)
+    .await?;
+    let (number, made, scrapped): (String, Decimal, Decimal) = (m.get("number"), m.get("made"), m.get("scrapped"));
+    if m.get::<String, _>("status") != "draft" || made.is_zero() {
+        return rule("Nothing has been made on this order yet. Cancel it instead.");
+    }
+    let open: i64 = sqlx::query_scalar("select count(*) from shop_floor_logs where order_id = $1 and status = 'open'").bind(id).fetch_one(&mut *c).await?;
+    if open > 0 {
+        return rule("Someone is still clocked on to this order. Clock them off first.");
+    }
+    let ops = sqlx::query("select coalesce(o.actual_hours, o.planned_hours * $2) as hours, w.labor_rate, w.overhead_rate from production_operations o join work_centers w on w.id = o.work_center_id where o.order_id = $1")
+        .bind(id)
+        // Where nobody entered hours, the plan was for the whole order: only the share made is counted.
+        .bind((made + scrapped) / sqlx::query_scalar::<_, Decimal>("select qty from production_orders where id = $1").bind(id).fetch_one(&mut *c).await?)
+        .fetch_all(&mut *c)
+        .await?;
+    let (mut labor, mut overhead) = (Decimal::ZERO, Decimal::ZERO);
+    for o in &ops {
+        let hours: Decimal = o.get("hours");
+        labor += hours * o.get::<Decimal, _>("labor_rate");
+        overhead += hours * o.get::<Decimal, _>("overhead_rate");
+    }
+    let labor = (crate::calc::round_dp(labor, ctx.base_dp) - m.get::<Decimal, _>("labor")).max(Decimal::ZERO);
+    let overhead = (crate::calc::round_dp(overhead, ctx.base_dp) - m.get::<Decimal, _>("overhead")).max(Decimal::ZERO);
+    let extra = labor + overhead;
+    let mut journal: Option<Uuid> = None;
+    if !extra.is_zero() {
+        let item: Uuid = m.get("item_id");
+        let standard = m.get::<String, _>("cost_method") == "standard";
+        let onto = if standard {
+            gl::default_account(c, "ppv").await?
+        } else {
+            stock::adjust_value(c, item, m.get("warehouse_id"), date, extra, "production_orders", Some(id)).await?;
+            orders::item_gl(c, item, "inventory_account_id", "inventory").await?
+        };
+        let mut lines = vec![Line::new(onto, extra).desc(format!("Work on {number} beyond what was charged"))];
+        if !labor.is_zero() {
+            lines.push(Line::new(gl::default_account(c, "labor_absorbed").await?, -labor).desc(format!("Labour {number}")));
+        }
+        if !overhead.is_zero() {
+            lines.push(Line::new(gl::default_account(c, "overhead_absorbed").await?, -overhead).desc(format!("Overhead {number}")));
+        }
+        journal = gl::post(c, ctx, Journal { date, description: format!("Production {number} finished short"), source: "production_orders", source_id: Some(id), lines }).await?;
+        sqlx::query("insert into production_outputs (order_id, date, good_qty, scrap_qty, labor_cost, overhead_cost, total_cost, journal_id) values ($1,$2,0,0,$3,$4,$5,$6)").bind(id).bind(date).bind(labor).bind(overhead).bind(extra).bind(journal).execute(&mut *c).await?;
+    }
+    sqlx::query("update production_orders set status = 'completed', qty = $2, labor_cost = coalesce(labor_cost, 0) + $3, overhead_cost = coalesce(overhead_cost, 0) + $4, total_cost = coalesce(total_cost, 0) + $5, journal_id = coalesce($6, journal_id), version = version + 1 where id = $1")
+        .bind(id)
+        .bind(made + scrapped)
+        .bind(labor)
+        .bind(overhead)
+        .bind(extra)
+        .bind(journal)
         .execute(&mut *c)
         .await?;
     sqlx::query("delete from work_center_load where operation_id in (select id from production_operations where order_id = $1)").bind(id).execute(&mut *c).await?;
@@ -1318,7 +1448,7 @@ fn explode_level<'a>(c: &'a mut PgConnection, parent: Uuid, bom: Uuid, qty: Deci
         let comps = sqlx::query(
             "select l.item_id, l.qty * coalesce(ks_unit_factor(l.item_id, l.uom), 1) as qty, b.id as sub_bom, b.output_qty as sub_out,
                coalesce((select s.qty from stock_balances s where s.item_id = l.item_id and s.warehouse_id = $2), 0)::numeric as on_hand,
-               coalesce((select sum(p.qty) from production_orders p where p.bom_id = b.id and p.status = 'draft' and p.warehouse_id = $2), 0)::numeric as planned
+               coalesce((select sum((p.qty - coalesce(p.good_qty, 0) - p.scrap_qty)) from production_orders p where p.bom_id = b.id and p.status = 'draft' and p.warehouse_id = $2), 0)::numeric as planned
              from bom_lines l left join lateral (select id, output_qty from boms where item_id = l.item_id and active order by code limit 1) b on true
              where l.bom_id = $1 order by l.line_no",
         )

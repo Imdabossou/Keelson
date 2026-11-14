@@ -40,7 +40,7 @@ pub const COPIED: &[&str] = &[
     "machine_events", "machines", "maintenance_plans", "mfg_estimate_lines", "mfg_estimates", "minimum_wages", "non_working_days", "notes",
     "numbering", "opening_batches", "opportunities", "pay_groups", "payment_lines", "payment_run_lines", "payment_runs",
     "payment_terms", "payments", "payroll_rate_bands", "payroll_rates", "pick_waves", "pos_refund_lines", "pos_refunds",
-    "pos_registers", "pos_sales", "pos_sessions", "price_list_lines", "price_lists", "production_operations", "production_orders",
+    "pos_registers", "pos_sales", "pos_sessions", "price_list_lines", "price_lists", "production_operations", "production_orders", "production_outputs",
     "project_budgets", "project_changes", "project_drawings", "project_milestones", "project_rates", "project_rfis", "project_submittals",
     "project_tasks", "projects", "promotions", "purchase_order_lines", "purchase_orders", "reason_codes", "receipt_lines",
     "receipts", "recurring_templates", "requisition_lines", "requisitions", "rfq_lines", "rfqs", "role_layouts",

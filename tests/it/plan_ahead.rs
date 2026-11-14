@@ -66,8 +66,17 @@ async fn where_used_finds_every_level() {
     let _ = (&s.sub, &s.sub_bom);
 }
 
+/// What is forecast for sale: the top level of the schedule.
 async fn schedule(w: &mut World, from: &str, months: u32) -> Vec<Value> {
+    every_level(w, from, months).await.into_iter().filter(|r| r["level"] == 0).collect()
+}
+
+async fn every_level(w: &mut World, from: &str, months: u32) -> Vec<Value> {
     w.c.report("master_schedule", &format!("from={from}&months={months}")).await
+}
+
+fn months_of(rows: &[Value], s: &str, key: &str) -> Vec<rust_decimal::Decimal> {
+    rows.iter().filter(|r| r["sku"] == s).map(|r| num(&r[key])).collect()
 }
 
 #[tokio::test]
@@ -89,6 +98,19 @@ async fn the_master_schedule_uses_orders_against_the_forecast_and_plans_what_is_
     assert_eq!(rows[0]["how"], "Make");
     assert_eq!(num(&rows[1]["planned"]), d("20"));
     assert_eq!(num(&rows[2]["planned"]), d("0"));
+    // The need passes down. Twenty chairs a month take forty frames and eighty screws; forty frames take 120 of wood.
+    let all = every_level(&mut w, "2026-12-05", 3).await;
+    assert_eq!(all.len(), 12, "chair, frame, screw and wood, three months each: {all:?}");
+    assert_eq!((months_of(&all, "FRAME", "dependent"), months_of(&all, "FRAME", "planned")), (vec![d("40"), d("40"), d("0")], vec![d("40"), d("40"), d("0")]));
+    assert_eq!(sku(&all, "FRAME")["how"], "Make");
+    // A hundred screws on the shelf cover December and twenty of January.
+    assert_eq!((months_of(&all, "SCREW", "planned"), months_of(&all, "SCREW", "closing")), (vec![d("0"), d("60"), d("0")], vec![d("20"), d("0"), d("0")]));
+    // Wood is two levels down: a hundred on the shelf, 120 wanted each month.
+    assert_eq!((sku(&all, "WOOD")["level"].clone(), months_of(&all, "WOOD", "dependent"), months_of(&all, "WOOD", "planned")), (json!(2), vec![d("120"), d("120"), d("0")], vec![d("20"), d("120"), d("0")]));
+    assert_eq!((sku(&all, "WOOD")["how"].clone(), sku(&all, "WOOD")["order_by"].clone()), (json!("Buy"), Value::Null), "no lead time on file yet");
+    // With three weeks from the vendor, December's wood should have been ordered on 10 November.
+    w.c.make("vendor_items", json!({"party_id":w.vendor,"item_id":s.a,"lead_days":21})).await;
+    assert_eq!(sku(&every_level(&mut w, "2026-12-05", 3).await, "WOOD")["order_by"], "2026-11-10");
     // An order inside the forecast uses it up: demand stays 30. One above it raises demand to the order.
     let so = w.c.make("sales_orders", json!({"party_id":p,"warehouse_id":wh,"date":"2026-12-10","lines":[{"item_id":s.top,"qty":"25","unit_price":"100"}]})).await;
     w.c.act("sales_orders", &so, "confirm", json!({})).await;
@@ -104,15 +126,18 @@ async fn the_master_schedule_uses_orders_against_the_forecast_and_plans_what_is_
     assert_eq!(num(&schedule(&mut w, "2026-12-05", 3).await[0]["orders"]), d("45"));
     // Planning from it makes draft orders, and running it again adds none.
     let r = w.c.post("/api/r/production_orders/actions/plan_from_schedule", json!({"from":"2026-12-05","months":"3","warehouse_id":wh})).await;
-    assert!(r.to_string().contains("Created 2"), "{r}");
+    assert!(r.to_string().contains("Created 4"), "two months of chairs and the frames for each: {r}");
     let list = w.c.get("/api/r/production_orders?limit=10").await;
-    assert_eq!(list["total"], json!(2));
+    assert_eq!(list["total"], json!(4));
+    // 35 chairs in December take 70 frames, and January's 20 take 40.
+    let frames: Vec<rust_decimal::Decimal> = { let mut f: Vec<_> = list["rows"].as_array().unwrap().iter().filter(|o| o["bom_id"] == json!(s.sub_bom)).map(|o| num(&o["qty"])).collect(); f.sort(); f };
+    assert_eq!(frames, vec![d("40"), d("70")]);
     let r = w.c.post("/api/r/production_orders/actions/plan_from_schedule", json!({"from":"2026-12-05","months":"3","warehouse_id":wh})).await;
     assert!(r.to_string().contains("Created 0"), "{r}");
     let rows = schedule(&mut w, "2026-12-05", 3).await;
     assert_eq!((num(&rows[0]["supply"]), num(&rows[0]["planned"]), num(&rows[1]["planned"])), (d("35"), d("0"), d("0")), "{rows:?}");
     // A cancelled order isn't coming, so the need comes back.
-    let first = w.c.get("/api/r/production_orders?limit=10").await["rows"].as_array().unwrap().iter().find(|o| o["date"] == "2026-12-01").unwrap()["id"].as_str().unwrap().to_string();
+    let first = w.c.get("/api/r/production_orders?limit=10").await["rows"].as_array().unwrap().iter().find(|o| o["date"] == "2026-12-01" && o["bom_id"] == json!(s.bom)).unwrap()["id"].as_str().unwrap().to_string();
     w.c.act("production_orders", &first, "cancel", json!({})).await;
     assert_eq!(num(&schedule(&mut w, "2026-12-05", 3).await[0]["planned"]), d("35"));
     // Something with no bill gets bought instead, and no order is made.
@@ -120,7 +145,9 @@ async fn the_master_schedule_uses_orders_against_the_forecast_and_plans_what_is_
     w.c.make("demand_forecasts", json!({"item_id":bought,"month":"2026-12-01","qty":"5"})).await;
     assert_eq!(sku(&schedule(&mut w, "2026-12-05", 1).await, "BUY")["how"], "Buy");
     let r = w.c.post("/api/r/production_orders/actions/plan_from_schedule", json!({"from":"2026-12-05","months":"1","warehouse_id":wh})).await;
-    assert!(r.to_string().contains("Created 1") && r.to_string().contains("1 months need buying"), "the cancelled need and the bought item: {r}");
+    assert!(r.to_string().contains("Created 1") && r.to_string().contains("3 months need buying"), "the cancelled need, and the bought item, screws and wood: {r}");
+    // The frames for those chairs were already on order, so only the chairs were raised again.
+    assert_eq!(w.c.get("/api/r/production_orders?limit=20").await["rows"].as_array().unwrap().iter().filter(|o| o["status"] == "draft" && o["bom_id"] == json!(s.sub_bom)).count(), 2);
     // Another company's forecasts aren't here.
     let mut other = world(&st).await;
     assert_eq!(schedule(&mut other, "2026-12-05", 3).await.len(), 0);

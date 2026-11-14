@@ -22,7 +22,7 @@ async fn free_now(c: &mut PgConnection, item: Uuid) -> Result<Decimal> {
         "select coalesce((select sum(b.qty) from stock_balances b where b.item_id = $1), 0)
               - coalesce((select sum((l.qty - l.shipped_qty) * l.uom_factor) from sales_order_lines l join sales_orders o on o.id = l.order_id where l.item_id = $1 and o.status = 'open' and not l.drop_ship), 0)
               - coalesce((select sum((l.qty - l.shipped_qty) * l.uom_factor * k.qty) from sales_order_lines l join sales_orders o on o.id = l.order_id join kit_components k on k.kit_id = l.item_id where k.component_id = $1 and o.status = 'open' and not l.drop_ship), 0)
-              - coalesce((select sum(bl.qty * coalesce(ks_unit_factor(bl.item_id, bl.uom), 1) * p.qty / bm.output_qty) from production_orders p join boms bm on bm.id = p.bom_id join bom_lines bl on bl.bom_id = bm.id where bl.item_id = $1 and p.status = 'draft'), 0)",
+              - coalesce((select sum(bl.qty * coalesce(ks_unit_factor(bl.item_id, bl.uom), 1) * (p.qty - coalesce(p.good_qty, 0) - p.scrap_qty) / bm.output_qty) from production_orders p join boms bm on bm.id = p.bom_id join bom_lines bl on bl.bom_id = bm.id where bl.item_id = $1 and p.status = 'draft'), 0)",
     )
     .bind(item)
     .fetch_one(&mut *c)
@@ -36,7 +36,7 @@ async fn coming(c: &mut PgConnection, item: Uuid) -> Result<Vec<(NaiveDate, Deci
            select coalesce(l.due_date, o.due_date, o.date) as day, (l.qty - l.received_qty) * l.uom_factor as qty, 'purchase order ' || o.number as what
            from purchase_order_lines l join purchase_orders o on o.id = l.order_id where l.item_id = $1 and o.status = 'open' and l.so_line_id is null and l.qty > l.received_qty
            union all
-           select coalesce(p.end_date, p.due_date, p.date), p.qty, 'production order ' || p.number
+           select coalesce(p.end_date, p.due_date, p.date), (p.qty - coalesce(p.good_qty, 0) - p.scrap_qty), 'production order ' || p.number
            from production_orders p join boms bm on bm.id = p.bom_id where bm.item_id = $1 and p.status = 'draft') x order by day, what",
     )
     .bind(item)

@@ -166,3 +166,110 @@ async fn retention_is_held_out_of_what_is_owed_until_released() {
     assert_eq!(num(&w.c.read("ar_invoices", &cr).await["open_balance"]), d("10"));
     assert_books_balance(&mut w.c).await;
 }
+
+async fn held(w: &mut World, sku: &str) -> (rust_decimal::Decimal, rust_decimal::Decimal) {
+    let r = w.c.report("stock_valuation", "").await;
+    r.iter().find(|r| r["sku"] == sku).map(|x| (num(&x["qty"]), num(&x["value"]))).unwrap_or_default()
+}
+
+/// One widget at 2 and an hour at 10 make one FG: 12 each.
+async fn simple_job(w: &mut World, qty: &str) -> (String, String) {
+    let widget = w.widget.clone();
+    w.stock_in(&widget, "100", "2").await;
+    let center = w.c.make("work_centers", json!({"code":"PC","name":"Bench","labor_rate":"10"})).await;
+    let fg = w.c.make("items", json!({"sku":"PFG","name":"Made in lots","type":"stock"})).await;
+    let bom = w.c.make("boms", json!({"code":"PB","item_id":fg,"lines":[{"item_id":widget,"qty":"1"}]})).await;
+    w.c.make("routing_steps", json!({"bom_id":bom,"work_center_id":center,"description":"Build","run_hours_per_unit":"1"})).await;
+    let mo = w.c.make("production_orders", json!({"bom_id":bom,"qty":qty,"warehouse_id":w.wh})).await;
+    (mo, center)
+}
+
+#[tokio::test]
+async fn an_order_made_a_lot_at_a_time_costs_the_same_as_one_made_in_one_go() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let (mo, _) = simple_job(&mut w, "10").await;
+    let before = held(&mut w, "W1").await;
+    // Four made: four widgets and four tenths of the ten hours. 8 + 40.
+    w.c.act("production_orders", &mo, "report_output", json!({"good_qty":"4"})).await;
+    assert_eq!(held(&mut w, "PFG").await, (d("4"), d("48")));
+    let o = w.c.read("production_orders", &mo).await;
+    assert_eq!((o["status"].as_str(), num(&o["good_qty"])), (Some("draft"), d("4")), "still open for the rest");
+    assert_books_balance(&mut w.c).await;
+    assert_eq!(w.c.act_raw("production_orders", &mo, "report_output", json!({"good_qty":"7"})).await.0, StatusCode::UNPROCESSABLE_ENTITY, "only six are left");
+    assert_eq!(w.c.act_raw("production_orders", &mo, "report_output", json!({"good_qty":"0","scrap_qty":"1"})).await.0, StatusCode::UNPROCESSABLE_ENTITY, "scrap alone has nothing to carry its cost");
+    assert_eq!(w.c.act_raw("production_orders", &mo, "cancel", json!({})).await.0, StatusCode::UNPROCESSABLE_ENTITY, "some has been made");
+    // Two more with one scrapped: three widgets and three more hours, all carried by the two good ones. 6 + 30.
+    w.c.act("production_orders", &mo, "report_output", json!({"good_qty":"2","scrap_qty":"1"})).await;
+    assert_eq!(held(&mut w, "PFG").await, (d("6"), d("84")));
+    // Only the three still to make count as coming.
+    let mrp = w.c.report("mrp", "").await;
+    assert_eq!(num(&mrp.iter().find(|r| r["sku"] == "PFG").unwrap()["in_production"]), d("3"));
+    // The rest in one go: three widgets and the last three hours.
+    w.c.act("production_orders", &mo, "complete", json!({})).await;
+    assert_eq!(held(&mut w, "PFG").await, (d("9"), d("120")), "ten widgets at 2 and ten hours at 10, in nine good ones");
+    let o = w.c.read("production_orders", &mo).await;
+    assert_eq!((o["status"].as_str(), num(&o["good_qty"]), num(&o["scrap_qty"]), num(&o["total_cost"])), (Some("completed"), d("9"), d("1"), d("120")));
+    let after = held(&mut w, "W1").await;
+    assert_eq!((before.0 - after.0, before.1 - after.1), (d("10"), d("20")));
+    let lots = w.c.get(&format!("/api/r/production_outputs?filter.order_id={mo}")).await;
+    assert_eq!(lots["total"], json!(3), "{lots}");
+    assert_eq!(lots["rows"].as_array().unwrap().iter().map(|r| num(&r["total_cost"])).sum::<rust_decimal::Decimal>(), d("120"));
+    assert_eq!(w.c.act_raw("production_orders", &mo, "report_output", json!({"good_qty":"1"})).await.0, StatusCode::UNPROCESSABLE_ENTITY, "finished");
+    assert_books_balance(&mut w.c).await;
+}
+
+#[tokio::test]
+async fn an_order_can_end_at_what_was_made_and_the_work_done_stays_in_its_cost() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let (mo, _) = simple_job(&mut w, "10").await;
+    let today = chrono::Local::now().date_naive();
+    assert_eq!(w.c.act_raw("production_orders", &mo, "finish_short", json!({"date":today})).await.0, StatusCode::UNPROCESSABLE_ENTITY, "nothing made yet");
+    w.c.act("production_orders", &mo, "report_output", json!({"good_qty":"4"})).await;
+    // Six hours were really spent on those four, not the four planned.
+    let r0 = w.c.read("production_orders", &mo).await;
+    let lines: Vec<serde_json::Value> = r0["lines"].as_array().unwrap().iter().map(|l| { let mut l = l.clone(); l["actual_hours"] = json!("6"); l }).collect();
+    let (s, m) = w.c.call("PUT", &format!("/api/r/production_orders/{mo}"), Some(json!({"version": r0["version"], "lines": lines}))).await;
+    assert_eq!(s, StatusCode::OK, "{m}");
+    let widgets = held(&mut w, "W1").await;
+    w.c.act("production_orders", &mo, "finish_short", json!({"date":today})).await;
+    let o = w.c.read("production_orders", &mo).await;
+    assert_eq!((o["status"].as_str(), num(&o["qty"]), num(&o["total_cost"])), (Some("completed"), d("4"), d("68")), "8 of widgets and 60 of work: {o}");
+    assert_eq!(held(&mut w, "PFG").await, (d("4"), d("68")));
+    assert_eq!(held(&mut w, "W1").await, widgets, "nothing more leaves stock");
+    assert_books_balance(&mut w.c).await;
+}
+
+#[tokio::test]
+async fn a_machine_trusted_with_it_books_what_it_makes_once_per_message() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let (mo, center) = simple_job(&mut w, "5").await;
+    let number = w.c.read("production_orders", &mo).await["number"].as_str().unwrap().to_string();
+    w.c.make("machines", json!({"code":"OUT","name":"Last step","work_center_id":center,"reports_output":true})).await;
+    w.c.make("machines", json!({"code":"MID","name":"Earlier step","work_center_id":center})).await;
+    let url = "/api/machines/events";
+    w.c.post(url, json!({"machine":"OUT","state":"running","order":number})).await;
+    w.c.post(url, json!({"machine":"MID","state":"running","order":number})).await;
+    // A machine not trusted with it only counts.
+    w.c.post(url, json!({"machine":"MID","good_qty":"2"})).await;
+    assert_eq!(held(&mut w, "PFG").await.0, d("0"));
+    let first = w.c.post(url, json!({"machine":"OUT","good_qty":"2","ref":"a1"})).await;
+    assert_eq!(held(&mut w, "PFG").await, (d("2"), d("24")));
+    // The same message again, as a retry after a lost reply, books nothing more.
+    let again = w.c.post(url, json!({"machine":"OUT","good_qty":"2","ref":"a1"})).await;
+    assert_eq!((again["id"].clone(), again["repeat"].clone()), (first["id"].clone(), json!(true)));
+    assert_eq!(held(&mut w, "PFG").await.0, d("2"));
+    // More than is left books nothing, and says why on the message.
+    let over = w.c.post(url, json!({"machine":"OUT","good_qty":"9","ref":"a2"})).await;
+    assert_eq!(held(&mut w, "PFG").await.0, d("2"));
+    let kept = w.c.get(&format!("/api/r/machine_events/{}", over["id"].as_str().unwrap())).await;
+    assert!(kept["problem"].as_str().unwrap().contains("more than the 3 still to make"), "{kept}");
+    // The last three, one of them scrap, finish the order by themselves.
+    w.c.post(url, json!({"machine":"OUT","good_qty":"2","scrap_qty":"1","ref":"a3"})).await;
+    let o = w.c.read("production_orders", &mo).await;
+    assert_eq!((o["status"].as_str(), num(&o["good_qty"]), num(&o["scrap_qty"])), (Some("completed"), d("4"), d("1")), "{o}");
+    assert_eq!(held(&mut w, "PFG").await, (d("4"), d("60")), "five widgets and five hours in four good ones");
+    assert_books_balance(&mut w.c).await;
+}
