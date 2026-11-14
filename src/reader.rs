@@ -296,14 +296,24 @@ pub fn parse(text: &str) -> Found {
     f
 }
 
+/// Most a reader may use. A small file can describe an enormous picture, and decoding it would take the server's memory
+/// with it; with this, that reader alone fails.
+const READER_MEMORY: libc::rlim_t = 2 * 1024 * 1024 * 1024;
+
 async fn run(cmd: &str, args: &[&str], dir: &std::path::Path) -> Result<Vec<u8>> {
-    let child = tokio::process::Command::new(cmd)
-        .args(args)
-        .current_dir(dir)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
+    let mut command = tokio::process::Command::new(cmd);
+    command.args(args).current_dir(dir).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
+    // SAFETY: between fork and exec only setrlimit runs, which is async-signal-safe, and nothing is allocated.
+    unsafe {
+        command.pre_exec(|| {
+            let cap = libc::rlimit { rlim_cur: READER_MEMORY, rlim_max: READER_MEMORY };
+            if libc::setrlimit(libc::RLIMIT_AS, &cap) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = command
         .spawn()
         .map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
@@ -349,7 +359,8 @@ pub async fn text_of(bytes: &[u8], table: bool) -> Result<(String, bool)> {
             if text.chars().filter(|c| c.is_alphanumeric()).count() >= 40 {
                 return Ok((text, false));
             }
-            run("pdftoppm", &["-r", "300", "-l", scans, "-png", &file, "page"], &dir).await?;
+            // 300 dots an inch for a sheet of A4, whatever size the PDF says its page is.
+            run("pdftoppm", &["-scale-to", "3508", "-l", scans, "-png", &file, "page"], &dir).await?;
             let mut pages = vec![];
             let mut rd = tokio::fs::read_dir(&dir).await.map_err(|e| AppError::Internal(e.into()))?;
             while let Some(e) = rd.next_entry().await.map_err(|e| AppError::Internal(e.into()))? {

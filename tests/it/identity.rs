@@ -464,3 +464,21 @@ async fn a_scheduled_sync_keeps_up_and_never_does_anything_rash() {
     keelson::identity::sync_due(&st, &owner).await.unwrap();
     assert_eq!(w.c.get("/api/admin/ldap").await["config"]["last_sync_at"], first, "not due again yet");
 }
+
+#[tokio::test]
+async fn on_a_shared_service_a_directory_name_cannot_lead_into_the_hosts_own_network() {
+    let st = state().await;
+    let st = keelson::AppState { vault: keelson::secrets::Vault::from_hex(Some(&"ab".repeat(32))).unwrap(), ..st };
+    let st = cfg(&st, |c| {
+        c.self_hosted = false;
+        c.allow_private_urls = false;
+    });
+    let mut w = world(&st).await;
+    // A name, not a number, so only looking it up shows where it goes.
+    let config = json!({"url":"ldaps://localhost:636","bind_dn":"cn=admin,dc=x","bind_password":"p","base_dn":"dc=x","user_filter":"(objectClass=person)"});
+    let (s, v) = w.c.call("PUT", "/api/admin/ldap", Some(config)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = w.c.call("POST", "/api/admin/ldap/preview", Some(json!({}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert!(v.to_string().contains("isn't reachable from here"), "{v}");
+}
