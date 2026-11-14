@@ -14,17 +14,17 @@ use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-async fn mk(c: &mut PgConnection, ctx: &Ctx, res: &str, v: Value) -> Result<Uuid> {
+pub(crate) async fn mk(c: &mut PgConnection, ctx: &Ctx, res: &str, v: Value) -> Result<Uuid> {
     let Value::Object(m) = v else { unreachable!("demo data is always an object") };
     let m: Map<String, Value> = m;
     crud::create_record(c, ctx, meta::find(res).expect("defined"), m).await
 }
 
-async fn act(c: &mut PgConnection, ctx: &Ctx, res: &str, id: Uuid, action: &str, p: Value) -> Result<Option<Value>> {
+pub(crate) async fn act(c: &mut PgConnection, ctx: &Ctx, res: &str, id: Uuid, action: &str, p: Value) -> Result<Option<Value>> {
     actions::dispatch(c, ctx, meta::find(res).expect("defined"), id, action, &p).await
 }
 
-fn redirect_id(v: Option<Value>) -> Uuid {
+pub(crate) fn redirect_id(v: Option<Value>) -> Uuid {
     v.and_then(|x| x["id"].as_str().and_then(|s| Uuid::parse_str(s).ok())).expect("action creates a document")
 }
 
@@ -293,10 +293,16 @@ pub async fn seed(state: &AppState, email: &str, password: &str) -> Result<()> {
         mk(c,&ctx,"budgets",json!({"account_id":a(code),"year":fy,"amount":amount})).await?;
     }
     tx.commit().await?;
+    // Then something on every other screen. A brand new demo has everything each part leans on, so any part
+    // that cannot run is a fault, not a gap.
+    let problems = crate::demo_more::fill(state, tenant, user, "Demo Owner").await?;
+    if !problems.is_empty() {
+        return Err(crate::error::AppError::Rule(format!("The demo could not fill every feature:\n{}", problems.join("\n"))));
+    }
     Ok(())
 }
 
-fn month_start(today: NaiveDate, back: i32) -> NaiveDate {
+pub(crate) fn month_start(today: NaiveDate, back: i32) -> NaiveDate {
     let total = today.year() * 12 + today.month0() as i32 - back;
     NaiveDate::from_ymd_opt(total.div_euclid(12), total.rem_euclid(12) as u32 + 1, 1).expect("valid")
 }

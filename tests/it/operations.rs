@@ -66,6 +66,31 @@ async fn a_stock_count_books_only_the_differences() {
 }
 
 #[tokio::test]
+async fn a_count_of_chosen_items_expects_what_the_books_hold_and_counts_only_those() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let (widget, wh) = (w.widget.clone(), w.wh.clone());
+    w.stock_in(&widget, "76", "12").await;
+    let other = w.c.make("items", json!({"sku":"O","name":"Other","type":"stock"})).await;
+    w.stock_in(&other, "4", "2").await;
+    // The widget is chosen before starting. It is expected at the 76 on the books, and the other item is left out.
+    let count = w.c.make("stock_counts", json!({"warehouse_id":wh,"lines":[{"item_id":widget}]})).await;
+    w.c.act("stock_counts", &count, "start", json!({})).await;
+    let row = w.c.read("stock_counts", &count).await;
+    let lines = row["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 1, "only what was chosen: {lines:?}");
+    assert_eq!(num(&lines[0]["expected"]), d("76"));
+    // Counting the right number moves nothing; before, it booked all 76 again as a gain.
+    let mut lines = row["lines"].clone();
+    lines[0]["counted"] = json!("76");
+    w.c.call("PUT", &format!("/api/r/stock_counts/{count}"), Some(json!({"lines":lines}))).await;
+    w.c.act("stock_counts", &count, "release", json!({})).await;
+    assert_eq!(num(&w.c.read("items", &widget).await["on_hand"]), d("76"));
+    assert_eq!(num(&w.c.read("stock_counts", &count).await["lines"][0]["variance"]), d("0"));
+    assert_books_balance(&mut w.c).await;
+}
+
+#[tokio::test]
 async fn kits_sell_as_one_and_take_their_parts_from_the_shelf() {
     let st = state().await;
     let mut w = world(&st).await;

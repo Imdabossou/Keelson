@@ -24,6 +24,7 @@ pub mod ctx;
 pub mod data_io;
 pub mod db;
 pub mod demo;
+pub mod demo_more;
 pub mod depth;
 pub mod designer;
 pub mod doc_layouts;

@@ -55,16 +55,28 @@ async fn pay(c: &mut PgConnection, ctx: &Ctx, party: Uuid, bank: Uuid, invoice: 
 
 pub async fn sale(ctx: Ctx, State(st): State<AppState>, Json(b): Json<Sale>) -> Result<Json<Value>> {
     ctx.need("sales.post")?;
+    let mut tx = ctx.begin(&st).await?;
+    let done = sell(&mut tx, &ctx, &b).await?;
+    // A preview works everything out and keeps none of it.
+    if b.preview {
+        tx.rollback().await?;
+    } else {
+        tx.commit().await?;
+    }
+    Ok(Json(done))
+}
+
+/// Sells at an open till: an order, its shipment, its invoice and the money, in the caller's transaction.
+pub async fn sell(c: &mut PgConnection, ctx: &Ctx, b: &Sale) -> Result<Value> {
     if b.lines.is_empty() || b.lines.iter().any(|l| l.qty <= Decimal::ZERO) {
         return rule("Add at least one item, each with a quantity above zero.");
     }
     if b.cash < Decimal::ZERO || b.card < Decimal::ZERO {
         return rule("A payment cannot be below zero.");
     }
-    let mut tx = ctx.begin(&st).await?;
     let s = sqlx::query("select s.status, r.cash_account_id, r.card_account_id, r.warehouse_id, r.customer_id from pos_sessions s join pos_registers r on r.id = s.register_id where s.id = $1 for update of s")
         .bind(b.session_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *c)
         .await?
         .ok_or(AppError::NotFound)?;
     if s.get::<String, _>("status") != "open" {
@@ -82,26 +94,25 @@ pub async fn sale(ctx: Ctx, State(st): State<AppState>, Json(b): Json<Sale>) -> 
     body.insert("warehouse_id".into(), json!(s.get::<Uuid, _>("warehouse_id")));
     body.insert("reference".into(), json!("Till sale"));
     body.insert("lines".into(), Value::Array(b.lines.iter().map(|l| json!({"item_id": l.item_id, "qty": l.qty})).collect()));
-    let order = crud::create_record(&mut tx, &ctx, orders, body).await?;
-    Box::pin(actions::dispatch(&mut tx, &ctx, orders, order, "confirm", &Value::Null)).await?;
+    let order = crud::create_record(&mut *c, ctx, orders, body).await?;
+    Box::pin(actions::dispatch(&mut *c, ctx, orders, order, "confirm", &Value::Null)).await?;
     // It is in the customer's hands, so it goes first. Short even then, it can't be sold.
-    sqlx::query("update sales_orders set priority = 0 where id = $1").bind(order).execute(&mut *tx).await?;
-    let short: Option<String> = sqlx::query_scalar("select i.sku from stock_reservations r join items i on i.id = r.item_id where r.order_id = $1 and r.short > 0 limit 1").bind(order).fetch_optional(&mut *tx).await?;
+    sqlx::query("update sales_orders set priority = 0 where id = $1").bind(order).execute(&mut *c).await?;
+    let short: Option<String> = sqlx::query_scalar("select i.sku from stock_reservations r join items i on i.id = r.item_id where r.order_id = $1 and r.short > 0 limit 1").bind(order).fetch_optional(&mut *c).await?;
     if let Some(sku) = short {
         return rule(format!("Not enough {sku} in stock at this till's warehouse."));
     }
-    let stock: bool = sqlx::query_scalar("select exists(select 1 from sales_order_lines l join items i on i.id = l.item_id where l.order_id = $1 and i.type in ('stock','kit'))").bind(order).fetch_one(&mut *tx).await?;
+    let stock: bool = sqlx::query_scalar("select exists(select 1 from sales_order_lines l join items i on i.id = l.item_id where l.order_id = $1 and i.type in ('stock','kit'))").bind(order).fetch_one(&mut *c).await?;
     if stock {
-        let shipment = id_of(Box::pin(actions::dispatch(&mut tx, &ctx, orders, order, "create_shipment", &Value::Null)).await?)?;
-        Box::pin(actions::dispatch(&mut tx, &ctx, crud::res("shipments")?, shipment, "release", &Value::Null)).await?;
+        let shipment = id_of(Box::pin(actions::dispatch(&mut *c, ctx, orders, order, "create_shipment", &Value::Null)).await?)?;
+        Box::pin(actions::dispatch(&mut *c, ctx, crud::res("shipments")?, shipment, "release", &Value::Null)).await?;
     }
     let invoices = crud::res("ar_invoices")?;
-    let invoice = id_of(Box::pin(actions::dispatch(&mut tx, &ctx, orders, order, "create_invoice", &Value::Null)).await?)?;
-    Box::pin(actions::dispatch(&mut tx, &ctx, invoices, invoice, "release", &Value::Null)).await?;
-    let total: Decimal = sqlx::query_scalar("select total from invoices where id = $1").bind(invoice).fetch_one(&mut *tx).await?;
+    let invoice = id_of(Box::pin(actions::dispatch(&mut *c, ctx, orders, order, "create_invoice", &Value::Null)).await?)?;
+    Box::pin(actions::dispatch(&mut *c, ctx, invoices, invoice, "release", &Value::Null)).await?;
+    let total: Decimal = sqlx::query_scalar("select total from invoices where id = $1").bind(invoice).fetch_one(&mut *c).await?;
     if b.preview {
-        tx.rollback().await?;
-        return Ok(Json(json!({"total": total})));
+        return Ok(json!({"total": total}));
     }
     if b.cash + b.card < total {
         return rule(format!("That is {} short of the {total} total.", total - b.cash - b.card));
@@ -112,15 +123,14 @@ pub async fn sale(ctx: Ctx, State(st): State<AppState>, Json(b): Json<Sale>) -> 
     let cash_taken = total - b.card;
     let change = b.cash - cash_taken;
     if b.card > Decimal::ZERO {
-        pay(&mut tx, &ctx, party, s.get("card_account_id"), invoice, b.card, &currency, "Till card").await?;
+        pay(&mut *c, ctx, party, s.get("card_account_id"), invoice, b.card, &currency, "Till card").await?;
     }
     if cash_taken > Decimal::ZERO {
-        pay(&mut tx, &ctx, party, s.get("cash_account_id"), invoice, cash_taken, &currency, "Till cash").await?;
+        pay(&mut *c, ctx, party, s.get("cash_account_id"), invoice, cash_taken, &currency, "Till cash").await?;
     }
-    sqlx::query("insert into pos_sales (session_id, invoice_id, total, cash, card, change_given) values ($1,$2,$3,$4,$5,$6)").bind(b.session_id).bind(invoice).bind(total).bind(cash_taken).bind(b.card).bind(change).execute(&mut *tx).await?;
-    let number: String = sqlx::query_scalar("select number from invoices where id = $1").bind(invoice).fetch_one(&mut *tx).await?;
-    tx.commit().await?;
-    Ok(Json(json!({"invoice_id": invoice, "number": number, "total": total, "change": change})))
+    sqlx::query("insert into pos_sales (session_id, invoice_id, total, cash, card, change_given) values ($1,$2,$3,$4,$5,$6)").bind(b.session_id).bind(invoice).bind(total).bind(cash_taken).bind(b.card).bind(change).execute(&mut *c).await?;
+    let number: String = sqlx::query_scalar("select number from invoices where id = $1").bind(invoice).fetch_one(&mut *c).await?;
+    Ok(json!({"invoice_id": invoice, "number": number, "total": total, "change": change}))
 }
 
 /// What should be in the drawer: the float, plus the cash taken, less the cash given back.

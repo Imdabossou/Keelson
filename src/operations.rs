@@ -27,6 +27,24 @@ pub async fn start_count(c: &mut PgConnection, id: Uuid, limit: Option<i64>) -> 
         return rule("Only a draft count can be started.");
     }
     let wh: Uuid = d.get("warehouse_id");
+    // Lines chosen before starting are counted with what the books hold for them, on that shelf and lot where one is
+    // given, else in the whole warehouse. Left at nothing, counting the real number would book it all again as a gain.
+    sqlx::query(
+        "update stock_count_lines l set expected = case
+            when l.bin is not null or l.lot is not null then coalesce((select sum(s.qty) from stock_locations s where s.item_id = l.item_id and s.warehouse_id = $2 and s.bin = coalesce(l.bin, '') and s.lot = coalesce(l.lot, '')), 0)
+            else coalesce((select b.qty from stock_balances b where b.item_id = l.item_id and b.warehouse_id = $2), 0) end
+         where l.count_id = $1",
+    )
+    .bind(id)
+    .bind(wh)
+    .execute(&mut *c)
+    .await?;
+    // Chosen items and no limit: just those. Otherwise the longest uncounted, up to the limit, or everything.
+    let picked: i64 = sqlx::query_scalar("select count(*) from stock_count_lines where count_id = $1").bind(id).fetch_one(&mut *c).await?;
+    if picked > 0 && limit.is_none() {
+        sqlx::query("update stock_counts set status = 'counting', version = version + 1 where id = $1").bind(id).execute(&mut *c).await?;
+        return Ok(());
+    }
     let chosen: Vec<Uuid> = sqlx::query_scalar(
         "select i.id from items i where i.type = 'stock' and exists (select 1 from stock_balances s where s.item_id = i.id and s.warehouse_id = $1 and s.qty > 0)
          order by i.last_counted_on nulls first, i.sku limit $2",

@@ -346,6 +346,24 @@ async fn demo_company_books_balance_after_a_full_year_of_trading() {
     let mut c = anon(&st);
     c.post("/api/auth/login", json!({"email":email,"password":"demo-password-123"})).await;
     assert_books_balance(&mut c).await;
+    // Every screen opens on something, except what needs an outside account, a second person, or time to pass.
+    let waits_on_outside = [
+        "email_log", "webhook_endpoints", "webhook_deliveries", "shop_connections", "shop_orders", "shop_fulfilments", "rti_submissions", "api_tokens", "invites",
+        "data_imports", "job_runs", "approval_delegates", "branch_access",
+    ];
+    let meta = c.get("/api/meta").await;
+    let mut bare = vec![];
+    for r in meta["resources"].as_array().unwrap() {
+        let name = r["name"].as_str().unwrap();
+        if waits_on_outside.contains(&name) {
+            continue;
+        }
+        let list = c.get(&format!("/api/r/{name}?limit=1")).await;
+        if list["rows"].as_array().is_none_or(|rows| rows.is_empty()) {
+            bare.push(name.to_string());
+        }
+    }
+    assert!(bare.is_empty(), "screens with nothing on them in the demo: {bare:?}");
     let dash = c.get("/api/dashboard").await;
     assert!(dash["tiles"].as_array().unwrap().len() >= 5);
     assert_eq!(dash["chart"].as_array().unwrap().len(), 12);
@@ -1086,4 +1104,22 @@ async fn what_was_received_and_not_yet_billed_is_listed_as_at_a_date_and_agrees_
     assert_eq!((num(&rows[0]["waiting"]), named(&rows, "Total"), named(&rows, "In the ledger"), named(&rows, "Difference")), (d("2"), Some(d("66.67")), Some(d("66.67")), None));
     let (mut seller, _) = crate::builder::join(&st, &mut w.c, "Sales").await;
     assert_eq!(seller.call("GET", "/api/reports/received_not_billed", None).await.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn customers_and_items_from_a_file_take_the_companys_usual_tax() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let (s, v) = w.c.call_text("POST", "/api/r/customers/import", "code,name\nC-IMP,Imported Ltd\n").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = w.c.call_text("POST", "/api/r/items/import", "sku,name,sale_price\nIMP-1,Imported thing,10\n").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let cust = w.c.lookup_id("customers", "C-IMP").await;
+    assert_eq!(w.c.read("customers", &cust).await["tax_code_id"], json!(w.std), "the customer");
+    let item = w.c.lookup_id("items", "IMP-1").await;
+    assert_eq!(w.c.read("items", &item).await["tax_code_id"], json!(w.std), "the item");
+    // A line with no item, to the imported customer: 20 and 4 of VAT, not 20 alone.
+    let sales = w.c.lookup_id("accounts", "4000").await;
+    let inv = w.c.make("ar_invoices", json!({"party_id":cust,"lines":[{"description":"Goodwill","qty":"1","unit_price":"20","account_id":sales}]})).await;
+    assert_eq!(num(&w.c.read("ar_invoices", &inv).await["total"]), d("24"));
 }
