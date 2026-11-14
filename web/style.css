@@ -160,6 +160,8 @@ td.num, th.num { text-align: right; }
 
 .form-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 12px 16px; }
 .field { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+/* A label that runs to two lines grows upwards, so the boxes in a row stay level with each other. */
+.form-grid > .field:not(.check):not(.wide) { justify-content: flex-end; }
 .field label { font-size: 12px; color: var(--muted); }
 .field label .req { color: var(--error); }
 .field.wide { grid-column: 1 / -1; }
@@ -518,9 +520,18 @@ th.has-menu { padding-right: 14px; }
 .var-group summary { cursor: pointer; padding: 4px 0; font-weight: 600; }
 .var-buttons { display: flex; flex-wrap: wrap; gap: 4px; padding: 2px 0 8px; }
 .mail-preview { white-space: pre-wrap; font: inherit; border: 1px solid var(--line); border-radius: 6px; padding: 10px; margin-top: 6px; }
-.mail-page { border: 1px solid var(--line); border-radius: 6px; margin-top: 6px; padding: 18px 16px; background: var(--surface); font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 16px; }
-.mail-page-head { max-width: 600px; padding-bottom: 12px; border-bottom: 1px solid #888888; font-size: 18px; font-weight: 700; }
-.mail-page-body.rich-text { max-width: 600px; min-height: 0; max-height: none; padding: 16px 0 0; }
+.mail-page { display: block; width: 100%; height: 480px; resize: vertical; border: 1px solid var(--line); border-radius: 6px; margin-top: 6px; background: var(--surface); }
+.rt-gap { flex: 1; }
+.rt-html { width: auto; padding: 0 8px; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 13px; }
+.rich-source { display: block; width: 100%; min-height: 260px; border: 0; border-radius: 0 0 5px 5px; padding: 8px 10px; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 13px; line-height: 1.5; resize: vertical; tab-size: 2; }
+.rich-source:focus { outline: none; }
+.rich-note { margin: 0; padding: 6px 10px 8px; border-top: 1px solid var(--line); }
+.rich-text h1 { font-size: 22px; margin: 12px 0 8px; }
+.rich-text h4 { font-size: 15px; margin: 10px 0 6px; }
+.rich-text table { border-collapse: collapse; margin: 0 0 10px; }
+.rich-text td, .rich-text th { border: 1px dashed var(--line-strong); padding: 4px 6px; vertical-align: top; }
+.rich-text img { max-width: 100%; height: auto; }
+.rich-text hr { border: 0; border-top: 1px solid var(--line-strong); margin: 12px 0; }
 .rich-wrap { border: 1px solid var(--line-strong); border-radius: 5px; background: var(--surface); }
 .rich-wrap:focus-within { outline: 2px solid var(--link); outline-offset: 1px; }
 .rich-wrap.off { border-color: var(--line); }

@@ -1555,7 +1555,7 @@ async function recordScreen(r, id) {
     // A template's wording follows it between formatted and plain text, keeping its words, and the editor changes to suit.
     if (helper && f && f.name === 'format' && helper.body) {
       const b = helper.body;
-      if (v === 'plain' && /<(h2|h3|ul|ol|b|strong|i|em|u|a|blockquote)\b/i.test(rec.body || '') && !confirm('Plain text keeps the words but not the headings, bold, lists or links. Carry on?')) {
+      if (v === 'plain' && /<(h[1-4]|ul|ol|b|strong|i|em|u|s|a|blockquote|table|img|hr|span)\b/i.test(rec.body || '') && !confirm('Plain text keeps the words but not the headings, bold, lists or links. Carry on?')) {
         rec.format = 'formatted';
         const pick = document.querySelector('select[aria-label="Sent as"]');
         if (pick) pick.value = 'formatted';
@@ -4238,30 +4238,52 @@ function templateHelper(rec) {
   load();
   const showPreview = rec.id ? h('button', { onclick: guard(async () => {
     const p = await api('GET', `/email-templates/${rec.id}/preview`);
-    preview.replaceChildren(...(p.empty ? [h('p', { class: 'when' }, 'There\u2019s no record of this kind yet to try it on.')] : [h('p', {}, `To: ${p.to || 'nobody yet'}`), h('p', {}, h('strong', {}, p.subject)), p.html ? mailPage(p.company, p.html) : h('pre', { class: 'mail-preview' }, p.body)]));
+    preview.replaceChildren(...(p.empty ? [h('p', { class: 'when' }, 'There\u2019s no record of this kind yet to try it on.')] : [h('p', {}, `To: ${p.to || 'nobody yet'}`), h('p', {}, h('strong', {}, p.subject)), mailPage(rec.id), state.dirty ? h('p', { class: 'when' }, 'This is the template as last saved. Save to see your changes.') : null]));
   }) }, 'Preview with the latest record') : null;
   return { panel: h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'What it can use')), h('div', { class: 'panel-body' }, h('p', { class: 'when' }, 'Click one to add it to the message where the cursor is. Saving checks every one, so a typing slip can\u2019t reach a customer.'), box, showPreview, preview)), refresh: load };
 }
 
-// A formatted email as it will arrive: the company's name across the top, then the message. Only the formatting an
-// email can carry is drawn, the same as the server keeps, so nothing in it can run or reach the page around it.
-function mailPage(company, inner) {
-  return h('div', { class: 'mail-page', role: 'region', 'aria-label': 'The email as it will look' },
-    h('div', { class: 'mail-page-head' }, company), h('div', { class: 'mail-page-body rich-text' }, tidyHtml(inner)));
+// The email as the reader gets it, styles, pictures and logo included, from a page that runs nothing and can't reach this one.
+function mailPage(id) {
+  const theme = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+  return h('iframe', { class: 'mail-page', sandbox: '', title: 'The email as it will look', src: `/api/email-templates/${id}/preview.html?theme=${theme}&t=${Date.now()}` });
 }
 
 // What formatted wording may hold, the same as the server keeps: anything else is dropped, keeping its words.
-const RICH_TAGS = new Set(['P', 'DIV', 'BR', 'STRONG', 'B', 'EM', 'I', 'U', 'H2', 'H3', 'UL', 'OL', 'LI', 'A', 'BLOCKQUOTE']);
+const RICH_TAGS = new Set(['P', 'DIV', 'SPAN', 'BR', 'HR', 'STRONG', 'B', 'EM', 'I', 'U', 'S', 'H1', 'H2', 'H3', 'H4', 'UL', 'OL', 'LI', 'A', 'BLOCKQUOTE', 'TABLE', 'THEAD', 'TBODY', 'TFOOT', 'TR', 'TH', 'TD', 'IMG']);
+const RICH_ATTRS = { A: ['href', 'title'], IMG: ['src', 'alt', 'width', 'height'], TABLE: ['width', 'align', 'cellpadding', 'cellspacing', 'border', 'role'], TD: ['colspan', 'rowspan', 'align', 'valign', 'width'], TH: ['colspan', 'rowspan', 'align', 'valign', 'width'], P: ['align'], DIV: ['align'] };
+// Renames one attribute inside tags only, never in the words. Inline styles are held as data-style while on this page,
+// which applies none, so the browser doesn't object to each one.
+function renameAttr(html, from, to) {
+  let out = '', inTag = false, quote = '';
+  for (let i = 0; i < html.length; i++) {
+    const c = html[i];
+    if (!inTag) { if (c === '<') inTag = true; out += c; continue; }
+    if (quote) { if (c === quote) quote = ''; out += c; continue; }
+    if (c === '"' || c === "'") { quote = c; out += c; continue; }
+    if (c === '>') { inTag = false; out += c; continue; }
+    if (/\s/.test(c) && html.slice(i + 1, i + 2 + from.length).toLowerCase() === from + '=') { out += c + to + '='; i += from.length + 1; continue; }
+    out += c;
+  }
+  return out;
+}
+
 function tidyHtml(html) {
-  const doc = new DOMParser().parseFromString(`<body>${html}</body>`, 'text/html');
+  const doc = new DOMParser().parseFromString(`<body>${renameAttr(html, 'style', 'data-style')}</body>`, 'text/html');
   const copy = (from, to) => {
     for (const n of from.childNodes) {
       if (n.nodeType === 3) { to.append(n.textContent); continue; }
       if (n.nodeType !== 1 || ['SCRIPT', 'STYLE', 'TEMPLATE'].includes(n.tagName)) continue;
       if (!RICH_TAGS.has(n.tagName)) { copy(n, to); continue; }
       const el = document.createElement(n.tagName);
-      const href = n.tagName === 'A' ? (n.getAttribute('href') || '') : '';
-      if (/^(https?:|mailto:|\{\{)/i.test(href)) el.setAttribute('href', href);
+      // Styles are kept to be checked by the server, which allows only those that set how things look. While editing
+      // they're held aside, as this page applies no inline styles, and go back when the wording is read out.
+      for (const a of [...(RICH_ATTRS[n.tagName] || []), 'data-style']) {
+        const v = n.getAttribute(a);
+        if (v == null) continue;
+        if ((a === 'href' && !/^(https?:|mailto:|\{\{)/i.test(v)) || (a === 'src' && !/^(https?:|\{\{)/i.test(v))) continue;
+        el.setAttribute(a, v);
+      }
       copy(n, el);
       to.append(el);
     }
@@ -4269,6 +4291,11 @@ function tidyHtml(html) {
   const out = document.createDocumentFragment();
   copy(doc.body, out);
   return out;
+}
+
+// The editor's wording as it is saved, with styles back where they were.
+function editorHtml(ed) {
+  return renameAttr(ed.innerHTML, 'data-style', 'style');
 }
 
 function textToHtml(text) {
@@ -4286,15 +4313,27 @@ function htmlToText(html) {
       if (n.nodeType !== 1) continue;
       const t = n.tagName;
       if (t === 'BR') { out += '\n'; continue; }
+      if (t === 'HR') { out += '\n\n----\n\n'; continue; }
+      if (t === 'IMG') { out += n.getAttribute('alt') || ''; continue; }
       if (t === 'UL' || t === 'OL') { walk(n, { n: t === 'OL' ? 0 : null }); out += '\n\n'; continue; }
       if (t === 'LI') out += '\n' + (list && list.n != null ? `${++list.n}. ` : '- ');
       walk(n, list);
       if (t === 'A') { const href = (n.getAttribute('href') || '').replace(/^mailto:/i, ''); if (href && href !== n.textContent.trim()) out += ` (${href})`; }
-      if (['P', 'DIV', 'H2', 'H3', 'BLOCKQUOTE'].includes(t)) out += '\n\n';
+      if (['P', 'DIV', 'H1', 'H2', 'H3', 'H4', 'BLOCKQUOTE', 'TABLE'].includes(t)) out += '\n\n';
+      if (t === 'TR') out += '\n';
+      if (t === 'TD' || t === 'TH') out += '  ';
     }
   };
   walk(doc.body, null);
   return out.split('\n').map((l) => l.trim()).join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+// Whether the person was last looking at a template's HTML, so saving doesn't take them back to the editor.
+let richSource = false;
+
+// HTML set out a line per block, to read and change by hand.
+function prettyHtml(html) {
+  return html.replace(/\n/g, '').replace(/(<\/(p|div|h[1-4]|li|blockquote|tr|thead|tbody|tfoot|table|ul|ol)>|<br>|<hr>)/g, '$1\n').replace(/(<(ul|ol|table|thead|tbody|tfoot|tr)( [^>]*)?>)/g, '$1\n').replace(/\n+/g, '\n').trim();
 }
 
 // Wording with formatting: a toolbar for the usual things an email needs, and nothing that could go wrong in a mail program.
@@ -4314,7 +4353,7 @@ function richEditor(f, rec, disabled, set, opts) {
     if (saved) { sel.removeAllRanges(); sel.addRange(saved); }
     else if (!ed.contains(sel.anchorNode)) { const r = document.createRange(); r.selectNodeContents(ed); r.collapse(false); sel.removeAllRanges(); sel.addRange(r); }
   };
-  const changed = () => set(ed.innerHTML);
+  const changed = () => set(editorHtml(ed));
   // Browsers can leave a list inside a paragraph, which isn't allowed. It is lifted out, keeping the cursor where it was.
   const untangle = () => {
     const sel = getSelection();
@@ -4371,8 +4410,30 @@ function richEditor(f, rec, disabled, set, opts) {
     const k = e.key.toLowerCase();
     if (k === 'k') { e.preventDefault(); addLink(); }
   });
-  ed.insertVariable = (text) => { back(); document.execCommand('insertText', false, text); keep(); changed(); };
-  return h('div', { class: 'rich-wrap' + (disabled ? ' off' : '') }, disabled ? null : bar, ed);
+  // The HTML itself, to change what the bar can't: tables, pictures, colours and sizes. Whatever is written here is
+  // checked when saved, and anything an email can't safely carry is taken out.
+  const source = h('textarea', { class: 'rich-source', 'aria-label': `${f.label} as HTML`, spellcheck: 'false', hidden: true, disabled, oninput: (e) => { typed = true; set(e.target.value); } });
+  // Only typing counts as a change: switching between the two views alone leaves the template as it was.
+  let typed = false;
+  const note = h('p', { class: 'when rich-note', hidden: true }, 'Headings, text styles, lists, links, tables and pictures from the web are kept, with styles that set colours, sizes, spacing and borders. Anything else, such as scripts, forms or stylesheets, is taken out when it is saved. Styles show in the preview, not in the editor.');
+  const toggle = h('button', { type: 'button', class: 'rt-btn rt-html', title: 'Show the HTML', 'aria-label': 'HTML', 'aria-pressed': 'false', onmousedown: (e) => e.preventDefault(), onclick: () => showSource(source.hidden) }, 'HTML');
+  const showSource = (on) => {
+    richSource = on;
+    if (on) { source.value = prettyHtml(editorHtml(ed)); typed = false; }
+    else { ed.replaceChildren(tidyHtml(source.value)); if (!ed.firstChild) ed.append(h('p', {}, h('br', {}))); if (typed) changed(); }
+    source.hidden = !on; note.hidden = !on; ed.hidden = on;
+    toggle.setAttribute('aria-pressed', String(on)); toggle.classList.toggle('on', on); toggle.title = on ? 'Back to the editor' : 'Show the HTML';
+    for (const c of bar.querySelectorAll('button, select')) if (c !== toggle) c.disabled = disabled || on;
+    (on ? source : ed).focus();
+  };
+  bar.append(h('span', { class: 'rt-gap' }), toggle);
+  ed.insertVariable = (text) => {
+    if (!source.hidden) { const at = source.selectionStart ?? source.value.length; source.setRangeText(text, at, source.selectionEnd ?? at, 'end'); typed = true; set(source.value); source.focus(); return; }
+    back(); document.execCommand('insertText', false, text); keep(); changed();
+  };
+  const wrap = h('div', { class: 'rich-wrap' + (disabled ? ' off' : '') }, disabled ? null : bar, ed, source, note);
+  if (richSource && !disabled) queueMicrotask(() => showSource(true));
+  return wrap;
 }
 
 function favouritesPanel() {

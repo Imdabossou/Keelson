@@ -233,6 +233,7 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/email-routes", axum::routing::put(mailbox::set_route))
         .route("/email-templates/variables/{resource}", get(emailing::list_variables))
         .route("/email-templates/{id}/preview", get(emailing::preview))
+        .route("/email-templates/{id}/preview.html", get(emailing::preview_page))
         .route("/mailbox/callback", get(mailbox::callback))
         .route("/service/board", get(fieldwork::board))
         .route("/manufacturing/board", get(promise::board))

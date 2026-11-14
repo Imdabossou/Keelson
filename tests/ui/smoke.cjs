@@ -1184,8 +1184,18 @@ async function act(page, label, { dialog = false } = {}) {
   await page.locator('.bar-actions button', { hasText: 'Create' }).click();
   await page.waitForURL(/email_templates\/[0-9a-f-]{36}/);
   await page.locator('button', { hasText: 'Preview with the latest record' }).click();
-  await page.waitForSelector('.mail-page li');
-  assert.ok(/Please pay \d/.test(await page.locator('.mail-page').innerText()), 'the preview fills in the record');
+  await page.frameLocator('iframe.mail-page').locator('li').waitFor();
+  assert.ok(/Please pay \d/.test(await page.frameLocator('iframe.mail-page').locator('body').innerText()), 'the preview fills in the record');
+  // The HTML itself can be changed, and what an email can't carry is taken out when saved.
+  await page.locator('.rt-html').click();
+  const source = page.locator('textarea.rich-source');
+  await source.press('Control+End');
+  await source.type('<p style="color:#c4281c">Late fees apply</p><script>alert(1)</script>');
+  await page.locator('.bar-actions button', { hasText: 'Save' }).click();
+  await page.waitForFunction(() => { const t = document.querySelector('textarea.rich-source'); return t && !t.hidden && t.value.includes('Late fees') && !t.value.includes('<script'); });
+  assert.ok((await page.locator('textarea.rich-source').inputValue()).includes('<p style="color:#c4281c">Late fees apply</p>'), 'styles that set how it looks are kept');
+  await page.locator('.rt-html').click();
+  assert.ok(await page.locator('.bar-actions button', { hasText: 'Save' }).isDisabled(), 'switching views alone changes nothing');
   console.log('email templates format');
 
   // The customer portal, in its own browser session.
