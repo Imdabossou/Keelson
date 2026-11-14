@@ -1,6 +1,6 @@
 // Drives real business flows through the browser. Usage, with a server running on a fresh demo database:
 //   BASE=http://127.0.0.1:8080 EMAIL=... PASSWORD=... CHROME=/usr/bin/chromium node tests/ui/smoke.cjs
-const { chromium } = require('playwright-core');
+const { chromium, firefox } = require('playwright-core');
 const assert = require('node:assert');
 
 const BASE = process.env.BASE || 'http://127.0.0.1:8080';
@@ -30,7 +30,8 @@ async function act(page, label, { dialog = false } = {}) {
 }
 
 (async () => {
-  const browser = await chromium.launch({ executablePath: process.env.CHROME || '/usr/bin/chromium', args: ['--no-sandbox'] });
+  // BROWSER=firefox runs it in Firefox; otherwise Chromium, or Chrome where CHROME points.
+  const browser = process.env.BROWSER === 'firefox' ? await firefox.launch() : await chromium.launch({ executablePath: process.env.CHROME || '/usr/bin/chromium', args: ['--no-sandbox'] });
   const ctx = await browser.newContext({ viewport: { width: 1360, height: 860 }, colorScheme: 'dark' });
   const page = await ctx.newPage();
   const errors = [];
@@ -841,13 +842,14 @@ async function act(page, label, { dialog = false } = {}) {
   await page.waitForSelector('.report table');
   await page.locator('.bar-actions button', { hasText: 'Add to a dashboard' }).click();
   await page.fill('dialog input[aria-label="New dashboard name"]', 'Smoke overview');
+  assert.strictEqual(await page.locator('dialog select[aria-label="Dashboard"]').inputValue(), '', 'a name typed means a new dashboard, even with others there');
   await page.selectOption('dialog select[aria-label="Shown as"]', 'chart');
   await page.locator('dialog button[type=submit]').click();
   await page.waitForFunction(() => /#\/dash\/[0-9a-f-]{36}/.test(location.hash));
   await page.waitForSelector('.dash-edit-row');
   await page.getByRole('button', { name: 'Add a panel' }).click();
   await page.selectOption('select[aria-label="Panel 2 report"]', built[0]);
-  await page.waitForTimeout(500);
+  await page.waitForFunction(() => document.querySelectorAll('select[aria-label="Panel 2 figure"] option').length > 1, null, { timeout: 10000 });
   const figureChoices = await page.locator('select[aria-label="Panel 2 figure"] option').allInnerTexts();
   assert.ok(figureChoices.length > 1 && figureChoices[0] === 'Number of rows', `${figureChoices}`);
   await page.selectOption('select[aria-label="Panel 2 figure"]', { index: 1 });
@@ -1179,10 +1181,13 @@ async function act(page, label, { dialog = false } = {}) {
   await page.keyboard.press('Enter');
   await page.locator('.rt-btn[aria-label="Bulleted list"]').click();
   await page.keyboard.type('By bank transfer');
-  const written = await page.locator('.rich-text[contenteditable]').innerHTML();
+  // Firefox holds the space before the bold word as a non-breaking one while editing; it is saved as a plain space.
+  const written = (await page.locator('.rich-text[contenteditable]').innerHTML()).replace('pay&nbsp;<b>', 'pay <b>');
   assert.ok(written.startsWith('<p>Please pay <b>{{total}}</b>.</p><ul><li>By bank transfer</li></ul>'), written);
   await page.locator('.bar-actions button', { hasText: 'Create' }).click();
   await page.waitForURL(/email_templates\/[0-9a-f-]{36}/);
+  const savedBody = await page.evaluate((id) => fetch('/api/r/email_templates/' + id).then((r) => r.json()).then((x) => x.body), page.url().split('/').pop());
+  assert.ok(savedBody.includes('Please pay <b>{{total}}</b>'), `saved with a plain space in every browser: ${savedBody}`);
   await page.locator('button', { hasText: 'Preview with the latest record' }).click();
   await page.frameLocator('iframe.mail-page').locator('li').waitFor();
   assert.ok(/Please pay \d/.test(await page.frameLocator('iframe.mail-page').locator('body').innerText()), 'the preview fills in the record');

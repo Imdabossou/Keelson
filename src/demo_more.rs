@@ -813,6 +813,8 @@ async fn part_till(c: &mut PgConnection, ctx: &Ctx, k: &Known) -> Result<()> {
         let total: Decimal = serde_json::from_value(crate::pos::sell(c, ctx, &sale(Decimal::ZERO, Decimal::ZERO, true)?).await?["total"].clone()).map_err(|e| AppError::Rule(e.to_string()))?;
         sqlx::query("rollback to savepoint till_preview").execute(&mut *c).await?;
         crate::pos::sell(c, ctx, &sale(Decimal::ZERO, total, false)?).await?;
+    // End of the day: the drawer is counted and holds its float, as the sale was paid by card.
+    act(c, ctx, "pos_sessions", session, "close", json!({"counted":"100"})).await?;
     Ok(())
 }
 
