@@ -969,9 +969,9 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
                  coalesce((select sum(b.qty) from stock_balances b where b.item_id = i.id), 0) as on_hand,
                  coalesce((select sum((l.qty - l.shipped_qty) * l.uom_factor) from sales_order_lines l join sales_orders o on o.id = l.order_id where l.item_id = i.id and o.status = 'open' and not l.drop_ship), 0)
                  + coalesce((select sum((l.qty - l.shipped_qty) * l.uom_factor * k.qty) from sales_order_lines l join sales_orders o on o.id = l.order_id join kit_components k on k.kit_id = l.item_id where k.component_id = i.id and o.status = 'open' and not l.drop_ship), 0) as sales_demand,
-                 coalesce((select sum(bl.qty * coalesce(ks_unit_factor(bl.item_id, bl.uom), 1) * p.qty / bm.output_qty) from production_orders p join boms bm on bm.id = p.bom_id join bom_lines bl on bl.bom_id = bm.id where bl.item_id = i.id and p.status = 'draft'), 0) as production_demand,
+                 coalesce((select sum(bl.qty * coalesce(ks_unit_factor(bl.item_id, bl.uom), 1) * (p.qty - coalesce(p.good_qty, 0) - p.scrap_qty) / bm.output_qty) from production_orders p join boms bm on bm.id = p.bom_id join bom_lines bl on bl.bom_id = bm.id where bl.item_id = i.id and p.status = 'draft'), 0) as production_demand,
                  coalesce((select sum((l.qty - l.received_qty) * l.uom_factor) from purchase_order_lines l join purchase_orders o on o.id = l.order_id where l.item_id = i.id and o.status = 'open' and l.so_line_id is null), 0) as on_order,
-                 coalesce((select sum(p.qty) from production_orders p join boms bm on bm.id = p.bom_id where bm.item_id = i.id and p.status = 'draft'), 0) as in_production
+                 coalesce((select sum((p.qty - coalesce(p.good_qty, 0) - p.scrap_qty)) from production_orders p join boms bm on bm.id = p.bom_id where bm.item_id = i.id and p.status = 'draft'), 0) as in_production
                from items i where i.type = 'stock' and i.active) y) z
              where z.sales_demand + z.production_demand + z.on_order + z.in_production > 0 order by z.shortfall desc, z.sku".into(),
         ),

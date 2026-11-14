@@ -231,7 +231,7 @@ async fn every_column_that_could_hold_personal_details_has_been_considered() {
         // People signed in to the service: their own account, removed by the operator.
         "users.email", "users.email_verified_at", "invites.email", "auth_events.ip", "sessions.ip",
         // The company's own details, or not about a person.
-        "tenants.email_format", "tenants.doc_address", "tenants.doc_email", "tenants.doc_phone", "ldap_configs.attr_email", "email_log.from_address", "bank_accounts.iban", "warehouses.address", "mailboxes.address", "campaigns.email_subject", "campaigns.email_body", "automation_rules.email_body", "automation_rules.email_to", "automation_schedules.email_to", "data_exports.email_to", "dunning_letters.emailed_to",
+        "tenants.email_format", "machine_events.ref", "tenants.doc_address", "tenants.doc_email", "tenants.doc_phone", "ldap_configs.attr_email", "email_log.from_address", "bank_accounts.iban", "warehouses.address", "mailboxes.address", "campaigns.email_subject", "campaigns.email_body", "automation_rules.email_body", "automation_rules.email_to", "automation_schedules.email_to", "data_exports.email_to", "dunning_letters.emailed_to",
         // Links, not details.
         "campaign_members.contact_id", "cases.contact_id", "unsubscribe_tokens.contact_id",
     ];

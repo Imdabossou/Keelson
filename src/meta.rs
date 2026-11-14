@@ -793,7 +793,7 @@ fn all() -> Vec<Res> {
     v.push(master(
         Res { hidden: vec!["current_order_id", "run_started_at"], ..base("machines", "Machines", "Machine", "manufacturing", "machines", "code || ' ' || name", "code") },
         &["code", "name"],
-        vec![text("code", "Code").req().ls(), text("name", "Name").req().ls(), rf("work_center_id", "Work centre", "work_centers").ls(), boolean("active", "Active").def("true").ls()],
+        vec![text("code", "Code").req().ls(), text("name", "Name").req().ls(), rf("work_center_id", "Work centre", "work_centers").ls(), boolean("reports_output", "Its counts go into stock as the order's output. For the machine at the last step only").ls(), boolean("active", "Active").def("true").ls()],
     ));
     v.push(Res {
         can_create: false,
@@ -809,6 +809,7 @@ fn all() -> Vec<Res> {
             text("reason", "Reason").ro().ls(),
             rf("order_id", "Production order", "production_orders").ro().ls(),
             text("problem", "Could not book").ro(),
+            text("ref", "Sender's reference").ro(),
         ],
         ..base("machine_events", "Machine messages", "Machine message", "manufacturing", "machine_events", "at::text", "at desc")
     });
@@ -3030,11 +3031,35 @@ fn all() -> Vec<Res> {
                 .primary()
                 .confirm("Consume the components and add the finished goods to stock?")
                 .params(vec![qty("good_qty", "Good output, blank for all less logged scrap")]),
+            act("report_output", "Report output", &["draft"], "manufacturing.post")
+                .confirm("Add these to stock now, and take the components they used? The order stays open for the rest.")
+                .params(vec![qty("good_qty", "Good ones made").req(), qty("scrap_qty", "Scrapped with them"), date("date", "Made on").req().def("today")]),
+            act("finish_short", "Finish with what has been made", &["draft"], "manufacturing.post").confirm("Close this order at the quantity made so far? Nothing more is taken from stock.").params(vec![date("date", "Date").req().def("today")]),
             act("cancel", "Cancel", &["draft"], "manufacturing.post").confirm("Cancel this production order?"),
         ],
         collection_actions: vec![act("plan_from_schedule", "Plan from the master schedule", &[], "manufacturing.post").params(vec![date("from", "From").req().def("today"), int("months", "Months").def("6"), rf("warehouse_id", "Make at", "warehouses").req()]), act("schedule_plant", "Schedule everything", &[], "manufacturing.post").confirm("Replan every open production order, most urgent first? Dates on open orders will change.").params(vec![date("start", "Earliest start").req().def("today")])],
         ..base("production_orders", "Production orders", "Production order", "manufacturing", "production_orders", "number", "date desc, number desc")
     }));
+    v.push(Res {
+        search: vec![],
+        can_create: false,
+        can_edit: false,
+        can_delete: false,
+        importable: false,
+        hidden: vec!["journal_id", "machine_event_id"],
+        fields: vec![
+            rf("order_id", "Production order", "production_orders").ro().ls(),
+            date("date", "Made on").ro().ls(),
+            qty("good_qty", "Good").ro().ls(),
+            qty("scrap_qty", "Scrap").ro().ls(),
+            money("material_cost", "Materials").ro().ls(),
+            money("labor_cost", "Labour").ro().ls(),
+            money("overhead_cost", "Overhead").ro().ls(),
+            money("subcontract_cost", "Outside work").ro(),
+            money("total_cost", "Cost").ro().ls(),
+        ],
+        ..base("production_outputs", "Production output", "Production output", "manufacturing", "production_outputs", "date::text", "date desc, created_at desc")
+    });
     v.push(master(
         base("work_centers", "Work centers", "Work center", "manufacturing", "work_centers", "code || ' ' || name", "code"),
         &["code", "name"],
