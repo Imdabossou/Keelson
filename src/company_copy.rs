@@ -37,7 +37,7 @@ pub const COPIED: &[&str] = &[
     "holiday_requests", "import_mappings", "import_scenarios", "invoice_adjustments", "invoice_interest", "invoice_lines", "invoice_tax_lines",
     "invoices", "item_classes", "item_substitutes", "item_uoms", "items", "journal_lines", "journals",
     "kb_articles", "kit_components", "landed_costs", "leads", "ledger_adjustment_lines", "ledger_adjustments", "ledgers",
-    "machine_events", "machines", "maintenance_plans", "mfg_estimate_lines", "mfg_estimates", "non_working_days", "notes",
+    "machine_events", "machines", "maintenance_plans", "mfg_estimate_lines", "mfg_estimates", "minimum_wages", "non_working_days", "notes",
     "numbering", "opening_batches", "opportunities", "pay_groups", "payment_lines", "payment_run_lines", "payment_runs",
     "payment_terms", "payments", "payroll_rate_bands", "payroll_rates", "pick_waves", "pos_refund_lines", "pos_refunds",
     "pos_registers", "pos_sales", "pos_sessions", "price_list_lines", "price_lists", "production_operations", "production_orders",
@@ -80,7 +80,7 @@ pub const BLANKED: &[(&str, &[&str])] = &[
 /// address limits, is left behind; a test fails if a new column is on neither list.
 pub const COMPANY_COPIED: &[&str] = &[
     "base_currency", "plan_code", "trial_ends_at", "subscription_status", "require_2fa", "vrn", "small_employer", "employment_allowance", "doc_address", "doc_phone", "doc_email",
-    "doc_tax_number", "doc_footer", "logo_jpeg", "levy_payer", "levy_allowance", "session_idle_minutes", "hidden_modules", "menu_style", "assistant", "ownership_percent", "email_format", "setup_dismissed", "default_tax_code_id",
+    "doc_tax_number", "doc_footer", "logo_jpeg", "levy_payer", "levy_allowance", "cis_against_paye", "session_idle_minutes", "hidden_modules", "menu_style", "assistant", "ownership_percent", "email_format", "setup_dismissed", "default_tax_code_id",
     "year_start_month", "vat_scheme", "holiday_year_month", "working_days", "timesheet_approval", "retention_years", "portal_auto_confirm", "balance_branches",
 ];
 pub const COMPANY_LEFT_OUT: &[&str] = &[

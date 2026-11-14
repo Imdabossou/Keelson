@@ -69,6 +69,16 @@ fn period_dates(pay_date: NaiveDate, periods: i32, start: Option<NaiveDate>, end
     (pay_date - chrono::Duration::days(7 * weeks - 1), pay_date)
 }
 
+/// The Monday of the week a date falls in.
+fn week_of(d: NaiveDate) -> NaiveDate {
+    d - chrono::Duration::days(i64::from(d.weekday().num_days_from_monday()))
+}
+
+/// How many of a week's unpaid hours are overtime, when some of the week may already have been paid.
+fn overtime_in_week(paid: Decimal, unpaid: Decimal, after: Decimal) -> Decimal {
+    ((paid + unpaid - after).max(Decimal::ZERO) - (paid - after).max(Decimal::ZERO)).min(unpaid)
+}
+
 async fn load_rates(c: &mut PgConnection) -> Result<Vec<Rate>> {
     let rows = sqlx::query("select id, paid_by, method, allowance_annual, applies_to, round_down, exact_limits, pre_tax, ni_letters, reduces_pay from payroll_rates where active order by reduces_pay desc, paid_by desc, pre_tax desc, code").fetch_all(&mut *c).await?;
     let mut out = vec![];
@@ -130,7 +140,7 @@ pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> 
     .execute(&mut *c)
     .await?;
     let lines = sqlx::query(
-        "select l.id, l.employee_id, l.hours, l.overtime_hours, l.extra_pay, e.timesheets_from, e.overtime_multiplier, e.hours_per_day, e.holiday_basis, e.name, e.pay_basis, e.annual_salary, e.hourly_wage, e.tax_code, e.ni_category, e.director, e.director_from, e.pension_refund_due, e.pension_enrolled_on, e.pension_method, e.student_loan_plan, e.postgraduate_loan, e.pension_member
+        "select l.id, l.employee_id, l.hours, l.overtime_hours, l.extra_pay, e.hours_per_week, e.overtime_after, e.date_of_birth, e.timesheets_from, e.overtime_multiplier, e.hours_per_day, e.holiday_basis, e.name, e.pay_basis, e.annual_salary, e.hourly_wage, e.tax_code, e.ni_category, e.director, e.director_from, e.pension_refund_due, e.pension_enrolled_on, e.pension_method, e.student_loan_plan, e.postgraduate_loan, e.pension_member
          from pay_run_lines l join employees e on e.id = l.employee_id where l.run_id = $1 order by e.code",
     )
     .bind(id)
@@ -150,12 +160,30 @@ pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> 
         // Approved time not yet paid, however old, from the day this person started being paid from timesheets.
         let (mut sheet_hours, mut sheet_overtime) = (Decimal::ZERO, Decimal::ZERO);
         if let Some(since) = l.get::<Option<NaiveDate>, _>("timesheets_from") {
-            let sheets = sqlx::query("select hours, overtime from time_entries where employee_id = $1 and status in ('released','billed') and pay_line_id is null and date between $2 and $3 for update").bind(employee).bind(since).bind(to).fetch_all(&mut *c).await?;
+            let sheets = sqlx::query("select hours, overtime, date from time_entries where employee_id = $1 and status in ('released','billed') and pay_line_id is null and date between $2 and $3 for update").bind(employee).bind(since).bind(to).fetch_all(&mut *c).await?;
+            let mut by_week: HashMap<NaiveDate, Decimal> = HashMap::new();
             for t in &sheets {
                 if t.get::<bool, _>("overtime") {
                     sheet_overtime += t.get::<Decimal, _>("hours");
                 } else {
                     sheet_hours += t.get::<Decimal, _>("hours");
+                    *by_week.entry(week_of(t.get("date"))).or_default() += t.get::<Decimal, _>("hours");
+                }
+            }
+            // Past a set number of hours in a week, Monday to Sunday, the rest is overtime without anyone marking it.
+            // A week split across two runs counts what the earlier run already paid, so the line falls in the same place.
+            if let Some(after) = l.get::<Option<Decimal>, _>("overtime_after") {
+                for (monday, unpaid) in &by_week {
+                    let paid: Decimal = sqlx::query_scalar("select coalesce(sum(hours), 0)::numeric from time_entries where employee_id = $1 and pay_line_id is not null and not overtime and date between $2 and $3 and date >= $4")
+                        .bind(employee)
+                        .bind(monday)
+                        .bind(*monday + chrono::Duration::days(6))
+                        .bind(since)
+                        .fetch_one(&mut *c)
+                        .await?;
+                    let over = overtime_in_week(paid, *unpaid, after);
+                    sheet_hours -= over;
+                    sheet_overtime += over;
                 }
             }
         }
@@ -229,6 +257,7 @@ pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> 
         let mut taxable = gross;
         // Pay given up for a pension leaves before anything else, so tax and National Insurance never see it.
         let mut pay = gross;
+        let mut given_up = Decimal::ZERO;
         // Income tax already paid this year counts whichever table it was worked out on. Someone whose code gains or
         // loses its S part way through moves to another table, and tax to date is still tax to date: counted per
         // table, the new one would find nothing paid and charge the whole year again.
@@ -315,6 +344,7 @@ pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> 
             }
             if rate.reduces_pay {
                 pay -= amount;
+                given_up += amount;
             }
             if rate.employer {
                 er += amount;
@@ -322,6 +352,22 @@ pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> 
                 ded += amount;
             }
             sqlx::query("insert into pay_run_amounts (line_id, rate_id, amount) values ($1,$2,$3)").bind(line).bind(rate.id).bind(amount).execute(&mut *c).await?;
+        }
+        // Giving up pay for a pension must not take what is left below the minimum wage for the hours worked.
+        if given_up > Decimal::ZERO {
+            let hours = if hourly { worked + overtime_hours } else { l.get::<Option<Decimal>, _>("hours_per_week").unwrap_or(l.get::<Decimal, _>("hours_per_day") * Decimal::from(5)) * Decimal::from(52) / Decimal::from(periods) };
+            // Overtime counts at the plain rate: the premium on top is left out, as the rules leave it out.
+            let counted = if hourly { basic + round_dp(overtime_hours * wage, dp) } else { basic } - given_up;
+            let age = l.get::<Option<NaiveDate>, _>("date_of_birth").map(|b| from.years_since(b).unwrap_or(0) as i32);
+            let floor: Option<Decimal> = sqlx::query_scalar("select hourly_rate from minimum_wages where from_age <= $1 order by from_age desc limit 1").bind(age.unwrap_or(200)).fetch_optional(&mut *c).await?;
+            if let Some(floor) = floor.filter(|f| hours > Decimal::ZERO && counted < round_dp(*f * hours, dp)) {
+                return rule(format!(
+                    "{name}: giving up {given_up} for their pension leaves {} an hour over {} hours, below the minimum wage of {} for their age. Pay their pension another way, or check their hours.",
+                    round_dp(counted / hours, 2),
+                    hours.round_dp(2).normalize(),
+                    floor.normalize()
+                ));
+            }
         }
         let gross = pay;
         let net = gross - ded;
@@ -555,7 +601,11 @@ pub async fn load_uk_rates(c: &mut PgConnection) -> Result<String> {
             .execute(&mut *c)
             .await?;
     }
-    Ok("Loaded UK income tax, National Insurance, student loans, pensions and statutory pay for 2026 to 2027. Check them against GOV.UK before paying anyone.".into())
+    // The National Living Wage and National Minimum Wage from April 2026, by age.
+    for (age, rate) in [(0, "8.00"), (18, "10.85"), (21, "12.71")] {
+        sqlx::query("insert into minimum_wages (from_age, hourly_rate) values ($1, $2::numeric) on conflict do nothing").bind(age).bind(rate).execute(&mut *c).await?;
+    }
+    Ok("Loaded UK income tax, National Insurance, student loans, pensions, statutory pay and the minimum wage for 2026 to 2027. Check them against GOV.UK before paying anyone.".into())
 }
 
 #[derive(serde::Deserialize)]
@@ -567,13 +617,14 @@ pub struct EmployerSettings {
     pub rti_sender_id: Option<String>,
     pub rti_password: Option<String>,
     pub levy_payer: Option<bool>,
+    pub cis_against_paye: Option<bool>,
     pub levy_allowance: Option<Decimal>,
 }
 
 pub async fn get_settings(ctx: Ctx, axum::extract::State(st): axum::extract::State<crate::AppState>) -> Result<axum::Json<serde_json::Value>> {
     ctx.need("payroll.read")?;
     let mut tx = ctx.begin(&st).await?;
-    let v: serde_json::Value = sqlx::query_scalar("select jsonb_build_object('levy_payer', levy_payer, 'levy_allowance', levy_allowance, 'rti_sender_id', rti_sender_id, 'rti_password_set', rti_password_enc is not null, 'paye_reference', paye_reference, 'accounts_office_ref', accounts_office_ref, 'small_employer', small_employer, 'employment_allowance', employment_allowance) from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
+    let v: serde_json::Value = sqlx::query_scalar("select jsonb_build_object('levy_payer', levy_payer, 'cis_against_paye', cis_against_paye, 'levy_allowance', levy_allowance, 'rti_sender_id', rti_sender_id, 'rti_password_set', rti_password_enc is not null, 'paye_reference', paye_reference, 'accounts_office_ref', accounts_office_ref, 'small_employer', small_employer, 'employment_allowance', employment_allowance) from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
     tx.commit().await?;
     Ok(axum::Json(v))
 }
@@ -597,6 +648,9 @@ pub async fn put_settings(ctx: Ctx, axum::extract::State(st): axum::extract::Sta
     }
     if let Some(levy) = b.levy_payer {
         sqlx::query("update tenants set levy_payer = $2 where id = $1").bind(ctx.tenant_id).bind(levy).execute(&mut *tx).await?;
+    }
+    if let Some(cis) = b.cis_against_paye {
+        sqlx::query("update tenants set cis_against_paye = $2 where id = $1").bind(ctx.tenant_id).bind(cis).execute(&mut *tx).await?;
     }
     if let Some(sender) = b.rti_sender_id {
         sqlx::query("update tenants set rti_sender_id = nullif(trim($2), '') where id = $1").bind(ctx.tenant_id).bind(sender).execute(&mut *tx).await?;

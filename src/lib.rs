@@ -49,6 +49,7 @@ pub mod operations;
 pub mod orders;
 pub mod payroll;
 pub mod planning;
+pub mod promise;
 pub mod payruns;
 pub mod pdf;
 pub mod layout;
@@ -233,6 +234,7 @@ pub fn router(state: AppState) -> Router {
         .route("/email-templates/{id}/preview", get(emailing::preview))
         .route("/mailbox/callback", get(mailbox::callback))
         .route("/service/board", get(fieldwork::board))
+        .route("/manufacturing/board", get(promise::board))
         .route("/guided/queue", get(guided::queue))
         .route("/guided/pick/{id}", get(guided::next).post(guided::pick))
         .route("/guided/put-away", get(guided::put_away_list))

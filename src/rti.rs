@@ -356,8 +356,15 @@ pub fn recovery_percent(small_employer: bool) -> Decimal {
 
 async fn build_eps(c: &mut sqlx::PgConnection, tenant: Uuid, date: NaiveDate) -> Result<(String, String, String, String, String, String)> {
     let (year, month) = (tax_year_start(date), tax_month(date));
-    let t = sqlx::query("select paye_reference, accounts_office_ref, small_employer, employment_allowance, levy_payer, levy_allowance, ks_dp(base_currency) as dp from tenants where id = $1").bind(tenant).fetch_one(&mut *c).await?;
+    let t = sqlx::query("select paye_reference, accounts_office_ref, small_employer, employment_allowance, levy_payer, levy_allowance, cis_against_paye, ks_dp(base_currency) as dp from tenants where id = $1").bind(tenant).fetch_one(&mut *c).await?;
     let (office, reference, ao) = employer_refs(&t)?;
+    // Tax customers held back under the Construction Industry Scheme so far this tax year, for a limited company
+    // that sets it against PAYE.
+    let cis: Decimal = if t.get::<bool, _>("cis_against_paye") {
+        sqlx::query_scalar("select coalesce(sum(base), 0)::numeric from invoice_adjustments where kind = 'cis_suffered' and date between $1 and $2").bind(year).bind(month_end_for(year, month)).fetch_one(&mut *c).await?
+    } else {
+        Decimal::ZERO
+    };
     let rows = sqlx::query(
         "select s.kind, coalesce(sum(s.amount),0)::numeric as amount from pay_run_statutory s join pay_run_lines l on l.id = s.line_id join pay_runs r on r.id = l.run_id
          where r.tax_year_start = $1 and r.status <> 'draft' and r.pay_date <= $2 group by s.kind",
@@ -375,8 +382,9 @@ async fn build_eps(c: &mut sqlx::PgConnection, tenant: Uuid, date: NaiveDate) ->
     if t.get::<bool, _>("employment_allowance") {
         x.push_str("<EmpAllceInd>yes</EmpAllceInd>");
     }
-    write!(x, "<RecoverableAmountsYTD><TaxMonth>{month}</TaxMonth><SMPRecovered>{}</SMPRecovered><SPPRecovered>{}</SPPRecovered><SAPRecovered>{}</SAPRecovered><ShPPRecovered>{}</ShPPRecovered><SPBPRecovered>{}</SPBPRecovered><SNCPRecovered>{}</SNCPRecovered></RecoverableAmountsYTD>",
-        money(by("smp") * pct), money(by("spp") * pct), money(by("sap") * pct), money(by("shpp") * pct), money(by("spbp") * pct), money(by("sncp") * pct)).ok();
+    write!(x, "<RecoverableAmountsYTD><TaxMonth>{month}</TaxMonth><SMPRecovered>{}</SMPRecovered><SPPRecovered>{}</SPPRecovered><SAPRecovered>{}</SAPRecovered><ShPPRecovered>{}</ShPPRecovered><SPBPRecovered>{}</SPBPRecovered><SNCPRecovered>{}</SNCPRecovered>{}</RecoverableAmountsYTD>",
+        money(by("smp") * pct), money(by("spp") * pct), money(by("sap") * pct), money(by("shpp") * pct), money(by("spbp") * pct), money(by("sncp") * pct),
+        if cis > Decimal::ZERO { format!("<CISDeductionsSuffered>{}</CISDeductionsSuffered>", money(cis)) } else { String::new() }).ok();
     if t.get::<bool, _>("levy_payer") {
         let bill = crate::payroll::pay_bill_to(c, year, month_end_for(year, month)).await?;
         let allowance: Decimal = t.get("levy_allowance");

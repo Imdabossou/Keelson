@@ -227,3 +227,59 @@ async fn an_order_waits_for_its_parts_even_with_a_free_bench() {
     w.c.post("/api/r/production_orders/actions/schedule_plant", json!({"start":MON})).await;
     assert_eq!(w.c.read("production_orders", &parent).await["start_date"], "2030-01-08", "the part ends on Tuesday");
 }
+
+#[tokio::test]
+async fn a_promise_date_rests_on_stock_then_what_is_coming_then_making_or_buying_the_rest() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let (bom, center) = bench(&mut w).await;
+    let fg = w.c.lookup_id("items", "FG").await;
+    let last = async |w: &mut World, item: &str, qty: &str| -> Value {
+        let rows = w.c.report("capable_to_promise", &format!("item_id={item}&qty={qty}&from={MON}")).await;
+        rows.last().unwrap().clone()
+    };
+    // Nothing made yet, parts on the shelf, a free bench: five hours of work fit on Monday itself.
+    assert_eq!(last(&mut w, &fg, "5").await["date"], MON);
+    // Sixteen are planned, taking the bench for Monday and Tuesday.
+    let order = w.c.make("production_orders", json!({"bom_id":bom,"qty":"16","warehouse_id":w.wh})).await;
+    w.c.act("production_orders", &order, "schedule", json!({"start":MON})).await;
+    assert_eq!(last(&mut w, &fg, "10").await["date"], "2030-01-08", "they come off the order already planned");
+    // Twenty needs four more, and the bench is not free until Wednesday.
+    let rows = w.c.report("capable_to_promise", &format!("item_id={fg}&qty=20&from={MON}")).await;
+    assert_eq!(rows.last().unwrap()["date"], "2030-01-09", "{rows:?}");
+    assert!(rows.iter().any(|r| r["step"].as_str().unwrap().contains("make the rest") && num(&r["qty"]) == d("4")), "{rows:?}");
+    // Asking books nothing: the bench still has only the sixteen hours on it.
+    let board = w.c.get(&format!("/api/manufacturing/board?from={MON}&days=7")).await;
+    let hours: Vec<rust_decimal::Decimal> = board["centers"][0]["hours"].as_array().unwrap().iter().map(num).collect();
+    assert_eq!(hours, ["8", "8", "8", "8", "8", "0", "0"].map(d), "five working days, then the weekend");
+    let jobs = board["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 2, "{board}");
+    assert!(jobs.iter().all(|j| j["work_center_id"] == json!(center) && num(&j["hours"]) == d("8") && j["sku"] == "FG" && j["late"] == false));
+    assert_eq!(board["waiting"].as_array().unwrap().len(), 0);
+    // An order nobody has planned waits at the side until it is.
+    let later = w.c.make("production_orders", json!({"bom_id":bom,"qty":"3","warehouse_id":w.wh,"due_date":"2030-01-08"})).await;
+    let board = w.c.get(&format!("/api/manufacturing/board?from={MON}&days=7")).await;
+    assert_eq!(board["waiting"].as_array().unwrap().len(), 1);
+    w.c.act("production_orders", &later, "schedule", json!({"start":MON})).await;
+    let board = w.c.get(&format!("/api/manufacturing/board?from={MON}&days=7")).await;
+    assert_eq!(board["waiting"].as_array().unwrap().len(), 0);
+    assert!(board["jobs"].as_array().unwrap().iter().any(|j| j["order_id"] == json!(later) && j["date"] == "2030-01-09" && j["late"] == true), "due Tuesday, done Wednesday: {board}");
+
+    // A part that has to be bought sets the date: ten days from the vendor, then the work.
+    let part = w.c.make("items", json!({"sku":"PART","name":"Bought part","type":"stock"})).await;
+    let gadget = w.c.make("items", json!({"sku":"GDG","name":"Gadget","type":"stock"})).await;
+    let gbom = w.c.make("boms", json!({"code":"GB","item_id":gadget,"lines":[{"item_id":part,"qty":"2"}]})).await;
+    w.c.make("routing_steps", json!({"bom_id":gbom,"work_center_id":center,"description":"Fit","run_hours_per_unit":"2"})).await;
+    let none = w.c.report("capable_to_promise", &format!("item_id={gadget}&qty=3&from={MON}")).await;
+    assert!(none.last().unwrap()["date"].is_null(), "no lead time on file, so no date: {none:?}");
+    assert!(none.iter().any(|r| r["step"].as_str().unwrap().contains("no vendor lead time")));
+    w.c.make("vendor_items", json!({"party_id":w.vendor,"item_id":part,"lead_days":10})).await;
+    let rows = w.c.report("capable_to_promise", &format!("item_id={gadget}&qty=3&from={MON}")).await;
+    assert_eq!(rows.last().unwrap()["date"], "2030-01-17", "{rows:?}");
+    assert!(rows.iter().any(|r| r["step"].as_str().unwrap().starts_with("PART: buy the rest") && num(&r["qty"]) == d("6")));
+    // Some already on a purchase order arrive sooner than a fresh one would.
+    let po = w.c.make("purchase_orders", json!({"party_id":w.vendor,"due_date":"2030-01-10","lines":[{"item_id":part,"qty":"6","unit_price":"1"}]})).await;
+    w.c.act("purchase_orders", &po, "approve", json!({})).await;
+    assert_eq!(last(&mut w, &gadget, "3").await["date"], "2030-01-10");
+    assert_eq!(w.c.call("GET", &format!("/api/reports/capable_to_promise?item_id={gadget}&qty=0"), None).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+}

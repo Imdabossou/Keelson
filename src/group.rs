@@ -98,6 +98,8 @@ pub async fn report(ctx: Ctx, State(st): State<AppState>, Query(q): Query<HashMa
         ty: String,
         by_company: BTreeMap<usize, Decimal>,
         intercompany: bool,
+        /// Holds what was paid for a group company.
+        investment: bool,
         /// The companies that mark this account as between group companies, for equity, which is theirs alone.
         marked: Vec<usize>,
     }
@@ -119,10 +121,10 @@ pub async fn report(ctx: Ctx, State(st): State<AppState>, Query(q): Query<HashMa
         names.push(json!({"id": id, "name": name, "currency": other.base_currency, "rate": n(rate)}));
         owned_by.push(owned);
         let rows = sqlx::query(
-            "select a.code, a.name, a.type, a.intercompany, coalesce(sum(l.debit - l.credit), 0)::numeric as bal,
+            "select a.code, a.name, a.type, a.intercompany, a.group_investment, coalesce(sum(l.debit - l.credit), 0)::numeric as bal,
                     coalesce(sum(l.debit - l.credit) filter (where j.date >= $2), 0)::numeric as period
              from accounts a join journal_lines l on l.account_id = a.id join journals j on j.id = l.journal_id
-             where j.status <> 'draft' and j.date <= $1 group by a.code, a.name, a.type, a.intercompany",
+             where j.status <> 'draft' and j.date <= $1 group by a.code, a.name, a.type, a.intercompany, a.group_investment",
         )
         .bind(to)
         .bind(from)
@@ -152,8 +154,9 @@ pub async fn report(ctx: Ctx, State(st): State<AppState>, Query(q): Query<HashMa
                 let v = round_dp(bal * rate, ctx.base_dp);
                 translated_total += v;
                 let code: String = r.get("code");
-                let e = accts.entry(code).or_insert_with(|| Acct { name: r.get("name"), ty: ty.clone(), by_company: BTreeMap::new(), intercompany: false, marked: vec![] });
+                let e = accts.entry(code).or_insert_with(|| Acct { name: r.get("name"), ty: ty.clone(), by_company: BTreeMap::new(), intercompany: false, investment: false, marked: vec![] });
                 e.intercompany |= r.get::<bool, _>("intercompany");
+                e.investment |= r.get::<bool, _>("intercompany") && r.get::<bool, _>("group_investment");
                 if r.get::<bool, _>("intercompany") {
                     e.marked.push(i);
                 }
@@ -165,14 +168,14 @@ pub async fn report(ctx: Ctx, State(st): State<AppState>, Query(q): Query<HashMa
                 }
                 let v = round_dp(period * rate, ctx.base_dp);
                 let code: String = r.get("code");
-                let e = accts.entry(code).or_insert_with(|| Acct { name: r.get("name"), ty: ty.clone(), by_company: BTreeMap::new(), intercompany: false, marked: vec![] });
+                let e = accts.entry(code).or_insert_with(|| Acct { name: r.get("name"), ty: ty.clone(), by_company: BTreeMap::new(), intercompany: false, investment: false, marked: vec![] });
                 e.intercompany |= r.get::<bool, _>("intercompany");
                 *e.by_company.entry(i).or_default() += v;
             }
         }
         if kind == "balance_sheet" {
             let earnings = round_dp(local_earnings * rate, ctx.base_dp);
-            let e = accts.entry("zzz-earnings".into()).or_insert_with(|| Acct { name: "Earnings to date".into(), ty: "equity".into(), by_company: BTreeMap::new(), intercompany: false, marked: vec![] });
+            let e = accts.entry("zzz-earnings".into()).or_insert_with(|| Acct { name: "Earnings to date".into(), ty: "equity".into(), by_company: BTreeMap::new(), intercompany: false, investment: false, marked: vec![] });
             *e.by_company.entry(i).or_default() += earnings;
             // Translating at one rate must still balance per company. Rounding is all that can differ.
             translation -= translated_total + earnings;
@@ -192,6 +195,16 @@ pub async fn report(ctx: Ctx, State(st): State<AppState>, Query(q): Query<HashMa
     };
     let mut grand: BTreeMap<&str, Decimal> = BTreeMap::new();
     let mut outstanding = Decimal::ZERO;
+    // What was paid for group companies, against the share of their capital the group owns. Paying more than that
+    // share is goodwill, an asset of the group; paying less is a gain, which sits in its equity. Worked out only
+    // when an account says it holds such an investment: without one, a difference is just out of balance.
+    let owned_capital = |a: &Acct, sign: Decimal| a.marked.iter().map(|i| round_dp(a.by_company.get(i).copied().unwrap_or_default() * sign * owned_by[*i] / Decimal::ONE_HUNDRED, ctx.base_dp)).sum::<Decimal>();
+    let invested: Decimal = accts.values().filter(|a| a.investment && a.ty == "asset").map(|a| a.by_company.values().sum::<Decimal>()).sum();
+    let goodwill = if kind == "balance_sheet" && accts.values().any(|a| a.investment && a.ty == "asset") {
+        invested - accts.values().filter(|a| a.intercompany && a.ty == "equity").map(|a| owned_capital(a, Decimal::NEGATIVE_ONE)).sum::<Decimal>()
+    } else {
+        Decimal::ZERO
+    };
     for (title, types, sign) in sections {
         out.push(json!({"name": title, "_style": "heading"}));
         let mut sec_total = Decimal::ZERO;
@@ -209,15 +222,26 @@ pub async fn report(ctx: Ctx, State(st): State<AppState>, Query(q): Query<HashMa
             let elim = if !a.intercompany {
                 Decimal::ZERO
             } else if a.ty == "equity" {
-                -a.marked.iter().map(|i| round_dp(a.by_company.get(i).copied().unwrap_or_default() * *sign * owned_by[*i] / Decimal::ONE_HUNDRED, ctx.base_dp)).sum::<Decimal>()
+                -owned_capital(a, *sign)
             } else {
                 -sum
             };
-            outstanding -= *sign * elim;
+            // What comes off the assets has to come off the other side too. Whatever does not is left over.
+            outstanding += *sign * elim;
             row["elim"] = n(elim);
             row["total"] = n(sum + elim);
             sec_total += sum + elim;
             out.push(row);
+        }
+        if *title == "Assets" && goodwill > Decimal::ZERO {
+            out.push(json!({"code": "", "name": "Goodwill on buying group companies", "elim": n(goodwill), "total": n(goodwill)}));
+            sec_total += goodwill;
+            outstanding += goodwill;
+        }
+        if *title == "Equity" && goodwill < Decimal::ZERO {
+            out.push(json!({"code": "", "name": "Group companies bought for less than their capital", "elim": n(-goodwill), "total": n(-goodwill)}));
+            sec_total -= goodwill;
+            outstanding += goodwill;
         }
         out.push(json!({"name": format!("Total {}", title.to_lowercase()), "total": n(sec_total), "_style": "total"}));
         grand.insert(title, sec_total);

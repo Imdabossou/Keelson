@@ -180,6 +180,60 @@ async fn a_till_refund_brings_back_stock_and_money_and_never_more_than_was_sold(
 }
 
 #[tokio::test]
+async fn undoing_a_till_refund_takes_the_goods_and_the_money_back_as_they_were() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let t = open_till(&mut w).await;
+    let today = chrono::Local::now().date_naive();
+    let sold = w.c.post("/api/pos/sale", json!({"session_id":t.session,"lines":[{"item_id":t.item,"qty":"3"}],"cash":"30"})).await;
+    let number = sold["number"].as_str().unwrap().to_string();
+    let sale = w.c.get(&format!("/api/pos/sales/{number}")).await["sale_id"].clone();
+    let back = w.c.post("/api/pos/refund", json!({"session_id":t.session,"sale_id":sale,"lines":[{"item_id":t.item,"qty":"2"}],"method":"cash"})).await;
+    let credit = back["invoice_id"].as_str().unwrap().to_string();
+    assert_eq!(on_hand(&mut w).await, (d("9"), d("36")));
+    assert_eq!(gl(&mut w.c, "1010").await, d("10"));
+
+    w.c.act("ar_invoices", &credit, "undo_refund", json!({"date": today})).await;
+    // The two leave the shelf again, the drawer has its 20 back, and the credit note and return are void.
+    assert_eq!(on_hand(&mut w).await, (d("7"), d("28")));
+    assert_eq!(gl(&mut w.c, "1010").await, d("30"));
+    assert_eq!(w.c.get(&format!("/api/r/ar_invoices/{credit}")).await["status"], "void");
+    let returns = w.c.get("/api/r/customer_returns").await;
+    assert_eq!(returns["rows"][0]["status"], "void");
+    assert_books_balance(&mut w.c).await;
+    let regs = w.c.get("/api/r/pos_registers").await["rows"][0]["id"].as_str().unwrap().to_string();
+    let now = w.c.get(&format!("/api/pos/registers/{regs}")).await;
+    assert_eq!(num(&now["expected_cash"]), d("80"));
+    assert_eq!(num(&now["takings"]), d("30"));
+    // All three can come back again, so the refund can be given afresh.
+    assert_eq!(num(&w.c.get(&format!("/api/pos/sales/{number}")).await["lines"][0]["qty"]), d("3"));
+    w.c.post("/api/pos/refund", json!({"session_id":t.session,"sale_id":sale,"lines":[{"item_id":t.item,"qty":"3"}],"method":"card"})).await;
+    assert_eq!(on_hand(&mut w).await, (d("10"), d("40")));
+    assert_books_balance(&mut w.c).await;
+}
+
+#[tokio::test]
+async fn a_return_can_be_voided_once_its_credit_note_is_and_not_before() {
+    let st = state().await;
+    let mut w = world(&st).await;
+    let t = open_till(&mut w).await;
+    let today = chrono::Local::now().date_naive();
+    let cust = w.c.make("customers", json!({"code":"RET","name":"Returner"})).await;
+    let ret = w.c.make("customer_returns", json!({"party_id":cust,"warehouse_id":w.wh,"lines":[{"item_id":t.item,"qty":"2","unit_price":"10"}]})).await;
+    w.c.act("customer_returns", &ret, "release", json!({})).await;
+    assert_eq!(on_hand(&mut w).await, (d("12"), d("48")));
+    let credit = w.c.act("customer_returns", &ret, "create_credit", json!({})).await["redirect"]["id"].as_str().unwrap().to_string();
+    assert_eq!(w.c.act_raw("customer_returns", &ret, "void", json!({"date": today})).await.0, StatusCode::UNPROCESSABLE_ENTITY, "credited");
+    w.c.act("ar_invoices", &credit, "release", json!({})).await;
+    w.c.act("ar_invoices", &credit, "void", json!({"date": today})).await;
+    assert_eq!(w.c.get(&format!("/api/r/customer_returns/{ret}")).await["status"], "released");
+    w.c.act("customer_returns", &ret, "void", json!({"date": today})).await;
+    assert_eq!(on_hand(&mut w).await, (d("10"), d("40")));
+    assert_eq!(w.c.act_raw("customer_returns", &ret, "void", json!({"date": today})).await.0, StatusCode::UNPROCESSABLE_ENTITY, "once only");
+    assert_books_balance(&mut w.c).await;
+}
+
+#[tokio::test]
 async fn a_refund_gives_back_what_was_paid_not_todays_price_and_the_receipt_shows_it() {
     let st = state().await;
     let mut w = world(&st).await;
@@ -341,6 +395,40 @@ async fn group_reports_show_what_belongs_to_outside_shareholders() {
     assert_eq!(num(&row("Total assets")["total"]), num(&row("Total liabilities and equity")["total"]));
     // 5,000 of the parent's own, 200 of capital held outside, and 80 earned by the subsidiary: 5,280, of which 220 is outside.
     assert_eq!((num(&row("Total equity")["total"]), num(&row("Of the equity, held by outside shareholders")["total"]), num(&row("Of the equity, held by the group's owners")["total"])), (d("5280"), d("220"), d("5060")));
+
+    // A further 150 paid for the same shares is 150 more than the capital bought. Unexplained, it is left over, and
+    // the two sides still agree once it is counted.
+    let j = c.make("journals", json!({"lines":[{"account_id":invest,"debit":"150"},{"account_id":cash,"credit":"150"}]})).await;
+    c.act("journals", &j, "post", json!({})).await;
+    let g = c.get(&format!("/api/group/report?report=balance_sheet&companies={parent},{sub}")).await;
+    let rows = g["rows"].as_array().unwrap();
+    let row = |name: &str| rows.iter().find(|r| r["name"] == name).unwrap_or_else(|| panic!("{name}: {rows:?}")).clone();
+    assert_eq!(num(&row("Intercompany out of balance")["total"]), d("-150"));
+    assert_eq!(num(&row("Total assets")["total"]), num(&row("Total liabilities and equity")["total"]), "{rows:?}");
+    // Said to be what was paid for a group company, the 150 is goodwill: an asset of the group, and nothing is left over.
+    let mut acct = c.read("accounts", &invest).await;
+    acct["group_investment"] = json!(true);
+    assert_eq!(c.call("PUT", &format!("/api/r/accounts/{invest}"), Some(acct)).await.0, StatusCode::OK);
+    let before = num(&row("Total assets")["total"]);
+    let g = c.get(&format!("/api/group/report?report=balance_sheet&companies={parent},{sub}")).await;
+    let rows = g["rows"].as_array().unwrap();
+    let row = |name: &str| rows.iter().find(|r| r["name"] == name).unwrap_or_else(|| panic!("{name}: {rows:?}")).clone();
+    assert_eq!(num(&row("Goodwill on buying group companies")["total"]), d("150"));
+    assert_eq!(num(&row("Intercompany out of balance")["total"]), d("0"));
+    assert_eq!(num(&row("Total assets")["total"]), before + d("150"));
+    assert_eq!(num(&row("Total assets")["total"]), num(&row("Total liabilities and equity")["total"]), "{rows:?}");
+    assert_eq!(num(&row("Total equity")["total"]), d("5280"), "goodwill is an asset: equity is as it was");
+    // Paid less than the capital bought, the difference is the group's gain. 400 comes back, leaving 350 paid for 600.
+    let j = c.make("journals", json!({"lines":[{"account_id":cash,"debit":"400"},{"account_id":invest,"credit":"400"}]})).await;
+    c.act("journals", &j, "post", json!({})).await;
+    let g = c.get(&format!("/api/group/report?report=balance_sheet&companies={parent},{sub}")).await;
+    let rows = g["rows"].as_array().unwrap();
+    let row = |name: &str| rows.iter().find(|r| r["name"] == name).unwrap_or_else(|| panic!("{name}: {rows:?}")).clone();
+    assert!(!g.to_string().contains("Goodwill"));
+    assert_eq!(num(&row("Group companies bought for less than their capital")["total"]), d("250"));
+    assert_eq!(num(&row("Total equity")["total"]), d("5530"));
+    assert_eq!(num(&row("Intercompany out of balance")["total"]), d("0"));
+    assert_eq!(num(&row("Total assets")["total"]), num(&row("Total liabilities and equity")["total"]), "{rows:?}");
 }
 
 async fn stock_up(w: &mut World, sku: &str, qty: &str) -> String {
@@ -991,6 +1079,17 @@ async fn tax_a_contractor_holds_back_from_us_settles_the_invoice_and_is_kept_to_
     assert_eq!((rows[0]["month"].as_str().map(str::to_string), num(&rows[0]["held"]), num(&rows[1]["held"])), (Some(month.to_string()), d("200"), d("200")), "{rows:?}");
     let statement = w.c.get(&format!("/api/reports/customer_statement?party_id={}&from=2000-01-01", w.customer)).await;
     assert!(statement["rows"].as_array().unwrap().iter().any(|r| r["kind"] == "CIS held back"), "{statement}");
+    // A limited company sets it against PAYE: once it says so, the month's P32 owes that much less and the EPS claims it.
+    let year = if (today.month(), today.day()) >= (4, 6) { today.year() } else { today.year() - 1 };
+    let tax_month = ((today.year() - year) * 12 + today.month() as i32 - 4 + if today.day() >= 6 { 1 } else { 0 }) as usize;
+    let p32 = w.c.report("p32", &format!("tax_year_start={year}-04-06")).await;
+    assert_eq!(num(&p32[tax_month - 1]["cis"]), d("0"), "not unless the company claims it this way");
+    w.c.call("PUT", "/api/payroll/settings", Some(json!({"paye_reference":"123/AB456","accounts_office_ref":"123PA00123456","cis_against_paye":true}))).await;
+    let p32 = w.c.report("p32", &format!("tax_year_start={year}-04-06")).await;
+    assert_eq!((num(&p32[tax_month - 1]["cis"]), num(&p32[tax_month - 1]["due"])), (d("200"), d("-200")), "{p32:?}");
+    let (s, _, xml) = crate::external::get_bytes(&w.c, &format!("/api/payroll/eps.xml?date={today}")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&xml).contains("<CISDeductionsSuffered>200.00</CISDeductionsSuffered></RecoverableAmountsYTD>"), "{}", String::from_utf8_lossy(&xml));
     // Taken back, it leaves the report and the invoice is owed in full again.
     w.c.act("ar_invoices", &inv, "undo", json!({"date":today})).await;
     assert_eq!(num(&w.c.read("ar_invoices", &inv).await["open_balance"]), total);

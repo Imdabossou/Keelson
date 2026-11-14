@@ -20,6 +20,9 @@ pub struct Statement {
     pub payments: usize,
     /// What those payments come to, as minus.
     pub paid: Decimal,
+    /// Rows in a credit column with a number but no word saying whether they are credit notes or payments, as minus.
+    /// Whoever knows the vendor's documents settles them: on their own they could be either.
+    pub unsure: Vec<(String, Option<NaiveDate>, Decimal)>,
     /// A balance carried in from before the statement starts, which it does not itemise.
     pub brought_forward: Option<Decimal>,
     /// The balance column runs on from row to row: the statement lists everything in a period, not only what is open.
@@ -33,7 +36,7 @@ impl Statement {
     }
 
     pub fn read_total(&self) -> Decimal {
-        self.brought_forward.unwrap_or_default() + self.lines.iter().map(|l| l.2).sum::<Decimal>() + self.paid
+        self.brought_forward.unwrap_or_default() + self.lines.iter().chain(&self.unsure).map(|l| l.2).sum::<Decimal>() + self.paid
     }
 }
 
@@ -563,14 +566,21 @@ pub fn parse_statement(text: &str) -> Statement {
             _ => None,
         };
         let credit_word = has_word(&r.text, &["credit", "cn", "crn", "cr", "sc", "cm"]);
-        let payment = (only_paid && !credit_word)
+        let said = (only_paid && !credit_word)
             || has_any(&r.text, &["payment", "receipt", "remittance", "bacs", "paid", "thank you", "cheque"])
-            || has_word(&r.text, &["py", "pmt", "pay", "rcpt", "sr", "sa", "chq"])
-            || (r.credit.is_some() && r.debit.is_none() && !credit_word);
+            || has_word(&r.text, &["py", "pmt", "pay", "rcpt", "sr", "sa", "chq"]);
+        // A figure in the credit column with nothing saying what it is: most often a payment, but a credit note
+        // listed by its number alone looks the same.
+        let column_only = r.credit.is_some() && r.debit.is_none() && !credit_word;
+        let payment = said || column_only;
         if let Some(step) = step {
             v = step;
         } else if (credit_word || payment) && v > Decimal::ZERO && !in_columns {
             v = -v;
+        }
+        if let (false, true, Some(number)) = (said, column_only, r.reference.as_ref().filter(|n| !n.is_empty())) {
+            s.unsure.push((number.clone(), r.date, v));
+            continue;
         }
         if payment {
             s.payments += 1;
@@ -587,6 +597,29 @@ pub fn parse_statement(text: &str) -> Statement {
     s
 }
 
+impl Statement {
+    /// Settles the unsure rows: `is_credit` says whether a number is one of the vendor's credit notes, `is_payment`
+    /// whether it is a payment made to them. A number that is neither is kept as a line, since a credit note nobody
+    /// has seen is the thing a statement is checked for. Returns how many went each way: credits, payments, unknown.
+    pub fn settle(&mut self, is_credit: impl Fn(&str) -> bool, is_payment: impl Fn(&str) -> bool) -> (usize, usize, usize) {
+        let (mut credits, mut payments, mut unknown) = (0, 0, 0);
+        for row in std::mem::take(&mut self.unsure) {
+            if is_credit(&row.0) {
+                credits += 1;
+                self.lines.push(row);
+            } else if is_payment(&row.0) {
+                payments += 1;
+                self.payments += 1;
+                self.paid += row.2;
+            } else {
+                unknown += 1;
+                self.lines.push(row);
+            }
+        }
+        (credits, payments, unknown)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -595,6 +628,24 @@ mod tests {
     }
     fn day(d: u32, m: u32) -> Option<NaiveDate> {
         NaiveDate::from_ymd_opt(2026, m, d)
+    }
+
+    #[test]
+    fn a_number_alone_in_the_credit_column_waits_to_be_told_what_it_is() {
+        let text = "Statement Date 30/11/2026\nDate        Reference   Debit      Credit     Balance\n03/11/2026  7001        250.00                250.00\n09/11/2026  7002        100.00                350.00\n12/11/2026  7003                    40.00     310.00\n15/11/2026  88123                  250.00      60.00\n20/11/2026                          10.00      50.00\nAccount balance 50.00\n";
+        let mut s = parse_statement(text);
+        assert_eq!(s.lines.len(), 2, "{s:?}");
+        assert_eq!(s.unsure, vec![("7003".to_string(), day(12, 11), d("-40.00")), ("88123".to_string(), day(15, 11), d("-250.00"))]);
+        // With no number at all there is nothing to look up: that one is a payment, as before.
+        assert_eq!((s.payments, s.paid), (1, d("-10.00")));
+        assert_eq!(s.adds_up(), Some(true), "unsure rows count towards the balance whichever they turn out to be");
+        // Our books know 7003 as a credit note; nobody knows 88123, so it stays where a person will see it.
+        assert_eq!(s.settle(|n| n == "7003", |_| false), (1, 0, 1));
+        assert_eq!((s.lines.len(), s.payments, s.unsure.len()), (4, 1, 0));
+        assert_eq!(s.adds_up(), Some(true));
+        let mut again = parse_statement(text);
+        assert_eq!(again.settle(|_| false, |n| n == "88123"), (0, 1, 1));
+        assert_eq!((again.lines.len(), again.payments, again.paid), (3, 2, d("-260.00")));
     }
     fn sample(name: &str) -> Statement {
         parse_statement(&std::fs::read_to_string(format!("{}/tests/statements/{name}.txt", env!("CARGO_MANIFEST_DIR"))).unwrap())

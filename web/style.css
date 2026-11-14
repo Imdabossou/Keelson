@@ -498,7 +498,9 @@ th.has-menu { padding-right: 14px; }
 .board-cell.drop-on { background: var(--hover, rgba(127, 127, 127, 0.15)); }
 .board-card { display: block; border: 1px solid var(--line, #ccc); border-radius: 6px; padding: 6px 8px; margin-bottom: 4px; color: var(--ink); text-decoration: none; font-size: 13px; cursor: grab; background: var(--panel, transparent); }
 .board-time { font-weight: 600; }
-.board-waiting { display: flex; flex-wrap: wrap; gap: 8px; }
+.board-load { font-size: 12px; margin-bottom: 4px; }
+.board-shut { background: var(--hover, rgba(127, 127, 127, 0.08)); }
+.board-waiting { display: flex; flex-wrap: wrap; gap: 8px; min-height: 70px; align-items: flex-start; }
 .board-waiting .board-card { margin-bottom: 0; min-width: 150px; }
 
 .star { border: 0; background: transparent; font-size: 20px; line-height: 1; padding: 2px 6px; color: var(--muted); cursor: pointer; }

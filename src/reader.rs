@@ -109,10 +109,34 @@ fn date_for(lines: &[String], i: usize) -> Option<NaiveDate> {
     dates_in(&lines[i]).first().copied().or_else(|| lines.get(i + 1).and_then(|n| dates_in(n).first().copied()))
 }
 
-fn statement_answer(s: &Statement, vendor: Option<(Uuid, String, Option<String>, &'static str)>, ocr: bool, text: &str) -> Value {
+/// Letters and digits only, in capitals, so "CN-0031" and "cn 0031" are the same number.
+fn bare(number: &str) -> String {
+    number.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_uppercase()).collect()
+}
+
+/// Looks up the rows a statement could not name in the vendor's own documents: a credit note of theirs is a line,
+/// a payment made to them is a payment, and anything else stays as a line for a person to decide.
+async fn settle_unsure(c: &mut sqlx::PgConnection, s: &mut Statement, vendor: Option<Uuid>) -> Result<(usize, usize, usize)> {
+    if s.unsure.is_empty() {
+        return Ok((0, 0, 0));
+    }
+    let (mut credits, mut payments): (Vec<String>, Vec<String>) = (vec![], vec![]);
+    if let Some(v) = vendor {
+        let rows: Vec<(Option<String>, String)> = sqlx::query_as("select reference, number from invoices where side = 'ap' and doc_type = 'credit' and party_id = $1 and status <> 'void'").bind(v).fetch_all(&mut *c).await?;
+        credits = rows.iter().flat_map(|(r, n)| [r.as_deref().map(bare), Some(bare(n))]).flatten().filter(|x| !x.is_empty()).collect();
+        let rows: Vec<(Option<String>, String)> = sqlx::query_as("select reference, number from payments where side = 'ap' and party_id = $1 and status <> 'void'").bind(v).fetch_all(&mut *c).await?;
+        payments = rows.iter().flat_map(|(r, n)| [r.as_deref().map(bare), Some(bare(n))]).flatten().filter(|x| !x.is_empty()).collect();
+    }
+    Ok(s.settle(|n| credits.contains(&bare(n)), |n| payments.contains(&bare(n))))
+}
+
+fn statement_answer(s: &Statement, settled: (usize, usize, usize), vendor: Option<(Uuid, String, Option<String>, &'static str)>, ocr: bool, text: &str) -> Value {
     let mut header = serde_json::Map::new();
     let mut found: Vec<Value> = vec![];
     let mut note = |field: &str, label: &str, shown: String| found.push(json!({"field": field, "label": label, "value": shown}));
+    if settled.2 > 0 {
+        note("unsure", "Credit column, nothing saying what", format!("{}. Kept as lines, as credits, because their numbers match none of this vendor's credit notes or payments on file. Delete any that are payments", settled.2));
+    }
     if let Some((id, name, _, how)) = &vendor {
         header.insert("party_id".into(), json!(id));
         header.insert("party_id__label".into(), json!(name));
@@ -398,8 +422,10 @@ pub async fn read_bill(ctx: Ctx, State(st): State<AppState>, Path(name): Path<St
     let mut tx = ctx.begin(&st).await?;
     if name == "vendor_statements" {
         let vendor = who_from(&mut tx, &f, &text).await?;
+        let mut s = parse_statement(&text);
+        let settled = settle_unsure(&mut tx, &mut s, vendor.as_ref().map(|v| v.0)).await?;
         tx.commit().await?;
-        return Ok(Json(statement_answer(&parse_statement(&text), vendor, ocr, &text)));
+        return Ok(Json(statement_answer(&s, settled, vendor, ocr, &text)));
     }
 
     let vendor = who_from(&mut tx, &f, &text).await?;
