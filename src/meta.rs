@@ -1008,6 +1008,7 @@ fn all() -> Vec<Res> {
             en("task", "Sends from the account for, blank for the usual", &["invoices", "statements", "reminders", "sales", "purchasing", "service", "support", "people", "campaigns", "reports", "notices"]).ls(),
             text("to_expr", "Send to, blank for the usual. Can use {{customer.email}}"),
             text("subject", "Subject").req().ls(),
+            en("format", "Sent as", &["formatted", "plain"]).def("formatted").ls(),
             long("body", "Message").req(),
             boolean("attach_pdf", "Attach the PDF, if it has one").def("true"),
             boolean("is_default", "The usual one for this kind of record").def("true").ls(),

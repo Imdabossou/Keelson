@@ -931,10 +931,7 @@ pub async fn create(ctx: Ctx, State(st): State<AppState>, Path(name): Path<Strin
         crate::emailing::take_over_default(&mut tx, resource, None).await?;
     }
     let id = create_record(&mut tx, &ctx, r, body).await?;
-    let row = read_row(&mut tx, r, id).await?;
-    if r.name == "email_templates" {
-        crate::emailing::check_template(&row)?;
-    }
+    let row = if r.name == "email_templates" { crate::emailing::settle_template(&mut tx, r, id).await? } else { read_row(&mut tx, r, id).await? };
     let mail = crate::automation::on_change(&mut tx, &ctx, r.name, id, None, &row).await?;
     tx.commit().await?;
     crate::automation::send_all(&st, ctx.tenant_id, mail).await;
@@ -1038,10 +1035,7 @@ pub async fn update(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Path
     if matches!(r.name, "memberships" | "roles") {
         ensure_admin_remains(&mut tx).await?;
     }
-    let after = read_row(&mut tx, r, id).await?;
-    if r.name == "email_templates" {
-        crate::emailing::check_template(&after)?;
-    }
+    let after = if r.name == "email_templates" { crate::emailing::settle_template(&mut tx, r, id).await? } else { read_row(&mut tx, r, id).await? };
     gl::audit(&mut tx, &ctx, r.name, Some(id), "update", Some(&before), Some(&after)).await?;
     let mail = crate::automation::on_change(&mut tx, &ctx, r.name, id, Some(&before), &after).await?;
     tx.commit().await?;

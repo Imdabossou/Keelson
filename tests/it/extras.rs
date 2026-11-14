@@ -186,6 +186,49 @@ async fn a_company_can_word_its_own_emails() {
 }
 
 #[tokio::test]
+async fn a_formatted_template_carries_its_formatting_safely_and_says_the_same_in_plain_text() {
+    let mut st = state().await;
+    let outbox = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    st.mailer = keelson::mail::Mailer::Capture(outbox.clone());
+    let mut w = world(&st).await;
+    let odd = w.c.make("customers", json!({"code":"SS","name":"Smith & <Sons>"})).await;
+    let inv = w.c.make("ar_invoices", json!({"party_id":odd,"lines":[{"description":"Work","qty":"1","unit_price":"10"}]})).await;
+    w.c.act("ar_invoices", &inv, "release", json!({})).await;
+    // What a browser's editor sends, with things in it an email must never carry.
+    let body = "<h2 style=\"color:red\">Your bill</h2><p>Hello <b>{{customer}}</b>,<br>please pay <u>{{total}}</u> by {{due_date}}.</p><script>steal()</script><ul><li>Pay at <a href=\"https://pay.example/{{number}}\" onclick=\"x()\">our site</a></li></ul>";
+    let t = w.c.make("email_templates", json!({"name":"Rich invoice","resource":"ar_invoices","subject":"Bill {{number}}","body":body})).await;
+    let saved = w.c.read("email_templates", &t).await;
+    assert_eq!(saved["format"], "formatted", "formatted unless chosen otherwise");
+    assert_eq!(saved["body"], "<h2>Your bill</h2><p>Hello <b>{{customer}}</b>,<br>please pay <u>{{total}}</u> by {{due_date}}.</p><ul><li>Pay at <a href=\"https://pay.example/{{number}}\" rel=\"noopener noreferrer\">our site</a></li></ul>");
+    w.c.act("ar_invoices", &inv, "email", json!({"to":"pay@example.com"})).await;
+    let sent = outbox.lock().unwrap().last().unwrap().clone();
+    let html = sent.html.clone().expect("a page");
+    // A customer's name goes in as words, never as markup.
+    assert!(html.contains("Hello <b>Smith &amp; &lt;Sons&gt;</b>,<br>please pay <u>10.00</u>") && !html.contains("<script") && !html.contains("style=\"color:red"), "{html}");
+    assert!(html.contains("<a href=\"https://pay.example/INV-"), "{html}");
+    assert!(sent.body.starts_with("Your bill\n\nHello Smith & <Sons>,\nplease pay 10.00 by ") && sent.body.contains("\n\n- Pay at our site (https://pay.example/INV-"), "{}", sent.body);
+    // The preview is the page as it will arrive.
+    let p = w.c.get(&format!("/api/email-templates/{t}/preview")).await;
+    assert!(p["page"].as_str().unwrap().contains("<h2>Your bill</h2>"), "{p}");
+    // Formatting over part of a variable splits it, and saving says so rather than sending a blank.
+    let v = saved["version"].clone();
+    let (code, e) = w.c.call("PUT", &format!("/api/r/email_templates/{t}"), Some(json!({"body":"<p>Hi {{cust<b>omer</b>}}</p>","version":v}))).await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(e["error"].as_str().unwrap().contains("splits it"), "{e}");
+    // Switched to plain text, it keeps its words and sends no page.
+    w.c.call("PUT", &format!("/api/r/email_templates/{t}"), Some(json!({"format":"plain","version":v}))).await;
+    let plain = w.c.read("email_templates", &t).await;
+    assert_eq!(plain["body"], "Your bill\n\nHello {{customer}},\nplease pay {{total}} by {{due_date}}.\n\n- Pay at our site (https://pay.example/{{number}})");
+    w.c.act("ar_invoices", &inv, "email", json!({"to":"pay@example.com"})).await;
+    let sent = outbox.lock().unwrap().last().unwrap().clone();
+    assert!(sent.html.is_none() && sent.body.starts_with("Your bill\n\nHello Smith & <Sons>,"), "{sent:?}");
+    // And back again, its words become paragraphs.
+    let v = plain["version"].clone();
+    w.c.call("PUT", &format!("/api/r/email_templates/{t}"), Some(json!({"format":"formatted","body":"Hi {{customer}}\n\nThanks & bye","version":v}))).await;
+    assert_eq!(w.c.read("email_templates", &t).await["body"], "<p>Hi {{customer}}</p><p>Thanks &amp; bye</p>");
+}
+
+#[tokio::test]
 async fn the_knowledge_base_shows_customers_only_what_is_for_them() {
     let st = state().await;
     let mut w = world(&st).await;

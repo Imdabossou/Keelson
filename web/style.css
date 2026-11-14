@@ -102,7 +102,8 @@ h2 { font-size: 15px; }
 .main { min-width: 0; overflow-y: auto; overflow-anchor: none; display: flex; flex-direction: column; }
 .bar { position: sticky; top: 0; z-index: 5; background: var(--bg); padding: 12px 20px 0; }
 .bar-row { display: flex; align-items: center; gap: 10px; min-height: 34px; }
-.bar-title { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 10px; }
+/* Centred, so the title, the star and the help button share one middle line. */
+.bar-title { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; }
 .bar-title h1 { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .bar-actions { display: flex; gap: 8px; align-items: center; flex-wrap: nowrap; }
 /* A reserved strip: messages appear here and never push the page around. */
@@ -503,7 +504,9 @@ th.has-menu { padding-right: 14px; }
 .board-waiting { display: flex; flex-wrap: wrap; gap: 8px; min-height: 70px; align-items: flex-start; }
 .board-waiting .board-card { margin-bottom: 0; min-width: 150px; }
 
-.star { border: 0; background: transparent; font-size: 20px; line-height: 1; padding: 2px 6px; color: var(--muted); cursor: pointer; }
+.star { border: 0; background: transparent; padding: 2px 4px; color: var(--muted); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
+.star .nav-icon { width: 20px; height: 20px; color: inherit; }
+.star.on .nav-icon { fill: currentColor; }
 .star.on { color: var(--ink); }
 .star:hover { color: var(--ink); }
 .nav-favs { margin: 4px 0 8px; }
@@ -515,6 +518,26 @@ th.has-menu { padding-right: 14px; }
 .var-group summary { cursor: pointer; padding: 4px 0; font-weight: 600; }
 .var-buttons { display: flex; flex-wrap: wrap; gap: 4px; padding: 2px 0 8px; }
 .mail-preview { white-space: pre-wrap; font: inherit; border: 1px solid var(--line); border-radius: 6px; padding: 10px; margin-top: 6px; }
+.mail-page { border: 1px solid var(--line); border-radius: 6px; margin-top: 6px; padding: 18px 16px; background: var(--surface); font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 16px; }
+.mail-page-head { max-width: 600px; padding-bottom: 12px; border-bottom: 1px solid #888888; font-size: 18px; font-weight: 700; }
+.mail-page-body.rich-text { max-width: 600px; min-height: 0; max-height: none; padding: 16px 0 0; }
+.rich-wrap { border: 1px solid var(--line-strong); border-radius: 5px; background: var(--surface); }
+.rich-wrap:focus-within { outline: 2px solid var(--link); outline-offset: 1px; }
+.rich-wrap.off { border-color: var(--line); }
+.rt-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; padding: 4px; border-bottom: 1px solid var(--line); }
+.rt-bar .rt-style { flex: none; width: auto; height: 30px; margin-right: 4px; }
+.rt-btn { width: 30px; height: 30px; padding: 0; display: inline-flex; align-items: center; justify-content: center; border: 1px solid transparent; border-radius: 4px; background: transparent; color: var(--ink); font-size: 15px; }
+.rt-btn:hover:not(:disabled) { background: var(--hover); }
+.rt-btn.on { background: var(--select); border-color: var(--line-strong); }
+.rt-btn .nav-icon { width: 18px; height: 18px; }
+.rich-text { min-height: 180px; max-height: 60vh; overflow-y: auto; padding: 8px 10px; line-height: 1.5; outline: none; overflow-wrap: anywhere; }
+.rich-text > :first-child { margin-top: 0; }
+.rich-text p, .rich-text div { margin: 0 0 10px; }
+.rich-text h2 { font-size: 19px; margin: 12px 0 8px; }
+.rich-text h3 { font-size: 16px; margin: 10px 0 6px; }
+.rich-text ul, .rich-text ol { margin: 0 0 10px; padding-left: 24px; }
+.rich-text a { color: var(--link); }
+.rich-text blockquote { margin: 0 0 10px; padding-left: 10px; border-left: 3px solid var(--line-strong); }
 
 /* Links between records. A document's own number stands out; things it refers to are quieter. */
 .rec-link { color: var(--link); font-weight: 500; text-decoration: none; }
@@ -894,9 +917,11 @@ dialog[open]::backdrop { animation: fade .13s ease-out; }
 @media (max-width: 1100px) { .calc-row { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 
 /* Help: a button beside each page title, a drawer to read beside the page, and a page of every guide. */
-.help-btn { border: 0; background: transparent; padding: 2px 4px; color: var(--muted); cursor: pointer; display: inline-flex; align-items: center; }
+.help-btn { border: 0; background: transparent; padding: 2px 4px; color: var(--muted); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
+/* The star and the help button are one pair: the same height, centred on the title together. */
+.bar-title .star, .bar-title .help-btn { height: 24px; }
 .help-btn:hover, .help-btn:focus-visible { color: var(--ink); }
-.help-btn .nav-icon { width: 20px; height: 20px; }
+.help-btn .nav-icon { width: 20px; height: 20px; color: inherit; }
 dialog.help-drawer { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width: 460px; max-width: 100vw; border-radius: 0; border-width: 0 0 0 1px; }
 dialog.help-drawer[open] { display: flex; flex-direction: column; animation: slide-in .16s ease-out; }
 @keyframes slide-in { from { transform: translateX(24px); opacity: 0; } to { transform: none; opacity: 1; } }

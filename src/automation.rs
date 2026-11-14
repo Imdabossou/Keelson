@@ -55,6 +55,15 @@ pub async fn check(c: &mut PgConnection, resource: &str, action: &str, row: &Val
 
 /// Fills `{{field}}` from the record. Only plain values, and only into plain text.
 pub fn fill(template: &str, row: &Value) -> String {
+    fill_with(template, row, text_of)
+}
+
+/// Fills `{{field}}` into formatted wording: each value goes in as words, never as markup, and keeps its lines.
+pub fn fill_html(template: &str, row: &Value) -> String {
+    fill_with(template, row, |v| text_of(v).replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\n', "<br>"))
+}
+
+fn fill_with(template: &str, row: &Value, value: impl Fn(&Value) -> String) -> String {
     let mut out = String::new();
     let mut rest = template;
     while let Some(i) = rest.find("{{") {
@@ -64,7 +73,7 @@ pub fn fill(template: &str, row: &Value) -> String {
             out.push_str(&rest[i..]);
             return out;
         };
-        out.push_str(&text_of(row.get(after[..end].trim()).unwrap_or(&Value::Null)));
+        out.push_str(&value(row.get(after[..end].trim()).unwrap_or(&Value::Null)));
         rest = &after[end + 2..];
     }
     out.push_str(rest);
@@ -75,7 +84,7 @@ pub fn fill(template: &str, row: &Value) -> String {
 pub struct Outgoing {
     pub to: String,
     pub subject: String,
-    pub body: String,
+    pub body: crate::mail::Body,
     pub task: String,
     pub attachment: Option<(String, Vec<u8>)>,
 }
@@ -130,7 +139,7 @@ pub async fn after(c: &mut PgConnection, ctx: &Ctx, resource: &str, action: &str
                         Some(b) => fill(&b, row),
                         None => format!("{name}\n\n{resource} {label} was changed by {} ({action}). Its status is now {}.\n", ctx.user_name, text_of(row.get("status").unwrap_or(&Value::Null))),
                     };
-                    mail.push(Outgoing { to, subject: format!("{message}: {label}"), body, task: "notices".into(), attachment: None });
+                    mail.push(Outgoing { to, subject: format!("{message}: {label}"), body: body.into(), task: "notices".into(), attachment: None });
                 }
             }
         }

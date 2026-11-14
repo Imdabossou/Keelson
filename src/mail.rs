@@ -59,6 +59,11 @@ pub struct Page {
 pub const LOGO_ID: &str = "company-logo";
 
 pub fn html_of(text: &str, company: &str, logo: bool) -> String {
+    page_of(&paragraphs(text), company, logo)
+}
+
+/// Plain words as the inside of a page: paragraphs, their lines, and links to press.
+pub fn paragraphs(text: &str) -> String {
     const BUTTON: &str = "display:inline-block;padding:10px 18px;border:1px solid;border-radius:6px;text-decoration:none;font-weight:600";
     let mut body = String::new();
     for para in text.replace("\r\n", "\n").split("\n\n").map(str::trim).filter(|p| !p.is_empty()) {
@@ -70,6 +75,11 @@ pub fn html_of(text: &str, company: &str, logo: bool) -> String {
             body.push_str(&format!("<p style=\"margin:0 0 16px\">{}</p>", para.lines().map(linked).collect::<Vec<_>>().join("<br>")));
         }
     }
+    body
+}
+
+/// The page around a message: the company's name, and its logo when it has one, above the words.
+pub fn page_of(inner: &str, company: &str, logo: bool) -> String {
     // The logo sits above the name, never instead of it: a mail program that hides pictures still says who wrote.
     let picture = if logo { format!("<img src=\"cid:{LOGO_ID}\" alt=\"\" style=\"display:block;max-height:56px;max-width:240px;margin:0 0 10px;border:0\">") } else { String::new() };
     format!(
@@ -78,9 +88,124 @@ pub fn html_of(text: &str, company: &str, logo: bool) -> String {
 <table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\"><tr><td align=\"center\">\
 <table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"max-width:600px;text-align:left\">\
 <tr><td style=\"padding:0 0 14px;font-size:18px;font-weight:700;border-bottom:1px solid #888888\">{picture}{}</td></tr>\
-<tr><td style=\"padding:20px 0 0\">{body}</td></tr></table></td></tr></table></body></html>",
+<tr><td style=\"padding:20px 0 0\">{inner}</td></tr></table></td></tr></table></body></html>",
         escape(company)
     )
+}
+
+/// What an email says. The words always go as plain text as well, for mail programs that show only text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Body {
+    pub text: String,
+    /// Wording written with formatting, already made safe. Without it, a formatted email lays the plain words out.
+    pub html: Option<String>,
+    /// Sent as the words alone, with no page.
+    pub plain: bool,
+}
+
+impl From<String> for Body {
+    fn from(text: String) -> Self {
+        Body { text, html: None, plain: false }
+    }
+}
+
+impl Body {
+    /// The inside of the page, or none for a plain text email.
+    pub fn inner(&self) -> Option<String> {
+        (!self.plain).then(|| self.html.clone().unwrap_or_else(|| paragraphs(&self.text)))
+    }
+}
+
+/// Formatting someone wrote, kept to what an email can safely carry: paragraphs, headings, bold, italic, underline,
+/// lists, quotes and links. Anything else, scripts, styles and pictures included, goes, keeping its words.
+/// While a template is saved, a link can still be a {{variable}}; once filled in for sending, only web and mail links stay.
+pub fn clean(html: &str, sending: bool) -> String {
+    use std::collections::{HashMap, HashSet};
+    let tags: HashSet<&str> = ["p", "div", "br", "strong", "b", "em", "i", "u", "h2", "h3", "ul", "ol", "li", "a", "blockquote"].into();
+    let attrs: HashMap<&str, HashSet<&str>> = [("a", ["href"].into())].into();
+    let mut b = ammonia::Builder::default();
+    b.tags(tags).generic_attributes(HashSet::new()).tag_attributes(attrs).url_schemes(["http", "https", "mailto"].into()).link_rel(Some("noopener noreferrer"));
+    b.url_relative(if sending { ammonia::UrlRelative::Deny } else { ammonia::UrlRelative::PassThrough });
+    b.clean(html).to_string()
+}
+
+fn unescape(t: &str) -> String {
+    t.replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&")
+}
+
+/// The words of formatted wording, for the plain text that goes with it: headings and paragraphs apart, lists as
+/// lines that start with a dash or a number, and each link's address after its words. Takes wording that `clean` made.
+pub fn text_of_html(html: &str) -> String {
+    let mut out = String::new();
+    let mut lists: Vec<Option<u32>> = vec![];
+    let mut link: Option<(String, usize)> = None;
+    let mut rest = html;
+    while let Some(i) = rest.find('<') {
+        out.push_str(&unescape(&rest[..i].replace('\n', " ")));
+        let Some(end) = rest[i..].find('>') else { break };
+        let tag = &rest[i + 1..i + end];
+        rest = &rest[i + end + 1..];
+        let closing = tag.starts_with('/');
+        let name: String = tag.trim_start_matches('/').chars().take_while(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
+        match (name.as_str(), closing) {
+            ("br", _) => out.push('\n'),
+            ("p" | "div" | "h2" | "h3" | "blockquote", _) => out.push_str("\n\n"),
+            ("ul", false) => lists.push(None),
+            ("ol", false) => lists.push(Some(0)),
+            ("ul" | "ol", true) => {
+                lists.pop();
+                out.push_str("\n\n");
+            }
+            ("li", false) => {
+                out.push('\n');
+                out.push_str(&"  ".repeat(lists.len().saturating_sub(1)));
+                match lists.last_mut() {
+                    Some(Some(n)) => {
+                        *n += 1;
+                        out.push_str(&format!("{n}. "));
+                    }
+                    _ => out.push_str("- "),
+                }
+            }
+            ("a", false) => {
+                let href = tag.split("href=\"").nth(1).and_then(|h| h.split('"').next()).map(unescape);
+                link = href.map(|h| (h, out.len()));
+            }
+            ("a", true) => {
+                if let Some((href, at)) = link.take() {
+                    let words = out[at..].trim().to_string();
+                    let bare = href.strip_prefix("mailto:").unwrap_or(&href);
+                    if words != bare && !href.is_empty() {
+                        out.push_str(&format!(" ({bare})"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out.push_str(&unescape(rest));
+    // Lines lose the spaces formatting left at their ends, and gaps are never more than one blank line.
+    let lines: Vec<&str> = out.lines().map(str::trim_end).collect();
+    let mut text = String::new();
+    let mut blank = 0;
+    for l in lines {
+        let l = if l.trim_start().starts_with(['-']) || l.trim_start().chars().next().is_some_and(|c| c.is_ascii_digit()) { l } else { l.trim_start() };
+        if l.is_empty() {
+            blank += 1;
+            continue;
+        }
+        if !text.is_empty() {
+            text.push_str(if blank > 0 { "\n\n" } else { "\n" });
+        }
+        blank = 0;
+        text.push_str(l);
+    }
+    text
+}
+
+/// Plain words as formatted wording, for a template switched from plain text to formatted.
+pub fn html_of_text(text: &str) -> String {
+    text.replace("\r\n", "\n").split("\n\n").map(str::trim).filter(|p| !p.is_empty()).map(|p| format!("<p>{}</p>", p.lines().map(escape).collect::<Vec<_>>().join("<br>"))).collect()
 }
 
 pub fn build(from: Mailbox, to: &str, subject: &str, body: String, page: Option<Page>, attachment: Option<(String, Vec<u8>)>) -> Result<Message> {
@@ -172,5 +297,25 @@ mod tests {
         let from: Mailbox = "a@example.com".parse().unwrap();
         let pictured = String::from_utf8_lossy(&build(from, "b@example.com", "Hi", "Words".into(), Some(Page { html: page, logo: Some(vec![0xFF, 0xD8, 0xFF]) }), None).unwrap().formatted()).into_owned();
         assert!(pictured.contains("multipart/alternative") && pictured.contains("multipart/related") && pictured.contains("image/jpeg") && pictured.contains("Content-ID: <company-logo>") && pictured.contains("inline"), "{pictured}");
+    }
+
+    #[test]
+    fn formatting_keeps_what_an_email_can_carry_and_nothing_that_could_do_harm() {
+        let dirty = "<h2 style=\"color:red\" onclick=\"x()\">Hi {{customer}}</h2><p class=\"k\">Pay <b>now</b> <span>please</span><script>alert(1)</script><img src=\"https://t.example/p.gif\"></p><a href=\"javascript:alert(1)\">bad</a> <a href=\"{{customer.website}}\">site</a>";
+        let saved = clean(dirty, false);
+        assert_eq!(saved, "<h2>Hi {{customer}}</h2><p>Pay <b>now</b> please</p><a rel=\"noopener noreferrer\">bad</a> <a href=\"{{customer.website}}\" rel=\"noopener noreferrer\">site</a>");
+        // Once filled in, a link has to be a real web or mail address.
+        let sent = clean("<a href=\"Acme Ltd\">site</a> <a href=\"https://acme.example/?a=1&amp;b=2\">acme</a> <a href=\"mailto:pay@acme.example\">pay@acme.example</a>", true);
+        assert_eq!(sent, "<a rel=\"noopener noreferrer\">site</a> <a href=\"https://acme.example/?a=1&amp;b=2\" rel=\"noopener noreferrer\">acme</a> <a href=\"mailto:pay@acme.example\" rel=\"noopener noreferrer\">pay@acme.example</a>");
+    }
+
+    #[test]
+    fn formatted_wording_reads_the_same_as_plain_text() {
+        let html = clean("<h2>Invoice INV-1</h2><p>Dear Acme &amp; Co,<br>please pay <b>£120.00</b> by 1 May.</p><ul><li>Joinery</li><li>Fitting</li></ul><ol><li>Pay</li><li>Tell us</li></ol><p>See <a href=\"https://acme.example/pay\">our site</a> or mail <a href=\"mailto:a@b.example\">a@b.example</a>.</p>", true);
+        assert_eq!(text_of_html(&html), "Invoice INV-1\n\nDear Acme & Co,\nplease pay £120.00 by 1 May.\n\n- Joinery\n- Fitting\n\n1. Pay\n2. Tell us\n\nSee our site (https://acme.example/pay) or mail a@b.example.");
+        // And back: plain words become paragraphs, escaped.
+        assert_eq!(html_of_text("Dear <Acme>,\nhello\n\nThanks"), "<p>Dear &lt;Acme&gt;,<br>hello</p><p>Thanks</p>");
+        assert_eq!(Body::from("A\n\nB".to_string()).inner().unwrap(), paragraphs("A\n\nB"));
+        assert_eq!(Body { text: "A".into(), html: None, plain: true }.inner(), None);
     }
 }
