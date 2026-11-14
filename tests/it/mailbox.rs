@@ -388,7 +388,7 @@ fn company_mail_only_ever_goes_through_the_mailbox() {
         ("actions", include_str!("../../src/actions.rs")),
         ("rfq", include_str!("../../src/rfq.rs")),
         ("depth", include_str!("../../src/depth.rs")),
-        ("scenarios", include_str!("../../src/scenarios.rs")),
+        ("data_io", include_str!("../../src/data_io.rs")),
         ("automation", include_str!("../../src/automation.rs")),
         ("workflow", include_str!("../../src/workflow.rs")),
     ] {

@@ -39,10 +39,10 @@ async fn schedules_run_when_due_as_the_person_who_set_them_up() {
     let mine = |box_: &Arc<Mutex<Vec<keelson::mail::Sent>>>| box_.lock().unwrap().iter().filter(|m| m.to == boss).cloned().collect::<Vec<_>>();
     // An alert stays quiet until the report finds something.
     let alert = w.c.make("automation_schedules", json!({"name":"Any invoices","what":"report_alert","saved_report_id":report,"email_to":boss,"frequency":"daily","next_run_at":soon})).await;
-    keelson::scenarios::schedules_due(&st, &owner).await.unwrap();
+    keelson::data_io::schedules_due(&st, &owner).await.unwrap();
     assert_eq!(w.c.read("automation_schedules", &alert).await["last_run_at"], Value::Null, "not due yet");
     due_now(&owner, &alert).await;
-    keelson::scenarios::schedules_due(&st, &owner).await.unwrap();
+    keelson::data_io::schedules_due(&st, &owner).await.unwrap();
     let row = w.c.read("automation_schedules", &alert).await;
     assert_eq!(row["last_message"], "Nothing to report.");
     assert!(mine(&outbox).is_empty());
@@ -51,7 +51,7 @@ async fn schedules_run_when_due_as_the_person_who_set_them_up() {
     let inv = w.c.make("ar_invoices", json!({"party_id":w.customer,"lines":[{"description":"x","qty":"1","unit_price":"10"}]})).await;
     w.c.act("ar_invoices", &inv, "release", json!({})).await;
     due_now(&owner, &alert).await;
-    keelson::scenarios::schedules_due(&st, &owner).await.unwrap();
+    keelson::data_io::schedules_due(&st, &owner).await.unwrap();
     {
         let sent = mine(&outbox);
         assert_eq!(sent.len(), 1);
@@ -60,7 +60,7 @@ async fn schedules_run_when_due_as_the_person_who_set_them_up() {
     // A job runs, and leaves a record.
     let job = w.c.make("automation_schedules", json!({"name":"Replenish","what":"action","action_key":"requisitions.replenish","frequency":"weekly","next_run_at":soon})).await;
     due_now(&owner, &job).await;
-    keelson::scenarios::schedules_due(&st, &owner).await.unwrap();
+    keelson::data_io::schedules_due(&st, &owner).await.unwrap();
     assert_eq!(w.c.read("automation_schedules", &job).await["last_status"], "ok");
     let log = w.c.get("/api/r/job_runs").await;
     assert!(log["rows"].as_array().unwrap().iter().any(|r| r["name"] == "Replenish"), "{log}");
@@ -68,7 +68,7 @@ async fn schedules_run_when_due_as_the_person_who_set_them_up() {
     assert_ne!(w.c.call("POST", "/api/r/automation_schedules", Some(json!({"name":"Bad","what":"action","action_key":"ar_payments.release","next_run_at":soon}))).await.0, StatusCode::OK);
     // A long stop runs it once, not once for every time it missed.
     sqlx::query("update automation_schedules set next_run_at = now() - interval '40 days' where id = $1::uuid").bind(&job).execute(&owner).await.unwrap();
-    keelson::scenarios::schedules_due(&st, &owner).await.unwrap();
+    keelson::data_io::schedules_due(&st, &owner).await.unwrap();
     let row = w.c.read("automation_schedules", &job).await;
     assert!(row["next_run_at"].as_str().unwrap() > chrono::Utc::now().to_rfc3339().as_str());
     // If the person who set it up loses the right, it fails and says so, rather than carrying on.
@@ -80,7 +80,7 @@ async fn schedules_run_when_due_as_the_person_who_set_them_up() {
     let viewer_id = viewer.get("/api/me").await["id"].as_str().unwrap().to_string();
     sqlx::query("update automation_schedules set created_by = $2::uuid where id = $1::uuid").bind(&job).bind(&viewer_id).execute(&owner).await.unwrap();
     due_now(&owner, &job).await;
-    keelson::scenarios::schedules_due(&st, &owner).await.unwrap();
+    keelson::data_io::schedules_due(&st, &owner).await.unwrap();
     let row = w.c.read("automation_schedules", &job).await;
     assert_eq!(row["last_status"], "failed", "{row}");
     assert_books_balance(&mut w.c).await;
@@ -96,35 +96,35 @@ async fn exports_go_where_they_are_told_in_the_format_asked_for() {
     let mut w = world(&plain).await;
     w.c.app = keelson::router(st.clone());
     w.c.make("customers", json!({"code":"F1","name":"=HYPERLINK(\"http://evil\")"})).await;
-    let csv = w.c.make("export_scenarios", json!({"name":"Customers","source_kind":"screen","source":"customers","format":"csv"})).await;
-    let r = w.c.act("export_scenarios", &csv, "run", json!({})).await;
+    let csv = w.c.make("data_exports", json!({"name":"Customers","source_kind":"screen","source":"customers","format":"csv"})).await;
+    let r = w.c.act("data_exports", &csv, "run", json!({})).await;
     assert!(r["message"].as_str().unwrap().contains("rows ready"), "{r}");
-    let (s, h, body) = crate::external::get_bytes(&w.c, &format!("/api/export-scenarios/{csv}/download")).await;
+    let (s, h, body) = crate::external::get_bytes(&w.c, &format!("/api/data-exports/{csv}/download")).await;
     assert_eq!(s, StatusCode::OK);
     assert!(h["content-type"].to_str().unwrap().starts_with("text/csv"));
     let text = String::from_utf8_lossy(&body);
     assert!(text.contains("Customer One"), "{text}");
     assert!(!text.contains(",=HYPERLINK") && text.contains("'=HYPERLINK"), "a formula is defused: {text}");
 
-    let xl = w.c.make("export_scenarios", json!({"name":"Book","source_kind":"report","source":"trial_balance","format":"xlsx","destination":"email","email_to":"acc@t.example"})).await;
-    w.c.act("export_scenarios", &xl, "run", json!({})).await;
+    let xl = w.c.make("data_exports", json!({"name":"Book","source_kind":"report","source":"trial_balance","format":"xlsx","destination":"email","email_to":"acc@t.example"})).await;
+    w.c.act("data_exports", &xl, "run", json!({})).await;
     {
         let sent = outbox.lock().unwrap();
         let (file, bytes) = sent[0].attachment.as_ref().unwrap();
         assert!(file.ends_with(".xlsx"));
         assert!(bytes.starts_with(b"PK"), "an Excel file is a zip");
     }
-    let js = w.c.make("export_scenarios", json!({"name":"Json","source_kind":"screen","source":"customers","format":"json"})).await;
-    let (_, _, body) = crate::external::get_bytes(&w.c, &format!("/api/export-scenarios/{js}/download")).await;
+    let js = w.c.make("data_exports", json!({"name":"Json","source_kind":"screen","source":"customers","format":"json"})).await;
+    let (_, _, body) = crate::external::get_bytes(&w.c, &format!("/api/data-exports/{js}/download")).await;
     let v: Value = serde_json::from_slice(&body).unwrap();
     assert!(v.as_array().unwrap().iter().any(|r| r["code"] == "C1"));
     // A screen this role cannot read cannot be exported by it, and a stored secret never comes back.
-    let hook = w.c.make("export_scenarios", json!({"name":"Hook","source_kind":"screen","source":"customers","destination":"https","url":"https://127.0.0.1/x"})).await;
-    w.c.act("export_scenarios", &hook, "set_export_secret", json!({"secret":"hush"})).await;
-    assert!(!w.c.read("export_scenarios", &hook).await.to_string().contains("secret_enc"));
-    let (s, v) = w.c.act_raw("export_scenarios", &hook, "run", json!({})).await;
+    let hook = w.c.make("data_exports", json!({"name":"Hook","source_kind":"screen","source":"customers","destination":"https","url":"https://127.0.0.1/x"})).await;
+    w.c.act("data_exports", &hook, "set_export_secret", json!({"secret":"hush"})).await;
+    assert!(!w.c.read("data_exports", &hook).await.to_string().contains("secret_enc"));
+    let (s, v) = w.c.act_raw("data_exports", &hook, "run", json!({})).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "private networks stay closed: {v}");
-    assert_eq!(w.c.read("export_scenarios", &hook).await["last_status"], "failed");
+    assert_eq!(w.c.read("data_exports", &hook).await["last_status"], "failed");
     // The Excel route on reports.
     let (s, _, b) = crate::external::get_bytes(&w.c, "/api/reports/trial_balance/export.xlsx").await;
     assert_eq!(s, StatusCode::OK);
@@ -132,21 +132,21 @@ async fn exports_go_where_they_are_told_in_the_format_asked_for() {
 }
 
 #[tokio::test]
-async fn an_import_scenario_maps_someone_elses_columns() {
+async fn a_data_import_maps_someone_elses_columns() {
     let st = state().await;
     let mut w = world(&st).await;
-    let imp = w.c.make("import_scenarios", json!({"name":"From old system","resource":"customers","lines":[{"field":"code","source_column":"CustNo"},{"field":"name","source_column":"Full Name"},{"field":"email","source_column":"Mail"},{"field":"credit_limit","constant":"5000"}]})).await;
+    let imp = w.c.make("data_imports", json!({"name":"From old system","resource":"customers","lines":[{"field":"code","source_column":"CustNo"},{"field":"name","source_column":"Full Name"},{"field":"email","source_column":"Mail"},{"field":"credit_limit","constant":"5000"}]})).await;
     let file = "CustNo,Full Name,Mail,Ignored\nA1,Alpha Ltd,a@t.example,x\nA2,Beta Ltd,,y\n";
-    let r = w.c.act("import_scenarios", &imp, "run", json!({"csv":file})).await;
+    let r = w.c.act("data_imports", &imp, "run", json!({"csv":file})).await;
     assert_eq!(r["message"], "Imported 2 records.");
     let list = w.c.get("/api/r/customers?q=Alpha").await;
     assert_eq!(list["rows"][0]["code"], "A1");
     assert_eq!(num(&list["rows"][0]["credit_limit"]), d("5000"), "the fixed value");
     // A column that is not there says so, and one bad row stops the file.
-    let (s, v) = w.c.act_raw("import_scenarios", &imp, "run", json!({"csv":"CustNo,Name\nA3,Gamma\n"})).await;
+    let (s, v) = w.c.act_raw("data_imports", &imp, "run", json!({"csv":"CustNo,Name\nA3,Gamma\n"})).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(v["error"].as_str().unwrap().contains("Full Name"), "{v}");
-    let (s, _) = w.c.act_raw("import_scenarios", &imp, "run", json!({"csv":"CustNo,Full Name,Mail\nA4,Delta,\nA1,Duplicate,\n"})).await;
+    let (s, _) = w.c.act_raw("data_imports", &imp, "run", json!({"csv":"CustNo,Full Name,Mail\nA4,Delta,\nA1,Duplicate,\n"})).await;
     assert_ne!(s, StatusCode::OK);
     assert_eq!(w.c.get("/api/r/customers?q=Delta").await["total"], 0, "all or nothing");
 }

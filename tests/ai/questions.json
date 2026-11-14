@@ -720,7 +720,7 @@
   "expect": [
    "page:designer",
    "report:sales_by_customer",
-   "r:export_scenarios"
+   "r:data_exports"
   ]
  },
  {

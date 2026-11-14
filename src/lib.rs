@@ -21,6 +21,7 @@ pub mod company_copy;
 pub mod config;
 pub mod crud;
 pub mod ctx;
+pub mod data_io;
 pub mod db;
 pub mod demo;
 pub mod depth;
@@ -58,7 +59,6 @@ pub mod portal;
 pub mod processes;
 pub mod reports;
 pub mod rti;
-pub mod scenarios;
 pub mod scim;
 pub mod secrets;
 pub mod seed;
@@ -186,7 +186,7 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/branding/logo", axum::routing::put(documents::put_logo))
         .route("/workflow/{res}/{id}", get(workflow::position).post(workflow::advance))
         .route("/workflow-layout/{id}", axum::routing::put(workflow::save_layout))
-        .route("/export-scenarios/{id}/download", get(scenarios::download))
+        .route("/data-exports/{id}/download", get(data_io::download))
         .route("/reports/{name}/export.xlsx", get(reports::export_xlsx))
         .route("/system/status", get(system::status))
         .route("/system/machine", get(system::machine))

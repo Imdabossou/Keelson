@@ -1306,7 +1306,7 @@ pub async fn export_pdf(ctx: Ctx, State(st): State<AppState>, Path(name): Path<S
     let q = for_their_branches(&ctx, m.name, q)?;
     let mut tx = ctx.begin(&st).await?;
     let out = build(&mut tx, &name, &q).await?;
-    let table = crate::scenarios::Table {
+    let table = crate::data_io::Table {
         columns: out["columns"].as_array().into_iter().flatten().map(|c| (c["key"].as_str().unwrap_or("").to_string(), c["label"].as_str().unwrap_or("").to_string(), c["kind"].as_str().unwrap_or("text").to_string())).collect(),
         rows: out["rows"].as_array().cloned().unwrap_or_default(),
     };
@@ -1330,11 +1330,11 @@ pub async fn export_xlsx(ctx: Ctx, State(st): State<AppState>, Path(name): Path<
     let mut tx = ctx.begin(&st).await?;
     let out = build(&mut tx, &name, &q).await?;
     tx.commit().await?;
-    let table = crate::scenarios::Table {
+    let table = crate::data_io::Table {
         columns: out["columns"].as_array().into_iter().flatten().map(|c| (c["key"].as_str().unwrap_or("").to_string(), c["label"].as_str().unwrap_or("").to_string(), c["kind"].as_str().unwrap_or("text").to_string())).collect(),
         rows: out["rows"].as_array().cloned().unwrap_or_default(),
     };
-    let bytes = crate::scenarios::to_xlsx(&table)?;
+    let bytes = crate::data_io::to_xlsx(&table)?;
     Ok(axum::response::IntoResponse::into_response(([(axum::http::header::CONTENT_TYPE, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".to_string()), (axum::http::header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}.xlsx\""))], bytes)))
 }
 

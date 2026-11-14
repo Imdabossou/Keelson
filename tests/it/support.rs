@@ -147,7 +147,7 @@ pub fn anon(st: &AppState) -> Client {
     Client { app: router(st.clone()), cookie: None, bearer: None, origin: None, forwarded: None, shown_company: None }
 }
 
-/// A company set up with everything a typical scenario needs.
+/// A company set up with everything a typical test needs.
 pub struct World {
     pub c: Client,
     pub customer: String,
