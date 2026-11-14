@@ -78,7 +78,8 @@ const PARTS: &[&str] = &[
     "stock_count", "transfer", "pick_wave", "landed_cost", "customer_return", "vendor_return", "requisitions", "blanket_orders", "bank_transfer",
     "bank_statement", "allocations", "ledger_adjustment", "revaluation", "deferrals", "tax_zones", "commission", "reminders", "payment_run", "write_off",
     "refund", "contract_usage", "configurator_rules", "till", "email_templates", "triggers", "schedules", "workflows", "data_export", "dashboard",
-    "asset_books", "assignment", "printing", "edi", "pension_letters", "approvals", "tax_return",
+    "asset_books", "assignment", "printing", "edi", "pension_letters", "vendor_statement", "contract_bill", "kit", "interest", "notes",
+    "workflow_move", "approvals", "tax_return",
 ];
 
 /// Fills every feature still empty. Each part has its own transaction, so one that cannot run (a company missing
@@ -169,6 +170,12 @@ async fn run(c: &mut PgConnection, ctx: &Ctx, k: &Known, part: &str) -> Result<(
         "pension_letters" => Box::pin(part_pension_letters(c, ctx, k)).await,
         "approvals" => Box::pin(part_approvals(c, ctx, k)).await,
         "tax_return" => Box::pin(part_tax_return(c, ctx, k)).await,
+        "vendor_statement" => Box::pin(part_vendor_statement(c, ctx, k)).await,
+        "contract_bill" => Box::pin(part_contract_bill(c, ctx, k)).await,
+        "kit" => Box::pin(part_kit(c, ctx, k)).await,
+        "interest" => Box::pin(part_interest(c, ctx, k)).await,
+        "notes" => Box::pin(part_notes(c, ctx, k)).await,
+        "workflow_move" => Box::pin(part_workflow_move(c, ctx, k)).await,
         _ => Ok(()),
     }
 }
@@ -981,5 +988,81 @@ async fn part_tax_return(c: &mut PgConnection, ctx: &Ctx, k: &Known) -> Result<(
         let to = month_start(today, (today.month0() % 3) as i32) - Duration::days(1);
         let r = mk(c, ctx, "tax_returns", json!({"from_date":q0,"to_date":to})).await?;
         act(c, ctx, "tax_returns", r, "calculate", Value::Null).await?;
+    Ok(())
+}
+
+async fn part_vendor_statement(c: &mut PgConnection, ctx: &Ctx, k: &Known) -> Result<()> {
+    if !empty(c, "vendor_statements").await? {
+        return Ok(());
+    }
+    let today = k.today;
+    // The landlord's statement: this month's rent as billed, and a charge that never arrived as a bill.
+    mk(c, ctx, "vendor_statements", json!({"party_id":k.id("vendors", "V-RNT")?,"date":today,"closing_balance":"3350","lines":[
+        {"reference":format!("Rent {}", month_start(today, 0).format("%b %Y")),"date":month_start(today, 0),"amount":"3200"},
+        {"reference":"Service charge Q4","date":today,"amount":"150"}]})).await?;
+    Ok(())
+}
+
+async fn part_contract_bill(c: &mut PgConnection, ctx: &Ctx, _k: &Known) -> Result<()> {
+    if !empty(c, "contract_bills").await? {
+        return Ok(());
+    }
+    let contract: Uuid = sqlx::query_scalar("select id from contracts where status = 'active' order by start_date limit 1").fetch_optional(&mut *c).await?.ok_or_else(|| AppError::Rule("needs an active contract".into()))?;
+    act(c, ctx, "contracts", contract, "bill_now", Value::Null).await?;
+    Ok(())
+}
+
+async fn part_kit(c: &mut PgConnection, ctx: &Ctx, k: &Known) -> Result<()> {
+    if !empty(c, "kit_components").await? {
+        return Ok(());
+    }
+    mk(c, ctx, "items", json!({"sku":"KIT-FIX","name":"Cabinet fixing kit","type":"kit","sale_price":"18","tax_code_id":k.id("tax_codes", "STD")?,"lines":[
+        {"component_id":k.id("items", "RM-HNG")?,"qty":"4"},{"component_id":k.id("items", "RM-OIL")?,"qty":"0.1"}]})).await?;
+    Ok(())
+}
+
+async fn part_interest(c: &mut PgConnection, ctx: &Ctx, k: &Known) -> Result<()> {
+    if !empty(c, "invoice_interest").await? {
+        return Ok(());
+    }
+    // Customers with something overdue agreed to interest on late payment, at 8% a year.
+    sqlx::query("update business_accounts b set charge_interest = true where b.is_customer and exists (select 1 from invoices i where i.party_id = b.id and i.side = 'ar' and i.status = 'released' and i.open_balance > 0 and i.due_date < $1)").bind(k.today).execute(&mut *c).await?;
+    coll(c, ctx, "ar_invoices", "charge_interest", json!({"date":k.today,"annual_percent":"8"})).await?;
+    Ok(())
+}
+
+async fn part_notes(c: &mut PgConnection, ctx: &Ctx, k: &Known) -> Result<()> {
+    if !empty(c, "notes").await? {
+        return Ok(());
+    }
+    for (entity, id, body) in [
+        ("customers", k.id("customers", "C-BRK")?, "Deliveries to the hotels go in by the service yard before 10am."),
+        ("vendors", k.id("vendors", "V-OAK")?, "Ask for kiln-dried stock: the last air-dried batch moved."),
+        ("items", k.id("items", "FG-CAB")?, "Showroom sample has a split side panel; sell as seen."),
+    ] {
+        sqlx::query("insert into notes (entity, entity_id, body, author) values ($1,$2,$3,$4)").bind(entity).bind(id).bind(body).bind(&ctx.user_name).execute(&mut *c).await?;
+    }
+    Ok(())
+}
+
+async fn part_workflow_move(c: &mut PgConnection, ctx: &Ctx, _k: &Known) -> Result<()> {
+    if !empty(c, "workflow_positions").await? {
+        return Ok(());
+    }
+    // The newest open order has moved on to the workshop, as the Start making button records it.
+    let Some(order) = sqlx::query_scalar::<_, Uuid>("select id from sales_orders where status = 'open' order by date desc limit 1").fetch_optional(&mut *c).await? else { return Ok(()) };
+    let stages: Vec<(Uuid, String)> = sqlx::query_as("select s.id, s.name from workflow_states s join workflows w on w.id = s.workflow_id where w.resource = 'sales_orders' and w.active order by s.line_no").fetch_all(&mut *c).await?;
+    if stages.len() < 2 {
+        return Ok(());
+    }
+    sqlx::query("insert into workflow_positions (resource, record_id, state_id) values ('sales_orders', $1, $2)").bind(order).bind(stages[1].0).execute(&mut *c).await?;
+    sqlx::query("insert into workflow_history (resource, record_id, from_name, to_name, who, note) values ('sales_orders',$1,$2,$3,$4,$5)")
+        .bind(order)
+        .bind(&stages[0].1)
+        .bind(&stages[1].1)
+        .bind(&ctx.user_name)
+        .bind("Carcasses cut, doors next")
+        .execute(&mut *c)
+        .await?;
     Ok(())
 }
