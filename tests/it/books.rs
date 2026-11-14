@@ -279,4 +279,16 @@ async fn the_income_statement_compares_with_last_year_or_the_period_before() {
     assert_eq!(plain["columns"].as_array().unwrap().len(), 3);
     assert!(plain["rows"].as_array().unwrap().iter().all(|r| r.get("compare").is_none()));
     assert_eq!(c.call("GET", "/api/reports/income_statement?compare=next_week", None).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    // The exports carry the extra columns.
+    let q = "from=2026-03-01&to=2026-03-31&compare=same_period_last_year";
+    let (s, _, csv) = crate::external::get_bytes(&c, &format!("/api/reports/income_statement/export.csv?{q}")).await;
+    let csv = String::from_utf8(csv).unwrap();
+    assert_eq!(s, StatusCode::OK);
+    assert!(csv.lines().next().unwrap().contains("1 Mar 2025 to 31 Mar 2025") && csv.contains("Change"), "{csv}");
+    assert!(csv.lines().any(|l| l.contains("Rent") && l.contains("-100")), "{csv}");
+    for kind in ["pdf", "xlsx"] {
+        let (s, _, bytes) = crate::external::get_bytes(&c, &format!("/api/reports/income_statement/export.{kind}?{q}")).await;
+        assert_eq!(s, StatusCode::OK, "{kind}");
+        assert!(bytes.len() > 500, "{kind}");
+    }
 }
