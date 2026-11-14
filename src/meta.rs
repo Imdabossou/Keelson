@@ -2662,7 +2662,7 @@ fn all() -> Vec<Res> {
     ));
     v.push(doc_status_rules(Res {
         search: vec!["notes"],
-        hidden: vec!["pay_line_id"],
+        hidden: vec!["pay_line_id", "wage_run_id"],
         fields: vec![
             rf("employee_id", "Employee", "employees").req().ls(),
             rf("project_id", "Project", "projects").req().ls(),

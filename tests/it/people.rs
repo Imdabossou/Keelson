@@ -146,6 +146,41 @@ async fn overtime_costs_the_job_more_and_timesheets_pay_exactly_once() {
 }
 
 #[tokio::test]
+async fn the_pay_run_clears_what_project_time_set_down_as_owed_so_labour_is_an_expense_once() {
+    let st = state().await;
+    let mut w = payroll(&st).await;
+    let e = hourly(&mut w, "L1", json!({"timesheets_from":"2026-04-01"})).await;
+    let (p, _) = project(&mut w, "L").await;
+    let bal = |tb: &Vec<Value>, code: &str| tb.iter().find(|r| r["code"] == code).map(|r| num(&r["debit"]) - num(&r["credit"])).unwrap_or_default();
+    time(&mut w, &e, &p, "2026-03-31", "50", false).await; // before payroll was run here: paid some other way
+    time(&mut w, &e, &p, "2026-04-10", "10", false).await;
+    time(&mut w, &e, &p, "2026-05-05", "7", false).await;
+    let late = w.c.make("time_entries", json!({"employee_id":e,"project_id":p,"date":"2026-04-12","hours":"3"})).await;
+    let tb = w.c.report("trial_balance", "as_of=2100-01-01").await;
+    let (wages0, job0) = (bal(&tb, "6000"), bal(&tb, "5300"));
+    assert_eq!(bal(&tb, "2200"), d("-670"), "67 hours at 10 owed");
+
+    let a = run(&mut w, 1, "2026-04-30").await;
+    assert_eq!(num(&line(&mut w, &a, &e).await["gross"]), d("100"));
+    w.c.act("pay_runs", &a, "release", json!({})).await;
+    let tb = w.c.report("trial_balance", "as_of=2100-01-01").await;
+    assert_eq!(bal(&tb, "2200"), d("-570"), "April's ten hours are no longer owed; March and May still are");
+    assert_eq!(bal(&tb, "6000"), wages0, "the job already carries this labour, so wages take none of it again");
+    assert_eq!(bal(&tb, "5300"), job0);
+
+    // Time approved late is cleared by the run that pays it.
+    w.c.act("time_entries", &late, "release", json!({})).await;
+    let b = run(&mut w, 2, "2026-05-31").await;
+    assert_eq!(num(&line(&mut w, &b, &e).await["gross"]), d("100"), "seven hours of May and three approved late");
+    w.c.act("pay_runs", &b, "release", json!({})).await;
+    let tb = w.c.report("trial_balance", "as_of=2100-01-01").await;
+    assert_eq!(bal(&tb, "2200"), d("-500"), "only the time from before the first run is left");
+    assert_eq!(bal(&tb, "6000"), wages0);
+    assert_eq!(bal(&tb, "5300"), job0 + d("30"));
+    assert_books_balance(&mut w.c).await;
+}
+
+#[tokio::test]
 async fn hours_past_the_weekly_line_become_overtime_even_when_the_week_spans_two_runs() {
     let st = state().await;
     let mut w = payroll(&st).await;
