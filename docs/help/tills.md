@@ -1,5 +1,5 @@
 # Tills and shop counter sales
-pages: page:pos r:pos_registers r:pos_sessions r:cash_txns
+pages: page:pos r:pos_registers r:pos_sessions ~r:cash_txns
 
 Set up each till under Tills: the bank account its cash goes into (a cash drawer account is usual), where card takings go, the warehouse it sells from, and the customer to use when nobody is named.
 On the Till screen, open the till with the float in the drawer, then scan or type each item's code and press Enter. Complete sale takes payment by cash or card. Each sale is an order shipped, invoiced and paid in one go, so stock, VAT and the ledger come out exactly as for any other sale, and the receipt has what a simplified VAT invoice needs.

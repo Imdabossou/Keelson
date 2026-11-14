@@ -47,7 +47,7 @@ async fn the_assistant_only_ever_links_pages_the_person_can_open() {
         c.ai_model = Some("test".into());
     });
     let mut w = world(&st).await;
-    let ask = json!({"question":"How do I pay a supplier?","page":"#/r/ap_bills"});
+    let ask = json!({"question":"How do I pay a supplier or an employee?","page":"#/r/ap_bills"});
 
     // Off until an administrator turns it on.
     assert_eq!(w.c.get("/api/meta").await["features"]["assistant"], false);
@@ -228,4 +228,26 @@ async fn the_assistant_drafts_a_report_only_from_what_the_person_could_build_the
     *plan.lock().unwrap() = ("sales_invoices".into(), build);
     let a = other.c.post("/api/assistant", ask).await;
     assert!(a["answer"].as_str().unwrap().contains("It finds no rows"), "{a}");
+}
+
+#[tokio::test]
+async fn help_is_there_to_read_without_the_assistant_and_follows_each_persons_rights() {
+    let st = state().await;
+    let mut boss = company(&st, "GBP").await;
+    let all = boss.get("/api/help").await["guides"].as_array().unwrap().clone();
+    assert!(all.len() >= 30, "every guide, for someone who can open everything");
+    let bank = all.iter().find(|g| g["key"] == "bank").unwrap();
+    assert!(bank["body"].as_str().unwrap().contains("bank rules"));
+    assert!(bank["pages"].as_array().unwrap().iter().any(|p| p["href"] == "#/r/cash_txns" && p["title"] == "Cash transactions"));
+    // Someone in sales sees the sales guides, with only the pages they can open, and nothing about payroll.
+    let (mut sales, _) = crate::access::with_perms(&st, &mut boss, json!(["sales.read"])).await;
+    let theirs = sales.get("/api/help").await["guides"].as_array().unwrap().clone();
+    assert!(theirs.len() < all.len());
+    assert!(theirs.iter().any(|g| g["key"] == "selling"));
+    assert!(!theirs.iter().any(|g| g["key"] == "payroll" || g["key"] == "employees-and-holidays"), "{theirs:?}");
+    for g in &theirs {
+        for p in g["pages"].as_array().unwrap() {
+            assert!(!p["id"].as_str().unwrap().starts_with("r:pay"), "{p}");
+        }
+    }
 }

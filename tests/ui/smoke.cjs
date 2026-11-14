@@ -1146,6 +1146,23 @@ async function act(page, label, { dialog = false } = {}) {
   assert.match(await page.locator('table.lines').innerText(), /Employee/);
   console.log('pay run opened');
 
+  // Help beside a page, in the same place as on every page, and the page of every guide.
+  await page.goto(BASE + '/#/r/cash_txns');
+  await page.waitForSelector('.bar-title .help-btn');
+  await page.locator('.bar-title .help-btn').click();
+  await page.waitForSelector('dialog.help-drawer[open]');
+  assert.match(await page.locator('dialog.help-drawer h2').innerText(), /Bank accounts/);
+  assert.ok(await page.locator('dialog.help-drawer .help-pages a[href="#/r/bank_rules"]').count(), 'the guide links its pages');
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('dialog.help-drawer', { state: 'detached' });
+  await page.goto(BASE + '/#/help');
+  await page.fill('.help-search input', 'budget financial year');
+  await page.waitForTimeout(200);
+  assert.ok(await page.locator('.help-card', { hasText: 'Budgets' }).count(), 'search finds the budgets guide');
+  await page.locator('.help-card', { hasText: 'Budgets' }).first().click();
+  await page.waitForSelector('.help-read');
+  console.log('help works');
+
   // The customer portal, in its own browser session.
   const portalLink = await page.evaluate(async () => {
     const customers = await fetch('/api/r/customers?limit=1').then((r) => r.json());

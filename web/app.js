@@ -540,6 +540,7 @@ const ICONS = {
   reports: ['M4 20h16', 'M7 20v-6', 'M12 20V5', 'M17 20v-9'],
   approvals: ['M12 3l7 3v5.5c0 4.5-3 7.5-7 9.5-4-2-7-5-7-9.5V6z', 'M8.8 12l2.3 2.3 4.2-4.6'],
   expenses: ['M6 3v18l2-1.3 2 1.3 2-1.3 2 1.3 2-1.3 2 1.3V3l-2 1.3L14 3l-2 1.3L10 3 8 4.3z', 'M9.5 9h5', 'M9.5 13h5'],
+  help: ['M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z', 'M9.5 9.2a2.5 2.5 0 1 1 3.3 2.4c-.5.2-.8.6-.8 1.1v.6', 'M12 16.6h.01'],
   ask: ['M5 5h14a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-8l-4 3.5V16H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z', 'M9.5 9a2.5 2.5 0 1 1 3.2 2.4c-.5.2-.7.6-.7 1.1', 'M12 14.2h.01'],
   admin: ['M4 7h9', 'M17 7h3', 'M15 5a2 2 0 1 1 0 4 2 2 0 0 1 0-4', 'M4 17h3', 'M11 17h9', 'M9 15a2 2 0 1 1 0 4 2 2 0 0 1 0-4'],
 };
@@ -733,6 +734,7 @@ function shell(content, { title, tag, actions, back }) {
     const term = search.value.trim().toLowerCase();
     if (!term) nav.append(h('a', { href: '#/', class: cur === '#/' ? 'on' : '' }, navTitle('home', 'Home')));
     if (!term) nav.lastChild.classList.add('home');
+    if (!term || 'help'.includes(term)) nav.append(h('a', { href: '#/help', class: 'home' + (cur.startsWith('#/help') ? ' on' : '') }, navTitle('help', 'Help')));
     const favs = (m.favourites || []).filter((f) => !term || f.label.toLowerCase().includes(term));
     if (favs.length) nav.append(h('div', { class: 'nav-favs' }, h('div', { class: 'nav-group' }, 'Favourites'), favs.map((f) => h('a', { href: f.path, class: cur === f.path ? 'on' : '' }, f.label))));
     const dashes = (m.dashboards || []).filter((x) => !term || x.name.toLowerCase().includes(term));
@@ -799,7 +801,7 @@ function shell(content, { title, tag, actions, back }) {
     h('div', { class: 'bar-row' },
       h('button', { class: 'menu-btn', 'aria-label': 'Menu', onclick: () => side.classList.toggle('open') }, 'Menu'),
       back ? h('a', { class: 'btn', href: back }, 'Back') : null,
-      h('div', { class: 'bar-title' }, crumb, h('h1', {}, title), tag || null, favouriteStar(title)),
+      h('div', { class: 'bar-title' }, crumb, h('h1', {}, title), tag || null, favouriteStar(title), helpButton()),
       h('div', { class: 'bar-actions' }, actions || [])),
     h('div', { id: 'msg', class: 'msg', role: 'status' }));
   const main = h('main', { class: 'main' }, bar, h('div', { class: 'content' }, content));
@@ -3602,6 +3604,86 @@ async function themeMaker(which, from) {
 // ---------- Ask Keelson
 // A side panel that answers "where do I..." with links to pages this person can open. It can't change anything, and it
 // stays open, with what was asked, while they follow its links. Nothing is kept once they sign out or close the tab.
+// ---------- help: the guides in docs/help, to read beside the page or on their own
+
+async function helpGuides() {
+  if (!state.help || state.help.company !== (state.me.tenant && state.me.tenant.id)) {
+    state.help = { company: state.me.tenant && state.me.tenant.id, guides: (await api('GET', '/help')).guides };
+  }
+  return state.help.guides;
+}
+
+// The guides about a page, the one most about it first: a guide lists the pages it is about, the main ones first.
+function guidesFor(guides, path) {
+  if (path === '#/') return guides.filter((g) => g.key === 'getting-started');
+  const seg = path.split('/');
+  const ids = [];
+  if (seg[1] === 'r' && seg[2]) ids.push(`r:${seg[2]}`);
+  else if (seg[1] === 'report' && seg[2]) ids.push(`report:${seg[2]}`);
+  // Otherwise the page whose address this one starts with, the longest that does.
+  const pages = guides.flatMap((g) => g.pages).filter((p) => p.href === path || path.startsWith(p.href + '/'));
+  pages.sort((a, b) => b.href.length - a.href.length);
+  if (pages.length) ids.push(pages[0].id);
+  if (seg[1] === 'designer') ids.push('page:designer');
+  if (seg[1] === 'dash') ids.push('page:dash-new');
+  // A guide about the page before one that only mentions it; then how near the front of its list the page is, for
+  // the length of the list, since a guide names what it is mostly about first.
+  const at = (g) => Math.min(...ids.map((id) => { const i = g.pages.findIndex((p) => p.id === id); return i < 0 ? Infinity : (g.pages[i].mention ? 1 : 0) + i / g.pages.length; }));
+  return guides.filter((g) => at(g) < Infinity).sort((a, b) => at(a) - at(b) || a.pages.length - b.pages.length);
+}
+
+function guideBody(g, onLink) {
+  return [
+    ...g.body.split('\n').filter((p) => p.trim()).map((p) => h('p', {}, p)),
+    h('h3', {}, 'Pages in this guide'),
+    h('div', { class: 'help-pages' }, g.pages.map((p) => h('a', { class: 'btn', href: p.href, onclick: onLink }, p.title, h('span', { class: 'ask-area' }, p.area)))),
+  ];
+}
+
+function helpButton() {
+  if ((location.hash || '').startsWith('#/help')) return null;
+  return h('button', { type: 'button', class: 'help-btn', 'aria-label': 'How this page works', title: 'How this page works', onclick: guard(async () => { await openHelp((location.hash || '#/').split('?')[0]); }) }, icon('help'));
+}
+
+async function openHelp(path, key) {
+  const guides = await helpGuides();
+  const about = guidesFor(guides, path);
+  const g = (key && guides.find((x) => x.key === key)) || about[0];
+  document.querySelector('dialog.help-drawer')?.remove();
+  const close = () => { d.close(); d.remove(); };
+  const d = h('dialog', { class: 'help-drawer', 'aria-label': g ? g.title : 'Help' },
+    h('div', { class: 'help-head' }, h('h2', {}, g ? g.title : 'Help'), h('button', { type: 'button', 'aria-label': 'Close help', onclick: close }, 'Close')),
+    h('div', { class: 'help-text' },
+      g ? guideBody(g, close) : h('p', {}, 'There is no guide for this page yet.'),
+      about.length > 1 ? [h('h3', {}, 'Also about this page'), h('div', { class: 'help-also' }, about.filter((x) => x !== g).map((x) => h('button', { type: 'button', class: 'link', onclick: guard(async () => { await openHelp(path, x.key); }) }, x.title)))] : null),
+    h('div', { class: 'help-foot' }, h('a', { class: 'btn', href: '#/help', onclick: close }, 'All help')));
+  d.addEventListener('close', () => d.remove());
+  d.addEventListener('click', (e) => { if (e.target === d) close(); });
+  document.body.append(d);
+  d.showModal();
+  d.querySelector('.help-head button').focus();
+}
+
+async function helpScreen(key) {
+  const guides = await helpGuides();
+  const g = key && guides.find((x) => x.key === key);
+  if (g) {
+    shell([h('div', { class: 'panel help-read' }, h('div', { class: 'panel-body help-text' }, guideBody(g)))], { title: g.title, back: '#/help' });
+    return;
+  }
+  const find = h('input', { type: 'search', placeholder: 'Search the help', 'aria-label': 'Search the help', autocomplete: 'off' });
+  const list = h('div', { class: 'help-list' });
+  const draw = () => {
+    const words = find.value.toLowerCase().split(/\s+/).filter(Boolean);
+    const hits = guides.filter((x) => words.every((w) => (x.title + ' ' + x.body).toLowerCase().includes(w)));
+    list.replaceChildren(...(hits.length ? hits.map((x) => h('a', { class: 'help-card', href: `#/help/${encodeURIComponent(x.key)}` }, h('strong', {}, x.title), h('span', {}, x.body.split(/(?<=\.)\s/)[0])))
+      : [h('div', { class: 'empty' }, 'No guide mentions that. Try fewer or other words.')]));
+  };
+  find.addEventListener('input', draw);
+  draw();
+  shell([h('div', { class: 'help-search' }, find), list], { title: 'Help' });
+}
+
 function askKeelson() {
   if (!state.meta || !(state.meta.features || {}).assistant) return null;
   state.ask ??= { open: false, log: [] };
@@ -4800,6 +4882,7 @@ async function render() {
     if (!seg.length) return await dashboard();
     if (seg[0] === 'arrange') { history.replaceState(null, '', '#/'); return await dashboard({ arrange: true }); }
     if (seg[0] === 'settings') return settingsScreen();
+    if (seg[0] === 'help') return await helpScreen(seg[1] ? decodeURIComponent(seg[1]) : null);
     if (seg[0] === 'group') return await groupScreen();
     if (seg[0] === 'scan') return scanScreen();
     if (seg[0] === 'pick') return seg[1] ? await pickScreen(seg[1]) : await pickQueueScreen();

@@ -1,0 +1,6 @@
+# Field service, equipment and technicians
+pages: r:equipment r:maintenance_plans r:service_templates r:skills r:employee_skills r:vehicles report:who_can_do report:due_soon report:service_schedule
+
+Equipment is a customer's machine or installation, with its serial number, location and warranty date. A maintenance plan visits a piece of equipment every so many months: Raise everything due makes a service order for each plan that has come due. A plan far behind raises one visit and moves on, rather than a stack of them, and a plan under a service contract only runs while that contract does.
+A service template is a job done often, with the parts, labour and skills it needs; New service order from this starts one from it.
+Skills and licences, such as a gas safety registration, are given to technicians under Who holds what, with any licence number and expiry date. Who can do a job lists the technicians who hold everything a service order needs on the day, and what they already have booked. Vehicles keep MOT, service and insurance dates, and Coming due lists anything, licence or vehicle, that runs out within a number of days. The technician schedule lists appointments between two dates.

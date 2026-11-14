@@ -1,7 +1,8 @@
 # Service contracts and subscriptions
-pages: r:contracts r:contract_usage report:contract_renewals r:automation_schedules
+pages: r:contracts r:contract_usage report:contract_renewals ~r:automation_schedules report:recurring_revenue
 
 A service contract bills a customer the same charges every month, quarter or year. Give it a start date, an end date if the term has one, and whether it is charged in advance or in arrears. Each charge line has an item, a price per period and, for metered services, a price per unit used and the units included each period.
 Start puts it to work. Raise what is due on a contract, or Raise everything due on the list, makes the invoices for every period that has come round, with usage on top: record usage under Contract usage, and anything over what is included is billed once. Contracts are billed only when this runs, so set up an automation schedule to do it each day. Every charge is an ordinary invoice, released automatically if the contract says so; an approval rule still applies.
 Spread each charge over its period puts what is billed in advance into deferred income and recognises it month by month. A contract set to renew automatically moves its end date on by the agreed number of periods, with the agreed rise in price; Renew now does it straight away. Contracts coming to an end lists those due to finish, so you can talk to the customer first.
 Cancel stops a contract after its last day of service. A period billed in arrears is billed up to that day, and ticking Credit what was billed beyond that day raises a credit note for the rest of a period paid in advance.
+Recurring revenue shows what each active contract brings in each month and each year.

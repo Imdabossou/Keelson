@@ -1,0 +1,7 @@
+# Construction jobs
+pages: r:cost_codes r:project_tasks r:project_rates r:project_changes r:project_rfis r:project_submittals r:project_drawings r:daily_reports report:job_cost report:cis_return
+
+Cost codes split a job's costs, such as groundworks or electrics. Bill lines, purchase order lines, time and expense claim lines for a project carry a cost code through to the ledger, and the job's budget is set by cost code under Budgets by cost code. Project tasks break the work down with budget hours. Rates on projects let a person be billed or costed at a different rate on one project.
+A change order records work added or taken away: the cost code, extra hours, cost and revenue. Approving it moves the budget. Job cost shows, by cost code, the budget, approved changes, the revised budget, what has been spent, what is committed on purchase orders, what is still to come and where the job looks like finishing.
+Requests for information ask the designer or client a question and record the answer. Submittals send something for approval, such as a sample or a drawing, and track each revision until it is approved. The drawing log keeps each drawing's revisions and which is current. Daily site reports note the weather, who was on site, the work done, and any problems or delays.
+Payments to subcontractors under the Construction Industry Scheme have tax deducted on the bill; CIS monthly return figures lists each subcontractor's payments, materials and deductions for the month's return.
