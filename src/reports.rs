@@ -123,31 +123,124 @@ async fn trial_balance(c: &mut PgConnection, q: &Q) -> Result<Value> {
 
 /// Income statement rows in reading order, with income and expenses both shown as positive numbers.
 fn pnl_rows(bal: &[Balance]) -> (Vec<Value>, Decimal) {
-    fn group(out: &mut Vec<Value>, bal: &[Balance], title: &str, f: &dyn Fn(&str, &str) -> bool, sign: Decimal) -> Decimal {
+    let (rows, net) = pnl_table(&merge_balances(&[bal]), &["amount"]);
+    (rows, net[0])
+}
+
+/// One account across several periods.
+type Across = (String, String, String, String, Vec<Decimal>);
+
+/// Lines up accounts from several periods. Each set is already in the database's order, so an account found only in
+/// a later set goes in after the account it followed there, and the first period's order stands as it is.
+fn merge_balances(sets: &[&[Balance]]) -> Vec<Across> {
+    let mut out: Vec<Across> = vec![];
+    for (i, set) in sets.iter().enumerate() {
+        let mut at = 0;
+        for (code, name, ty, section, b) in set.iter() {
+            match out.iter().position(|x| &x.0 == code) {
+                Some(p) => {
+                    out[p].4[i] = *b;
+                    at = p + 1;
+                }
+                None => {
+                    let mut v = vec![Decimal::ZERO; sets.len()];
+                    v[i] = *b;
+                    out.insert(at, (code.clone(), name.clone(), ty.clone(), section.clone(), v));
+                    at += 1;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The income statement's rows, one money column per period under the given keys. With two, a third column shows
+/// the change from the second to the first.
+fn pnl_table(bal: &[Across], keys: &[&str]) -> (Vec<Value>, Vec<Decimal>) {
+    let width = keys.len();
+    let row = |name: &str, code: Option<&str>, v: &[Decimal], style: Option<&str>| -> Value {
+        let mut o = serde_json::Map::new();
+        if let Some(c) = code {
+            o.insert("code".into(), json!(c));
+        }
+        o.insert("name".into(), json!(name));
+        for (k, x) in keys.iter().zip(v) {
+            o.insert((*k).into(), n(*x));
+        }
+        if width == 2 {
+            o.insert("change".into(), n(v[0] - v[1]));
+        }
+        if let Some(st) = style {
+            o.insert("_style".into(), json!(st));
+        }
+        Value::Object(o)
+    };
+    let group = |out: &mut Vec<Value>, title: &str, f: &dyn Fn(&str, &str) -> bool, sign: Decimal| -> Vec<Decimal> {
         let matching: Vec<_> = bal.iter().filter(|x| f(&x.2, &x.3)).collect();
-        let mut t = Decimal::ZERO;
+        let mut t = vec![Decimal::ZERO; width];
         if matching.is_empty() {
             return t;
         }
         out.push(heading(title));
         for (code, name, _, _, b) in matching {
-            let v = *b * sign;
-            t += v;
-            out.push(json!({"code": code, "name": name, "amount": n(v)}));
+            let v: Vec<Decimal> = b.iter().map(|x| *x * sign).collect();
+            for (a, x) in t.iter_mut().zip(&v) {
+                *a += *x;
+            }
+            out.push(row(name, Some(code), &v, None));
         }
-        out.push(total(&format!("Total {}", title.to_lowercase()), t));
+        out.push(row(&format!("Total {}", title.to_lowercase()), None, &t, Some("total")));
         t
-    }
+    };
     let mut out = vec![];
-    let income = group(&mut out, bal, "Revenue", &|t, s| t == "income" && s == "Revenue", Decimal::NEGATIVE_ONE);
-    let cos = group(&mut out, bal, "Cost of sales", &|t, s| t == "expense" && s == "Cost of sales", Decimal::ONE);
-    let gross = income - cos;
-    out.push(total("Gross profit", gross));
-    let over = group(&mut out, bal, "Overheads", &|t, s| t == "expense" && s != "Cost of sales", Decimal::ONE);
-    let other = group(&mut out, bal, "Other income", &|t, s| t == "income" && s != "Revenue", Decimal::NEGATIVE_ONE);
-    let net = gross - over + other;
-    out.push(total("Net profit", net));
+    let income = group(&mut out, "Revenue", &|t, s| t == "income" && s == "Revenue", Decimal::NEGATIVE_ONE);
+    let cos = group(&mut out, "Cost of sales", &|t, s| t == "expense" && s == "Cost of sales", Decimal::ONE);
+    let gross: Vec<Decimal> = income.iter().zip(&cos).map(|(a, b)| a - b).collect();
+    out.push(row("Gross profit", None, &gross, Some("total")));
+    let over = group(&mut out, "Overheads", &|t, s| t == "expense" && s != "Cost of sales", Decimal::ONE);
+    let other = group(&mut out, "Other income", &|t, s| t == "income" && s != "Revenue", Decimal::NEGATIVE_ONE);
+    let net: Vec<Decimal> = (0..width).map(|i| gross[i] - over[i] + other[i]).collect();
+    out.push(row("Net profit", None, &net, Some("total")));
     (out, net)
+}
+
+fn month_end(d: NaiveDate) -> bool {
+    d.succ_opt().is_some_and(|x| x.day() == 1)
+}
+
+/// Moves a date back whole months. A month's last day stays the last day, so the end of February matches the end
+/// of February, leap year or not.
+fn months_back(d: NaiveDate, m: u32) -> NaiveDate {
+    if month_end(d) {
+        let first = NaiveDate::from_ymd_opt(d.year(), d.month(), 1).expect("valid");
+        let start = first.checked_sub_months(chrono::Months::new(m)).expect("in range");
+        start.checked_add_months(chrono::Months::new(1)).and_then(|x| x.pred_opt()).expect("in range")
+    } else {
+        d.checked_sub_months(chrono::Months::new(m)).expect("in range")
+    }
+}
+
+/// The period to compare with. Last year is each date a year back. The previous period is as many whole months
+/// just before, when the period is whole months, and otherwise as many days just before.
+pub fn compare_period(kind: &str, from: NaiveDate, to: NaiveDate) -> Option<(NaiveDate, NaiveDate)> {
+    match kind {
+        "same_period_last_year" => Some((months_back(from, 12), months_back(to, 12))),
+        "previous_period" => {
+            let before = from.pred_opt()?;
+            if from.day() == 1 && month_end(to) {
+                let months = (to.year() * 12 + to.month() as i32) - (from.year() * 12 + from.month() as i32) + 1;
+                Some((months_back(from, months as u32), before))
+            } else {
+                let days = (to - from).num_days() + 1;
+                Some((from - chrono::Duration::days(days), before))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn span_label(from: NaiveDate, to: NaiveDate) -> String {
+    format!("{} to {}", from.format("%-d %b %Y"), to.format("%-d %b %Y"))
 }
 
 /// Hours in each state between two dates. A state lasts until the next one, so a machine that went quiet before the
@@ -241,9 +334,22 @@ async fn income_statement(c: &mut PgConnection, q: &Q) -> Result<Value> {
     if ledger.is_some() && (branch.is_some() || cost_center.is_some()) {
         return crate::error::rule("A ledger's adjustments have no branch or cost centre. Choose the ledger or the branch, not both.");
     }
+    if to < from {
+        return crate::error::rule("The end date is before the start date.");
+    }
     let bal = balances_for(c, Some(from), to, branch, cost_center, ledger).await?;
-    let (rows, _) = pnl_rows(&bal);
-    Ok(json!({"columns": [col("code","Code","text"), col("name","Account","text"), col("amount","Amount","money")], "rows": rows}))
+    let compare = q.get("compare").map(String::as_str).unwrap_or("");
+    let Some((then_from, then_to)) = compare_period(compare, from, to) else {
+        if !compare.is_empty() {
+            return crate::error::rule("Compare with the same period last year or the previous period.");
+        }
+        let (rows, _) = pnl_rows(&bal);
+        return Ok(json!({"columns": [col("code","Code","text"), col("name","Account","text"), col("amount","Amount","money")], "rows": rows}));
+    };
+    // The same branch, cost centre and ledger, over the other period.
+    let then = balances_for(c, Some(then_from), then_to, branch, cost_center, ledger).await?;
+    let (rows, _) = pnl_table(&merge_balances(&[&bal, &then]), &["amount", "compare"]);
+    Ok(json!({"columns": [col("code","Code","text"), col("name","Account","text"), col("amount",&span_label(from, to),"money"), col("compare",&span_label(then_from, then_to),"money"), col("change","Change","money")], "rows": rows}))
 }
 
 async fn balance_sheet(c: &mut PgConnection, q: &Q) -> Result<Value> {
@@ -1471,4 +1577,44 @@ pub async fn save_role_layout(ctx: Ctx, State(st): State<AppState>, Json(b): Jso
     crate::gl::audit(&mut tx, &ctx, "roles", Some(b.role_id), "home screen", None, None).await?;
     tx.commit().await?;
     Ok(Json(json!({"ok": true})))
+}
+
+#[cfg(test)]
+mod comparing {
+    use super::compare_period;
+    use chrono::NaiveDate;
+
+    fn d(s: &str) -> NaiveDate {
+        NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+    }
+    fn both(kind: &str, from: &str, to: &str) -> (String, String) {
+        let (a, b) = compare_period(kind, d(from), d(to)).unwrap();
+        (a.to_string(), b.to_string())
+    }
+
+    #[test]
+    fn last_year_keeps_month_ends_at_month_ends() {
+        let ly = "same_period_last_year";
+        assert_eq!(both(ly, "2026-04-01", "2027-03-31"), ("2025-04-01".into(), "2026-03-31".into()));
+        // A leap February compares with the whole of the February before, and the other way round.
+        assert_eq!(both(ly, "2028-02-01", "2028-02-29"), ("2027-02-01".into(), "2027-02-28".into()));
+        assert_eq!(both(ly, "2029-02-01", "2029-02-28"), ("2028-02-01".into(), "2028-02-29".into()));
+        // A date that is not a month end moves as it is.
+        assert_eq!(both(ly, "2026-03-10", "2026-11-14"), ("2025-03-10".into(), "2025-11-14".into()));
+    }
+
+    #[test]
+    fn previous_period_is_whole_months_or_the_same_days() {
+        let pp = "previous_period";
+        assert_eq!(both(pp, "2026-03-01", "2026-03-31"), ("2026-02-01".into(), "2026-02-28".into()));
+        // A quarter: the three months before.
+        assert_eq!(both(pp, "2026-04-01", "2026-06-30"), ("2026-01-01".into(), "2026-03-31".into()));
+        // Across a year end.
+        assert_eq!(both(pp, "2026-01-01", "2026-12-31"), ("2025-01-01".into(), "2025-12-31".into()));
+        // Ten days, 10th to 19th: the ten before, 31 Dec to 9 Jan.
+        assert_eq!(both(pp, "2026-01-10", "2026-01-19"), ("2025-12-31".into(), "2026-01-09".into()));
+        // The year so far is not whole months, so it is the same number of days, 1 Apr to 14 Nov being 228.
+        assert_eq!(both(pp, "2026-04-01", "2026-11-14"), ("2025-08-16".into(), "2026-03-31".into()));
+        assert!(compare_period("", d("2026-01-01"), d("2026-01-31")).is_none());
+    }
 }

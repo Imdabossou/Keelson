@@ -242,3 +242,41 @@ async fn another_depreciation_book_runs_by_its_own_rules_and_never_reaches_the_l
     drop(tx);
     assert_books_balance(&mut w.c).await;
 }
+
+#[tokio::test]
+async fn the_income_statement_compares_with_last_year_or_the_period_before() {
+    let st = state().await;
+    let mut c = company(&st, "GBP").await;
+    let bank = c.lookup_id("accounts", "1000").await;
+    let (sales, rent, general) = (c.lookup_id("accounts", "4000").await, c.lookup_id("accounts", "6100").await, c.lookup_id("accounts", "6900").await);
+    for (date, acct, amount, income) in [
+        ("2025-03-05", &sales, "300", true), ("2025-03-06", &rent, "100", false), ("2025-03-07", &general, "40", false),
+        ("2026-03-05", &sales, "500", true), ("2026-03-07", &general, "50", false),
+    ] {
+        let lines = if income { json!([{"account_id":bank,"debit":amount},{"account_id":acct,"credit":amount}]) } else { json!([{"account_id":acct,"debit":amount},{"account_id":bank,"credit":amount}]) };
+        let j = c.make("journals", json!({"date":date,"description":"Comparison","lines":lines})).await;
+        c.act("journals", &j, "post", json!({})).await;
+    }
+    let d_ = c.get("/api/reports/income_statement?from=2026-03-01&to=2026-03-31&compare=same_period_last_year").await;
+    let labels: Vec<&str> = d_["columns"].as_array().unwrap().iter().map(|x| x["label"].as_str().unwrap()).collect();
+    assert_eq!(labels, ["Code", "Account", "1 Mar 2026 to 31 Mar 2026", "1 Mar 2025 to 31 Mar 2025", "Change"]);
+    let rows = d_["rows"].as_array().unwrap();
+    let line = |name: &str| rows.iter().find(|r| r["name"] == name).map(|r| (num(&r["amount"]), num(&r["compare"]), num(&r["change"]))).unwrap();
+    assert_eq!(line("Sales"), (d("500"), d("300"), d("200")));
+    // Rent was only paid last year, and still shows, in its place among the overheads.
+    assert_eq!(line("Rent"), (d("0"), d("100"), d("-100")));
+    assert_eq!(line("General expenses"), (d("50"), d("40"), d("10")));
+    assert_eq!(line("Total overheads"), (d("50"), d("140"), d("-90")));
+    assert_eq!(line("Net profit"), (d("450"), d("160"), d("290")));
+    let order: Vec<&str> = rows.iter().filter_map(|r| r["code"].as_str()).collect();
+    assert_eq!(order, ["4000", "6100", "6900"]);
+    // The month before had nothing.
+    let prev = c.report("income_statement", "from=2026-03-01&to=2026-03-31&compare=previous_period").await;
+    let net = prev.iter().find(|r| r["name"] == "Net profit").unwrap();
+    assert_eq!((num(&net["amount"]), num(&net["compare"]), num(&net["change"])), (d("450"), d("0"), d("450")));
+    // Without a comparison it is the same report as before.
+    let plain = c.get("/api/reports/income_statement?from=2026-03-01&to=2026-03-31").await;
+    assert_eq!(plain["columns"].as_array().unwrap().len(), 3);
+    assert!(plain["rows"].as_array().unwrap().iter().all(|r| r.get("compare").is_none()));
+    assert_eq!(c.call("GET", "/api/reports/income_statement?compare=next_week", None).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+}
