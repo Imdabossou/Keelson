@@ -598,7 +598,7 @@ fn apply_defaults(r: &Res, ctx: &Ctx, obj: &mut Map<String, Value>) {
                 obj.insert(fld.name.to_string(), json!((chrono::Local::now().date_naive() + chrono::Duration::days(30)).to_string()));
             }
             // A screen's default holds for API callers too, not just people using the form.
-            Some(d) if !matches!(d, "base" | "year_start" | "this_year" | "company_tax" | "tax_year_now" | "tax_month_now") => {
+            Some(d) if !matches!(d, "base" | "year_start" | "this_year" | "fy_now" | "company_tax" | "tax_year_now" | "tax_month_now") => {
                 let v = match d {
                     "true" => json!(true),
                     "false" => json!(false),
@@ -663,7 +663,7 @@ async fn save_lines(c: &mut PgConnection, r: &Res, id: Uuid, body: &Map<String, 
             }
             None => {
                 if l.fixed {
-                    return rule("Lines on this document come from its order and cannot be added here.");
+                    return rule("Lines on this record are set for you and cannot be added here.");
                 }
                 insert_row(c, l.table, &cleaned, &[(l.fk, json!(id)), ("line_no", json!(i + 1))]).await?;
             }
@@ -683,6 +683,9 @@ pub async fn recalc(c: &mut PgConnection, r: &Res, id: Uuid) -> Result<()> {
     }
     if kind == "req" {
         return crate::operations::recalc_requisition(c, id).await;
+    }
+    if kind == "bud" {
+        return crate::processes::recalc_budget(c, id).await;
     }
     if kind == "cash" {
         return crate::actions::recalc_cash(c, id).await;

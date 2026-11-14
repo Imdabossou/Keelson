@@ -461,15 +461,29 @@ async fn general_ledger(c: &mut PgConnection, q: &Q) -> Result<Value> {
     Ok(json!({"columns": [col("date","Date","date"), col("number","Journal","text"), col("description","Description","text"), col("debit","Debit","money"), col("credit","Credit","money"), col("balance","Balance","money")], "rows": out}))
 }
 
+/// Budget against what happened, between two dates. A month's budget counts in full when the month starts within
+/// the dates, so the year so far includes the month under way. The year's column is the whole financial year the
+/// start date falls in.
 async fn budget_vs_actual(c: &mut PgConnection, q: &Q) -> Result<Value> {
-    let year: i32 = q.get("year").and_then(|s| s.parse().ok()).unwrap_or(today().year());
+    let from = p_date(q, "from", financial_year_start(c, today()).await?)?;
+    let to = p_date(q, "to", today())?;
+    if to < from {
+        return crate::error::rule("The end date is before the start date.");
+    }
+    let year = financial_year_start(c, from).await?.year();
     let r = sqlx::query(AssertSqlSafe(format!(
-        "select a.code, a.name, a.type, b.amount as budget,
+        "select a.code, a.name,
+           coalesce(sum(m.amount) filter (where m.month_start >= date_trunc('month', $1::date)::date and m.month_start <= $2), 0) as budget,
+           coalesce(sum(m.amount) filter (where b.year = $3), 0) as year_budget,
            coalesce((select sum(case when a.type = 'income' then l.credit - l.debit else l.debit - l.credit end)
              from journal_lines l join journals j on j.id = l.journal_id
-             where l.account_id = a.id and {NOT_DRAFT} and extract(year from j.date) = $1), 0) as actual
-         from budgets b join accounts a on a.id = b.account_id where b.year = $1 order by a.code"
+             where l.account_id = a.id and {NOT_DRAFT} and j.date between $1 and $2), 0) as actual
+         from budgets b join budget_months m on m.budget_id = b.id join accounts a on a.id = b.account_id
+         where b.year = $3 or (m.month_start >= date_trunc('month', $1::date)::date and m.month_start <= $2)
+         group by a.id, a.code, a.name, a.type order by a.code"
     )))
+    .bind(from)
+    .bind(to)
     .bind(year)
     .fetch_all(&mut *c)
     .await?;
@@ -477,10 +491,10 @@ async fn budget_vs_actual(c: &mut PgConnection, q: &Q) -> Result<Value> {
         .iter()
         .map(|x| {
             let (b, a): (Decimal, Decimal) = (x.get("budget"), x.get("actual"));
-            json!({"code": x.get::<String,_>("code"), "name": x.get::<String,_>("name"), "budget": n(b), "actual": n(a), "variance": n(a - b)})
+            json!({"code": x.get::<String,_>("code"), "name": x.get::<String,_>("name"), "budget": n(b), "actual": n(a), "variance": n(a - b), "year_budget": n(x.get("year_budget"))})
         })
         .collect();
-    Ok(json!({"columns": [col("code","Code","text"), col("name","Account","text"), col("budget","Budget","money"), col("actual","Actual","money"), col("variance","Variance","money")], "rows": out}))
+    Ok(json!({"columns": [col("code","Code","text"), col("name","Account","text"), col("budget","Budget","money"), col("actual","Actual","money"), col("variance","Variance","money"), col("year_budget","Budget for the year","money")], "rows": out}))
 }
 
 async fn tax_summary(c: &mut PgConnection, q: &Q) -> Result<Value> {

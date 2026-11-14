@@ -367,6 +367,49 @@ pub async fn recognize(c: &mut PgConnection, ctx: &Ctx, through: NaiveDate) -> R
     Ok(format!("Recognised {} over {months_posted} months.", total.normalize()))
 }
 
+// ---------- budgets
+
+/// Keeps a budget's twelve months in step with it. Spread evenly, each month is a twelfth of the year's amount, the
+/// last month taking the pennies. Entered by month, the year's amount is what the months add up to. The months are
+/// always those of the financial year the budget is for, so changing its year, or the company's year start, moves them.
+pub async fn recalc_budget(c: &mut PgConnection, id: Uuid) -> Result<()> {
+    let b = sqlx::query("select year, amount, spread from budgets where id = $1").bind(id).fetch_one(&mut *c).await?;
+    let year: i32 = b.get("year");
+    if !(1990..=2200).contains(&year) {
+        return rule("Enter a year between 1990 and 2200.");
+    }
+    let start_month: i32 = sqlx::query_scalar("select year_start_month from tenants where id = app_tenant()").fetch_one(&mut *c).await?;
+    let start = NaiveDate::from_ymd_opt(year, start_month as u32, 1).expect("a valid month");
+    let months: Vec<NaiveDate> = (0..12).map(|i| start.checked_add_months(chrono::Months::new(i)).expect("in range")).collect();
+    let have: Vec<(NaiveDate, Decimal)> = sqlx::query_as("select month_start, amount from budget_months where budget_id = $1 order by month_start").bind(id).fetch_all(&mut *c).await?;
+    let amounts: Vec<Decimal> = if b.get::<String, _>("spread") == "by_month" && !have.is_empty() {
+        if have.iter().all(|(d, _)| months.contains(d)) {
+            sqlx::query("update budgets set amount = (select coalesce(sum(amount), 0) from budget_months where budget_id = $1) where id = $1").bind(id).execute(&mut *c).await?;
+            return Ok(());
+        }
+        // The year has moved: the amounts keep their order on the new year's months.
+        have.iter().map(|(_, a)| *a).collect()
+    } else {
+        let total: Decimal = b.get("amount");
+        let twelfth = round_dp(total / Decimal::from(12), 2);
+        (0..12).map(|i| if i == 11 { total - twelfth * Decimal::from(11) } else { twelfth }).collect()
+    };
+    sqlx::query("delete from budget_months where budget_id = $1").bind(id).execute(&mut *c).await?;
+    for (i, (month, amount)) in months.iter().zip(&amounts).enumerate() {
+        sqlx::query("insert into budget_months (budget_id, line_no, month_start, month_label, amount) values ($1,$2,$3,$4,$5)")
+            .bind(id)
+            .bind(i as i32 + 1)
+            .bind(month)
+            .bind(month.format("%B %Y").to_string())
+            .bind(amount)
+            .execute(&mut *c)
+            .await?;
+    }
+    let total: Decimal = amounts.iter().sum();
+    sqlx::query("update budgets set amount = $2 where id = $1").bind(id).bind(total).execute(&mut *c).await?;
+    Ok(())
+}
+
 // ---------- expense claims
 
 pub async fn recalc_claim(c: &mut PgConnection, id: Uuid) -> Result<()> {

@@ -135,6 +135,12 @@ function defaultValue(f) {
   if (f.default === 'in_30_days') { const d = new Date(); d.setDate(d.getDate() + 30); return new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10); }
   if (f.default === 'company_tax') return (state.meta && state.meta.default_tax_code) || '';
   if (f.default === 'base') return (state.me && state.me.tenant && state.me.tenant.base_currency) || '';
+  // A budget's year is named by the year the financial year starts in.
+  if (f.default === 'fy_now') {
+    const now = new Date();
+    const m = (state.meta && state.meta.year_start_month) || 1;
+    return String(now.getMonth() + 1 >= m ? now.getFullYear() : now.getFullYear() - 1);
+  }
   if (f.default === 'year_start') {
     const now = new Date();
     const m = (state.meta && state.meta.year_start_month) || 1;
