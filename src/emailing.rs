@@ -176,7 +176,7 @@ pub async fn settle_template(c: &mut PgConnection, r: &Res, id: Uuid) -> Result<
 }
 
 fn looks_formatted(body: &str) -> bool {
-    ["<p", "<br", "<div", "<h2", "<h3", "<ul", "<ol", "<b>", "<strong", "<em", "<i>", "<u>", "<a ", "<blockquote"].iter().any(|t| body.contains(t))
+    ["<p", "<br", "<div", "<span", "<h1", "<h2", "<h3", "<h4", "<hr", "<ul", "<ol", "<b>", "<strong", "<em", "<i>", "<u>", "<s>", "<a ", "<blockquote", "<table", "<img"].iter().any(|t| body.contains(t))
 }
 
 /// Saying a template is the usual one for its kind of record means the one before it no longer is.
@@ -383,4 +383,38 @@ pub async fn preview(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>)
     let inner = m.body.inner();
     let page = inner.as_deref().map(|inner| crate::mail::page_of(inner, &company, false));
     Ok(Json(json!({"subject": m.subject, "body": m.body.text, "page": page, "html": inner, "company": company, "to": to, "task": m.task, "from_record": latest})))
+}
+
+/// The policy for the email preview page: it shows the email's own styles and pictures from the web, and nothing in it can run,
+/// send anything or be framed outside the app.
+const PREVIEW_POLICY: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src https: data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox";
+
+/// The template filled in with the latest record, as the page the reader gets: the email's own styles, and the company's
+/// logo where it will be. Shown framed inside the template, light or dark like the app.
+pub async fn preview_page(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> Result<axum::response::Response> {
+    use axum::http::header;
+    use axum::response::IntoResponse;
+    ctx.need("admin.read")?;
+    let mut tx = ctx.begin(&st).await?;
+    let resource: String = sqlx::query_scalar("select resource from email_templates where id = $1").bind(id).fetch_optional(&mut *tx).await?.ok_or(AppError::NotFound)?;
+    let r = crud::res(&resource)?;
+    let latest: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("select t.id from {} t where true{} limit 1", r.table, crud::fixed_where(r, "t")))).fetch_optional(&mut *tx).await?;
+    let (company, logo): (String, Option<Vec<u8>>) = sqlx::query_as("select name, logo_jpeg from tenants where id = app_tenant()").fetch_one(&mut *tx).await?;
+    let page = match latest {
+        None => crate::mail::page_of("<p>There\u{2019}s no record of this kind yet to try it on.</p>", &company, false),
+        Some(latest) => {
+            let m = render(&mut tx, id, latest, &Value::Null).await?;
+            match m.body.inner() {
+                Some(inner) => crate::mail::page_of(&inner, &company, logo.is_some()),
+                // Plain text is shown as the words alone, as a mail program would.
+                None => format!("<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"color-scheme\" content=\"light dark\"></head><body style=\"margin:0;padding:16px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:14px;white-space:pre-wrap\">{}</body></html>", m.body.text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")),
+            }
+        }
+    };
+    tx.commit().await?;
+    let picture = logo.map(|j| format!("data:image/jpeg;base64,{}", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, j))).unwrap_or_default();
+    let page = page.replace(&format!("cid:{}", crate::mail::LOGO_ID), &picture);
+    let scheme = if q.get("theme").map(String::as_str) == Some("dark") { "dark" } else { "light" };
+    let page = page.replacen("<head>", &format!("<head><style>:root{{color-scheme:{scheme}}}</style>"), 1);
+    Ok(([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CONTENT_SECURITY_POLICY, PREVIEW_POLICY), (header::CACHE_CONTROL, "no-store")], page).into_response())
 }

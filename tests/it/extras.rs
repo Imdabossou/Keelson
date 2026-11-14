@@ -199,17 +199,31 @@ async fn a_formatted_template_carries_its_formatting_safely_and_says_the_same_in
     let t = w.c.make("email_templates", json!({"name":"Rich invoice","resource":"ar_invoices","subject":"Bill {{number}}","body":body})).await;
     let saved = w.c.read("email_templates", &t).await;
     assert_eq!(saved["format"], "formatted", "formatted unless chosen otherwise");
-    assert_eq!(saved["body"], "<h2>Your bill</h2><p>Hello <b>{{customer}}</b>,<br>please pay <u>{{total}}</u> by {{due_date}}.</p><ul><li>Pay at <a href=\"https://pay.example/{{number}}\" rel=\"noopener noreferrer\">our site</a></li></ul>");
+    assert_eq!(saved["body"], "<h2 style=\"color:red\">Your bill</h2><p>Hello <b>{{customer}}</b>,<br>please pay <u>{{total}}</u> by {{due_date}}.</p><ul><li>Pay at <a href=\"https://pay.example/{{number}}\" rel=\"noopener noreferrer\">our site</a></li></ul>");
     w.c.act("ar_invoices", &inv, "email", json!({"to":"pay@example.com"})).await;
     let sent = outbox.lock().unwrap().last().unwrap().clone();
     let html = sent.html.clone().expect("a page");
     // A customer's name goes in as words, never as markup.
-    assert!(html.contains("Hello <b>Smith &amp; &lt;Sons&gt;</b>,<br>please pay <u>10.00</u>") && !html.contains("<script") && !html.contains("style=\"color:red"), "{html}");
+    assert!(html.contains("Hello <b>Smith &amp; &lt;Sons&gt;</b>,<br>please pay <u>10.00</u>") && !html.contains("<script") && html.contains("<h2 style=\"color:red\">"), "{html}");
     assert!(html.contains("<a href=\"https://pay.example/INV-"), "{html}");
     assert!(sent.body.starts_with("Your bill\n\nHello Smith & <Sons>,\nplease pay 10.00 by ") && sent.body.contains("\n\n- Pay at our site (https://pay.example/INV-"), "{}", sent.body);
     // The preview is the page as it will arrive.
     let p = w.c.get(&format!("/api/email-templates/{t}/preview")).await;
-    assert!(p["page"].as_str().unwrap().contains("<h2>Your bill</h2>"), "{p}");
+    assert!(p["page"].as_str().unwrap().contains(">Your bill</h2>"), "{p}");
+    // And as a page of its own to frame in the app: the email's own styles show, nothing in it can run, and only the app can frame it.
+    let req = axum::http::Request::builder().uri(format!("/api/email-templates/{t}/preview.html?theme=dark")).header(axum::http::header::COOKIE, w.c.cookie.clone().unwrap()).header(axum::http::header::HOST, "erp.test").body(axum::body::Body::empty()).unwrap();
+    let res = tower::ServiceExt::oneshot(w.c.app.clone(), req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let policy = res.headers()["content-security-policy"].to_str().unwrap().to_string();
+    assert!(policy.contains("default-src 'none'") && policy.contains("sandbox") && policy.contains("frame-ancestors 'self'") && !policy.contains("script-src"), "{policy}");
+    assert_eq!(res.headers()["x-frame-options"], "SAMEORIGIN");
+    let page = String::from_utf8(axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap();
+    assert!(page.contains("color-scheme:dark") && page.contains("<h2 style=\"color:red\">Your bill</h2>") && page.contains("Smith &amp; &lt;Sons&gt;"), "{page}");
+    // Every other page still can't be framed at all.
+    let req = axum::http::Request::builder().uri("/api/me").header(axum::http::header::COOKIE, w.c.cookie.clone().unwrap()).header(axum::http::header::HOST, "erp.test").body(axum::body::Body::empty()).unwrap();
+    let res = tower::ServiceExt::oneshot(w.c.app.clone(), req).await.unwrap();
+    assert_eq!(res.headers()["x-frame-options"], "DENY");
+    assert!(res.headers()["content-security-policy"].to_str().unwrap().contains("frame-ancestors 'none'"));
     // Formatting over part of a variable splits it, and saving says so rather than sending a blank.
     let v = saved["version"].clone();
     let (code, e) = w.c.call("PUT", &format!("/api/r/email_templates/{t}"), Some(json!({"body":"<p>Hi {{cust<b>omer</b>}}</p>","version":v}))).await;

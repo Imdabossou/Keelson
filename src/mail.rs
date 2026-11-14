@@ -116,17 +116,61 @@ impl Body {
     }
 }
 
-/// Formatting someone wrote, kept to what an email can safely carry: paragraphs, headings, bold, italic, underline,
-/// lists, quotes and links. Anything else, scripts, styles and pictures included, goes, keeping its words.
-/// While a template is saved, a link can still be a {{variable}}; once filled in for sending, only web and mail links stay.
+/// The elements formatted wording can hold. The editor makes the first few; the rest can be written in its HTML view.
+pub const TAGS: &[&str] = &["p", "div", "span", "br", "hr", "strong", "b", "em", "i", "u", "s", "h1", "h2", "h3", "h4", "ul", "ol", "li", "a", "blockquote", "table", "thead", "tbody", "tfoot", "tr", "th", "td", "img"];
+
+/// What a style attribute may set: how text and boxes look, never anything that loads or moves things.
+pub const STYLES: &[&str] = &[
+    "color", "background-color", "font-family", "font-size", "font-weight", "font-style", "text-align", "text-decoration", "text-transform", "line-height", "letter-spacing", "white-space", "vertical-align",
+    "padding", "padding-top", "padding-right", "padding-bottom", "padding-left", "margin", "margin-top", "margin-right", "margin-bottom", "margin-left",
+    "border", "border-top", "border-right", "border-bottom", "border-left", "border-color", "border-style", "border-width", "border-radius", "border-collapse",
+    "width", "max-width", "min-width", "height", "display",
+];
+
+/// Formatting someone wrote, kept to what an email can safely carry: paragraphs, headings, text styles, lists, quotes,
+/// links, tables and pictures from the web, with styles limited to how things look. Scripts, forms, frames, stylesheets
+/// and anything that runs go, keeping their words. While a template is saved, a link or picture can still be a
+/// {{variable}}; once filled in for sending, links have to be web or mail addresses and pictures web addresses.
 pub fn clean(html: &str, sending: bool) -> String {
     use std::collections::{HashMap, HashSet};
-    let tags: HashSet<&str> = ["p", "div", "br", "strong", "b", "em", "i", "u", "h2", "h3", "ul", "ol", "li", "a", "blockquote"].into();
-    let attrs: HashMap<&str, HashSet<&str>> = [("a", ["href"].into())].into();
+    let cells: HashSet<&str> = ["colspan", "rowspan", "align", "valign", "width"].into();
+    let attrs: HashMap<&str, HashSet<&str>> = [
+        ("a", ["href", "title"].into()),
+        ("img", ["src", "alt", "width", "height"].into()),
+        ("table", ["width", "align", "cellpadding", "cellspacing", "border", "role"].into()),
+        ("td", cells.clone()),
+        ("th", cells),
+        ("p", ["align"].into()),
+        ("div", ["align"].into()),
+    ]
+    .into();
     let mut b = ammonia::Builder::default();
-    b.tags(tags).generic_attributes(HashSet::new()).tag_attributes(attrs).url_schemes(["http", "https", "mailto"].into()).link_rel(Some("noopener noreferrer"));
+    b.tags(TAGS.iter().copied().collect())
+        .generic_attributes(["style"].into())
+        .filter_style_properties(STYLES.iter().copied().collect())
+        .tag_attributes(attrs)
+        .url_schemes(["http", "https", "mailto"].into())
+        .link_rel(Some("noopener noreferrer"));
     b.url_relative(if sending { ammonia::UrlRelative::Deny } else { ammonia::UrlRelative::PassThrough });
-    b.clean(html).to_string()
+    let out = b.clean(html).to_string();
+    // A style can't fetch anything, whatever its property.
+    if out.contains("url(") || out.contains("expression(") { strip_style_fetches(&out) } else { out }
+}
+
+fn strip_style_fetches(html: &str) -> String {
+    let mut out = String::new();
+    let mut rest = html;
+    while let Some(i) = rest.find("style=\"") {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 7..];
+        let Some(end) = after.find('"') else { break };
+        let value = after[..end].replace("&quot;", "\"");
+        let kept: Vec<&str> = value.split(';').filter(|d| !d.contains("url(") && !d.contains("expression(")).collect();
+        out.push_str(&format!("style=\"{}\"", kept.join(";").replace('"', "&quot;")));
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn unescape(t: &str) -> String {
@@ -149,7 +193,15 @@ pub fn text_of_html(html: &str) -> String {
         let name: String = tag.trim_start_matches('/').chars().take_while(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
         match (name.as_str(), closing) {
             ("br", _) => out.push('\n'),
-            ("p" | "div" | "h2" | "h3" | "blockquote", _) => out.push_str("\n\n"),
+            ("p" | "div" | "h1" | "h2" | "h3" | "h4" | "blockquote" | "table", _) => out.push_str("\n\n"),
+            ("tr", true) => out.push('\n'),
+            ("td" | "th", true) => out.push_str("  "),
+            ("hr", _) => out.push_str("\n\n----\n\n"),
+            ("img", _) => {
+                if let Some(alt) = tag.split("alt=\"").nth(1).and_then(|a| a.split('"').next()).filter(|a| !a.is_empty()) {
+                    out.push_str(&unescape(alt));
+                }
+            }
             ("ul", false) => lists.push(None),
             ("ol", false) => lists.push(Some(0)),
             ("ul" | "ol", true) => {
@@ -301,9 +353,12 @@ mod tests {
 
     #[test]
     fn formatting_keeps_what_an_email_can_carry_and_nothing_that_could_do_harm() {
-        let dirty = "<h2 style=\"color:red\" onclick=\"x()\">Hi {{customer}}</h2><p class=\"k\">Pay <b>now</b> <span>please</span><script>alert(1)</script><img src=\"https://t.example/p.gif\"></p><a href=\"javascript:alert(1)\">bad</a> <a href=\"{{customer.website}}\">site</a>";
+        let dirty = "<h2 style=\"color:red;position:fixed\" onclick=\"x()\">Hi {{customer}}</h2><p class=\"k\">Pay <b>now</b> <font>please</font><script>alert(1)</script><img src=\"javascript:x\" onerror=\"y()\"></p><style>p{}</style><iframe src=\"https://x.example\"></iframe><form><input></form><a href=\"javascript:alert(1)\">bad</a> <a href=\"{{customer.website}}\">site</a>";
         let saved = clean(dirty, false);
-        assert_eq!(saved, "<h2>Hi {{customer}}</h2><p>Pay <b>now</b> please</p><a rel=\"noopener noreferrer\">bad</a> <a href=\"{{customer.website}}\" rel=\"noopener noreferrer\">site</a>");
+        assert_eq!(saved, "<h2 style=\"color:red\">Hi {{customer}}</h2><p>Pay <b>now</b> please<img></p><a rel=\"noopener noreferrer\">bad</a> <a href=\"{{customer.website}}\" rel=\"noopener noreferrer\">site</a>");
+        // Tables, pictures from the web and styles that set how things look are kept; a style can't fetch anything.
+        let table = clean("<table width=\"100%\" cellpadding=\"4\"><tr><td align=\"right\" style=\"background-color:#eee;background-image:url(https://t.example/x.gif)\">1</td></tr></table><img src=\"https://acme.example/logo.png\" alt=\"Acme\" width=\"120\"><p style=\"border-left:url(https://t.example/y)\">z</p>", true);
+        assert_eq!(table, "<table width=\"100%\" cellpadding=\"4\"><tbody><tr><td align=\"right\" style=\"background-color:#eee\">1</td></tr></tbody></table><img src=\"https://acme.example/logo.png\" alt=\"Acme\" width=\"120\"><p style=\"\">z</p>");
         // Once filled in, a link has to be a real web or mail address.
         let sent = clean("<a href=\"Acme Ltd\">site</a> <a href=\"https://acme.example/?a=1&amp;b=2\">acme</a> <a href=\"mailto:pay@acme.example\">pay@acme.example</a>", true);
         assert_eq!(sent, "<a rel=\"noopener noreferrer\">site</a> <a href=\"https://acme.example/?a=1&amp;b=2\" rel=\"noopener noreferrer\">acme</a> <a href=\"mailto:pay@acme.example\" rel=\"noopener noreferrer\">pay@acme.example</a>");
