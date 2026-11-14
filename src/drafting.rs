@@ -58,7 +58,9 @@ pub fn candidates<'a>(sets: &'a [Offered], question: &str) -> Vec<&'a Offered> {
             columns: tokens(&set.columns.iter().map(|c| c.1.as_str()).collect::<Vec<_>>().join(" ")),
         })
         .collect();
-    let q = tokens(question);
+    // Words for the kind of answer wanted, not the data: "a report of sales numbers" is about sales, and would
+    // otherwise favour daily site reports and every set with a Number column.
+    let q: Vec<String> = tokens(question).into_iter().filter(|w| !matches!(w.as_str(), "report" | "number" | "figur")).collect();
     let mut score: std::collections::HashMap<&str, f64> = std::collections::HashMap::new();
     for (s, w) in rank(&worded, |w| &w.name, &q) {
         *score.entry(w.set.key).or_default() += 3.0 * s;
