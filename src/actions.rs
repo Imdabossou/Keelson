@@ -598,6 +598,7 @@ pub async fn dispatch_collection(c: &mut PgConnection, ctx: &Ctx, res: &str, act
         }
         ("ar_payments", "auto_apply") => crate::treasury::auto_apply(c, ctx, "ar", p_date(p, "date")?).await,
         ("ap_payments", "auto_apply") => crate::treasury::auto_apply(c, ctx, "ap", p_date(p, "date")?).await,
+        ("tax_returns", "leave_cash_accounting") => subledger::leave_cash_accounting(c, ctx, p_date(p, "date")?).await,
         ("contracts", "run_due") => Box::pin(crate::contracts::run_due(c, ctx, p_date(p, "through")?, None)).await,
         ("deferrals", "recognize") => crate::processes::recognize(c, ctx, p_date(p, "through")?).await,
         ("commission_entries", "settle") => crate::processes::settle_commissions(c, ctx, p_date(p, "through")?, p_uuid(p, "bank_account_id")?, p_date(p, "date")?).await,

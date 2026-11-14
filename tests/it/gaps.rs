@@ -1103,3 +1103,49 @@ async fn tax_a_contractor_holds_back_from_us_settles_the_invoice_and_is_kept_to_
     w.c.act("ap_bills", &bill, "release", json!({})).await;
     assert_ne!(w.c.act_raw("ap_bills", &bill, "cis_suffered", json!({"amount":"5","date":today})).await.0, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn leaving_cash_accounting_makes_waiting_vat_due_and_long_credit_never_waits() {
+    let st = state().await;
+    let (mut w, std) = cash_world(&st).await;
+    // 100 + 20, 60 paid in April: 10 due then, 10 still waiting.
+    let a = w.c.make("ar_invoices", json!({"party_id":w.customer,"date":"2026-03-10","lines":[{"description":"Work","qty":"1","unit_price":"100","tax_code_id":std}]})).await;
+    w.c.act("ar_invoices", &a, "release", json!({})).await;
+    let pay = w.c.make("ar_payments", json!({"party_id":w.customer,"bank_account_id":w.bank,"date":"2026-04-05","amount":"60","lines":[{"invoice_id":a,"amount":"60","discount":0}]})).await;
+    w.c.act("ar_payments", &pay, "release", json!({})).await;
+    // A bill of 200 + 40, unpaid.
+    let b = w.c.make("ap_bills", json!({"party_id":w.vendor,"date":"2026-03-12","lines":[{"description":"Fees","qty":"1","unit_price":"200","tax_code_id":std}]})).await;
+    w.c.act("ap_bills", &b, "release", json!({})).await;
+    // Not due in full within six months: normal accounting, so its 10 is due in March (Notice 731, 2.7).
+    let long = w.c.make("ar_invoices", json!({"party_id":w.customer,"date":"2026-03-15","due_date":"2026-12-31","lines":[{"description":"Long","qty":"1","unit_price":"50","tax_code_id":std}]})).await;
+    w.c.act("ar_invoices", &long, "release", json!({})).await;
+    assert_eq!(gl(&mut w.c, "2100").await, d("-20"), "10 from the April payment, 10 from the long invoice");
+    assert_eq!(gl(&mut w.c, "2105").await, d("-10"));
+    assert_eq!(gl(&mut w.c, "1305").await, d("40"));
+    let mar = vat_return(&mut w, "2026-03-01", "2026-03-31").await;
+    assert_eq!((num(&mar["box1"]), num(&mar["box6"])), (d("10"), d("50")), "{mar}");
+
+    // Switching the setting would strand what is waiting, so it is refused.
+    assert_eq!(w.c.call("POST", "/api/admin/company", Some(json!({"vat_scheme":"invoice"}))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    let left = w.c.post("/api/r/tax_returns/actions/leave_cash_accounting", json!({"date":"2026-06-30"})).await;
+    assert!(left.to_string().contains("2 documents"), "{left}");
+    assert_eq!(gl(&mut w.c, "2105").await, d("0"));
+    assert_eq!(gl(&mut w.c, "1305").await, d("0"));
+    assert_eq!(gl(&mut w.c, "2100").await, d("-30"));
+    assert_eq!(gl(&mut w.c, "1300").await, d("40"));
+    assert_books_balance(&mut w.c).await;
+    // April had 50 of the sale; the other 50 and all the bill come in June.
+    let jun = vat_return(&mut w, "2026-04-01", "2026-06-30").await;
+    assert_eq!((num(&jun["box1"]), num(&jun["box4"]), num(&jun["box6"]), num(&jun["box7"])), (d("20"), d("40"), d("100"), d("200")), "{jun}");
+    // Paid afterwards: the VAT has already been accounted for, so nothing moves.
+    let rest = w.c.make("ar_payments", json!({"party_id":w.customer,"bank_account_id":w.bank,"date":"2026-07-10","amount":"60","lines":[{"invoice_id":a,"amount":"60","discount":0}]})).await;
+    w.c.act("ar_payments", &rest, "release", json!({})).await;
+    assert_eq!(gl(&mut w.c, "2100").await, d("-30"));
+    assert_eq!(gl(&mut w.c, "2105").await, d("0"));
+    assert_books_balance(&mut w.c).await;
+    // Now on invoice accounting, and leaving twice is refused.
+    let c2 = w.c.make("ar_invoices", json!({"party_id":w.customer,"date":"2026-07-11","lines":[{"description":"X","qty":"1","unit_price":"10","tax_code_id":std}]})).await;
+    w.c.act("ar_invoices", &c2, "release", json!({})).await;
+    assert_eq!(gl(&mut w.c, "2100").await, d("-32"));
+    assert_eq!(w.c.call("POST", "/api/r/tax_returns/actions/leave_cash_accounting", Some(json!({"date":"2026-07-31"}))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+}
