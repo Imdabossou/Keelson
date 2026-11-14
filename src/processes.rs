@@ -384,6 +384,20 @@ pub async fn recalc_budget(c: &mut PgConnection, id: Uuid) -> Result<()> {
     let have: Vec<(NaiveDate, Decimal)> = sqlx::query_as("select month_start, amount from budget_months where budget_id = $1 order by month_start").bind(id).fetch_all(&mut *c).await?;
     let amounts: Vec<Decimal> = if b.get::<String, _>("spread") == "by_month" && !have.is_empty() {
         if have.iter().all(|(d, _)| months.contains(d)) {
+            // Every month stays: one taken off comes back at nothing, so the year is always twelve months.
+            for (i, month) in months.iter().enumerate().filter(|(_, m)| !have.iter().any(|(d, _)| d == *m)) {
+                sqlx::query("insert into budget_months (budget_id, line_no, month_start, month_label, amount) values ($1,$2,$3,$4,0)")
+                    .bind(id)
+                    .bind(i as i32 + 1)
+                    .bind(month)
+                    .bind(month.format("%B %Y").to_string())
+                    .execute(&mut *c)
+                    .await?;
+            }
+            sqlx::query("update budget_months m set line_no = n.no from (select id, row_number() over (order by month_start)::int as no from budget_months where budget_id = $1) n where m.id = n.id")
+                .bind(id)
+                .execute(&mut *c)
+                .await?;
             sqlx::query("update budgets set amount = (select coalesce(sum(amount), 0) from budget_months where budget_id = $1) where id = $1").bind(id).execute(&mut *c).await?;
             return Ok(());
         }

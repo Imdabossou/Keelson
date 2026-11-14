@@ -660,12 +660,13 @@ pub struct EmployerSettings {
     pub levy_payer: Option<bool>,
     pub cis_against_paye: Option<bool>,
     pub levy_allowance: Option<Decimal>,
+    pub corporation_tax_ref: Option<String>,
 }
 
 pub async fn get_settings(ctx: Ctx, axum::extract::State(st): axum::extract::State<crate::AppState>) -> Result<axum::Json<serde_json::Value>> {
     ctx.need("payroll.read")?;
     let mut tx = ctx.begin(&st).await?;
-    let v: serde_json::Value = sqlx::query_scalar("select jsonb_build_object('levy_payer', levy_payer, 'cis_against_paye', cis_against_paye, 'levy_allowance', levy_allowance, 'rti_sender_id', rti_sender_id, 'rti_password_set', rti_password_enc is not null, 'paye_reference', paye_reference, 'accounts_office_ref', accounts_office_ref, 'small_employer', small_employer, 'employment_allowance', employment_allowance) from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
+    let v: serde_json::Value = sqlx::query_scalar("select jsonb_build_object('levy_payer', levy_payer, 'cis_against_paye', cis_against_paye, 'levy_allowance', levy_allowance, 'rti_sender_id', rti_sender_id, 'rti_password_set', rti_password_enc is not null, 'paye_reference', paye_reference, 'accounts_office_ref', accounts_office_ref, 'small_employer', small_employer, 'employment_allowance', employment_allowance, 'corporation_tax_ref', corporation_tax_ref) from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
     tx.commit().await?;
     Ok(axum::Json(v))
 }
@@ -690,8 +691,19 @@ pub async fn put_settings(ctx: Ctx, axum::extract::State(st): axum::extract::Sta
     if let Some(levy) = b.levy_payer {
         sqlx::query("update tenants set levy_payer = $2 where id = $1").bind(ctx.tenant_id).bind(levy).execute(&mut *tx).await?;
     }
+    if let Some(utr) = b.corporation_tax_ref {
+        let utr: String = utr.chars().filter(|c| !c.is_whitespace()).collect();
+        if !utr.is_empty() && !crate::rti::valid_utr(&utr) {
+            return rule("That is not a Corporation Tax reference: it is the ten digit Unique Taxpayer Reference on the company's tax letters.");
+        }
+        sqlx::query("update tenants set corporation_tax_ref = nullif($2, '') where id = $1").bind(ctx.tenant_id).bind(utr).execute(&mut *tx).await?;
+    }
     if let Some(cis) = b.cis_against_paye {
         sqlx::query("update tenants set cis_against_paye = $2 where id = $1").bind(ctx.tenant_id).bind(cis).execute(&mut *tx).await?;
+    }
+    let (cis, utr): (bool, Option<String>) = sqlx::query_as("select cis_against_paye, corporation_tax_ref from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
+    if cis && utr.is_none() {
+        return rule("HMRC only accepts CIS tax set against PAYE with the company's Corporation Tax reference, so enter that too.");
     }
     if let Some(sender) = b.rti_sender_id {
         sqlx::query("update tenants set rti_sender_id = nullif(trim($2), '') where id = $1").bind(ctx.tenant_id).bind(sender).execute(&mut *tx).await?;

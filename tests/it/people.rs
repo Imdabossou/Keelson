@@ -398,3 +398,43 @@ async fn working_time_and_holiday_stay_within_their_company() {
     let list = b.c.get("/api/r/holiday_requests").await;
     assert_eq!(list["rows"].as_array().unwrap().len(), 0);
 }
+
+#[tokio::test]
+async fn cash_flow_names_net_pay_and_keeps_one_other_row() {
+    let st = state().await;
+    let mut w = payroll(&st).await;
+    let e = hourly(&mut w, "CF", json!({"timesheets_from":"2026-04-01"})).await;
+    let (p, _) = project(&mut w, "CF").await;
+    // Ten hours at 10, on NT and category X: 100 gross and 100 net, under every threshold.
+    time(&mut w, &e, &p, "2026-04-10", "10", false).await;
+    let r = run(&mut w, 1, "2026-04-30").await;
+    assert_eq!(num(&line(&mut w, &r, &e).await["gross"]), d("100"));
+    w.c.act("pay_runs", &r, "release", json!({})).await;
+    assert_eq!(num(&w.c.read("pay_runs", &r).await["net"]), d("100"));
+    w.c.act("pay_runs", &r, "pay", json!({})).await;
+    // 500 in from the owner, and 100 moved to a second bank and back out of the first.
+    let capital = w.c.lookup_id("accounts", "3000").await;
+    let cash = w.c.make("cash_txns", json!({"bank_account_id":w.bank,"date":"2026-04-15","direction":"in","amount":"500","account_id":capital})).await;
+    w.c.act("cash_txns", &cash, "release", json!({})).await;
+    let second_gl = w.c.lookup_id("accounts", "1010").await;
+    let second = w.c.make("bank_accounts", json!({"code":"B2","name":"Savings","account_id":second_gl})).await;
+    let t = w.c.make("bank_transfers", json!({"from_bank_account_id":w.bank,"to_bank_account_id":second,"date":"2026-04-20","amount":"100"})).await;
+    w.c.act("bank_transfers", &t, "release", json!({})).await;
+
+    let rows = w.c.report("cash_flow", "from=2026-04-01&to=2026-04-30").await;
+    let got: Vec<(String, Option<rust_decimal::Decimal>, Option<rust_decimal::Decimal>, rust_decimal::Decimal)> = rows
+        .iter()
+        .map(|x| {
+            let opt = |v: &Value| (!v.is_null()).then(|| num(v));
+            (x["name"].as_str().unwrap().to_string(), opt(&x["inflow"]), opt(&x["outflow"]), num(&x["net"]))
+        })
+        .collect();
+    // Opening 0; transfers 100 in and 100 out across the two banks; 500 in; 100 net pay out; closing 400.
+    let named: Vec<&str> = got.iter().map(|g| g.0.as_str()).collect();
+    assert_eq!(named, ["Opening cash", "Transfers between accounts", "Cash transactions", "Net pay", "Closing cash"], "{rows:?}");
+    assert_eq!((got[1].1, got[1].2, got[1].3), (Some(d("100")), Some(d("100")), d("0")));
+    assert_eq!(got[2].3, d("500"));
+    assert_eq!((got[3].1, got[3].2, got[3].3), (Some(d("0")), Some(d("100")), d("-100")));
+    assert_eq!((got[0].3, got[4].3), (d("0"), d("400")));
+    assert_books_balance(&mut w.c).await;
+}

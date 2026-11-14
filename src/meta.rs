@@ -99,6 +99,8 @@ fn status(o: &[&'static str]) -> Field {
 pub struct Action {
     pub name: &'static str,
     pub label: &'static str,
+    /// The statuses a record's action shows in. On a collection action, company settings it shows under, as
+    /// "setting:value"; the server still decides.
     pub when: Vec<&'static str>,
     pub perm: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -133,6 +135,9 @@ pub struct Lines {
     pub fields: Vec<Field>,
     /// Lines come from the source document: they can be edited or removed, but not added.
     pub fixed: bool,
+    /// Every line has to stay, like a budget's twelve months: none can be removed either.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub whole: bool,
     /// Only shown while a field on the record has this value.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub show_when: Option<(&'static str, &'static str)>,
@@ -258,6 +263,7 @@ fn invoice_lines_meta(ar: bool) -> Lines {
         show_when: None,
         title: "Lines",
         fixed: false,
+        whole: false,
         fields: vec![
             item,
             text("description", "Description"),
@@ -407,6 +413,7 @@ fn payment(side: &'static str) -> Res {
             show_when: None,
             title: "Apply to",
             fixed: false,
+            whole: false,
             fields: vec![
                 rf("invoice_id", if ar { "Invoice" } else { "Bill" }, if ar { "ar_invoices" } else { "ap_bills" }).req().fill(&[("amount", "open_balance")]),
                 money("amount", "Amount").req(),
@@ -468,7 +475,7 @@ fn order_lines(ar: bool) -> Lines {
     }
     fields.push(date("due_date", if ar { "Wanted by" } else { "Expected" }));
     fields.push(if ar { qty("shipped_qty", "Shipped").ro() } else { qty("received_qty", "Received").ro() });
-    Lines { table: if ar { "sales_order_lines" } else { "purchase_order_lines" }, fk: "order_id", show_when: None, title: "Lines", fixed: false, fields }
+    Lines { table: if ar { "sales_order_lines" } else { "purchase_order_lines" }, fk: "order_id", show_when: None, title: "Lines", fixed: false, whole: false, fields }
 }
 
 // Built one module at a time, so the definitions read in menu order.
@@ -495,6 +502,7 @@ fn all() -> Vec<Res> {
             show_when: None,
             title: "Lines",
             fixed: false,
+            whole: false,
             fields: vec![
                 rf("account_id", "Account", "accounts").req(),
                 text("description", "Description"),
@@ -574,6 +582,7 @@ fn all() -> Vec<Res> {
             show_when: Some(("spread", "by_month")),
             title: "Each month, adding up to the year",
             fixed: true,
+            whole: true,
             fields: vec![text("month_label", "Month").ro(), money("amount", "Amount").req()],
         }),
         recalc: Some("bud"),
@@ -623,6 +632,7 @@ fn all() -> Vec<Res> {
             show_when: None,
             title: "Components, for tax made of several parts",
             fixed: false,
+            whole: false,
             fields: vec![
                 text("name", "Name").req(),
                 dec("rate", "Rate %").req(),
@@ -686,7 +696,7 @@ fn all() -> Vec<Res> {
             act("finalise", "Finalise", &["draft"], "gl.post").confirm("Lock this return? Its figures can no longer change."),
             act("file", "File with HMRC", &["final"], "gl.post").primary().confirm("Send this return to HMRC? This is a legal declaration and cannot be undone."),
         ],
-        collection_actions: vec![act("leave_cash_accounting", "Leave cash accounting", &[], "gl.post")
+        collection_actions: vec![act("leave_cash_accounting", "Leave cash accounting", &["vat_scheme:cash"], "gl.post")
             .confirm("Leave VAT cash accounting? VAT still waiting on unpaid invoices and bills becomes due on the date you give, and the company moves to invoice accounting.")
             .params(vec![date("date", "VAT still waiting falls due on").req().def("today")])],
         ..base("tax_returns", "Tax returns", "Tax return", "gl", "tax_returns", "number", "to_date desc")
@@ -700,6 +710,7 @@ fn all() -> Vec<Res> {
             show_when: None,
             title: "Tax rules",
             fixed: false,
+            whole: false,
             fields: vec![text("category", "Item category, blank for all"), rf("tax_code_id", "Tax code", "tax_codes").req()],
         }),
         ..base("tax_zones", "Tax zones", "Tax zone", "gl", "tax_zones", "code || ' ' || name", "code")
@@ -753,6 +764,7 @@ fn all() -> Vec<Res> {
             show_when: None,
             title: "What goes in one",
             fixed: false,
+            whole: false,
             fields: vec![
                 en("kind", "Kind", &["material", "labour", "outside"]).def("material"),
                 rf("item_id", "Material", "items").fill(&[("description", "name"), ("unit_cost", "last_cost")]),
@@ -785,6 +797,7 @@ fn all() -> Vec<Res> {
             show_when: None,
             title: "Choices",
             fixed: false,
+            whole: false,
             fields: vec![
                 text("feature", "Feature").req(),
                 text("choice", "Choice").req(),
@@ -877,6 +890,7 @@ fn all() -> Vec<Res> {
             show_when: None,
             title: "What is wanted",
             fixed: false,
+            whole: false,
             fields: vec![rf("item_id", "Item", "items").req().fill(&[("description", "name")]), text("description", "Description"), qty("qty", "Quantity").req().def("1")],
         }),
         actions: vec![
@@ -909,6 +923,7 @@ fn all() -> Vec<Res> {
             show_when: None,
             title: "Their prices",
             fixed: false,
+            whole: false,
             fields: vec![rf("item_id", "Item", "items").req(), text("description", "Description"), qty("qty", "Quantity").req(), dec("unit_price", "Unit price"), int("lead_days", "Lead time, days")],
         }),
         actions: vec![
@@ -1080,6 +1095,7 @@ fn all() -> Vec<Res> {
             show_when: None,
             title: "Charges",
             fixed: false,
+            whole: false,
             fields: vec![
                 rf("item_id", "Item", "items").req().fill(&[("description", "name"), ("unit_price", "sale_price"), ("tax_code_id", "tax_code_id")]),
                 text("description", "Description"),
@@ -1183,6 +1199,7 @@ fn all() -> Vec<Res> {
             show_when: None,
             title: "Receipts",
             fixed: false,
+            whole: false,
             fields: vec![
                 date("spent_on", "Spent on"),
                 rf("account_id", "Expense type", "accounts").req(),
@@ -1345,6 +1362,7 @@ fn all() -> Vec<Res> {
             show_when: None,
             title: "Bills to pay",
             fixed: true,
+            whole: false,
             fields: vec![rf("party_id", "Vendor", "vendors").ro(), rf("invoice_id", "Bill", "ap_bills").ro(), money("amount", "Pay").req(), money("discount", "Discount taken").ro()],
         }),
         actions: vec![
@@ -1373,6 +1391,7 @@ fn all() -> Vec<Res> {
             show_when: None,
             title: "What the statement lists as unpaid. Enter credits as minus amounts",
             fixed: false,
+            whole: false,
             fields: vec![text("reference", "Their invoice number").req(), date("date", "Date"), money("amount", "Amount they say is owed").req()],
         }),
         ..base("vendor_statements", "Vendor statements", "Vendor statement", "ap", "vendor_statements", "date::text", "date desc, created_at desc")
@@ -1497,6 +1516,7 @@ fn all() -> Vec<Res> {
             show_when: None,
             title: "Where it goes",
             fixed: false,
+            whole: false,
             fields: vec![rf("target_account_id", "To account", "accounts").req(), rf("cost_center_id", "Cost centre", "cost_centers"), rf("project_id", "Project", "projects"), dec("percent", "Share %").req()],
         }),
         actions: vec![act("run", "Run allocation", &[], "gl.post").primary().confirm("Post this allocation? It moves the period's balance by these shares.").params(vec![date("from", "From").req(), date("to", "To").req().def("today")])],
@@ -1544,6 +1564,7 @@ fn all() -> Vec<Res> {
             show_when: None,
             title: "Columns",
             fixed: false,
+            whole: false,
             fields: vec![text("field", "Our field").req(), text("source_column", "Their column"), text("constant", "Or always this value")],
         }),
         actions: vec![act("run", "Import a file", &[], "admin.write").primary().params(vec![long("csv", "Paste the CSV file").req()])],
@@ -1596,6 +1617,7 @@ fn all() -> Vec<Res> {
             show_when: None,
             title: "Stages, first one first",
             fixed: false,
+            whole: false,
             fields: vec![text("name", "Stage").req()],
         }),
         ..base("workflows", "Workflows", "Workflow", "admin", "workflows", "name", "name")
@@ -1684,6 +1706,7 @@ fn all() -> Vec<Res> {
             show_when: None,
             title: "Prices, per base unit",
             fixed: false,
+            whole: false,
             fields: vec![rf("item_id", "Item", "items").req(), qty("min_qty", "From quantity").def("0"), dec("price", "Price").req()],
         }),
         ..base("price_lists", "Price lists", "Price list", "sales", "price_lists", "code || ' ' || name", "code")
@@ -1752,6 +1775,7 @@ fn all() -> Vec<Res> {
             show_when: Some(("type", "kit")),
             title: "Kit contents",
             fixed: false,
+            whole: false,
             fields: vec![rf("component_id", "Part", "items").req(), qty("qty", "Quantity in each kit").req()],
         });
         i.actions = vec![act("set_standard_cost", "Set standard cost", &[], "inventory.post").params(vec![money("cost", "New standard cost").req(), date("date", "Effective").req().def("today")]), act("make_variants", "Make variants", &[], "inventory.write").params(vec![text("options", "Options: Red, Blue; S, M, L").req()])];
@@ -1799,6 +1823,7 @@ fn all() -> Vec<Res> {
             show_when: None,
             title: "Count sheet",
             fixed: false,
+            whole: false,
             fields: vec![
                 rf("item_id", "Item", "items").req(),
                 text("bin", "Bin"),
@@ -1835,6 +1860,7 @@ fn all() -> Vec<Res> {
             show_when: None,
             title: "Lines",
             fixed: false,
+            whole: false,
             fields: vec![
                 rf("item_id", "Item", "items").req(),
                 qty("qty", "Quantity").req(),
@@ -1869,6 +1895,7 @@ fn all() -> Vec<Res> {
             show_when: None,
             title: "The new list of components",
             fixed: false,
+            whole: false,
             fields: vec![rf("item_id", "Component", "items").req(), qty("qty", "Quantity").req(), text("uom", "Unit")],
         }),
         actions: vec![
@@ -1937,6 +1964,7 @@ fn all() -> Vec<Res> {
             show_when: None,
             title: "Lines",
             fixed: false,
+            whole: false,
             fields: vec![
                 rf("item_id", "Item", "items").req().fill(&[("unit_cost", "last_cost")]),
                 qty("qty", "Quantity").req(),
@@ -2000,6 +2028,7 @@ fn all() -> Vec<Res> {
             show_when: None,
             title: "Lines",
             fixed: false,
+            whole: false,
             fields: vec![
                 rf("item_id", "Item", "items").req().fill(&[("unit_price", "sale_price"), ("tax_code_id", "tax_code_id")]),
                 qty("qty", "Quantity").req().def("1"),
@@ -2036,6 +2065,7 @@ fn all() -> Vec<Res> {
             show_when: None,
             title: "Lines",
             fixed: false,
+            whole: false,
             fields: vec![
                 rf("item_id", "Item", "items").req().fill(&[("unit_price", "last_cost"), ("tax_code_id", "tax_code_id")]),
                 qty("qty", "Quantity").req().def("1"),
@@ -2165,6 +2195,7 @@ fn all() -> Vec<Res> {
             show_when: None,
             title: "Lines",
             fixed: true,
+            whole: false,
             fields: vec![rf("item_id", "Item", "items").ro(), qty("qty", "Quantity").req(), text("lots", "Lots or serials"), text("bin", "Bin"), money("value", "Cost").ro(), qty("packed_qty", "Packed").ro()],
         }),
         links: vec![Link { label: "Pick list", path: "/api/pdf/shipments/{id}", when: vec!["draft"] }, Link { label: "Delivery note", path: "/api/pdf/shipments/{id}", when: vec!["released"] }, Link { label: "EDI file", path: "/api/edi/outbound/shipment/{id}", when: vec!["released"] }],
@@ -2337,6 +2368,7 @@ fn all() -> Vec<Res> {
             show_when: None,
             title: "Lines",
             fixed: true,
+            whole: false,
             fields: vec![rf("item_id", "Item", "items").ro(), qty("qty", "Quantity").req(), text("lots", "Lots or serials"), text("bin", "Bin"), date("expires_on", "Expires"), money("value", "Value").ro(), qty("billed_qty", "Billed").ro(), money("billed_value", "Billed value").ro()],
         }),
         actions: vec![act("release", "Release", &["draft"], "inventory.post").primary()],
@@ -2364,6 +2396,7 @@ fn all() -> Vec<Res> {
             show_when: None,
             title: "What is needed",
             fixed: false,
+            whole: false,
             fields: vec![
                 rf("item_id", "Item", "items").req().fill(&[("description", "name"), ("unit_price", "last_cost")]),
                 text("description", "Description"),
@@ -2410,6 +2443,7 @@ fn all() -> Vec<Res> {
                 show_when: None,
                 title: "What was agreed",
                 fixed: false,
+                whole: false,
                 fields: vec![
                     rf("item_id", "Item", "items").req().fill(if ar { &[("unit_price", "sale_price")] } else { &[("unit_price", "last_cost")] }),
                     qty("qty", "Agreed quantity").req(),
@@ -2499,7 +2533,7 @@ fn all() -> Vec<Res> {
             rf("reverses_id", "Reverses", "ledger_adjustments").ro(),
             status(&["draft", "posted", "reversed"]),
         ],
-        lines: Some(Lines { table: "ledger_adjustment_lines", fk: "adjustment_id", show_when: None, title: "Lines", fixed: false, fields: vec![rf("account_id", "Account", "accounts").req(), text("description", "Description"), money("debit", "Debit").def("0"), money("credit", "Credit").def("0")] }),
+        lines: Some(Lines { table: "ledger_adjustment_lines", fk: "adjustment_id", show_when: None, title: "Lines", fixed: false, whole: false, fields: vec![rf("account_id", "Account", "accounts").req(), text("description", "Description"), money("debit", "Debit").def("0"), money("credit", "Credit").def("0")] }),
         actions: vec![
             act("post", "Post to this ledger", &["draft"], "gl.post").primary(),
             act("reverse", "Reverse", &["posted"], "gl.post").confirm("Add a mirror image of this to the ledger?").params(vec![date("date", "Date").req().def("today")]),
@@ -2540,7 +2574,7 @@ fn all() -> Vec<Res> {
             rf("required_skill_id", "Needs", "skills").ls(),
             long("description", "What the job is"),
         ],
-        lines: Some(Lines { table: "service_template_lines", fk: "template_id", show_when: None, title: "Parts and labour", fixed: false, fields: vec![rf("item_id", "Item", "items").req(), qty("qty", "Quantity").def("1")] }),
+        lines: Some(Lines { table: "service_template_lines", fk: "template_id", show_when: None, title: "Parts and labour", fixed: false, whole: false, fields: vec![rf("item_id", "Item", "items").req(), qty("qty", "Quantity").def("1")] }),
         actions: vec![act("create_order", "New service order from this", &[], "service.post").primary().params(vec![rf("party_id", "Customer", "customers").req(), rf("equipment_id", "Equipment", "equipment"), rf("warehouse_id", "Parts from", "warehouses"), date("date", "Date").req().def("today")])],
         ..base("service_templates", "Service templates", "Service template", "service", "service_templates", "code || ' ' || name", "code")
     });
@@ -2768,7 +2802,7 @@ fn all() -> Vec<Res> {
             int("priority", "Order, lowest first").def("100").ls(),
             boolean("active", "Active").def("true").ls(),
         ],
-        lines: Some(Lines { table: "assignment_rule_people", fk: "rule_id", show_when: None, title: "Goes to, taking turns", fixed: false, fields: vec![rf("employee_id", "Person", "employees").req()] }),
+        lines: Some(Lines { table: "assignment_rule_people", fk: "rule_id", show_when: None, title: "Goes to, taking turns", fixed: false, whole: false, fields: vec![rf("employee_id", "Person", "employees").req()] }),
         ..base("assignment_rules", "Assignment rules", "Assignment rule", "crm", "assignment_rules", "resource", "resource, priority")
     });
     v.push(Res {
@@ -2921,6 +2955,7 @@ fn all() -> Vec<Res> {
             show_when: None,
             title: "Who it reached",
             fixed: false,
+            whole: false,
             fields: vec![rf("lead_id", "Lead", "leads"), rf("contact_id", "Contact", "contacts"), boolean("responded", "Responded"), f("emailed_at", "Emailed", "date").ro()],
         }),
         ..base("campaigns", "Campaigns", "Campaign", "crm", "campaigns", "code || ' ' || name", "start_date desc nulls last, code")
@@ -3006,6 +3041,7 @@ fn all() -> Vec<Res> {
             show_when: None,
             title: "Components",
             fixed: false,
+            whole: false,
             fields: vec![rf("item_id", "Component", "items").req(), qty("qty", "Quantity").req(), text("uom", "Unit")],
         }),
         ..base("boms", "Bills of material", "Bill of material", "manufacturing", "boms", "code", "code")
@@ -3043,6 +3079,7 @@ fn all() -> Vec<Res> {
             show_when: None,
             title: "Operations",
             fixed: true,
+            whole: false,
             fields: vec![
                 rf("work_center_id", "Work center", "work_centers").ro(),
                 text("description", "Operation").ro(),
@@ -3149,6 +3186,7 @@ fn all() -> Vec<Res> {
             show_when: None,
             title: "Employees",
             fixed: true,
+            whole: false,
             fields: vec![
                 rf("employee_id", "Employee", "payroll_employees").ro(),
                 f("hours", "Hours, on top of timesheets", "qty"),
@@ -3279,6 +3317,7 @@ fn all() -> Vec<Res> {
             show_when: None,
             title: "Yearly bands",
             fixed: false,
+            whole: false,
             fields: vec![money("from_annual", "From").def("0"), money("to_annual", "To, blank for no limit"), dec("rate", "Rate %").req()],
         }),
         ..base("payroll_rates", "Taxes and deductions", "Tax or deduction", "payroll", "payroll_rates", "code", "code")
@@ -3360,6 +3399,7 @@ fn all() -> Vec<Res> {
             show_when: None,
             title: "Parts and labour",
             fixed: false,
+            whole: false,
             fields: vec![
                 rf("item_id", "Item", "items").req().fill(&[("description", "name"), ("unit_price", "sale_price"), ("tax_code_id", "tax_code_id")]),
                 text("description", "Description"),
@@ -3698,9 +3738,9 @@ pub static REPORTS: LazyLock<Vec<Report>> = LazyLock::new(|| {
         rep("schedule_plan", "Production schedule", "manufacturing", vec![]),
         rep("stock_at_subcontractors", "Stock at subcontractors", "inventory", vec![]),
         rep("payslips", "Payslips", "payroll", vec![rf("run_id", "Pay run", "pay_runs").req()]),
-        rep("payroll_summary", "Payroll year to date", "payroll", vec![date("tax_year_start", "Tax year starts").req()]),
-        rep("p32", "Payments due to HMRC (P32)", "payroll", vec![date("tax_year_start", "Tax year starts").req()]),
-        rep("p60", "End of year figures (P60)", "payroll", vec![date("tax_year_start", "Tax year starts").req()]),
+        rep("payroll_summary", "Payroll year to date", "payroll", vec![date("tax_year_start", "Tax year starts").req().def("tax_year_now")]),
+        rep("p32", "Payments due to HMRC (P32)", "payroll", vec![date("tax_year_start", "Tax year starts").req().def("tax_year_now")]),
+        rep("p60", "End of year figures (P60)", "payroll", vec![date("tax_year_start", "Tax year starts").req().def("tax_year_last")]),
         rep("pension_assessment", "Pension auto-enrolment", "payroll", vec![date("as_of", "As of").req().def("today")]),
         rep("service_schedule", "Technician schedule", "service", vec![date("from", "From").req().def("today"), date("to", "To").req()]),
         rep("asset_register", "Asset register", "assets", vec![]),

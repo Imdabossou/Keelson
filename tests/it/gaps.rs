@@ -1084,12 +1084,25 @@ async fn tax_a_contractor_holds_back_from_us_settles_the_invoice_and_is_kept_to_
     let tax_month = ((today.year() - year) * 12 + today.month() as i32 - 4 + if today.day() >= 6 { 1 } else { 0 }) as usize;
     let p32 = w.c.report("p32", &format!("tax_year_start={year}-04-06")).await;
     assert_eq!(num(&p32[tax_month - 1]["cis"]), d("0"), "not unless the company claims it this way");
-    w.c.call("PUT", "/api/payroll/settings", Some(json!({"paye_reference":"123/AB456","accounts_office_ref":"123PA00123456","cis_against_paye":true}))).await;
+    // HMRC takes the claim only with the company's Corporation Tax reference, checked as HMRC checks it.
+    let (s, _) = w.c.call("PUT", "/api/payroll/settings", Some(json!({"paye_reference":"123/AB456","accounts_office_ref":"123PA00123456","cis_against_paye":true}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "not without the Corporation Tax reference");
+    let (s, _) = w.c.call("PUT", "/api/payroll/settings", Some(json!({"corporation_tax_ref":"1234567890"}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "a wrong check digit");
+    w.c.call("PUT", "/api/payroll/settings", Some(json!({"paye_reference":"123/AB456","accounts_office_ref":"123PA00123456","corporation_tax_ref":"2234567890","cis_against_paye":true}))).await;
     let p32 = w.c.report("p32", &format!("tax_year_start={year}-04-06")).await;
     assert_eq!((num(&p32[tax_month - 1]["cis"]), num(&p32[tax_month - 1]["due"])), (d("200"), d("-200")), "{p32:?}");
     let (s, _, xml) = crate::external::get_bytes(&w.c, &format!("/api/payroll/eps.xml?date={today}")).await;
     assert_eq!(s, StatusCode::OK);
-    assert!(String::from_utf8_lossy(&xml).contains("<CISDeductionsSuffered>200.00</CISDeductionsSuffered></RecoverableAmountsYTD>"), "{}", String::from_utf8_lossy(&xml));
+    assert!(String::from_utf8_lossy(&xml).contains("<COTAXRef>2234567890</COTAXRef></EmpRefs>") && String::from_utf8_lossy(&xml).contains("<CISDeductionsSuffered>200.00</CISDeductionsSuffered></RecoverableAmountsYTD>"), "{}", String::from_utf8_lossy(&xml));
+    // Checked by HMRC's own schema and rules, not by what the file looks like to us: alone, and ahead of the levy.
+    crate::rti::assert_eps_passes(&xml);
+    w.c.call("PUT", "/api/payroll/settings", Some(json!({"levy_payer":true,"levy_allowance":"15000"}))).await;
+    let (s, _, xml) = crate::external::get_bytes(&w.c, &format!("/api/payroll/eps.xml?date={today}")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&xml).contains("</CISDeductionsSuffered></RecoverableAmountsYTD><ApprenticeshipLevy>"), "{}", String::from_utf8_lossy(&xml));
+    crate::rti::assert_eps_passes(&xml);
+    w.c.call("PUT", "/api/payroll/settings", Some(json!({"levy_payer":false}))).await;
     // Taken back, it leaves the report and the invoice is owed in full again.
     w.c.act("ar_invoices", &inv, "undo", json!({"date":today})).await;
     assert_eq!(num(&w.c.read("ar_invoices", &inv).await["open_balance"]), total);

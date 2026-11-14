@@ -54,6 +54,17 @@ fn money(d: Decimal) -> String {
     format!("{:.2}", d.round_dp(2))
 }
 
+/// A Unique Taxpayer Reference: ten digits, the first a check on the other nine, as HMRC's own rules test it.
+pub fn valid_utr(utr: &str) -> bool {
+    let d: Vec<u32> = utr.chars().filter_map(|c| c.to_digit(10)).collect();
+    if utr.len() != 10 || d.len() != 10 {
+        return false;
+    }
+    let sum: u32 = [6, 7, 8, 9, 10, 5, 4, 3, 2].iter().zip(&d[1..]).map(|(w, x)| w * x).sum();
+    let r = 11 - sum % 11;
+    d[0] == if r > 9 { r - 9 } else { r }
+}
+
 fn employer_refs(row: &sqlx::postgres::PgRow) -> Result<(String, String, String)> {
     let paye: Option<String> = row.get("paye_reference");
     let ao: Option<String> = row.get("accounts_office_ref");
@@ -356,7 +367,7 @@ pub fn recovery_percent(small_employer: bool) -> Decimal {
 
 async fn build_eps(c: &mut sqlx::PgConnection, tenant: Uuid, date: NaiveDate) -> Result<(String, String, String, String, String, String)> {
     let (year, month) = (tax_year_start(date), tax_month(date));
-    let t = sqlx::query("select paye_reference, accounts_office_ref, small_employer, employment_allowance, levy_payer, levy_allowance, cis_against_paye, ks_dp(base_currency) as dp from tenants where id = $1").bind(tenant).fetch_one(&mut *c).await?;
+    let t = sqlx::query("select paye_reference, accounts_office_ref, small_employer, employment_allowance, levy_payer, levy_allowance, cis_against_paye, corporation_tax_ref, ks_dp(base_currency) as dp from tenants where id = $1").bind(tenant).fetch_one(&mut *c).await?;
     let (office, reference, ao) = employer_refs(&t)?;
     // Tax customers held back under the Construction Industry Scheme so far this tax year, for a limited company
     // that sets it against PAYE.
@@ -378,7 +389,12 @@ async fn build_eps(c: &mut sqlx::PgConnection, tenant: Uuid, date: NaiveDate) ->
     let label = tax_year_label(date);
     let mut x = format!("<IRenvelope xmlns=\"http://www.govtalk.gov.uk/taxation/PAYE/RTI/EmployerPaymentSummary/{label}/1\">");
     write!(x, "<IRheader><Keys><Key Type=\"TaxOfficeNumber\">{}</Key><Key Type=\"TaxOfficeReference\">{}</Key></Keys><PeriodEnd>{}</PeriodEnd><DefaultCurrency>GBP</DefaultCurrency>{IRMARK_SLOT}<Sender>Employer</Sender></IRheader>", ct(&office), ct(&reference), month_end_for(year, month)).ok();
-    write!(x, "<EmployerPaymentSummary><EmpRefs><OfficeNo>{}</OfficeNo><PayeRef>{}</PayeRef><AORef>{}</AORef></EmpRefs>", ct(&office), ct(&reference), ct(&ao)).ok();
+    let utr: Option<String> = t.get("corporation_tax_ref");
+    if cis > Decimal::ZERO && utr.is_none() {
+        return Err(AppError::Rule("HMRC only accepts CIS tax set against PAYE with the company's Corporation Tax reference: enter it under Settings, Payroll.".into()));
+    }
+    let utr = utr.map(|u| format!("<COTAXRef>{}</COTAXRef>", ct(&u))).unwrap_or_default();
+    write!(x, "<EmployerPaymentSummary><EmpRefs><OfficeNo>{}</OfficeNo><PayeRef>{}</PayeRef><AORef>{}</AORef>{utr}</EmpRefs>", ct(&office), ct(&reference), ct(&ao)).ok();
     if t.get::<bool, _>("employment_allowance") {
         x.push_str("<EmpAllceInd>yes</EmpAllceInd>");
     }

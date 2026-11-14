@@ -598,7 +598,7 @@ fn apply_defaults(r: &Res, ctx: &Ctx, obj: &mut Map<String, Value>) {
                 obj.insert(fld.name.to_string(), json!((chrono::Local::now().date_naive() + chrono::Duration::days(30)).to_string()));
             }
             // A screen's default holds for API callers too, not just people using the form.
-            Some(d) if !matches!(d, "base" | "year_start" | "this_year" | "fy_now" | "company_tax" | "tax_year_now" | "tax_month_now") => {
+            Some(d) if !matches!(d, "base" | "year_start" | "this_year" | "fy_now" | "company_tax" | "tax_year_now" | "tax_year_last" | "tax_month_now") => {
                 let v = match d {
                     "true" => json!(true),
                     "false" => json!(false),

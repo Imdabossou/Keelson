@@ -148,11 +148,13 @@ function defaultValue(f) {
     return `${y}-${String(m).padStart(2, '0')}-01`;
   }
   // The UK tax year starts on 6 April, and tax month one runs to 5 May.
-  if (f.default === 'tax_year_now' || f.default === 'tax_month_now') {
+  if (f.default === 'tax_year_now' || f.default === 'tax_year_last' || f.default === 'tax_month_now') {
     const now = new Date();
     const [mo, day] = [now.getMonth() + 1, now.getDate()];
     const started = mo > 4 || (mo === 4 && day >= 6);
     if (f.default === 'tax_year_now') return `${started ? now.getFullYear() : now.getFullYear() - 1}-04-06`;
+    // A P60 is for the year that has ended.
+    if (f.default === 'tax_year_last') return `${started ? now.getFullYear() - 1 : now.getFullYear() - 2}-04-06`;
     const inMonth = day >= 6 ? mo : mo - 1;
     return String(((inMonth - 4 + 12) % 12) + 1);
   }
@@ -1363,9 +1365,13 @@ async function listScreen(r, query) {
     const d = await api('POST', `/r/${r.name}/import`, undefined, text);
     setMsg(`Imported ${d.imported} ${r.title.toLowerCase()}.`, 'ok'); load();
   }) });
-  const collection = r.collection_actions.filter((a) => canAct(r, a)).map((a) => h('button', { onclick: guard(async () => {
+  // A collection action can belong to one company setting, like leaving cash accounting: shown only while it holds.
+  const applies = (a) => (a.when || []).every((w) => { const [k, v] = w.split(':'); return String(state.meta[k]) === v; });
+  const collection = r.collection_actions.filter((a) => canAct(r, a) && applies(a)).map((a) => h('button', { onclick: guard(async () => {
     const d = await runAction(r, a);
-    if (d) { setMsg(d.message || 'Done.', 'ok'); load(); }
+    if (!d) return;
+    if (a.when?.length) { await loadSession(); await render(); } else load();
+    setMsg(d.message || 'Done.', 'ok');
   }) }, a.label));
   table.append(h('thead', {}, head), tbody);
   drawReset();
@@ -1651,7 +1657,8 @@ async function recordScreen(r, id) {
         inputs[f.name] = node;
         tr.append(h('td', { class: lineCol(f), 'data-label': f.label }, node));
       });
-      if (lineEditable) tr.append(h('td', { class: 'del' }, h('button', { class: 'mini', type: 'button', 'aria-label': 'Remove line', onclick: () => { rec.lines.splice(rec.lines.indexOf(line), 1); tr.remove(); dirty(); } }, '×')));
+      if (lineEditable && L.whole) tr.append(h('td', { class: 'del' }));
+      else if (lineEditable) tr.append(h('td', { class: 'del' }, h('button', { class: 'mini', type: 'button', 'aria-label': 'Remove line', onclick: () => { rec.lines.splice(rec.lines.indexOf(line), 1); tr.remove(); dirty(); } }, '×')));
       return tr;
     };
     rec.lines.forEach((l) => tbody.append(row(l)));
@@ -4687,7 +4694,7 @@ function payrollPanel() {
   const body = h('div', { class: 'panel-body' }, 'Loading');
   guard(async () => {
     const v = await api('GET', '/payroll/settings');
-    v.paye_reference ??= ''; v.accounts_office_ref ??= ''; v.rti_sender_id ??= ''; v.rti_password = '';
+    v.paye_reference ??= ''; v.accounts_office_ref ??= ''; v.rti_sender_id ??= ''; v.corporation_tax_ref ??= ''; v.rti_password = '';
     const eps = { date: today() };
     body.replaceChildren(h('div', { class: 'form-grid' },
       field({ name: 'paye_reference', label: 'Employer PAYE reference, like 123/AB456', kind: 'text' }, v, false),
@@ -4699,6 +4706,7 @@ function payrollPanel() {
       field({ name: 'levy_payer', label: 'Pays Apprenticeship Levy (pay bill over 3 million)', kind: 'bool' }, v, false),
       field({ name: 'levy_allowance', label: 'Levy allowance, shared with connected companies', kind: 'money' }, v, false),
       field({ name: 'cis_against_paye', label: 'A limited company setting CIS tax held back by customers against PAYE', kind: 'bool' }, v, false),
+      field({ name: 'corporation_tax_ref', label: 'Corporation Tax reference, needed to set CIS against PAYE', kind: 'text' }, v, false),
       h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('button', { onclick: guard(async () => { await api('PUT', '/payroll/settings', v); setMsg('Payroll settings saved.', 'ok'); }) }, 'Save payroll settings')),
       field({ name: 'date', label: 'Employer Payment Summary for the tax month of', kind: 'date' }, eps, false),
       h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('button', { onclick: () => { location.href = '/api/payroll/eps.xml' + qs(eps); } }, 'Download EPS file'))),
