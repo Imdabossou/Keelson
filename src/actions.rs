@@ -666,10 +666,60 @@ async fn close_year(c: &mut PgConnection, year_end: NaiveDate) -> Result<String>
     Ok(format!("Closed {} periods from {began} to {year_end}.", periods.len()))
 }
 
+/// One part of the VAT on a bank transaction, in the bank's currency.
+struct CashPart {
+    name: String,
+    sales: Option<Uuid>,
+    purchase: Option<Uuid>,
+    tax: Decimal,
+}
+
+/// Splits what moved through the bank into the net and the VAT a code takes out of it. A reverse charge is not
+/// paid to the seller, so the whole amount is net and the tax is worked on top. Otherwise the last part takes any
+/// penny left over, so net and VAT always add back to exactly what moved. Returns the net, the parts, and whether
+/// they are a reverse charge.
+async fn cash_split(c: &mut PgConnection, code: Option<Uuid>, gross: Decimal, dp: u32) -> Result<(Decimal, Vec<CashPart>, bool)> {
+    let Some(code) = code else { return Ok((gross, vec![], false)) };
+    let reverse: bool = sqlx::query_scalar("select reverse_charge from tax_codes where id = $1").bind(code).fetch_one(&mut *c).await?;
+    let net = if reverse {
+        gross
+    } else {
+        // The tax on 100, unrounded, is the code's whole rate, compound parts included.
+        let on_100: Decimal = sqlx::query_scalar("select coalesce(sum(tax), 0)::numeric from ks_tax_parts($1, 100, 12)").bind(code).fetch_one(&mut *c).await?;
+        crate::calc::round_dp(gross * Decimal::ONE_HUNDRED / (Decimal::ONE_HUNDRED + on_100), dp)
+    };
+    let rows = sqlx::query("select part_name, sales_account, purchase_account, tax from ks_tax_parts($1, $2, $3)").bind(code).bind(net).bind(dp as i32).fetch_all(&mut *c).await?;
+    let mut parts: Vec<CashPart> = rows.iter().map(|r| CashPart { name: r.get("part_name"), sales: r.get("sales_account"), purchase: r.get("purchase_account"), tax: r.get("tax") }).collect();
+    if !reverse {
+        let before_last: Decimal = parts.iter().rev().skip(1).map(|p| p.tax).sum();
+        if let Some(last) = parts.last_mut() {
+            last.tax = gross - net - before_last;
+        }
+    }
+    Ok((net, parts, reverse))
+}
+
+/// Shows the net and VAT of a draft bank transaction as it is saved.
+pub async fn recalc_cash(c: &mut PgConnection, id: Uuid) -> Result<()> {
+    let t = sqlx::query("select t.status, t.amount, t.tax_code_id, ks_dp(b.currency) as dp from cash_txns t join bank_accounts b on b.id = t.bank_account_id where t.id = $1").bind(id).fetch_one(&mut *c).await?;
+    if t.get::<String, _>("status") != "draft" {
+        return Ok(());
+    }
+    let (net, parts, reverse) = cash_split(c, t.get("tax_code_id"), t.get("amount"), t.get::<i32, _>("dp") as u32).await?;
+    let tax: Decimal = if reverse { Decimal::ZERO } else { parts.iter().map(|p| p.tax).sum() };
+    sqlx::query("update cash_txns set net_amount = $2, tax_amount = $3 where id = $1").bind(id).bind(net).bind(tax).execute(&mut *c).await?;
+    Ok(())
+}
+
+/// Books money paid or received straight through the bank. With a VAT code, the VAT comes out of what moved and
+/// reaches the return on the day the money moved, on either VAT scheme, since cash accounting waits only for the money.
+/// Whether it counts as a sale or a purchase follows the account it is booked to: money in on an expense account is a
+/// refund of a purchase, and money out on an income account is a refund of a sale. Any other account follows the direction.
 pub async fn release_cash(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
     let t = sqlx::query(
-        "select t.number, t.status, t.date, t.direction, t.amount, t.rate, t.account_id, t.description, b.account_id as bank_gl, b.currency
-         from cash_txns t join bank_accounts b on b.id = t.bank_account_id where t.id = $1 for update of t",
+        "select t.number, t.status, t.date, t.direction, t.amount, t.rate, t.account_id, t.description, t.tax_code_id, t.project_id, t.cost_center_id,
+                b.account_id as bank_gl, b.currency, ks_dp(b.currency) as dp, a.type as offset_type, a.control
+         from cash_txns t join bank_accounts b on b.id = t.bank_account_id join accounts a on a.id = t.account_id where t.id = $1 for update of t",
     )
     .bind(id)
     .fetch_one(&mut *c)
@@ -678,24 +728,88 @@ pub async fn release_cash(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<(
         return rule("Only a draft transaction can be released.");
     }
     let offset: Uuid = t.get("account_id");
-    let control: Option<String> = sqlx::query_scalar("select control from accounts where id = $1").bind(offset).fetch_one(&mut *c).await?;
-    if control.is_some() {
+    if t.get::<Option<String>, _>("control").is_some() {
         return rule("The offset account is a control account. Use a customer or vendor payment instead.");
     }
     let currency: String = t.get("currency");
     let date: NaiveDate = t.get("date");
     let rate = gl::resolve_rate(c, ctx, &currency, date, t.get("rate")).await?;
     let amount: Decimal = t.get("amount");
-    let sign = if t.get::<String, _>("direction") == "in" { Decimal::ONE } else { Decimal::NEGATIVE_ONE };
+    let money_in = t.get::<String, _>("direction") == "in";
+    let sign = if money_in { Decimal::ONE } else { Decimal::NEGATIVE_ONE };
     let base = crate::calc::round_dp(amount * rate, ctx.base_dp);
     let number: String = t.get("number");
     let desc = t.get::<Option<String>, _>("description").unwrap_or_else(|| number.clone());
-    let lines = vec![
-        Line::new(t.get("bank_gl"), sign * base).desc(desc.clone()).txn(&currency, sign * amount),
-        Line::new(offset, -sign * base).desc(desc),
-    ];
+    let (project, cost_center): (Option<Uuid>, Option<Uuid>) = (t.get("project_id"), t.get("cost_center_id"));
+    let code: Option<Uuid> = t.get("tax_code_id");
+    let (net, parts, reverse) = cash_split(c, code, amount, t.get::<i32, _>("dp") as u32).await?;
+    let sale = match t.get::<String, _>("offset_type").as_str() {
+        "income" => true,
+        "expense" => false,
+        _ => money_in,
+    };
+    // A sale counts up when money comes in; a purchase counts up when money goes out. The other way is a refund.
+    let report = if sale == money_in { Decimal::ONE } else { Decimal::NEGATIVE_ONE };
+    let side = if sale { "ar" } else { "ap" };
+    let mut lines = vec![Line::new(t.get("bank_gl"), sign * base).desc(desc.clone()).txn(&currency, sign * amount)];
+    // Each part converts on its own, and the net takes what is left, so the lines add back to what moved.
+    let mut net_base = base;
+    let mut tax_rows: Vec<(String, Decimal, Option<Uuid>)> = vec![];
+    for p in &parts {
+        let part_base = crate::calc::round_dp(p.tax * rate, ctx.base_dp);
+        if reverse {
+            // The buyer accounts for both sides, and it nets to nothing. A seller just does not charge it.
+            if !sale {
+                let input = match p.purchase {
+                    Some(a) => a,
+                    None => gl::default_account(c, "tax_input").await?,
+                };
+                let output = match p.sales {
+                    Some(a) => a,
+                    None => gl::default_account(c, "tax_output").await?,
+                };
+                lines.push(Line::new(input, report * part_base).desc(format!("Reverse charge: {desc}")));
+                lines.push(Line::new(output, -report * part_base).desc(format!("Reverse charge: {desc}")));
+                tax_rows.push((p.name.clone(), report * part_base, None));
+            } else {
+                tax_rows.push((p.name.clone(), Decimal::ZERO, None));
+            }
+        } else {
+            let acct = match if sale { p.sales } else { p.purchase } {
+                Some(a) => a,
+                None => gl::default_account(c, if sale { "tax_output" } else { "tax_input" }).await?,
+            };
+            net_base -= part_base;
+            lines.push(Line::new(acct, -sign * part_base).desc(format!("{}: {desc}", p.name)).project(project));
+            tax_rows.push((p.name.clone(), report * part_base, Some(acct)));
+        }
+    }
+    lines.push(Line::new(offset, -sign * net_base).desc(desc).project(project).cost_center(cost_center));
     let j = gl::post(c, ctx, Journal { date, description: format!("Cash {number}"), source: "cash_txns", source_id: Some(id), lines }).await?;
-    sqlx::query("update cash_txns set status = 'released', rate = $2, journal_id = $3, version = version + 1 where id = $1").bind(id).bind(rate).bind(j).execute(&mut *c).await?;
+    if code.is_some() {
+        // The net goes on the first part's line, as on an invoice, so it is counted once however many parts there are.
+        let mut net_for_report = report * net_base;
+        for (name, tax, account) in &tax_rows {
+            sqlx::query("insert into invoice_tax_lines (cash_txn_id, side, date, tax_code_id, component, net_base, tax_base, reverse_charge, account_id) values ($1,$2,$3,$4,$5,$6,$7,$8,$9)")
+                .bind(id)
+                .bind(side)
+                .bind(date)
+                .bind(code)
+                .bind(name)
+                .bind(net_for_report)
+                .bind(tax)
+                .bind(reverse && !sale)
+                .bind(account)
+                .execute(&mut *c)
+                .await?;
+            net_for_report = Decimal::ZERO;
+        }
+        if tax_rows.is_empty() {
+            sqlx::query("insert into invoice_tax_lines (cash_txn_id, side, date, tax_code_id, net_base) values ($1,$2,$3,$4,$5)").bind(id).bind(side).bind(date).bind(code).bind(net_for_report).execute(&mut *c).await?;
+        }
+    }
+    let tax: Decimal = if reverse { Decimal::ZERO } else { parts.iter().map(|p| p.tax).sum() };
+    sqlx::query("update cash_txns set status = 'released', rate = $2, journal_id = $3, net_amount = $4, tax_amount = $5, version = version + 1 where id = $1").bind(id).bind(rate).bind(j).bind(net).bind(tax).execute(&mut *c).await?;
     Ok(())
 }
 

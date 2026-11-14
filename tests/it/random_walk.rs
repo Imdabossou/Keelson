@@ -97,9 +97,11 @@ async fn walk_on(seed: u64, steps: usize, require_coverage: bool, cash_vat: bool
     let mut session = c.make("pos_sessions", json!({"register_id":till,"opening_float":"20"})).await;
     let mut tally = Tally::default();
     let mut unapplied: Vec<(&str, String)> = vec![];
+    let sales_gl = c.lookup_id("accounts", "4000").await;
+    let rc_code = c.make("tax_codes", json!({"code":"WRC","name":"Walk reverse charge","rate":"20","reverse_charge":true})).await;
 
     for i in 0..steps {
-        let op = r.random_range(0..46);
+        let op = r.random_range(0..47);
         let item = items[r.random_range(0..items.len())].clone();
         let (q, p, rate) = (pick(&mut r, QTYS), pick(&mut r, PRICES), pick(&mut r, RATES));
         let foreign = r.random_bool(0.4);
@@ -643,6 +645,17 @@ async fn walk_on(seed: u64, steps: usize, require_coverage: bool, cash_vat: bool
                 }
                 tally.ok("revalue", &c.call("POST", "/api/r/fx_revaluations/actions/run", Some(json!({"date":today}))).await);
             }
+            46 => {
+                // Money straight through the bank: a purchase, a supplier's refund or a sale, with or without VAT.
+                let (dir, acct) = match r.random_range(0..4) { 0 => ("in", rent.clone()), 1 => ("in", sales_gl.clone()), 2 => ("out", sales_gl.clone()), _ => ("out", rent.clone()) };
+                let code = match r.random_range(0..5) { 0 => None, 1 => Some(rc_code.clone()), _ => Some(w.std.clone()) };
+                let bank = if foreign { eur_bank.clone() } else { w.bank.clone() };
+                let d = c.call("POST", "/api/r/cash_txns", Some(json!({"bank_account_id":bank,"direction":dir,"amount":p,"account_id":acct,"tax_code_id":code,"rate": if foreign { Some(rate) } else { None }}))).await;
+                if tally.ok("bank txn", &d) {
+                    let id = d.1["id"].as_str().unwrap().to_string();
+                    tally.ok("release bank txn", &c.act_raw("cash_txns", &id, "release", json!({})).await);
+                }
+            }
             14 => {
                 let d = c.call("POST", "/api/r/production_orders", Some(json!({"bom_id":bom,"qty":q,"warehouse_id":w.wh}))).await;
                 if tally.ok("production", &d) {
@@ -669,10 +682,12 @@ async fn walk_on(seed: u64, steps: usize, require_coverage: bool, cash_vat: bool
         if i % every == every - 1 {
             assert_books_balance(c).await;
             assert_grni(c).await;
+            assert_vat_ledger(c).await;
         }
     }
     assert_books_balance(c).await;
     assert_grni(c).await;
+    assert_vat_ledger(c).await;
     println!("seed {seed}: {:?}", tally.0);
     // Whatever happened, the job's cost by code adds up to the job's cost.
     let by_code: rust_decimal::Decimal = c.report("job_cost", &format!("project_id={time_job}")).await.iter().map(|x| num(&x["actual"])).sum();
@@ -681,7 +696,7 @@ async fn walk_on(seed: u64, steps: usize, require_coverage: bool, cash_vat: bool
     if !require_coverage {
         return;
     }
-    for step in ["release receipt", "release bill", "release shipment", "release invoice", "release direct", "release direct bill", "release payment", "complete", "release stock move", "post", "bill contract", "till sale", "close till", "till refund", "apply payment", "void payment", "revalue", "release backdated", "release landed", "release customer return", "release vendor return", "drop po", "release pay run", "pay", "complete service", "release service invoice", "release deferred", "recognize", "release claim", "settle", "release fifo", "write off", "release early", "release run", "undo", "release count", "release kit invoice", "confirm call off", "receive transfer", "release held", "complete floor", "release outside bill"] {
+    for step in ["release receipt", "release bill", "release shipment", "release invoice", "release direct", "release direct bill", "release payment", "complete", "release stock move", "post", "bill contract", "till sale", "close till", "till refund", "apply payment", "void payment", "revalue", "release backdated", "release landed", "release customer return", "release vendor return", "drop po", "release pay run", "pay", "complete service", "release service invoice", "release deferred", "recognize", "release claim", "settle", "release fifo", "write off", "release early", "release run", "undo", "release count", "release kit invoice", "confirm call off", "receive transfer", "release held", "complete floor", "release outside bill", "release bank txn"] {
         assert!(tally.0.get(step).is_some_and(|x| x.0 > 0), "seed {seed}: '{step}' never succeeded, so this walk proves little: {:?}", tally.0);
     }
     assert!(released > steps as i32 / 8, "seed {seed}: too few steps did anything ({released}), so this walk proves little");
@@ -693,6 +708,17 @@ fn d0() -> rust_decimal::Decimal {
 
 fn d_two() -> rust_decimal::Decimal {
     d("2")
+}
+
+/// The VAT the return is built from must be the VAT in the ledger: output tax (reverse charges included) on its
+/// account, input tax on its own. What waits for the money on cash accounting sits elsewhere and is left out of both.
+async fn assert_vat_ledger(c: &mut Client) {
+    let tb = c.report("trial_balance", "as_of=2100-01-01").await;
+    let bal = |code: &str| tb.iter().find(|r| r["code"] == code).map(|r| num(&r["debit"]) - num(&r["credit"])).unwrap_or_default();
+    let sum = c.report("tax_summary", "from=2000-01-01&to=2100-01-01").await;
+    let total = sum.iter().find(|r| r["name"] == "Total").unwrap();
+    assert_eq!(-bal("2100"), num(&total["output_tax"]), "output tax in the ledger does not match the tax lines");
+    assert_eq!(bal("1300"), num(&total["input_tax"]), "input tax in the ledger does not match the tax lines");
 }
 
 /// Received but not billed goods must equal the balance of their control account.

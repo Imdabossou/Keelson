@@ -208,7 +208,7 @@ pub async fn import(c: &mut PgConnection, bank: Uuid, text: &str) -> Result<Stri
 
 /// Lines nothing else explains can be booked by rule: text in the description picks the account.
 pub async fn apply_rules(c: &mut PgConnection, ctx: &Ctx, bank: Uuid) -> Result<usize> {
-    let rules = sqlx::query("select match_text, account_id, description from bank_rules where active order by length(match_text) desc").fetch_all(&mut *c).await?;
+    let rules = sqlx::query("select match_text, account_id, description, tax_code_id, project_id, cost_center_id from bank_rules where active order by length(match_text) desc").fetch_all(&mut *c).await?;
     if rules.is_empty() {
         return Ok(0);
     }
@@ -225,7 +225,7 @@ pub async fn apply_rules(c: &mut PgConnection, ctx: &Ctx, bank: Uuid) -> Result<
         }
         let number = gl::next_number(c, "cash_txn", "CASH-").await?;
         let desc = r.get::<Option<String>, _>("description").or(text).unwrap_or_else(|| "Bank rule".into());
-        let id: Uuid = sqlx::query_scalar("insert into cash_txns (number, bank_account_id, date, direction, amount, account_id, description) values ($1,$2,$3,$4,$5,$6,$7) returning id")
+        let id: Uuid = sqlx::query_scalar("insert into cash_txns (number, bank_account_id, date, direction, amount, account_id, description, tax_code_id, project_id, cost_center_id) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) returning id")
             .bind(number)
             .bind(bank)
             .bind(l.get::<NaiveDate, _>("date"))
@@ -233,6 +233,9 @@ pub async fn apply_rules(c: &mut PgConnection, ctx: &Ctx, bank: Uuid) -> Result<
             .bind(amount.abs())
             .bind(r.get::<Uuid, _>("account_id"))
             .bind(desc)
+            .bind(r.get::<Option<Uuid>, _>("tax_code_id"))
+            .bind(r.get::<Option<Uuid>, _>("project_id"))
+            .bind(r.get::<Option<Uuid>, _>("cost_center_id"))
             .fetch_one(&mut *c)
             .await?;
         crate::actions::release_cash(c, ctx, id).await?;

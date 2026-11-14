@@ -684,6 +684,9 @@ pub async fn recalc(c: &mut PgConnection, r: &Res, id: Uuid) -> Result<()> {
     if kind == "req" {
         return crate::operations::recalc_requisition(c, id).await;
     }
+    if kind == "cash" {
+        return crate::actions::recalc_cash(c, id).await;
+    }
     let (lines, fk, price, hdr) = match kind {
         "ar" => ("invoice_lines", "invoice_id", "sale_price", "invoices"),
         "ap" => ("invoice_lines", "invoice_id", "last_cost", "invoices"),

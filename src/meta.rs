@@ -1387,7 +1387,15 @@ fn all() -> Vec<Res> {
     v.push(master(
         base("bank_rules", "Bank rules", "Bank rule", "cash", "bank_rules", "match_text", "match_text"),
         &["match_text"],
-        vec![text("match_text", "When the description contains").req().ls(), rf("account_id", "Book to account", "accounts").req().ls(), text("description", "Description").ls(), boolean("active", "Active").def("true").ls()],
+        vec![
+            text("match_text", "When the description contains").req().ls(),
+            rf("account_id", "Book to account", "accounts").req().ls(),
+            rf("tax_code_id", "Tax", "tax_codes").ls(),
+            rf("project_id", "Project", "projects"),
+            rf("cost_center_id", "Cost centre", "cost_centers"),
+            text("description", "Description").ls(),
+            boolean("active", "Active").def("true").ls(),
+        ],
     ));
     v.push(doc_status_rules(Res {
         search: vec!["number", "reference"],
@@ -1421,10 +1429,16 @@ fn all() -> Vec<Res> {
             money("amount", "Amount").req().ls(),
             dec("rate", "Exchange rate"),
             rf("account_id", "Offset account", "accounts").req().ls(),
+            rf("tax_code_id", "Tax", "tax_codes"),
+            money("net_amount", "Net").ro(),
+            money("tax_amount", "Tax amount").ro().ls(),
+            rf("project_id", "Project", "projects"),
+            rf("cost_center_id", "Cost centre", "cost_centers"),
             text("description", "Description").ls(),
             status(&["draft", "released"]),
         ],
         actions: vec![act("release", "Release", &["draft"], "cash.post").primary()],
+        recalc: Some("cash"),
         ..base("cash_txns", "Cash transactions", "Cash transaction", "cash", "cash_txns", "number", "date desc, number desc")
     }));
     v.push(Res {
