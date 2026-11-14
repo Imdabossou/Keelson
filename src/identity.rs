@@ -510,7 +510,22 @@ struct Person {
     groups: Vec<String>,
 }
 
-async fn connect(url: &str) -> std::result::Result<ldap3::Ldap, String> {
+/// A company chooses its directory's address, so on a shared service the name must not lead into the host's own
+/// network: the answer is looked up and refused if any of it is private, as for every other outgoing connection.
+async fn connect(st: &AppState, url: &str) -> std::result::Result<ldap3::Ldap, String> {
+    if !(st.cfg.allow_private_urls || st.cfg.self_hosted) {
+        let parsed = reqwest::Url::parse(url).map_err(|_| "The directory's address can't be read.".to_string())?;
+        let host = parsed.host_str().ok_or("The directory's address has no host.")?.trim_matches(['[', ']']).to_string();
+        let port = parsed.port().unwrap_or(if parsed.scheme() == "ldaps" { 636 } else { 389 });
+        let addrs: Vec<std::net::SocketAddr> = tokio::time::timeout(Duration::from_secs(10), tokio::net::lookup_host((host.as_str(), port)))
+            .await
+            .map_err(|_| "The directory's name took too long to look up.".to_string())?
+            .map_err(|_| "The directory's name does not resolve.".to_string())?
+            .collect();
+        if addrs.is_empty() || addrs.iter().any(|a| !crate::net::is_public_ip(a.ip())) {
+            return Err("That address isn't reachable from here.".to_string());
+        }
+    }
     let settings = LdapConnSettings::new().set_conn_timeout(Duration::from_secs(10));
     let (conn, ldap) = LdapConnAsync::with_settings(settings, url).await.map_err(|e| format!("Couldn't reach the directory: {e}"))?;
     ldap3::drive!(conn);
@@ -519,7 +534,7 @@ async fn connect(url: &str) -> std::result::Result<ldap3::Ldap, String> {
 
 async fn read_directory(st: &AppState, cfg: &sqlx::postgres::PgRow) -> std::result::Result<Vec<Person>, String> {
     let password = st.vault.decrypt(&cfg.get::<String, _>("bind_password_enc")).map_err(|_| "The stored password couldn't be read. Enter it again.".to_string())?;
-    let mut ldap = connect(&cfg.get::<String, _>("url")).await?;
+    let mut ldap = connect(st, &cfg.get::<String, _>("url")).await?;
     ldap.with_timeout(Duration::from_secs(30)).simple_bind(&cfg.get::<String, _>("bind_dn"), &password).await.and_then(ldap3::LdapResult::success).map_err(|_| "The directory didn't accept that account and password.".to_string())?;
     let (a_email, a_name, a_group): (String, String, String) = (cfg.get("attr_email"), cfg.get("attr_name"), cfg.get("attr_group"));
     let (found, _) = ldap
@@ -562,7 +577,7 @@ pub async fn check_directory_password(st: &AppState, company: Uuid, dn: &str, pa
         Ok::<Option<String>, sqlx::Error>(url)
     };
     let Ok(Some(url)) = row.await else { return false };
-    let Ok(mut ldap) = connect(&url).await else { return false };
+    let Ok(mut ldap) = connect(st, &url).await else { return false };
     let ok = ldap.with_timeout(Duration::from_secs(15)).simple_bind(dn, password).await.and_then(ldap3::LdapResult::success).is_ok();
     let _ = ldap.unbind().await;
     ok
