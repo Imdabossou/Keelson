@@ -1095,9 +1095,9 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
         }
         "tax_detail" => (
             vec![col("date","Date","date"), col("number","Document","text"), col("party","Customer or vendor","text"), col("component","Tax","text"), col("net_base","Net","money"), col("tax_base","Tax","money"), col("return_no","On return","text")],
-            format!("select l.date, coalesce(i.number, x.number) as number, coalesce(b.name, 'Expense claim') as party, coalesce(l.component, 'No tax') as component, l.net_base, l.tax_base, r.number as return_no
-             from invoice_tax_lines l left join invoices i on i.id = l.invoice_id left join business_accounts b on b.id = i.party_id left join expense_claims x on x.id = l.expense_claim_id left join tax_returns r on r.id = l.return_id
-             where l.date between '{from}' and '{to}' and not l.held order by l.date, i.number"),
+            format!("select l.date, coalesce(i.number, x.number, k.number) as number, coalesce(b.name, case when k.id is not null then 'Bank transaction' else 'Expense claim' end) as party, coalesce(l.component, 'No tax') as component, l.net_base, l.tax_base, r.number as return_no
+             from invoice_tax_lines l left join invoices i on i.id = l.invoice_id left join business_accounts b on b.id = i.party_id left join expense_claims x on x.id = l.expense_claim_id left join cash_txns k on k.id = l.cash_txn_id left join tax_returns r on r.id = l.return_id
+             where l.date between '{from}' and '{to}' and not l.held order by l.date, 2"),
         ),
         "asset_register" => (
             vec![col("code","Code","text"), col("name","Asset","text"), col("class","Class","text"), col("acquired_on","Acquired","date"), col("cost","Cost","money"), col("accumulated","Depreciation","money"), col("book_value","Book value","money"), col("status","Status","text")],

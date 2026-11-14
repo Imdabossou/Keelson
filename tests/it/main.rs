@@ -6,6 +6,7 @@ mod analysis;
 mod automation;
 mod books;
 mod builder;
+mod cash_vat;
 mod contracts;
 mod extras;
 mod factory;
