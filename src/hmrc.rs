@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 const PROVIDER: &str = "hmrc";
 
-fn base(st: &AppState) -> &str {
+pub(crate) fn base(st: &AppState) -> &str {
     st.cfg.hmrc_api_base.as_deref().unwrap_or("https://test-api.service.hmrc.gov.uk")
 }
 
@@ -38,10 +38,11 @@ fn callback_url(st: &AppState) -> Result<String> {
 pub async fn status(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>> {
     ctx.need("gl.read")?;
     let mut tx = ctx.begin(&st).await?;
-    let vrn: Option<String> = sqlx::query_scalar("select vrn from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
+    let row = sqlx::query("select vrn, nino, itsa_business_id from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
+    let vrn: Option<String> = row.get("vrn");
     let connected: bool = sqlx::query_scalar("select exists(select 1 from tax_connections where provider = $1)").bind(PROVIDER).fetch_one(&mut *tx).await?;
     tx.commit().await?;
-    Ok(Json(json!({"enabled": st.cfg.hmrc_client_id.is_some(), "vrn": vrn, "connected": connected})))
+    Ok(Json(json!({"enabled": st.cfg.hmrc_client_id.is_some(), "vrn": vrn, "nino": row.get::<Option<String>, _>("nino"), "itsa_business_id": row.get::<Option<String>, _>("itsa_business_id"), "connected": connected})))
 }
 
 #[derive(Deserialize)]
@@ -69,7 +70,7 @@ pub async fn connect(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>
     let state = new_token();
     sqlx::query("insert into tax_oauth_states (state_hash, company, user_id, expires_at) values ($1,$2,$3, now() + interval '10 minutes')").bind(sha256_hex(&state)).bind(ctx.tenant_id).bind(ctx.user_id).execute(&st.pool).await?;
     let mut url = reqwest::Url::parse(&format!("{}/oauth/authorize", base(&st))).map_err(|e| anyhow::anyhow!("{e}"))?;
-    url.query_pairs_mut().append_pair("response_type", "code").append_pair("client_id", id).append_pair("scope", "read:vat write:vat").append_pair("redirect_uri", &cb).append_pair("state", &state);
+    url.query_pairs_mut().append_pair("response_type", "code").append_pair("client_id", id).append_pair("scope", "read:vat write:vat read:self-assessment write:self-assessment").append_pair("redirect_uri", &cb).append_pair("state", &state);
     Ok(Json(json!({"url": url.to_string()})))
 }
 
@@ -117,7 +118,7 @@ pub async fn callback(State(st): State<AppState>, headers: HeaderMap, Query(q): 
 }
 
 /// Returns a current access token, refreshing it first if needed.
-async fn access_token(ctx: &Ctx, st: &AppState) -> Result<String> {
+pub(crate) async fn access_token(ctx: &Ctx, st: &AppState) -> Result<String> {
     let mut tx = ctx.begin(st).await?;
     let row = sqlx::query("select access_enc, refresh_enc, expires_at > now() as live from tax_connections where provider = $1 for update").bind(PROVIDER).fetch_optional(&mut *tx).await?.ok_or_else(|| AppError::Rule("Connect to HMRC under Settings first.".into()))?;
     if row.get::<Option<bool>, _>("live").unwrap_or(false) {
@@ -140,8 +141,13 @@ async fn access_token(ctx: &Ctx, st: &AppState) -> Result<String> {
 
 /// The fraud prevention details HMRC asks for that the server itself can honestly state.
 fn with_headers(req: reqwest::RequestBuilder, token: &str, ctx: &Ctx) -> reqwest::RequestBuilder {
+    with_headers_for(req, token, ctx, "application/vnd.hmrc.1.0+json")
+}
+
+/// The same, for an API whose version HMRC asks for in the Accept header.
+pub(crate) fn with_headers_for(req: reqwest::RequestBuilder, token: &str, ctx: &Ctx, accept: &str) -> reqwest::RequestBuilder {
     req.bearer_auth(token)
-        .header("Accept", "application/vnd.hmrc.1.0+json")
+        .header("Accept", accept)
         .header("Gov-Client-Connection-Method", "WEB_APP_VIA_SERVER")
         .header("Gov-Client-User-IDs", format!("keelson={}", ctx.user_id))
         .header("Gov-Vendor-Product-Name", "Keelson")
@@ -149,7 +155,7 @@ fn with_headers(req: reqwest::RequestBuilder, token: &str, ctx: &Ctx) -> reqwest
 }
 
 /// What the browser told us about itself when the person pressed File, passed on as HMRC asks. Nothing here is made up: what we do not know is left out.
-fn with_client(mut req: reqwest::RequestBuilder, client: &Value, ip: &str) -> reqwest::RequestBuilder {
+pub(crate) fn with_client(mut req: reqwest::RequestBuilder, client: &Value, ip: &str) -> reqwest::RequestBuilder {
     let clean = |k: &str| client.get(k).and_then(Value::as_str).map(|s| s.chars().filter(|c| c.is_ascii() && !c.is_ascii_control()).take(500).collect::<String>()).filter(|s| !s.is_empty());
     for (key, header) in [
         ("device_id", "Gov-Client-Device-ID"),

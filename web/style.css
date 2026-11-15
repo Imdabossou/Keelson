@@ -954,3 +954,11 @@ dialog.help-drawer[open] { display: flex; flex-direction: column; animation: sli
 .help-card span { color: var(--muted); font-size: 13px; line-height: 1.4; }
 @media (max-width: 860px) { dialog.help-drawer { width: 100vw; border-width: 0; } }
 @media print { .help-btn { display: none !important; } }
+
+/* Income Tax in Tax filing: its own heading under the VAT details, buttons side by side, choices and updates due below. */
+.itsa { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line, #ddd); }
+.itsa h3 { margin: 0 0 4px; font-size: 14px; }
+.itsa .button-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
+.itsa-pick { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+.itsa-pick:empty, .itsa-due:empty { display: none; }
+.itsa-due { margin-top: 10px; }

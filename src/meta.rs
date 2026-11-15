@@ -91,6 +91,13 @@ fn rf(n: &'static str, l: &'static str, t: &'static str) -> Field {
     x.target = Some(t);
     x
 }
+/// Where an income or expense account counts in a sole trader's quarterly updates to HMRC.
+pub const INCOME_TAX_CATEGORIES: &[&str] = &[
+    "turnover", "other_income", "not_reported", "cost_of_goods", "subcontractors", "wages_and_staff", "car_van_and_travel", "premises",
+    "repairs_and_maintenance", "office_and_admin", "entertainment", "advertising", "loan_interest", "bank_and_finance_charges", "bad_debts",
+    "professional_fees", "depreciation", "other_expenses",
+];
+
 fn status(o: &[&'static str]) -> Field {
     en("status", "Status", o).ro().ls()
 }
@@ -541,6 +548,8 @@ fn all() -> Vec<Res> {
             en("control", "Control account for", &["ar", "ap", "inventory", "grni"]).ls(),
             boolean("intercompany", "Intercompany, eliminated in group reports"),
             boolean("group_investment", "Holds what was paid for a group company. Tick Intercompany too"),
+            en("income_tax_category", "Counts for Income Tax as", INCOME_TAX_CATEGORIES).more_(),
+            dec("income_tax_disallowable", "Share not allowed for Income Tax, %").def("0").more_(),
             boolean("active", "Active").def("true").ls(),
         ],
     ));
@@ -700,6 +709,45 @@ fn all() -> Vec<Res> {
             .confirm("Leave VAT cash accounting? VAT still waiting on unpaid invoices and bills becomes due on the date you give, and the company moves to invoice accounting.")
             .params(vec![date("date", "VAT still waiting falls due on").req().def("today")])],
         ..base("tax_returns", "Tax returns", "Tax return", "gl", "tax_returns", "number", "to_date desc")
+    });
+    v.push(Res {
+        search: vec!["number", "tax_year"],
+        number: Some(("income_tax_update", "ITU-")),
+        // The body HMRC is sent, kept so what was sent is exactly what was worked out; the lines show it.
+        hidden: vec!["figures"],
+        edit_when: vec!["draft"],
+        delete_when: vec!["draft"],
+        fields: vec![
+            text("number", "Number").ro().ls(),
+            text("tax_year", "Tax year").ro().ls(),
+            date("period_start", "From").ro(),
+            date("period_end", "To, the end of a quarter").req().def("tax_quarter_end").ls(),
+            boolean("consolidated", "Expenses as one figure, with turnover under £90,000"),
+            money("turnover", "Turnover").ro().ls(),
+            money("other_income", "Other business income").ro(),
+            money("expenses", "Expenses").ro().ls(),
+            money("disallowable", "Not allowed for tax").ro(),
+            money("profit", "Profit for tax so far").ro().ls(),
+            f("sent_at", "Sent", "datetime").ro(),
+            text("filing_reference", "HMRC reference").ro(),
+            status(&["draft", "final", "sent"]),
+        ],
+        lines: Some(Lines {
+            table: "income_tax_update_lines",
+            fk: "update_id",
+            show_when: None,
+            title: "What HMRC is sent, from 6 April",
+            fixed: true,
+            whole: true,
+            fields: vec![text("label", "Category").ro(), money("amount", "Amount").ro(), money("disallowable", "Not allowed").ro(), text("accounts", "Accounts").ro()],
+        }),
+        actions: vec![
+            act("calculate", "Calculate", &["draft"], "gl.post").primary(),
+            act("finalise", "Finalise", &["draft"], "gl.post").confirm("Lock this update? Its figures can no longer change."),
+            act("send_update", "Send to HMRC", &["final"], "gl.post").primary().confirm("Send this update to HMRC? It replaces any update already sent for this tax year."),
+            act("tax_estimate", "Tax estimate from HMRC", &["sent"], "gl.read"),
+        ],
+        ..base("income_tax_updates", "Income Tax updates", "Income Tax update", "gl", "income_tax_updates", "number", "period_end desc, number desc")
     });
     v.push(Res {
         search: vec!["code", "name"],

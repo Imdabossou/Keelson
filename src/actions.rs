@@ -95,6 +95,12 @@ pub async fn run(ctx: Ctx, State(st): State<AppState>, Path((name, id, action)):
     if action == "file" {
         return crate::hmrc::file_return(&ctx, &st, id, &params, &crate::auth::client_ip(&st, &headers)).await;
     }
+    if r.name == "income_tax_updates" && action == "send_update" {
+        return crate::income_tax::send(&ctx, &st, id, &params, &crate::auth::client_ip(&st, &headers)).await;
+    }
+    if r.name == "income_tax_updates" && action == "tax_estimate" {
+        return crate::income_tax::estimate(&ctx, &st, id, &params, &crate::auth::client_ip(&st, &headers)).await;
+    }
     // These talk to an outside service, so they run outside a database transaction.
     if action == "pay_link" {
         let url = crate::pay::create_link(&ctx, &st, id).await?;
@@ -501,6 +507,11 @@ pub async fn dispatch(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid, action
         ("vendor_returns", "release") => release_vendor_return(c, ctx, id).await?,
         ("vendor_returns", "create_credit") => return Ok(go("ap_bills", vendor_return_credit(c, ctx, id).await?)),
         ("tax_returns", "calculate") => calculate_return(c, ctx, id).await?,
+        ("income_tax_updates", "calculate") => crate::income_tax::calculate(c, id).await?,
+        ("income_tax_updates", "finalise") => {
+            crate::income_tax::calculate(c, id).await?;
+            sqlx::query("update income_tax_updates set status = 'final', version = version + 1 where id = $1").bind(id).execute(&mut *c).await?;
+        }
         ("tax_returns", "finalise") => {
             calculate_return(c, ctx, id).await?;
             sqlx::query("update tax_returns set status = 'final', version = version + 1 where id = $1").bind(id).execute(&mut *c).await?;

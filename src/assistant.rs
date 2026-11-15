@@ -107,7 +107,7 @@ macro_rules! help {
     ($($k:literal),*) => { &[$(($k, include_str!(concat!("../docs/help/", $k, ".md")))),*] };
 }
 const HELP: &[(&str, &str)] = help!(
-    "getting-started", "selling", "quotes", "buying", "paying-vendors", "getting-paid", "bank", "vat", "month-end", "stock", "payroll",
+    "getting-started", "selling", "quotes", "buying", "paying-vendors", "getting-paid", "bank", "vat", "income-tax", "month-end", "stock", "payroll",
     "people-and-access", "reports-and-exports", "companies-and-look", "reading-bills", "expenses-and-approvals", "projects-and-service", "customers-and-crm", "making-things",
     "fixed-assets", "service-contracts", "tills", "web-shops-and-edi", "budgets", "printing", "custom-fields-and-workflows",
     "ledger-setup", "prices-and-classes", "returns-and-blanket-orders", "warehouse-work", "construction", "field-service", "employees-and-holidays",

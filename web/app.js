@@ -148,13 +148,20 @@ function defaultValue(f) {
     return `${y}-${String(m).padStart(2, '0')}-01`;
   }
   // The UK tax year starts on 6 April, and tax month one runs to 5 May.
-  if (f.default === 'tax_year_now' || f.default === 'tax_year_last' || f.default === 'tax_month_now') {
+  if (f.default === 'tax_year_now' || f.default === 'tax_year_last' || f.default === 'tax_month_now' || f.default === 'tax_quarter_end') {
     const now = new Date();
     const [mo, day] = [now.getMonth() + 1, now.getDate()];
     const started = mo > 4 || (mo === 4 && day >= 6);
     if (f.default === 'tax_year_now') return `${started ? now.getFullYear() : now.getFullYear() - 1}-04-06`;
     // A P60 is for the year that has ended.
     if (f.default === 'tax_year_last') return `${started ? now.getFullYear() - 1 : now.getFullYear() - 2}-04-06`;
+    // Income Tax quarters end on 5 July, 5 October, 5 January and 5 April: the latest one that has ended.
+    if (f.default === 'tax_quarter_end') {
+      const ends = [[now.getFullYear(), 0, 5], [now.getFullYear(), 3, 5], [now.getFullYear(), 6, 5], [now.getFullYear(), 9, 5], [now.getFullYear() - 1, 9, 5]]
+        .map(([y, mi, d]) => new Date(y, mi, d)).filter((x) => x <= now).sort((x, y) => y - x);
+      const e = ends[0];
+      return `${e.getFullYear()}-${String(e.getMonth() + 1).padStart(2, '0')}-05`;
+    }
     const inMonth = day >= 6 ? mo : mo - 1;
     return String(((inMonth - 4 + 12) % 12) + 1);
   }
@@ -496,7 +503,7 @@ function runAction(r, a, id, rec) {
   const needDialog = a.params.length || a.confirm;
   const perform = async () => {
     const path = id ? `/r/${r.name}/${id}/actions/${a.name}` : `/r/${r.name}/actions/${a.name}`;
-    return api('POST', path, a.name === 'file' ? { ...vals, ...clientDetails() } : vals);
+    return api('POST', path, ['file', 'send_update', 'tax_estimate'].includes(a.name) ? { ...vals, ...clientDetails() } : vals);
   };
   if (!needDialog) return perform();
   const pickerParams = (p) => (['ar_invoices', 'ap_bills'].includes(p.target) ? () => ({ open: 1, party: rec && rec.party_id }) : undefined);
@@ -1628,7 +1635,7 @@ async function recordScreen(r, id) {
     const lineEditable = editable;
     // How much room a column of lines asks for, by what it holds.
     const firstRef = cols.find((f) => f.kind === 'ref');
-    const lineCol = (f) => (f === firstRef || ['description', 'name', 'notes'].includes(f.name) ? 'wide-col' : NUMERIC.has(f.kind) ? 'fig-col' : f.kind === 'bool' ? 'tick-col' : f.kind === 'date' ? 'day-col' : f.kind === 'ref' || f.kind === 'enum' ? 'pick-one-col' : 'short-col');
+    const lineCol = (f) => (f === firstRef || ['description', 'name', 'notes', 'label'].includes(f.name) ? 'wide-col' : NUMERIC.has(f.kind) ? 'fig-col' : f.kind === 'bool' ? 'tick-col' : f.kind === 'date' ? 'day-col' : f.kind === 'ref' || f.kind === 'enum' ? 'pick-one-col' : 'short-col');
     const tbody = h('tbody');
     const row = (line) => {
       const inputs = {};
@@ -1653,7 +1660,8 @@ async function recordScreen(r, id) {
           else redraw();
           if ('qty' in line && 'unit_price' in line) line.amount = (Number(line.qty) || 0) * (Number(line.unit_price) || 0);
         } });
-        if (f.name === 'amount' || f.name === 'tax_amount') { node.value = money(line[f.name], rec.currency); }
+        // Money that can't be typed into reads as money, like the amount.
+        if (f.name === 'amount' || f.name === 'tax_amount' || (dis && f.kind === 'money' && line[f.name] != null)) { node.value = money(line[f.name], rec.currency); }
         inputs[f.name] = node;
         tr.append(h('td', { class: lineCol(f), 'data-label': f.label }, node));
       });
@@ -4689,9 +4697,44 @@ function hmrcPanel() {
     if (!d.enabled) { body.replaceChildren(h('p', { class: 'when' }, 'Filing with HMRC is not set up on this server. Returns can still be worked out and exported.')); return; }
     body.replaceChildren(h('div', { class: 'form-grid' }, field({ name: 'vrn', label: 'VAT registration number', kind: 'text' }, v, false),
       h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('button', { onclick: guard(async () => { await api('POST', '/hmrc/settings', v); setMsg('VAT number saved.', 'ok'); }) }, 'Save VAT number')),
-      h('div', { class: 'field' }, h('label', {}, d.connected ? 'Connected to HMRC' : 'Not connected'), h('button', { onclick: guard(async () => { const r = await api('POST', '/hmrc/connect', {}); location.href = r.url; }) }, d.connected ? 'Reconnect to HMRC' : 'Connect to HMRC'))));
+      h('div', { class: 'field' }, h('label', {}, d.connected ? 'Connected to HMRC' : 'Not connected'), h('button', { onclick: guard(async () => { const r = await api('POST', '/hmrc/connect', {}); location.href = r.url; }) }, d.connected ? 'Reconnect to HMRC' : 'Connect to HMRC'))),
+      incomeTaxPart(d));
   })();
   return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Tax filing')), body);
+}
+
+// A sole trader's quarterly Income Tax updates: whose they are, which of HMRC's businesses this is, and what is due.
+function incomeTaxPart(d) {
+  const v = { nino: d.nino || '', business_id: d.itsa_business_id || '' };
+  const due = h('div', { class: 'itsa-due' });
+  const pick = h('div', { class: 'itsa-pick' });
+  const save = async () => { await api('POST', '/hmrc/itsa/settings', v); setMsg('Income Tax details saved.', 'ok'); };
+  const findBusiness = guard(async () => {
+    await save();
+    const r = await api('GET', '/hmrc/itsa/businesses');
+    if (!r.businesses.length) { pick.replaceChildren(h('p', { class: 'when' }, 'HMRC holds no sole-trader business for this National Insurance number.')); return; }
+    pick.replaceChildren(...r.businesses.map((b) => h('button', { class: v.business_id === b.business_id ? 'primary' : '', onclick: guard(async () => {
+      v.business_id = b.business_id; await save(); idBox.value = b.business_id; pick.replaceChildren();
+    }) }, `${b.name} (${b.business_id})`)));
+  });
+  const showDue = guard(async () => {
+    const r = await api('GET', '/hmrc/itsa/obligations');
+    due.replaceChildren(r.obligations.length ? h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, ['From', 'To', 'Due', 'Status'].map((t) => h('th', {}, t)))),
+      h('tbody', {}, r.obligations.map((o) => h('tr', {}, h('td', {}, fmtDate(o.from)), h('td', {}, fmtDate(o.to)), h('td', {}, fmtDate(o.due)), h('td', {}, nice(o.status)))))))
+      : h('p', { class: 'when' }, 'HMRC expects no updates for these dates.'));
+  });
+  const ninoField = field({ name: 'nino', label: 'Owner\'s National Insurance number', kind: 'text' }, v, false);
+  const idField = field({ name: 'business_id', label: 'HMRC business ID', kind: 'text' }, v, false);
+  const idBox = idField.querySelector('input');
+  return h('div', { class: 'itsa' },
+    h('h3', {}, 'Income Tax, for a sole trader'),
+    h('p', { class: 'when' }, 'Quarterly updates are sent from Income Tax updates. Reconnect to HMRC if it was connected before these were added.'),
+    h('div', { class: 'form-grid' }, ninoField, idField),
+    h('div', { class: 'button-row' },
+      h('button', { onclick: guard(save) }, 'Save'),
+      h('button', { onclick: findBusiness, disabled: !d.connected }, 'Find my business'),
+      h('button', { onclick: showDue, disabled: !d.connected || !v.business_id }, 'Updates due')),
+    pick, due);
 }
 
 function payrollPanel() {
