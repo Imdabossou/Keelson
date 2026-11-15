@@ -3,7 +3,7 @@
 // Every step runs even when an earlier one fails, and the run ends with a list of what went wrong.
 // Usage, with a server running that allows sign-up:
 //   BASE=http://127.0.0.1:8080 CHROME=/usr/bin/chromium OUT=/tmp/walk node tests/ui/new_company.cjs
-const { chromium, firefox } = require('playwright-core');
+const { chromium, firefox, webkit } = require('playwright-core');
 const assert = require('node:assert');
 const fs = require('node:fs');
 
@@ -13,13 +13,19 @@ fs.mkdirSync(OUT, { recursive: true });
 const today = new Date().toISOString().slice(0, 10);
 
 (async () => {
-  // BROWSER=firefox runs it in Firefox; otherwise Chromium, or Chrome where CHROME points.
-  const browser = process.env.BROWSER === 'firefox' ? await firefox.launch() : await chromium.launch({ executablePath: process.env.CHROME || '/usr/bin/chromium', args: ['--no-sandbox'] });
+  // BROWSER=firefox or BROWSER=webkit (Safari's engine) picks that browser; otherwise Chromium, or Chrome where CHROME points.
+  const browser = process.env.BROWSER === 'firefox' ? await firefox.launch() : process.env.BROWSER === 'webkit' ? await webkit.launch() : await chromium.launch({ executablePath: process.env.CHROME || '/usr/bin/chromium', args: ['--no-sandbox'] });
   const ctx = await browser.newContext({ viewport: { width: 1360, height: 900 }, colorScheme: 'light' });
   const page = await ctx.newPage();
   const scriptErrors = [];
-  page.on('pageerror', (e) => scriptErrors.push(e.message));
-  page.on('console', (m) => { if (m.type() === 'error' && !/the server responded with a status of (4\d\d)/.test(m.text())) scriptErrors.push(m.text()); });
+  const where = () => page.url().replace(BASE, '');
+  page.on('pageerror', (e) => scriptErrors.push(`${e.message} (on ${where()})`));
+  // Taking a screenshot in WebKit adds Playwright's own stylesheet, which the page's policy refuses: not the app's.
+  let shooting = 0;
+  const shot = page.screenshot.bind(page);
+  page.screenshot = async (o) => { shooting += 1; try { return await shot(o); } finally { await page.waitForTimeout(100); shooting -= 1; } };
+  const ours = (m) => !(shooting && /^Refused to apply a stylesheet/.test(m.text()));
+  page.on('console', (m) => { if (m.type() === 'error' && ours(m) && !/the server responded with a status of (4\d\d)/.test(m.text())) scriptErrors.push(`${m.text()} (on ${where()})`); });
   const failures = [];
   let n = 0;
 
@@ -293,7 +299,13 @@ const today = new Date().toISOString().slice(0, 10);
     const inv = page.url().split('/').pop();
     await go(`/r/ar_invoices/${credit}`, '.bar-title .tag');
     await act('Apply credit', { 'Open invoice': '', Amount: '24' });
-    const after = await api(`/r/ar_invoices/${inv}`);
+    // A slower browser can still be waiting on the answer, so give the change a few seconds to land.
+    let after;
+    for (let i = 0; i < 20; i += 1) {
+      after = await api(`/r/ar_invoices/${inv}`);
+      if (Math.abs(Number(after.open_balance) - 84) < 0.005) break;
+      await page.waitForTimeout(250);
+    }
     near(after.open_balance, 108 - 24, 'invoice less the credit');
   });
 

@@ -1,6 +1,6 @@
 // Drives real business flows through the browser. Usage, with a server running on a fresh demo database:
 //   BASE=http://127.0.0.1:8080 EMAIL=... PASSWORD=... CHROME=/usr/bin/chromium node tests/ui/smoke.cjs
-const { chromium, firefox } = require('playwright-core');
+const { chromium, firefox, webkit } = require('playwright-core');
 const assert = require('node:assert');
 
 const BASE = process.env.BASE || 'http://127.0.0.1:8080';
@@ -30,8 +30,8 @@ async function act(page, label, { dialog = false } = {}) {
 }
 
 (async () => {
-  // BROWSER=firefox runs it in Firefox; otherwise Chromium, or Chrome where CHROME points.
-  const browser = process.env.BROWSER === 'firefox' ? await firefox.launch() : await chromium.launch({ executablePath: process.env.CHROME || '/usr/bin/chromium', args: ['--no-sandbox'] });
+  // BROWSER=firefox or BROWSER=webkit (Safari's engine) picks that browser; otherwise Chromium, or Chrome where CHROME points.
+  const browser = process.env.BROWSER === 'firefox' ? await firefox.launch() : process.env.BROWSER === 'webkit' ? await webkit.launch() : await chromium.launch({ executablePath: process.env.CHROME || '/usr/bin/chromium', args: ['--no-sandbox'] });
   const ctx = await browser.newContext({ viewport: { width: 1360, height: 860 }, colorScheme: 'dark' });
   const page = await ctx.newPage();
   const errors = [];
