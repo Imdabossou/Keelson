@@ -39,6 +39,7 @@ pub mod files;
 pub mod group;
 pub mod guided;
 pub mod hmrc;
+pub mod income_tax;
 pub mod gl;
 pub mod mail;
 pub mod identity;
@@ -156,6 +157,9 @@ pub fn router(state: AppState) -> Router {
         .route("/hmrc/connect", post(hmrc::connect))
         .route("/hmrc/callback", get(hmrc::callback))
         .route("/hmrc/obligations", get(hmrc::obligations))
+        .route("/hmrc/itsa/settings", post(income_tax::settings))
+        .route("/hmrc/itsa/businesses", get(income_tax::businesses))
+        .route("/hmrc/itsa/obligations", get(income_tax::obligations))
         .route("/payroll/settings", get(payroll::get_settings).put(payroll::put_settings))
         .route("/payroll/runs/{id}/fps.xml", get(rti::fps))
         .route("/payroll/eps.xml", get(rti::eps))

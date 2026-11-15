@@ -423,6 +423,154 @@ async fn vat_return_is_filed_with_hmrc_once() {
     assert_eq!(filed.lock().unwrap().len(), 1);
 }
 
+// A sole trader's quarterly Income Tax update. Hand-worked: sales 1,000.50; office costs 120.40; depreciation 300
+// and client entertaining 50, neither allowed for tax; an exchange loss of 10, which is an expense; and a gain of 80
+// on selling equipment, which tax treats through capital allowances, so it is left out.
+// Expenses 480.40, of which 350 not allowed, so profit for tax is 1,000.50 - 480.40 + 350 = 870.10.
+#[tokio::test]
+async fn income_tax_update_is_sent_to_hmrc_from_the_books() {
+    type Sent = (String, Value, HashMap<String, String>);
+    let sent: Arc<Mutex<Vec<Sent>>> = Arc::default();
+    let polls = Arc::new(Mutex::new(0));
+    let (s2, p2) = (sent.clone(), polls.clone());
+    let hmrc = serve(Router::new()
+        .route("/oauth/token", post(|| async { axum::Json(json!({"access_token":"t1","refresh_token":"r1","expires_in":3600})) }))
+        .route("/individuals/business/details/{nino}/list", get(|axum::extract::Path(nino): axum::extract::Path<String>| async move {
+            assert_eq!(nino, "AB123456C");
+            axum::Json(json!({"listOfBusinesses":[{"typeOfBusiness":"uk-property","businessId":"XPIS12345678901"},{"typeOfBusiness":"self-employment","businessId":"XAIS12345678910","tradingName":"Tidy Joinery"}]}))
+        }))
+        .route("/obligations/details/{nino}/income-and-expenditure", get(|q: axum::extract::Query<HashMap<String, String>>| async move {
+            assert_eq!(q["businessId"], "XAIS12345678910");
+            assert_eq!(q["typeOfBusiness"], "self-employment");
+            axum::Json(json!({"obligations":[{"typeOfBusiness":"self-employment","businessId":"XAIS12345678910","obligationDetails":[{"periodStartDate":"2026-04-06","periodEndDate":"2026-07-05","dueDate":"2026-08-07","status":"fulfilled","receivedDate":"2026-07-20"},{"periodStartDate":"2026-04-06","periodEndDate":"2026-10-05","dueDate":"2026-11-07","status":"open"}]}]}))
+        }))
+        .route("/individuals/business/self-employment/{nino}/{business}/cumulative/{year}", axum::routing::put(move |axum::extract::Path((nino, business, year)): axum::extract::Path<(String, String, String)>, headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| { let s = s2.clone(); async move {
+            let h: HashMap<String, String> = headers.iter().map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string())).collect();
+            s.lock().unwrap().push((format!("{nino}/{business}/{year}"), body, h));
+            (StatusCode::NO_CONTENT, [("X-CorrelationId", "corr-77")])
+        }}))
+        .route("/individuals/calculations/{nino}/self-assessment/{year}/trigger/{kind}", post(|axum::extract::Path((_, _, kind)): axum::extract::Path<(String, String, String)>| async move {
+            assert_eq!(kind, "in-year");
+            (StatusCode::ACCEPTED, axum::Json(json!({"calculationId":"f2fb30e5-4ab6-4a29-b3c1-c7264259ff1c"})))
+        }))
+        .route("/individuals/calculations/{nino}/self-assessment/{year}/{calc}", get(move || { let p = p2.clone(); async move {
+            *p.lock().unwrap() += 1;
+            // Not ready the first time it is asked for, as HMRC says.
+            if *p.lock().unwrap() == 1 {
+                return (StatusCode::NOT_FOUND, axum::Json(json!({"code":"MATCHING_RESOURCE_NOT_FOUND","message":"Matching resource not found"})));
+            }
+            (StatusCode::OK, axum::Json(json!({"metadata":{},"inputs":{},"calculation":{"incomeSummaryTotals":{"totalSelfEmploymentProfit":870},
+                "taxCalculation":{"totalIncomeTaxAndNicsDue":0,"incomeTax":{"totalTaxableIncome":0,"totalIncomeTaxDue":0},"nics":{"class4Nics":{"totalAmount":0}}}}})))
+        }}))).await;
+    let st = with_cfg(&state().await, |c| {
+        c.hmrc_client_id = Some("hmrc-id".into());
+        c.hmrc_client_secret = Some("hmrc-secret".into());
+        c.hmrc_api_base = Some(hmrc.clone());
+        c.hmrc_calc_wait_ms = Some(20);
+    });
+    let mut w = world(&st).await;
+    let today = chrono::Local::now().date_naive();
+    let y = if today < chrono::NaiveDate::from_ymd_opt(chrono::Datelike::year(&today), 4, 6).unwrap() { chrono::Datelike::year(&today) - 1 } else { chrono::Datelike::year(&today) };
+    let year = format!("{y}-{:02}", (y + 1) % 100);
+    // The quarter today falls in: HMRC takes an update up to ten days before it ends.
+    let mut end = today;
+    while !keelson::income_tax::is_quarter_end(end) {
+        end += chrono::Duration::days(1);
+    }
+
+    let inv = w.c.make("ar_invoices", json!({"party_id":w.customer,"lines":[{"description":"Shelving","qty":"1","unit_price":"1000.50","tax_code_id":w.std}]})).await;
+    w.c.act("ar_invoices", &inv, "release", json!({})).await;
+    let office = w.c.lookup_id("accounts", "6300").await;
+    let bill = w.c.make("ap_bills", json!({"party_id":w.vendor,"reference":"SW-1","lines":[{"description":"Software","qty":"1","unit_price":"120.40","account_id":office,"tax_code_id":w.std}]})).await;
+    w.c.act("ap_bills", &bill, "release", json!({})).await;
+    let fun = w.c.make("accounts", json!({"code":"6800","name":"Client entertaining","type":"expense","section":"Overheads"})).await;
+    let fun_row = w.c.read("accounts", &fun).await;
+    assert_eq!(fun_row["income_tax_category"], "entertainment", "a new account gets a first guess");
+    assert_eq!(num(&fun_row["income_tax_disallowable"]), d("100"));
+    let [dep, accum, bank, fx, disposal] = [w.c.lookup_id("accounts", "7000").await, w.c.lookup_id("accounts", "1510").await, w.c.lookup_id("accounts", "1000").await, w.c.lookup_id("accounts", "4910").await, w.c.lookup_id("accounts", "4930").await];
+    let j = w.c.make("journals", json!({"date":today,"description":"Month end","lines":[
+        {"account_id":dep,"debit":"300","credit":"0"},{"account_id":accum,"debit":"0","credit":"300"},
+        {"account_id":fun,"debit":"50","credit":"0"},{"account_id":fx,"debit":"10","credit":"0"},{"account_id":bank,"debit":"20","credit":"0"},
+        {"account_id":disposal,"debit":"0","credit":"80"}]})).await;
+    w.c.act("journals", &j, "post", json!({})).await;
+
+    let wrong = w.c.make("income_tax_updates", json!({"period_end":"2026-08-31"})).await;
+    let (s, v) = w.c.act_raw("income_tax_updates", &wrong, "calculate", json!({})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "not a quarter end: {v}");
+    let up = w.c.make("income_tax_updates", json!({"period_end":end})).await;
+    let row = w.c.act("income_tax_updates", &up, "calculate", json!({})).await;
+    let r = w.c.read("income_tax_updates", &up).await;
+    assert_eq!(r["tax_year"], year, "{row}");
+    assert_eq!(r["period_start"], format!("{y}-04-06"), "every update runs from 6 April");
+    assert_eq!(num(&r["turnover"]), d("1000.50"));
+    assert_eq!(num(&r["expenses"]), d("480.40"));
+    assert_eq!(num(&r["disallowable"]), d("350"));
+    assert_eq!(num(&r["profit"]), d("870.10"));
+    let lines = r["lines"].as_array().unwrap();
+    let line = |label: &str| lines.iter().find(|l| l["label"] == label).cloned().unwrap_or_else(|| panic!("no {label} in {lines:?}"));
+    assert_eq!(num(&line("Other business expenses")["amount"]), d("10"), "an exchange loss is an expense");
+    assert_eq!(num(&line("Left out: not trading income or expense")["amount"]), d("80"));
+    assert_eq!(line("Depreciation, and gains or losses on selling assets")["accounts"], "7000");
+
+    // Not until the owner and the business are known, and HMRC is connected.
+    w.c.act("income_tax_updates", &up, "finalise", json!({})).await;
+    let (s, v) = w.c.act_raw("income_tax_updates", &up, "send_update", json!({})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    let (s, _) = w.c.call("POST", "/api/hmrc/itsa/settings", Some(json!({"nino":"AB 12 34 56 E"}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "not a real NI number suffix");
+    w.c.post("/api/hmrc/itsa/settings", json!({"nino":"ab 12 34 56 c"})).await;
+    let url = w.c.post("/api/hmrc/connect", json!({})).await["url"].as_str().unwrap().to_string();
+    let q: HashMap<String, String> = reqwest::Url::parse(&url).unwrap().query_pairs().into_owned().collect();
+    assert!(q["scope"].contains("write:self-assessment") && q["scope"].contains("read:self-assessment"), "{}", q["scope"]);
+    let (s, v) = w.c.call("GET", &format!("/api/hmrc/callback?code=c&state={}", q["state"]), None).await;
+    assert_eq!(s, StatusCode::SEE_OTHER, "{v}");
+    let found = w.c.get("/api/hmrc/itsa/businesses").await;
+    assert_eq!(found["businesses"], json!([{"business_id":"XAIS12345678910","name":"Tidy Joinery"}]), "only sole-trader businesses");
+    w.c.post("/api/hmrc/itsa/settings", json!({"nino":"AB123456C","business_id":"XAIS12345678910"})).await;
+    let hm = w.c.get("/api/hmrc").await;
+    assert_eq!(hm["nino"], "AB123456C");
+    let due = w.c.get("/api/hmrc/itsa/obligations").await;
+    assert_eq!(due["obligations"][1], json!({"from":"2026-04-06","to":"2026-10-05","due":"2026-11-07","status":"open","received":null}));
+
+    let done = w.c.act("income_tax_updates", &up, "send_update", json!({"device_id":"dev-1","timezone":"UTC+00:00"})).await;
+    assert_eq!(done["record"]["status"], "sent");
+    assert_eq!(done["record"]["filing_reference"], "corr-77");
+    let got = sent.lock().unwrap().clone();
+    assert_eq!(got.len(), 1);
+    let (path, body, headers) = &got[0];
+    assert_eq!(path, &format!("AB123456C/XAIS12345678910/{year}"));
+    assert_eq!(headers["accept"], "application/vnd.hmrc.5.0+json");
+    assert_eq!(headers["gov-client-device-id"], "dev-1");
+    assert_eq!(body["periodDates"], json!({"periodStartDate": format!("{y}-04-06"), "periodEndDate": end.to_string()}));
+    assert_eq!(num(&body["periodIncome"]["turnover"]), d("1000.50"));
+    assert_eq!(num(&body["periodIncome"]["other"]), d("0"));
+    assert_eq!(num(&body["periodExpenses"]["adminCosts"]), d("120.40"));
+    assert_eq!(num(&body["periodExpenses"]["otherExpenses"]), d("10"));
+    assert_eq!(num(&body["periodExpenses"]["businessEntertainmentCosts"]), d("50"));
+    assert_eq!(num(&body["periodDisallowableExpenses"]["businessEntertainmentCostsDisallowable"]), d("50"));
+    assert_eq!(num(&body["periodDisallowableExpenses"]["depreciationDisallowable"]), d("300"));
+    assert_eq!(num(&body["periodExpenses"]["costOfGoods"]), d("0"), "every category is sent, at nothing if need be");
+    assert_eq!(body["periodExpenses"].as_object().unwrap().len(), 15);
+    let (s, _) = w.c.act_raw("income_tax_updates", &up, "send_update", json!({})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "sent once");
+    assert_eq!(sent.lock().unwrap().len(), 1);
+
+    let est = w.c.act("income_tax_updates", &up, "tax_estimate", json!({})).await;
+    let m = est["message"].as_str().unwrap();
+    assert!(m.contains("profit from self-employment £870.00") && m.contains("not a bill"), "{m}");
+    assert!(*polls.lock().unwrap() >= 2, "waited until HMRC had worked it out");
+
+    // A small business may send its expenses as one figure: only what tax allows, 480.40 - 350.
+    let one = w.c.make("income_tax_updates", json!({"period_end":end,"consolidated":true})).await;
+    w.c.act("income_tax_updates", &one, "calculate", json!({})).await;
+    w.c.act("income_tax_updates", &one, "finalise", json!({})).await;
+    w.c.act("income_tax_updates", &one, "send_update", json!({})).await;
+    let body = sent.lock().unwrap()[1].1.clone();
+    assert_eq!(body["periodExpenses"].as_object().unwrap().len(), 1);
+    assert_eq!(num(&body["periodExpenses"]["consolidatedExpenses"]), d("130.40"));
+    assert!(body.get("periodDisallowableExpenses").is_none());
+}
+
 // ---------- bank files, feeds and rules
 
 #[tokio::test]

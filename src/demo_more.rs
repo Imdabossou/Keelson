@@ -79,7 +79,7 @@ const PARTS: &[&str] = &[
     "bank_statement", "allocations", "ledger_adjustment", "revaluation", "deferrals", "tax_zones", "commission", "reminders", "payment_run", "write_off",
     "refund", "contract_usage", "configurator_rules", "till", "email_templates", "triggers", "schedules", "workflows", "data_export", "dashboard",
     "asset_books", "assignment", "printing", "edi", "pension_letters", "vendor_statement", "contract_bill", "kit", "interest", "notes",
-    "workflow_move", "approvals", "tax_return",
+    "workflow_move", "approvals", "tax_return", "income_tax_update",
 ];
 
 /// Fills every feature still empty. Each part has its own transaction, so one that cannot run (a company missing
@@ -170,6 +170,7 @@ async fn run(c: &mut PgConnection, ctx: &Ctx, k: &Known, part: &str) -> Result<(
         "pension_letters" => Box::pin(part_pension_letters(c, ctx, k)).await,
         "approvals" => Box::pin(part_approvals(c, ctx, k)).await,
         "tax_return" => Box::pin(part_tax_return(c, ctx, k)).await,
+        "income_tax_update" => Box::pin(part_income_tax_update(c, ctx, k)).await,
         "vendor_statement" => Box::pin(part_vendor_statement(c, ctx, k)).await,
         "contract_bill" => Box::pin(part_contract_bill(c, ctx, k)).await,
         "kit" => Box::pin(part_kit(c, ctx, k)).await,
@@ -990,6 +991,21 @@ async fn part_tax_return(c: &mut PgConnection, ctx: &Ctx, k: &Known) -> Result<(
         let to = month_start(today, (today.month0() % 3) as i32) - Duration::days(1);
         let r = mk(c, ctx, "tax_returns", json!({"from_date":q0,"to_date":to})).await?;
         act(c, ctx, "tax_returns", r, "calculate", Value::Null).await?;
+    Ok(())
+}
+
+/// A sole trader's quarterly update to HMRC, worked out to date but not sent: a demo has no HMRC connection.
+async fn part_income_tax_update(c: &mut PgConnection, ctx: &Ctx, k: &Known) -> Result<()> {
+    if !empty(c, "income_tax_updates").await? {
+        return Ok(());
+    }
+    // The latest quarter to have ended.
+    let mut end = k.today;
+    while !crate::income_tax::is_quarter_end(end) {
+        end -= Duration::days(1);
+    }
+    let r = mk(c, ctx, "income_tax_updates", json!({"period_end": end})).await?;
+    act(c, ctx, "income_tax_updates", r, "calculate", Value::Null).await?;
     Ok(())
 }
 

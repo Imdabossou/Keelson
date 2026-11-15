@@ -47,7 +47,7 @@ pub const COPIED: &[&str] = &[
     "roles", "routing_steps", "sales_order_lines", "sales_orders", "scan_receipts", "service_appointments", "service_order_lines",
     "service_orders", "service_template_lines", "service_templates", "shipment_lines", "shipment_picks", "shipments", "shop_floor_logs",
     "skills", "statutory_rates", "stock_balances", "stock_count_lines", "stock_counts", "stock_doc_lines", "stock_docs",
-    "stock_layers", "stock_locations", "stock_move_lots", "stock_moves", "tax_codes", "tax_components", "tax_returns",
+    "stock_layers", "stock_locations", "stock_move_lots", "stock_moves", "tax_codes", "tax_components", "tax_returns", "income_tax_updates", "income_tax_update_lines",
     "tax_zone_rules", "tax_zones", "time_entries", "transfer_order_lines", "transfer_orders", "vehicles", "vendor_classes",
     "vendor_items", "vendor_statement_lines", "vendor_statements", "vendor_quote_lines", "vendor_quotes", "vendor_return_lines", "vendor_returns", "warehouses", "work_center_load",
     "work_center_shifts", "work_centers", "workflow_positions", "workflow_states", "workflow_transitions", "workflows",
@@ -84,7 +84,7 @@ pub const COMPANY_COPIED: &[&str] = &[
     "year_start_month", "vat_scheme", "holiday_year_month", "working_days", "timesheet_approval", "retention_years", "portal_auto_confirm", "balance_branches",
 ];
 pub const COMPANY_LEFT_OUT: &[&str] = &[
-    "id", "name", "status", "created_at", "stripe_customer_id", "stripe_subscription_id", "paye_reference", "accounts_office_ref", "corporation_tax_ref", "doc_bank_details", "rti_sender_id", "rti_password_enc",
+    "id", "name", "status", "created_at", "stripe_customer_id", "stripe_subscription_id", "paye_reference", "accounts_office_ref", "corporation_tax_ref", "nino", "itsa_business_id", "doc_bank_details", "rti_sender_id", "rti_password_enc",
     "allowed_ips", "theme", "kind", "copied_from_name", "copied_at",
 ];
 

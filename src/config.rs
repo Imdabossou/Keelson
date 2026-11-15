@@ -35,6 +35,8 @@ pub struct Config {
     pub hmrc_client_id: Option<String>,
     pub hmrc_client_secret: Option<String>,
     pub hmrc_api_base: Option<String>,
+    /// How long to wait before reading back a tax calculation HMRC was asked for: HMRC says at least five seconds.
+    pub hmrc_calc_wait_ms: Option<u64>,
     pub rti_url: Option<String>,
     pub rti_live: bool,
     pub rti_vendor_id: Option<String>,
@@ -82,6 +84,7 @@ impl Config {
             hmrc_client_id: opt("HMRC_CLIENT_ID"),
             hmrc_client_secret: opt("HMRC_CLIENT_SECRET"),
             hmrc_api_base: opt("HMRC_API_BASE"),
+            hmrc_calc_wait_ms: None,
             rti_url: opt("RTI_URL"),
             rti_live: flag("RTI_LIVE", false),
             rti_vendor_id: opt("RTI_VENDOR_ID"),
