@@ -823,6 +823,23 @@ dialog[open]::backdrop { animation: fade .13s ease-out; }
 .read-found dd { margin: 0; font-variant-numeric: tabular-nums; }
 .field.was-read input, .field.was-read select, .field.was-read .picker-box input { background: color-mix(in srgb, var(--link) 9%, var(--surface)); border-color: color-mix(in srgb, var(--link) 50%, var(--line-strong)); }
 .field.was-read > label::after { content: " \00b7 read"; color: var(--link); font-weight: 600; }
+/* Ask Keelson's drafts: what it filled in, and what needs a check before Create. */
+.field.was-drafted input, .field.was-drafted select, .field.was-drafted textarea, .field.was-drafted .picker-box input, td.was-drafted input, td.was-drafted select, td.was-drafted .picker-box input { background: color-mix(in srgb, var(--link) 9%, var(--surface)); border-color: color-mix(in srgb, var(--link) 50%, var(--line-strong)); }
+.field.was-drafted > label::after { content: " \00b7 drafted"; color: var(--link); font-weight: 600; }
+.field.needs-check input, .field.needs-check select, .field.needs-check .picker-box input, td.needs-check input, td.needs-check select, td.needs-check .picker-box input { border-color: var(--warn); box-shadow: 0 0 0 2px color-mix(in srgb, var(--warn) 30%, transparent); }
+.field.needs-check > label::after { content: " \00b7 check this"; color: var(--warn); font-weight: 600; }
+.draft-note { border-color: color-mix(in srgb, var(--warn) 50%, var(--line)); }
+.draft-asked { margin: 0 0 10px; overflow-wrap: anywhere; }
+.draft-checks { list-style: none; margin: 0 0 8px; padding: 0; display: grid; gap: 6px; }
+.draft-check { display: grid; grid-template-columns: 84px minmax(0, 1fr) auto; gap: 10px; align-items: center; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; }
+.draft-check.stop { border-color: var(--warn); background: color-mix(in srgb, var(--warn) 8%, var(--surface)); }
+.draft-tag { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .03em; color: var(--muted); }
+.draft-check.stop .draft-tag { color: var(--warn); }
+.draft-check.settled .draft-tag { color: var(--good); }
+.draft-check.settled .draft-says { color: var(--muted); }
+.draft-says { overflow-wrap: anywhere; }
+.draft-left { margin: 0; }
+@media (max-width: 600px) { .draft-check { grid-template-columns: minmax(0, 1fr) auto; } .draft-tag { grid-column: 1 / -1; } }
 
 /* Between sign-in steps: the card resizes in place, its old step slides out and the new one in. The name and the sea
    are held still, and the page around them changes at once. */

@@ -440,6 +440,18 @@ pub async fn answer(ctx: Ctx, State(st): State<AppState>, Json(b): Json<Question
     tx.commit().await?;
     // A model named for the server wins; otherwise the one downloaded and chosen here.
     let model = st.cfg.ai_model.clone().or_else(|| chosen(&st).map(engine_name)).unwrap_or_else(|| "keelson".into());
+    // Asked to make something, it drafts the form for it: unsaved, with every doubt marked, for them to check and create.
+    if crate::form_fill::wants_record(q)
+        && let Some(d) = draft_record(&ctx, &st, &base, &model, &hidden, q).await?
+    {
+        let stops = d.stops();
+        let says = match stops {
+            0 => format!("Here is a draft {}. Check every value before you create it: Ask Keelson can get things wrong.", d.title.to_lowercase()),
+            1 => format!("Here is a draft {}. One thing needs your check before it can be created.", d.title.to_lowercase()),
+            n => format!("Here is a draft {}. {n} things need your check before it can be created.", d.title.to_lowercase()),
+        };
+        return Ok(Json(json!({"answer": says, "links": [], "sure": stops == 0, "draft": d})));
+    }
     // Asked for a table of their own data, it drafts a report for them to open. It is told only the names of the data
     // and columns their role can use, never anything in them; the draft is then run as them, by the same code as a
     // report built by hand, so it can show nothing they couldn't have built themselves. Nothing is saved.
@@ -477,6 +489,25 @@ pub async fn answer(ctx: Ctx, State(st): State<AppState>, Json(b): Json<Question
     let found = retrieve(&cat, q, b.page.as_deref());
     let reply = ask(&base, &model, &found, q).await?;
     Ok(Json(json!({"answer": reply.answer, "links": reply.links, "sure": reply.sure})))
+}
+
+/// Which screen, then what goes on it: each step told only what this person could see and pick for themselves.
+async fn draft_record(ctx: &Ctx, st: &AppState, base: &str, model: &str, hidden: &[String], q: &str) -> Result<Option<crate::form_fill::Draft>> {
+    use crate::form_fill as ff;
+    let all = ff::screens(&|r, op| ctx.can_res(r, op), hidden);
+    let mut tx = ctx.begin(st).await?;
+    let named = ff::accounts_named(&mut tx, ctx, q).await?;
+    let things = ff::candidates(&mut tx, ctx, "items", q, 24).await?;
+    tx.commit().await?;
+    let named = ff::prune_named(named, &things, &all, q);
+    let short = ff::shortlist(&all, q, &named);
+    let Some(s) = ff::pick_screen(base, model, &short, q, &named).await? else { return Ok(None) };
+    let mut tx = ctx.begin(st).await?;
+    let refs = ff::gather(&mut tx, ctx, s.res, q).await?;
+    tx.commit().await?;
+    let today = chrono::Local::now().date_naive();
+    let name = s.res.name;
+    Ok(Some(ff::fill(base, model, s.res, &refs, &named, q, today, &|f| ctx.field_hidden(name, f)).await?))
 }
 
 // ---------- the model engine and its files

@@ -1546,22 +1546,35 @@ async function recordScreen(r, id) {
     if (r.lines) rec.lines = [];
   }
   // A bill read from a document: what was found goes in, to be checked, and the document is attached when it is created.
-  const fromDoc = isNew && state.prefill && state.prefill.res === r.name ? state.prefill : null;
+  const fromDoc = isNew && state.prefill && state.prefill.res === r.name && state.prefill.read ? state.prefill : null;
+  // A record Ask Keelson drafted: what it filled in goes in, marked, with each doubt it has, for them to check.
+  const fromAsk = isNew && state.prefill && state.prefill.res === r.name && state.prefill.draft ? state.prefill.draft : null;
   state.prefill = null;
   if (fromDoc) {
     Object.assign(rec, fromDoc.read.fields);
     if (r.lines) rec.lines = fromDoc.read.lines.map((l) => ({ ...l }));
+  }
+  const review = fromAsk ? draftReview(fromAsk) : null;
+  if (fromAsk) {
+    Object.assign(rec, fromAsk.fields);
+    if (r.lines) rec.lines = fromAsk.lines.map((l) => ({ ...l }));
+    review.lines = (rec.lines || []).slice();
+    // What picking each record by hand fills in, like an item's price and tax, so the draft is checked as it will be saved.
+    await fillFromPicks(r.fields, rec);
+    if (r.lines) for (const l of rec.lines) await fillFromPicks(r.lines.fields, l);
+    if (started !== renderToken) return;
   }
   const readNames = new Set(fromDoc ? fromDoc.read.found.map((x) => x.field) : []);
   const writable = canRes(r, 'write');
   const statusOk = !rec.status || !r.edit_when.length || r.edit_when.includes(rec.status);
   const editable = writable && statusOk && (isNew ? r.can_create : r.can_edit);
   const lockStatus = !!(r.edit_when.length);
-  const dirty = () => { state.dirty = true; if (saveBtn) saveBtn.disabled = false; };
+  const dirty = () => { state.dirty = true; if (review) review.refresh(rec); if (saveBtn) saveBtn.disabled = !!(review && review.blocked(rec)); };
 
   let syncLines = () => {};
   const helper = r.name === 'email_templates' ? templateHelper(rec) : null;
   const onHeaderChange = (f, v) => {
+    if (review && f) review.changed(f.name, null);
     dirty();
     syncLines();
     if (helper && f && f.name === 'resource') helper.refresh();
@@ -1619,6 +1632,7 @@ async function recordScreen(r, id) {
     const box = field(f, rec, !editable || f.readonly, onHeaderChange, { pickerParams: pickerFor(f), rich });
     if (helper && f.name === 'body') helper.body = { box, f, disabled: !editable || f.readonly };
     if (readNames.has(f.name)) box.classList.add('was-read');
+    if (review) review.mark(box, f.name, null);
     target.append(box);
   });
   const moreDetails = extraGrid.children.length ? h('details', { class: 'more-details' }, h('summary', {}, 'More details'), extraGrid) : null;
@@ -1644,6 +1658,7 @@ async function recordScreen(r, id) {
       cols.forEach((f) => {
         const dis = !lineEditable || f.readonly;
         const node = fieldInput(f, line, dis, () => {
+          if (review) review.changed(f.name, line);
           dirty();
           // A price is per unit, so changing the unit clears it for the server to work out again.
           if (f.name === 'uom' && 'unit_price' in line) { line.unit_price = null; if (inputs.unit_price) inputs.unit_price.value = ''; }
@@ -1663,7 +1678,9 @@ async function recordScreen(r, id) {
         // Money that can't be typed into reads as money, like the amount.
         if (f.name === 'amount' || f.name === 'tax_amount' || (dis && f.kind === 'money' && line[f.name] != null)) { node.value = money(line[f.name], rec.currency); }
         inputs[f.name] = node;
-        tr.append(h('td', { class: lineCol(f), 'data-label': f.label }, node));
+        const cell = h('td', { class: lineCol(f), 'data-label': f.label }, node);
+        if (review) review.mark(cell, f.name, line);
+        tr.append(cell);
       });
       if (lineEditable && L.whole) tr.append(h('td', { class: 'del' }));
       else if (lineEditable) tr.append(h('td', { class: 'del' }, h('button', { class: 'mini', type: 'button', 'aria-label': 'Remove line', onclick: () => { rec.lines.splice(rec.lines.indexOf(line), 1); tr.remove(); dirty(); } }, '×')));
@@ -1701,17 +1718,19 @@ async function recordScreen(r, id) {
   // Saving
   // A line nobody has filled in is not a line. New records start with one, ready to type into.
   const payload = () => {
-    if (!r.lines || !rec.lines) return { ...rec };
+    const drafted = review ? { _drafted: review.record(rec) } : {};
+    if (!r.lines || !rec.lines) return { ...rec, ...drafted };
     const untouched = (l) => !l.id && r.lines.fields.every((f) => {
       const v = l[f.name];
       return v == null || v === '' || (f.default && String(v) === String(defaultValue(f)));
     });
-    const lines = rec.lines.filter((l) => !untouched(l));
+    const lines = rec.lines.filter((l) => !untouched(l) || (review && review.lines.includes(l)));
     // A payment left blank is what is being applied, which is usually the whole story.
     const fromLines = r.fields.some((f) => f.name === 'amount') && (rec.amount === '' || rec.amount == null) && lines.length ? lines.reduce((sum, l) => sum + Number(l.amount || 0), 0) : null;
-    return { ...rec, lines, ...(fromLines ? { amount: fromLines.toFixed(2) } : {}) };
+    return { ...rec, lines, ...(fromLines ? { amount: fromLines.toFixed(2) } : {}), ...drafted };
   };
   const save = async () => {
+    if (review && review.blocked(rec)) throw new Error('Deal with each check Ask Keelson marked before creating this.');
     if (isNew) {
       const d = await api('POST', `/r/${r.name}`, payload());
       if (r.name === 'workflows') await loadSession();
@@ -1764,6 +1783,7 @@ async function recordScreen(r, id) {
     primary ? h('button', { class: 'primary', onclick: act(primary) }, primary.label) : null,
   ];
   if (isNew && saveBtn) saveBtn.classList.add('primary');
+  if (review && saveBtn) { review.saveBtn = saveBtn; saveBtn.disabled = review.blocked(rec); }
   // Bills can be read from a photo or PDF of the paper one.
   const readable = isNew && editable && (r.name === 'ap_bills' || r.name === 'vendor_statements');
   if (readable) {
@@ -1803,7 +1823,7 @@ async function recordScreen(r, id) {
   const staged = (state.meta.staged || []).includes(r.name);
   const steps = isDoc && !isNew && !staged ? docSteps(r, rec, related) : null;
   const headerPanel = h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, grid, similarNote, moreDetails), steps);
-  const readPanel = fromDoc ? readNotice(fromDoc) : null;
+  const readPanel = fromDoc ? readNotice(fromDoc) : review ? review.panel(r, rec) : null;
   const headerTitle = isNew ? `New ${r.singular.toLowerCase()}` : (rec.number || rec.code || rec.sku || rec.name || rec.subject || r.singular);
   const parts = [
     readPanel,
@@ -1817,6 +1837,75 @@ async function recordScreen(r, id) {
   if (!isNew) parts.push(isDoc ? null : relatedPanel(r, id), activityPanel(r, id), h('div', { class: 'files-gap' }, filesPanel(r, id)));
   if (!isNew && staged) parts.unshift(stagePanel(r, id));
   shell(parts, { title: headerTitle, tag: statusTag(settled ? settled.word : rec.status || rec.stage), back: `#/r/${r.name}`, actions });
+}
+
+// Fills in what choosing a record fills in by hand (a field's `fill`), for references set some other way. Only empty
+// fields are filled: what was already there stays.
+async function fillFromPicks(fields, obj) {
+  for (const f of fields.filter((x) => x.kind === 'ref' && x.fill && x.fill.length && obj[x.name])) {
+    const d = await api('GET', `/r/${f.target}/lookup` + qs({ q: obj[`${f.name}__label`] || '' })).catch(() => ({ rows: [] }));
+    const picked = d.rows.find((x) => String(x.id) === String(obj[f.name]));
+    if (!picked) continue;
+    for (const [to, from] of f.fill) {
+      if ((obj[to] != null && obj[to] !== '') || picked[from] == null) continue;
+      obj[to] = picked[from];
+      const target = fields.find((x) => x.name === to);
+      if (target && target.kind === 'ref' && target.target) obj[`${to}__label`] = await resolveLabel(target.target, picked[from]);
+    }
+  }
+}
+
+// A form Ask Keelson filled in. It never saves anything: this keeps its doubts beside the form, marks what it filled
+// in, and keeps Create off until each doubt marked Stop is changed or confirmed. A stop on a line is settled by changing
+// that line or removing it.
+function draftReview(draft) {
+  const checks = draft.checks.map((c, i) => ({ ...c, i, done: null }));
+  const filled = new Set(draft.filled || []);
+  const rv = { lines: [], saveBtn: null, body: null };
+  const lineOf = (c) => (c.line == null ? null : rv.lines[c.line]);
+  const open = (rec) => checks.filter((c) => c.level === 'stop' && !c.done && !(c.line != null && !(rec.lines || []).includes(lineOf(c))));
+  rv.blocked = (rec) => open(rec).length > 0;
+  rv.changed = (field, line) => {
+    checks.forEach((c) => {
+      if (c.done || c.level !== 'stop') return;
+      const here = line ? lineOf(c) === line : c.line == null;
+      if (here && (c.field === field || (line && c.field == null))) c.done = 'changed';
+    });
+  };
+  rv.mark = (box, field, line) => {
+    const mine = checks.filter((c) => c.field === field && (line ? lineOf(c) === line : c.line == null));
+    if (!line && filled.has(field)) box.classList.add('was-drafted');
+    if (line && rv.lines.includes(line) && (draft.lines[rv.lines.indexOf(line)] || {})[field] != null) box.classList.add('was-drafted');
+    if (mine.some((c) => c.level === 'stop')) { box.classList.add('needs-check'); rv.marked.push({ box, mine }); }
+  };
+  rv.marked = [];
+  rv.record = (rec) => ({ request: draft.request, confirmed: checks.filter((c) => c.done === 'confirmed').map((c) => c.says), changed: checks.filter((c) => c.done === 'changed' || (c.line != null && !(rec.lines || []).includes(lineOf(c)))).map((c) => c.says) });
+  rv.refresh = (rec) => {
+    rv.marked.forEach(({ box, mine }) => box.classList.toggle('needs-check', mine.some((c) => c.level === 'stop' && !c.done)));
+    if (!rv.body) return;
+    const left = open(rec).length;
+    const item = (c) => {
+      const gone = c.line != null && !(rec.lines || []).includes(lineOf(c));
+      const settled = c.done || gone;
+      return h('li', { class: 'draft-check ' + (c.level === 'stop' ? (settled ? 'settled' : 'stop') : 'note') },
+        h('span', { class: 'draft-tag' }, c.level === 'stop' ? (settled ? (c.done === 'confirmed' ? 'Confirmed' : gone ? 'Removed' : 'Changed') : 'Stop') : 'Note'),
+        h('span', { class: 'draft-says' }, c.says),
+        c.level === 'stop' && !settled ? h('button', { type: 'button', class: 'mini', onclick: () => { c.done = 'confirmed'; rv.refresh(rec); if (rv.saveBtn) rv.saveBtn.disabled = rv.blocked(rec); } }, "It's right") : null);
+    };
+    const stops = checks.filter((c) => c.level === 'stop');
+    const notes = checks.filter((c) => c.level !== 'stop');
+    rv.body.replaceChildren(...[
+      h('p', { class: 'read-warn' }, h('strong', {}, `Check every value before you create this ${draft.title.toLowerCase()}.`), ' Ask Keelson can get things wrong, and nothing is saved until you create it. What it filled in is marked.'),
+      h('p', { class: 'draft-asked' }, h('span', { class: 'when' }, 'You asked: '), `\u201c${draft.request}\u201d`),
+      stops.length || notes.length ? h('ul', { class: 'draft-checks' }, [...stops, ...notes].map(item)) : null,
+      h('p', { class: 'when draft-left', 'aria-live': 'polite' }, left ? `Create stays off until ${left === 1 ? 'the check marked Stop is' : `the ${left} checks marked Stop are`} changed or confirmed.` : stops.length ? 'Every check is dealt with. Create it when the rest looks right too.' : '')].filter(Boolean));
+  };
+  rv.panel = (r, rec) => {
+    rv.body = h('div', { class: 'panel-body' });
+    rv.refresh(rec);
+    return h('div', { class: 'panel read-note draft-note', role: 'status' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Drafted by Ask Keelson')), rv.body);
+  };
+  return rv;
 }
 
 // What the reader found, laid out to check against the document. It never saves anything by itself.
@@ -3742,7 +3831,7 @@ function askKeelson() {
       wrap.append(h('button', { type: 'button', class: 'ask-open', 'aria-label': 'Ask Keelson', title: 'Ask Keelson where to find something', onclick: () => { a.open = true; a.opening = true; draw(); wrap.querySelector('textarea').focus(); } }, icon('ask'), h('span', {}, 'Ask')));
       return;
     }
-    const box = h('textarea', { rows: 2, maxlength: 500, placeholder: can('reports.read') ? 'Where do I…? How do I…? Show me…' : 'Where do I…? How do I…?', 'aria-label': 'Your question', onkeydown: (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } } });
+    const box = h('textarea', { rows: 2, maxlength: 500, placeholder: can('reports.read') ? 'Where do I…? Show me…? Or: invoice Alder Street for 2 cabinets' : 'Where do I…? How do I…? Or: quote Alder Street for 2 cabinets', 'aria-label': 'Your question', onkeydown: (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } } });
     const log = h('div', { class: 'ask-log', 'aria-live': 'polite' });
     const entry = (x) => h('div', { class: 'ask-turn' },
       h('div', { class: 'ask-q' }, x.q),
@@ -3751,9 +3840,11 @@ function askKeelson() {
         : h('div', { class: 'ask-a' }, h('p', {}, x.answer),
           // A drafted report opens in the designer, unsaved, where it runs as them and can be checked and changed.
           x.report ? h('div', { class: 'ask-links' }, h('button', { type: 'button', class: 'primary', onclick: () => { state.draftReport = JSON.parse(JSON.stringify(x.report)); if (matchMedia('(max-width: 860px)').matches) a.open = false; if ((location.hash || '').split('?')[0] === '#/designer/new') render(); else go('#/designer/new'); } }, 'Open the report')) : null,
+          // A drafted record opens on its own new form, unsaved, with Ask Keelson's doubts beside it.
+          x.draft ? h('div', { class: 'ask-links' }, h('button', { type: 'button', class: 'primary', onclick: () => { state.prefill = { res: x.draft.res, draft: JSON.parse(JSON.stringify(x.draft)) }; a.open = false; if ((location.hash || '').split('?')[0] === `#/r/${x.draft.res}/new`) render(); else go(`#/r/${x.draft.res}/new`); } }, `Open the draft ${x.draft.title.toLowerCase()}`)) : null,
           x.report && x.links.length ? h('p', { class: 'when' }, 'Already made, and may be what you are after:') : null,
           x.links.length ? h('div', { class: 'ask-links' }, x.links.map((l) => h('a', { class: 'btn', href: l.href, onclick: () => { if (matchMedia('(max-width: 860px)').matches) { a.open = false; } } }, l.title, h('span', { class: 'ask-area' }, l.area)))) : null,
-          x.sure ? null : h('p', { class: 'when' }, 'Not sure about this one. Check it, or ask your administrator.')));
+          x.sure || x.draft ? null : h('p', { class: 'when' }, 'Not sure about this one. Check it, or ask your administrator.')));
     if (!a.log.length) {
       log.append(h('div', { class: 'ask-empty' }, h('p', {}, 'Ask where to find something or how to do it, in your own words.'),
         ['How do I pay a supplier?', 'Where do I see who owes us money?', ...(can('reports.read') ? ['Show me sales by customer this month'] : ['How do I do a stocktake?'])].map((q) => h('button', { type: 'button', class: 'link', onclick: () => { box.value = q; send(); } }, q))));
@@ -3777,7 +3868,7 @@ function askKeelson() {
     const opening = a.opening;
     a.opening = false;
     wrap.append(h('section', { class: 'ask-panel' + (opening ? ' opening' : ''), role: 'dialog', 'aria-label': 'Ask Keelson', onkeydown: (e) => { if (e.key === 'Escape') { a.open = false; draw(); wrap.querySelector('.ask-open').focus(); } } },
-      h('div', { class: 'ask-head' }, h('span', { class: 'area-mark' }, icon('ask')), h('div', { class: 'area-name' }, h('h2', {}, 'Ask Keelson'), h('div', { class: 'when' }, can('reports.read') ? 'Suggests pages and drafts reports. It never changes anything.' : 'Suggests pages. It never changes anything.')),
+      h('div', { class: 'ask-head' }, h('span', { class: 'area-mark' }, icon('ask')), h('div', { class: 'area-name' }, h('h2', {}, 'Ask Keelson'), h('div', { class: 'when' }, can('reports.read') ? 'Suggests pages, drafts reports and fills in forms for you to check. It never saves or changes anything.' : 'Suggests pages and fills in forms for you to check. It never saves or changes anything.')),
         h('button', { type: 'button', class: 'mini', onclick: () => { a.open = false; draw(); } }, 'Close')),
       log,
       h('div', { class: 'ask-foot' }, box, h('button', { type: 'button', class: 'primary', onclick: send }, 'Ask'))));
