@@ -17,7 +17,7 @@ One small Rust service on PostgreSQL runs as many companies as you need, each ke
 - **Make it yours**: custom fields, workflows, rules, email templates, document layouts and themes
 - **Many companies, each sealed off**, with test companies that never send anything out
 - **Enterprise sign-in**: single sign-on, two-factor, LDAP and SCIM, and roles built page by page
-- **An optional assistant** that runs on your own hardware and never sees your records
+- **An optional assistant** that runs on your own hardware: it finds pages, drafts reports and fills in forms for you to check, and never saves anything itself
 
 [Everything Keelson does](docs/features.md), area by area.
 
