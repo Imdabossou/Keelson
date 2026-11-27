@@ -8,6 +8,7 @@ Multi-company cloud ERP. One Rust service (axum, sqlx 0.9) on PostgreSQL 17, pla
 - Tests: `cargo test --locked -- --test-threads=4` against a throwaway PostgreSQL (setup in [BUILDING.md](BUILDING.md); a Unix socket avoids pool timeouts)
 - Soak: `WALK_SEEDS=50 cargo test --test it soak -- --ignored`
 - Browser: `tests/ui/smoke.cjs` and `tests/ui/new_company.cjs` with playwright-core
+- Ask Keelson, with a model engine running: `AI_URL=... AI_MODEL=... cargo run --bin ai-eval -- tests/ai/<file>.json` for `questions.json` (finding pages), `reports.json` (drafting reports), `drafts.json` and `drafts_holdout.json` (filling in forms)
 - Architecture: [docs/architecture.md](docs/architecture.md); operations: [docs/operations.md](docs/operations.md)
 
 ## Rules that matter
@@ -25,6 +26,7 @@ Multi-company cloud ERP. One Rust service (axum, sqlx 0.9) on PostgreSQL 17, pla
 - Themes change appearance only: every piece of information, icon and status shows in every theme. The smoke test compares visible text between themes.
 - A person proves who they are before their list of companies is shown.
 - Never name another ERP in this repository.
+- Ask Keelson never saves, posts, sends, approves or pays. It suggests pages, drafts reports and fills in forms that a person checks and creates. It is told only what that person could see or pick themselves, and references only short keys for records it was offered. Drafted forms are checked in `src/form_fill.rs` (`settle`); a wrong draft must carry a stop, so after changing the checks or prompts, run both draft files and keep "wrong and not stopped" at 0.
 - Keep README.md short. Admin how-to goes in `docs/guide.md`, the full feature list in `docs/features.md`, test status and gaps in `docs/status.md`.
 
 ## Traps

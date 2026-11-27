@@ -69,7 +69,8 @@ Back up with `pg_dump`: everything, including attachments, is in the database. S
 Ask Keelson answers questions like "how do I pay a supplier?" in a panel beside any page, with links to the pages that
 do it. It is off unless you add it, and it runs on your own machine: nothing is sent anywhere.
 
-- **It can't change anything.** It never saves, posts, approves or deletes. It only suggests pages.
+- **It never saves anything.** It never saves, posts, sends, approves, pays or deletes. It suggests pages, drafts
+  reports and fills in forms, and a person checks and saves each one themselves.
 - **It only knows what each person may see.** It is told about the screens that person's role can open, and nothing
   else. It never sees records. The model has to answer with page ids from that list, and the server checks them again,
   so a wrong answer costs a click, never data.
@@ -78,7 +79,23 @@ do it. It is off unless you add it, and it runs on your own machine: nothing is 
   columns that person's role can use, and can only choose among them; it never sees a row or writes a query. The server
   builds the report from its choices, works out any dates itself, and runs it as that person through the same checks
   as a report built by hand. Nothing is saved unless they press Save.
-- **Nothing is stored.** The audit trail notes that it was used, never what was asked.
+- **It fills in forms, for people to check and create.** Asked to make something ("invoice Alder Street for two oak
+  cabinets and a day's fitting", "BOM for the bench: 4 oak boards, 4 legs", "order 40 boards from Oakhanger"), it opens
+  that screen's new form already filled in. It works on any screen the person may create records on, from invoices,
+  quotes, orders and bills to bills of materials, works orders, timesheets, holidays, expenses, transfers, leads and
+  cases; not on administration, payroll runs, bank accounts or anything that changes where money goes, and it never
+  fills in bank details. It first picks the screen from those the person's role can create on, then fills it in from
+  the records they could pick from that screen's own lists, found by the words they used. It answers with short keys
+  that only stand for those records, so it never sees an id and can't name anything else.
+- **Every draft is checked before it is shown.** A small model makes mistakes, so the server checks each draft against
+  the words of the request and marks what it doubts. A **stop** keeps Create switched off until that field is changed
+  or the person confirms it: a customer or item the request doesn't name, two records that fit the same words (Oak
+  board, 2m or 3m), a near match standing in for something not found ("titanium hinges"), a price or quantity that
+  isn't in the request, a £0 price, "no charge" with no price set, a vendor on a sales document, a new record named
+  like one that already exists, or a date the words could read two ways. Dates are worked out by the server, not the
+  model. What it filled in is marked on the form, and the person's own request is shown above it.
+- **What is stored.** The audit trail notes that it was used, never what was asked. A record created from a draft keeps,
+  in its own history, that Ask Keelson drafted it, the request it was drafted from and the stops the person confirmed.
 
 To add it, run the setup script from the Keelson folder, then start as usual:
 
@@ -101,6 +118,20 @@ The model is Qwen3.5 9B, 5.6 GB, chosen against Qwen3.5 4B, Granite 4.2 8B and M
 | | Right page among its links | Right page first | Out of scope handled | Median answer |
 |---|---|---|---|---|
 | Qwen3.5 9B | 99% | 93% | 10 of 10 | 3.7 s |
+
+Filling in forms was scored with `cargo run --bin ai-eval -- tests/ai/drafts.json`: 51 requests across 19 screens,
+on made-up records chosen to be easy to mix up. The checks were tuned on those, then tried on 24 fresh requests in
+`tests/ai/drafts_holdout.json`:
+
+| | Draft right | Right, with a needless stop | Wrong but stopped | Wrong and not stopped | Median |
+|---|---|---|---|---|---|
+| Tuned set, 51 | 47 | 5 of the 47 | 4 | 0 | 5.8 s |
+| Fresh set, 24 | 22 | 3 of the 22 | 2 | 0 | 5.4 s |
+
+Its largest prompt was about 2,800 characters, around 1,000 tokens; a longer one has its least likely records dropped
+until it fits well inside the context.
+
+Run both after changing the checks, the prompts or the screens: a borderline request can flip either way.
 
 All 33 of its layers, the context and the working space are on the card: 5.6 GB with an 8,192-token context, against
 1,653 tokens for the largest prompt in testing; Keelson keeps prompts well under that whatever is asked. Only the

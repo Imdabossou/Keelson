@@ -7,9 +7,25 @@ use serde_json::{Value, json};
 async fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let path = args.get(1).map_or("tests/ai/questions.json", String::as_str);
+    // What can be drafted, and the fields each takes: for writing test requests.
+    if path == "--screens" {
+        for s in keelson::form_fill::screens(&|_, _| true, &[]) {
+            let fields = |fs: &[keelson::meta::Field]| fs.iter().filter(|f| !f.readonly).map(|f| format!("{}:{}{}", f.name, f.kind, f.target.map(|t| format!(">{t}")).unwrap_or_default())).collect::<Vec<_>>().join(" ");
+            println!("{} | {}\n    {}", s.res.name, s.about, fields(&s.res.fields));
+            if let Some(l) = &s.res.lines {
+                println!("    lines: {}", fields(&l.fields));
+            }
+        }
+        return Ok(());
+    }
     let base = std::env::var("AI_URL")?;
     let model = std::env::var("AI_MODEL").unwrap_or_else(|_| "keelson".into());
-    let rows: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(path)?)?;
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(path)?)?;
+    // A file of requests to make something is scored on the draft and on whether every mistake in it is stopped.
+    if file.get("cases").is_some() {
+        return drafts(&base, &model, &file, args.get(2)).await;
+    }
+    let rows: Vec<Value> = serde_json::from_value(file)?;
     // A file of report requests is scored on what gets drafted: the right data, the columns and period asked for.
     if rows.first().is_some_and(|r| r.get("sets").is_some() || r.get("none").is_some()) {
         return reports(&base, &model, &rows, args.get(2)).await;
@@ -122,6 +138,144 @@ async fn reports(base: &str, model: &str, rows: &[Value], save: Option<&String>)
     println!("  everything right:           {:.0}%", pct(all_right));
     println!("  not a report, none drafted: {ok_none}/{n_none}");
     println!("  seconds per request, median {:.1}, slowest {:.1}", times[times.len() / 2] as f64 / 1000.0, *times.last().unwrap_or(&0) as f64 / 1000.0);
+    if let Some(p) = save {
+        std::fs::write(p, serde_json::to_string_pretty(&json!({"model": model, "rows": out}))?)?;
+    }
+    Ok(())
+}
+
+/// Drafting a new record: the screen chosen, what it filled in, and above all whether anything wrong went through
+/// without a stop. A wrong draft with a stop is caught; one without is the failure that matters.
+async fn drafts(base: &str, model: &str, file: &Value, save: Option<&String>) -> anyhow::Result<()> {
+    use keelson::form_fill as ff;
+    let today = chrono::NaiveDate::from_ymd_opt(2026, 11, 27).expect("a date");
+    let records = &file["records"];
+    let of = |target: &str| -> Vec<ff::Cand> {
+        records[target].as_array().into_iter().flatten().enumerate().map(|(i, x)| match x {
+            Value::String(s) => ff::Cand { id: format!("{target}:{i}"), label: s.clone(), extra: String::new() },
+            x => ff::Cand { id: format!("{target}:{i}"), label: x["label"].as_str().unwrap_or("").to_string(), extra: x["extra"].as_str().unwrap_or("").to_string() },
+        }).collect()
+    };
+    let label_of = |id: &str| -> String {
+        let (t, i) = id.split_once(':').unwrap_or(("", ""));
+        of(t).get(i.parse::<usize>().unwrap_or(usize::MAX)).map(|c| c.label.clone()).unwrap_or_else(|| id.to_string())
+    };
+    let mut accounts: Vec<(String, bool, bool)> = of("customers").into_iter().map(|c| (c.label, true, false)).collect();
+    accounts.extend(of("vendors").into_iter().map(|c| (c.label, false, true)));
+    let all = ff::screens(&|_, _| true, &[]);
+    let (mut n, mut right, mut alarms, mut caught, mut silent, mut screen_ok, mut short_ok) = (0, 0, 0, 0, 0, 0, 0);
+    let mut times = vec![];
+    let mut out = vec![];
+    let mut largest = (0, String::new());
+    for c in file["cases"].as_array().into_iter().flatten() {
+        n += 1;
+        let q = c["q"].as_str().unwrap_or("");
+        let want_screen = c["screen"].as_str().unwrap_or("none");
+        let started = std::time::Instant::now();
+        let named = ff::prune_named(ff::named_in(&accounts, q), &ff::best(of("items"), q, 24), &all, q);
+        let mut draft = None;
+        let mut chosen = "none".to_string();
+        if ff::wants_record(q) {
+            let short = ff::shortlist(&all, q, &named);
+            short_ok += (want_screen == "none" || short.iter().any(|s| s.res.name == want_screen)) as i32;
+            if let Some(s) = ff::pick_screen(base, model, &short, q, &named).await? {
+                chosen = s.res.name.to_string();
+                let mut refs = std::collections::HashMap::new();
+                for (key, target, keep) in ff::ref_targets(s.res, &|_| false).into_iter().chain(ff::own_records(s.res)) {
+                    let found = ff::best(of(target), q, keep);
+                    if !found.is_empty() {
+                        refs.insert(key, found);
+                    }
+                }
+                let (_, _, system, user, _) = ff::prompt_for(s.res, &refs, &named, q, today, &|_| false);
+                if system.len() + user.len() > largest.0 {
+                    largest = (system.len() + user.len(), format!("{system}\n{user}"));
+                }
+                draft = Some(ff::fill(base, model, s.res, &refs, &named, q, today, &|_| false).await?);
+            }
+        } else {
+            short_ok += (want_screen == "none") as i32;
+        }
+        times.push(started.elapsed().as_millis());
+        let mut wrong: Vec<String> = vec![];
+        // Some requests are as well met on another screen: moving stock now, or in transit.
+        let also = c["or_screen"].as_str() == Some(chosen.as_str());
+        if chosen != want_screen && !also {
+            wrong.push(format!("screen {chosen}, wanted {want_screen}"));
+        } else {
+            screen_ok += 1;
+        }
+        let shown = |v: &Value| -> String {
+            match v {
+                Value::String(s) if s.contains(':') => label_of(s),
+                Value::Null => "-".into(),
+                Value::String(s) => s.clone(),
+                v => v.to_string(),
+            }
+        };
+        if let Some(d) = &draft && chosen == want_screen {
+            for (k, want) in c["fields"].as_object().into_iter().flatten() {
+                let got = d.fields.get(k).cloned().unwrap_or(Value::Null);
+                let same = match (want, &got) {
+                    (Value::Number(a), Value::Number(b)) => (a.as_f64().unwrap_or(0.0) - b.as_f64().unwrap_or(0.0)).abs() < 1e-9,
+                    (Value::Number(a), Value::Null) => a.as_f64() == Some(1.0) && k.ends_with("qty"),
+                    _ => shown(&got) == shown(want),
+                };
+                if !same {
+                    wrong.push(format!("{k} {}, wanted {}", shown(&got), shown(want)));
+                }
+            }
+            let line_key = |l: &Value| -> String {
+                let item = c["line_ref"].as_str().unwrap_or("item_id");
+                let price = l.get("unit_price").filter(|v| !v.is_null()).map(|v| format!(" @{}", v.as_f64().unwrap_or(0.0))).unwrap_or_default();
+                let amount = l.get("amount").filter(|v| !v.is_null()).map(|v| format!(" £{}", v.as_f64().unwrap_or(0.0))).unwrap_or_default();
+                let qty = if l.get("qty").is_some() || amount.is_empty() { format!(" x{}", l["qty"].as_f64().unwrap_or(1.0)) } else { String::new() };
+                format!("{}{qty}{price}{amount}", shown(&l[item]))
+            };
+            let mut want: Vec<String> = c["lines"].as_array().into_iter().flatten().map(line_key).collect();
+            let mut got: Vec<String> = d.lines.iter().map(|l| line_key(&Value::Object(l.clone()))).collect();
+            want.sort();
+            got.sort();
+            if want != got {
+                wrong.push(format!("lines {got:?}, wanted {want:?}"));
+            }
+        }
+        let stops = draft.as_ref().map_or(0, ff::Draft::stops);
+        let must_stop = c["stop"].as_bool().unwrap_or(false);
+        let verdict = if wrong.is_empty() && (!must_stop || stops > 0) {
+            right += 1;
+            if stops > 0 && !must_stop { alarms += 1; "RIGHT, WITH A STOP" } else { "right" }
+        } else if stops > 0 || (draft.is_none() && want_screen != "none") {
+            // Nothing drafted is safe too: they get directions instead.
+            caught += 1;
+            "CAUGHT"
+        } else {
+            silent += 1;
+            "SILENT WRONG"
+        };
+        if verdict != "right" {
+            println!("{verdict:18} {q}");
+            for w in &wrong {
+                println!("                   {w}");
+            }
+            for ch in draft.iter().flat_map(|d| d.checks.iter()) {
+                println!("                   [{}] {}", ch.level, ch.says);
+            }
+        }
+        out.push(json!({"q": q, "screen": chosen, "draft": draft, "wrong": wrong, "verdict": verdict}));
+    }
+    times.sort_unstable();
+    println!("\n{model}: {n} requests to make something");
+    println!("  right screen on the shortlist: {short_ok}/{n}");
+    println!("  right screen:                  {screen_ok}/{n}");
+    println!("  draft right:                   {right}/{n}  ({alarms} of them with a needless stop)");
+    println!("  wrong but stopped:             {caught}/{n}");
+    println!("  WRONG AND NOT STOPPED:         {silent}/{n}");
+    // Its length in the model's own tokens, from the engine, so the room left in its context is known.
+    let tokens = reqwest::Client::new().post(format!("{}/tokenize", base.trim_end_matches('/'))).bearer_auth(std::env::var("AI_KEY").unwrap_or_default()).json(&json!({"content": largest.1})).send().await.ok();
+    let tokens = match tokens { Some(r) => r.json::<Value>().await.ok().and_then(|v| v["tokens"].as_array().map(Vec::len)), None => None };
+    println!("  largest prompt: {} characters, {} tokens", largest.0, tokens.map_or("?".to_string(), |n| n.to_string()));
+    println!("  seconds per request, median {:.1}, slowest {:.1}", times.get(times.len() / 2).copied().unwrap_or(0) as f64 / 1000.0, *times.last().unwrap_or(&0) as f64 / 1000.0);
     if let Some(p) = save {
         std::fs::write(p, serde_json::to_string_pretty(&json!({"model": model, "rows": out}))?)?;
     }

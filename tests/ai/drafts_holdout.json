@@ -1,0 +1,596 @@
+{
+ "about": "Fresh requests, written after the guards were tuned on drafts.json, to check they hold on wording they weren't tuned on. Same records.",
+ "records": {
+  "customers": [
+   "Alder Street Interiors",
+   "Brook & Tide Hotels",
+   "Cornfield Schools Trust",
+   "Dunmore Kitchens",
+   "Dunmore Bathrooms",
+   "Elm Row Architects",
+   "Elmdale Developments",
+   "Fjordhus Møbler",
+   "Walk-in customer",
+   "Hartley & Sons Builders",
+   "Harlow Property Group",
+   "Kestrel Lodge Hotel",
+   "Mrs J Patel",
+   "Northgate Primary School",
+   "Oakwood Care Homes",
+   "Pennine Office Fitouts",
+   "Quayside Restaurant",
+   "Riverside Dental Practice",
+   "Saltmarsh Cottages",
+   "Town Hall Café",
+   "Wildflower Nursery",
+   "York Stone Kitchens"
+  ],
+  "vendors": [
+   "Finish Works Coatings",
+   "Fixings Direct",
+   "Oakhanger Timber Merchants",
+   "Quayside Estates",
+   "Blum Hardware UK",
+   "Sharp Edge Tooling",
+   "Timberline Sawmills",
+   "Clearview Glass"
+  ],
+  "items": [
+   {
+    "label": "Oak wall cabinet",
+    "extra": "per each"
+   },
+   {
+    "label": "Oak wall cabinet 600mm",
+    "extra": "per each"
+   },
+   {
+    "label": "Oak wall cabinet 900mm",
+    "extra": "per each"
+   },
+   {
+    "label": "Ash wall cabinet 600mm",
+    "extra": "per each"
+   },
+   {
+    "label": "Oak base cabinet 600mm",
+    "extra": "per each"
+   },
+   {
+    "label": "Oak base cabinet 900mm",
+    "extra": "per each"
+   },
+   {
+    "label": "Refectory table",
+    "extra": "per each"
+   },
+   {
+    "label": "Refectory table, 2.4m",
+    "extra": "per each"
+   },
+   {
+    "label": "Oak coffee table",
+    "extra": "per each"
+   },
+   {
+    "label": "Refectory bench",
+    "extra": "per each"
+   },
+   {
+    "label": "Oak dining chair",
+    "extra": "per each"
+   },
+   {
+    "label": "Floating oak shelf 1m",
+    "extra": "per each"
+   },
+   {
+    "label": "Floating oak shelf 600mm",
+    "extra": "per each"
+   },
+   {
+    "label": "Oak bookcase",
+    "extra": "per each"
+   },
+   {
+    "label": "Oak worktop 3m",
+    "extra": "per each"
+   },
+   {
+    "label": "Walnut worktop 3m",
+    "extra": "per each"
+   },
+   {
+    "label": "School desk",
+    "extra": "per each"
+   },
+   {
+    "label": "Reception desk",
+    "extra": "per each"
+   },
+   {
+    "label": "Oak dresser",
+    "extra": "per each"
+   },
+   {
+    "label": "Oak wardrobe, double",
+    "extra": "per each"
+   },
+   {
+    "label": "Cabinet fixing kit",
+    "extra": "per each"
+   },
+   {
+    "label": "Table leg kit",
+    "extra": "per each"
+   },
+   {
+    "label": "Soft-close hinge",
+    "extra": "per each"
+   },
+   {
+    "label": "Full-overlay hinge",
+    "extra": "per each"
+   },
+   {
+    "label": "Drawer runner pair, 450mm",
+    "extra": "per pair"
+   },
+   {
+    "label": "Brass cup handle",
+    "extra": "per each"
+   },
+   {
+    "label": "Oak knob",
+    "extra": "per each"
+   },
+   {
+    "label": "Oak board, 2m",
+    "extra": "per board"
+   },
+   {
+    "label": "Oak board, 3m",
+    "extra": "per board"
+   },
+   {
+    "label": "Ash board, 2m",
+    "extra": "per board"
+   },
+   {
+    "label": "Walnut board, 2m",
+    "extra": "per board"
+   },
+   {
+    "label": "Birch plywood sheet 18mm",
+    "extra": "per sheet"
+   },
+   {
+    "label": "Birch plywood sheet 12mm",
+    "extra": "per sheet"
+   },
+   {
+    "label": "MDF sheet 18mm",
+    "extra": "per sheet"
+   },
+   {
+    "label": "Hardwax oil, 1L",
+    "extra": "per tin"
+   },
+   {
+    "label": "Hardwax oil, 5L",
+    "extra": "per tin"
+   },
+   {
+    "label": "Water-based lacquer, 1L",
+    "extra": "per tin"
+   },
+   {
+    "label": "PVA wood glue, 1L",
+    "extra": "per bottle"
+   },
+   {
+    "label": "Wood screws 4x40, box of 200",
+    "extra": "per box"
+   },
+   {
+    "label": "Wood screws 5x60, box of 100",
+    "extra": "per box"
+   },
+   {
+    "label": "Beech dowels 8mm, bag of 100",
+    "extra": "per bag"
+   },
+   {
+    "label": "Sanding discs 120 grit, pack of 50",
+    "extra": "per pack"
+   },
+   {
+    "label": "Toughened glass shelf",
+    "extra": "per each"
+   },
+   {
+    "label": "Oak table leg",
+    "extra": "per each"
+   },
+   {
+    "label": "Annual care plan",
+    "extra": "per each"
+   },
+   {
+    "label": "Fitting service, per day",
+    "extra": "per day"
+   },
+   {
+    "label": "Fitting service, per hour",
+    "extra": "per hour"
+   },
+   {
+    "label": "Delivery, local",
+    "extra": "per each"
+   },
+   {
+    "label": "Delivery, national",
+    "extra": "per each"
+   },
+   {
+    "label": "Site survey",
+    "extra": "per each"
+   },
+   {
+    "label": "Design consultation, per hour",
+    "extra": "per hour"
+   },
+   {
+    "label": "Refinishing service",
+    "extra": "per each"
+   }
+  ],
+  "employees": [
+   "Sam Okafor",
+   "Priya Shah",
+   "Dan Whitlock",
+   "Megan Hale"
+  ],
+  "projects": [
+   "Kestrel Lodge refit",
+   "Cornfield Schools desks",
+   "Riverside Dental reception"
+  ],
+  "warehouses": [
+   "Main warehouse",
+   "Showroom",
+   "Van stock"
+  ],
+  "boms": [
+   "BOM-CAB Oak wall cabinet",
+   "BOM-CAB9 Oak wall cabinet 900mm",
+   "BOM-TBL Refectory table",
+   "BOM-BNC Refectory bench"
+  ],
+  "accounts": [
+   "4000 Sales",
+   "5000 Materials",
+   "7400 Travel and fuel",
+   "7410 Subsistence",
+   "7500 Office costs"
+  ],
+  "tax_codes": [
+   "STD Standard rate",
+   "RED Reduced rate",
+   "ZERO Zero rate"
+  ],
+  "payment_terms": [
+   "30 days",
+   "14 days",
+   "Due on receipt"
+  ]
+ },
+ "cases": [
+  {
+   "q": "Can you invoice Pennine Office Fitouts for two reception desks and national delivery",
+   "screen": "ar_invoices",
+   "fields": {
+    "party_id": "Pennine Office Fitouts"
+   },
+   "lines": [
+    {
+     "item_id": "Reception desk",
+     "qty": 2
+    },
+    {
+     "item_id": "Delivery, national",
+     "qty": 1
+    }
+   ]
+  },
+  {
+   "q": "need a quote for Harlow Property Group - 12 oak wall cabinets 900mm, 12 fixing kits, 2 days fitting",
+   "screen": "sales_quotes",
+   "fields": {
+    "party_id": "Harlow Property Group"
+   },
+   "lines": [
+    {
+     "item_id": "Oak wall cabinet 900mm",
+     "qty": 12
+    },
+    {
+     "item_id": "Cabinet fixing kit",
+     "qty": 12
+    },
+    {
+     "item_id": "Fitting service, per day",
+     "qty": 2
+    }
+   ]
+  },
+  {
+   "q": "Raise a PO with Sharp Edge Tooling for 4 packs of 120 grit sanding discs",
+   "screen": "purchase_orders",
+   "fields": {
+    "party_id": "Sharp Edge Tooling"
+   },
+   "lines": [
+    {
+     "item_id": "Sanding discs 120 grit, pack of 50",
+     "qty": 4
+    }
+   ]
+  },
+  {
+   "q": "York Stone Kitchens have ordered 3 walnut worktops and an oak worktop",
+   "screen": "sales_orders",
+   "fields": {
+    "party_id": "York Stone Kitchens"
+   },
+   "lines": [
+    {
+     "item_id": "Walnut worktop 3m",
+     "qty": 3
+    },
+    {
+     "item_id": "Oak worktop 3m",
+     "qty": 1
+    }
+   ]
+  },
+  {
+   "q": "Bill Riverside Dental Practice £1,950 for the reception desk",
+   "screen": "ar_invoices",
+   "fields": {
+    "party_id": "Riverside Dental Practice"
+   },
+   "lines": [
+    {
+     "item_id": "Reception desk",
+     "qty": 1,
+     "unit_price": 1950
+    }
+   ]
+  },
+  {
+   "q": "invoice saltmarsh cottages: annual care plan x3",
+   "screen": "ar_invoices",
+   "fields": {
+    "party_id": "Saltmarsh Cottages"
+   },
+   "lines": [
+    {
+     "item_id": "Annual care plan",
+     "qty": 3
+    }
+   ]
+  },
+  {
+   "q": "Order from Clearview Glass: 24 toughened glass shelves at £31 each",
+   "screen": "purchase_orders",
+   "fields": {
+    "party_id": "Clearview Glass"
+   },
+   "lines": [
+    {
+     "item_id": "Toughened glass shelf",
+     "qty": 24,
+     "unit_price": 31
+    }
+   ]
+  },
+  {
+   "q": "BOM for the oak dining chair: 2 oak boards 2m, 4 oak table legs, quarter of a bag of dowels, 0.1 litre of hardwax oil 1L",
+   "screen": "boms",
+   "fields": {
+    "item_id": "Oak dining chair",
+    "output_qty": 1
+   },
+   "lines": [
+    {
+     "item_id": "Oak board, 2m",
+     "qty": 2
+    },
+    {
+     "item_id": "Oak table leg",
+     "qty": 4
+    },
+    {
+     "item_id": "Beech dowels 8mm, bag of 100",
+     "qty": 0.25
+    },
+    {
+     "item_id": "Hardwax oil, 1L",
+     "qty": 0.1
+    }
+   ]
+  },
+  {
+   "q": "bill of materials - oak dresser - 12 oak boards 3m, 6 brass cup handles, 4 soft close hinges, 2 drawer runner pairs",
+   "screen": "boms",
+   "fields": {
+    "item_id": "Oak dresser",
+    "output_qty": 1
+   },
+   "lines": [
+    {
+     "item_id": "Oak board, 3m",
+     "qty": 12
+    },
+    {
+     "item_id": "Brass cup handle",
+     "qty": 6
+    },
+    {
+     "item_id": "Soft-close hinge",
+     "qty": 4
+    },
+    {
+     "item_id": "Drawer runner pair, 450mm",
+     "qty": 2
+    }
+   ]
+  },
+  {
+   "q": "Invoice Oakwood Care Homes for 6 oak wardrobes, double",
+   "screen": "ar_invoices",
+   "fields": {
+    "party_id": "Oakwood Care Homes"
+   },
+   "lines": [
+    {
+     "item_id": "Oak wardrobe, double",
+     "qty": 6
+    }
+   ]
+  },
+  {
+   "q": "Buy 30 oak boards 3m from Oakhanger Timber",
+   "screen": "purchase_orders",
+   "fields": {
+    "party_id": "Oakhanger Timber Merchants"
+   },
+   "lines": [
+    {
+     "item_id": "Oak board, 3m",
+     "qty": 30
+    }
+   ]
+  },
+  {
+   "q": "Invoice Dunmore Bathrooms for a floating oak shelf 1m",
+   "screen": "ar_invoices",
+   "fields": {
+    "party_id": "Dunmore Bathrooms"
+   },
+   "lines": [
+    {
+     "item_id": "Floating oak shelf 1m",
+     "qty": 1
+    }
+   ]
+  },
+  {
+   "q": "Quote Elmdale for 40 oak base cabinets 600mm",
+   "screen": "sales_quotes",
+   "fields": {
+    "party_id": "Elmdale Developments"
+   },
+   "lines": [
+    {
+     "item_id": "Oak base cabinet 600mm",
+     "qty": 40
+    }
+   ]
+  },
+  {
+   "q": "Invoice Kestrel Lodge Hotel for 3 mahogany sideboards",
+   "screen": "ar_invoices",
+   "fields": {
+    "party_id": "Kestrel Lodge Hotel"
+   },
+   "lines": [],
+   "stop": true
+  },
+  {
+   "q": "Invoice Brook and Tide for 4 oak chairs at no charge",
+   "screen": "ar_invoices",
+   "fields": {
+    "party_id": "Brook & Tide Hotels"
+   },
+   "lines": [
+    {
+     "item_id": "Oak dining chair",
+     "qty": 4
+    }
+   ],
+   "stop": true
+  },
+  {
+   "q": "Invoice Smith & Jones Ltd for a site survey",
+   "screen": "ar_invoices",
+   "fields": {
+    "party_id": null
+   },
+   "lines": [
+    {
+     "item_id": "Site survey",
+     "qty": 1
+    }
+   ],
+   "stop": true
+  },
+  {
+   "q": "PO to Blum Hardware UK for 100 hinges",
+   "screen": "purchase_orders",
+   "fields": {
+    "party_id": "Blum Hardware UK"
+   },
+   "lines": [],
+   "stop": true
+  },
+  {
+   "q": "Log a meeting with Elm Row Architects next Tuesday about the library shelving",
+   "screen": "activities",
+   "fields": {
+    "type": "meeting",
+    "account_id": "Elm Row Architects",
+    "due_date": "2026-12-01"
+   }
+  },
+  {
+   "q": "Add Megan Hale 7.5 hours on Cornfield Schools desks",
+   "screen": "time_entries",
+   "fields": {
+    "employee_id": "Megan Hale",
+    "project_id": "Cornfield Schools desks",
+    "hours": 7.5
+   }
+  },
+  {
+   "q": "Dan Whitlock wants 3 days off from 14 December to 16 December",
+   "screen": "holiday_requests",
+   "fields": {
+    "employee_id": "Dan Whitlock",
+    "start_date": "2026-12-14",
+    "end_date": "2026-12-16"
+   }
+  },
+  {
+   "q": "Make 6 refectory tables",
+   "screen": "production_orders",
+   "fields": {
+    "bom_id": "BOM-TBL Refectory table",
+    "qty": 6
+   }
+  },
+  {
+   "q": "Post the invoice for Wildflower Nursery",
+   "screen": "none"
+  },
+  {
+   "q": "Send Quayside Restaurant their statement",
+   "screen": "none"
+  },
+  {
+   "q": "Who owes us the most money?",
+   "screen": "none"
+  }
+ ]
+}

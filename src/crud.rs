@@ -481,20 +481,31 @@ pub async fn list(ctx: Ctx, State(st): State<AppState>, Path(name): Path<String>
     Ok(Json(json!({"rows": rows, "total": total})))
 }
 
-pub async fn lookup(ctx: Ctx, State(st): State<AppState>, Path(name): Path<String>, Query(q): Query<HashMap<String, String>>) -> Result<Json<Value>> {
-    let r = res(&name)?;
-    // Pickers on one module's screens need labels from another's. Shared master data is open to any
-    // role that can read something; documents and administration records need their own module's read.
+/// Whether this person may pick records of this kind in a list. Pickers on one module's screens need labels from
+/// another's: shared master data is open to any role that can read something; documents and administration records
+/// need their own module's read. Ask Keelson's drafts offer records by the same rule.
+pub fn may_look_up(ctx: &Ctx, r: &Res) -> bool {
     let shared = r.number.is_none() && r.module != "admin";
     if shared {
-        if !ctx.perms.iter().any(|p| p == "*" || (p != "portal.read" && (p.ends_with(".read") || p.ends_with(".*")))) {
-            return Err(AppError::Forbidden("Your role does not allow this.".into()));
-        }
+        ctx.perms.iter().any(|p| p == "*" || (p != "portal.read" && (p.ends_with(".read") || p.ends_with(".*"))))
     } else {
+        ctx.can_res(r, "read")
+    }
+}
+
+/// The SQL for a record's name in a list, over the alias r.
+pub fn label_expr(r: &Res) -> String {
+    if r.name == "memberships" { USER_OF_MEMBERSHIP.to_string() } else { qualify(r.label_sql) }
+}
+
+pub async fn lookup(ctx: Ctx, State(st): State<AppState>, Path(name): Path<String>, Query(q): Query<HashMap<String, String>>) -> Result<Json<Value>> {
+    let r = res(&name)?;
+    if !may_look_up(&ctx, r) {
         ctx.need_res(r, "read")?;
+        return Err(AppError::Forbidden("Your role does not allow this.".into()));
     }
     let key = if r.table == "currencies" { "code" } else { "id" };
-    let label = if r.name == "memberships" { USER_OF_MEMBERSHIP.to_string() } else { qualify(r.label_sql) };
+    let label = label_expr(r);
     let extras: String = r.lookup_extra.iter().filter(|c| !ctx.field_hidden(r.name, c)).map(|c| format!(", '{c}', r.{c}")).collect();
     let open_extra = if r.table == "invoices" { ", 'open_balance', r.open_balance, 'total', r.total" } else { "" };
     let mut w = format!("true{}", fixed_where(r, "r"));
@@ -924,13 +935,22 @@ pub async fn create(ctx: Ctx, State(st): State<AppState>, Path(name): Path<Strin
     if r.name == "roles" {
         check_rights(body.get("perms"))?;
     }
-    let body = body_map(body)?;
+    let mut body = body_map(body)?;
+    // A form Ask Keelson drafted says so, and the record's history keeps the words it was drafted from and the
+    // doubts the person confirmed. The record itself is made exactly as one typed by hand.
+    let drafted = body.remove("_drafted");
     let mut tx = ctx.begin(&st).await?;
     guard_admin_write(&ctx, r, &body)?;
     if r.name == "email_templates" && body.get("is_default") != Some(&Value::Bool(false)) && let Some(resource) = body.get("resource").and_then(Value::as_str) {
         crate::emailing::take_over_default(&mut tx, resource, None).await?;
     }
     let id = create_record(&mut tx, &ctx, r, body).await?;
+    if let Some(d) = drafted.filter(Value::is_object) {
+        let request: String = d["request"].as_str().unwrap_or("").chars().take(500).collect();
+        let confirmed: Vec<String> = d["confirmed"].as_array().into_iter().flatten().filter_map(Value::as_str).take(40).map(|s| s.chars().take(300).collect()).collect();
+        let changed: Vec<String> = d["changed"].as_array().into_iter().flatten().filter_map(Value::as_str).take(40).map(|s| s.chars().take(300).collect()).collect();
+        gl::audit(&mut tx, &ctx, r.name, Some(id), "drafted by Ask Keelson", None, Some(&json!({"request": request, "confirmed": confirmed, "changed": changed}))).await?;
+    }
     let row = if r.name == "email_templates" { crate::emailing::settle_template(&mut tx, r, id).await? } else { read_row(&mut tx, r, id).await? };
     let mail = crate::automation::on_change(&mut tx, &ctx, r.name, id, None, &row).await?;
     tx.commit().await?;

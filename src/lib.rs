@@ -29,6 +29,7 @@ pub mod depth;
 pub mod designer;
 pub mod doc_layouts;
 pub mod drafting;
+pub mod form_fill;
 pub mod documents;
 pub mod edi;
 pub mod edi_transport;
