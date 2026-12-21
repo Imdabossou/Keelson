@@ -3,3 +3,9 @@ target
 .env
 docs
 !docs/help
+
+# local tools and working files, not part of the project
+design-mockups
+private-notes
+lan-test
+experiments

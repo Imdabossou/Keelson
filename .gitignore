@@ -2,3 +2,9 @@
 .env
 *.log
 node_modules
+
+# local tools and working files, not part of the project
+/design-mockups/
+/private-notes/
+/lan-test/
+/experiments/
