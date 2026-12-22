@@ -95,6 +95,13 @@ pub(crate) fn dates_in(line: &str) -> Vec<NaiveDate> {
 /// A hundred million million: no bill comes to this much, so a longer run of digits is something else.
 pub(crate) const TOO_BIG: Decimal = Decimal::from_parts(276_447_232, 23_283, 0, false, 0);
 
+/// A photo's decimal point is often read as a comma: 41,50 for 41.50. Thousands come in threes, so two figures after the
+/// last comma can only be pence.
+fn points(text: &str) -> String {
+    static PENCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)(^|[\s£€$(\-])(\d{1,3}(?:,\d{3})+|\d+),(\d{2})\b([^,.\d]|$)").unwrap());
+    PENCE.replace_all(text, "$1$2.$3$4").into_owned()
+}
+
 fn amounts_in(line: &str) -> Vec<Decimal> {
     AMOUNT.captures_iter(line).filter_map(|c| Decimal::from_str(&c[1].replace(',', "")).ok()).filter(|v| v.abs() < TOO_BIG).collect()
 }
@@ -375,12 +382,12 @@ pub async fn text_of(bytes: &[u8], table: bool) -> Result<(String, bool)> {
             pages.sort();
             let mut text = String::new();
             for p in pages {
-                text.push_str(&String::from_utf8_lossy(&run("tesseract", &[&[p.as_str(), "stdout"], ocr].concat(), &dir).await?));
+                text.push_str(&points(&String::from_utf8_lossy(&run("tesseract", &[&[p.as_str(), "stdout"], ocr].concat(), &dir).await?)));
                 text.push('\n');
             }
             return Ok((text, true));
         }
-        Ok((String::from_utf8_lossy(&run("tesseract", &[&[file.as_str(), "stdout"], ocr].concat(), &dir).await?).into_owned(), true))
+        Ok((points(&String::from_utf8_lossy(&run("tesseract", &[&[file.as_str(), "stdout"], ocr].concat(), &dir).await?)), true))
     }
     .await;
     let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -608,6 +615,14 @@ mod tests {
         assert_eq!((f.net, f.tax, f.total), (Some(d("10.00")), Some(d("2.00")), Some(d("12.00"))));
         let rows = crate::bill_lines::bill_lines(&format!("Oak boards {long} {long} 5.00\nSubtotal 5.00\n"), d("5.00")).unwrap();
         assert_eq!((rows.len(), rows[0].unit_price), (1, d("5.00")));
+    }
+
+    #[test]
+    fn a_decimal_point_read_as_a_comma_is_put_right() {
+        assert_eq!(points("Oak boards 25mm 12 41,50 498.00\nTotal 1,234,56"), "Oak boards 25mm 12 41.50 498.00\nTotal 1,234.56");
+        for same in ["1,234.56", "12,000", "3 November, 2026", "10,20,30", "NT-1,2"] {
+            assert_eq!(points(same), same);
+        }
     }
 
     #[test]
