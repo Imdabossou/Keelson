@@ -37,11 +37,11 @@ rand = "0.10"
 ring = "0.17"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 rust-embed = "8"
-russh = { version = "0.65", default-features = false, features = ["ring"] }
+russh = { version = "0.66", default-features = false, features = ["ring"] }
 russh-sftp = "4"
 regex = "1"
 libc = "0.2"
-rust_xlsxwriter = "0.104"
+rust_xlsxwriter = "0.106"
 rust_decimal = { version = "1", features = ["serde-str"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
