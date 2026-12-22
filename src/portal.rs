@@ -23,12 +23,16 @@ pub async fn summary(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>
     let mut tx = ctx.begin(&st).await?;
     let customer: String = sqlx::query_scalar("select name from business_accounts where id = $1").bind(party).fetch_one(&mut *tx).await?;
     let company: String = sqlx::query_scalar("select name from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
-    let balance: Decimal = sqlx::query_scalar(
-        "select (select coalesce(sum(case doc_type when 'credit' then -open_balance else open_balance end),0) from invoices where side='ar' and party_id=$1 and status='released')
-              - (select coalesce(sum(unapplied),0) from payments where side='ar' and party_id=$1 and status='released')",
+    // Each currency by itself: pounds and euros don't add up to anything.
+    let balances: Vec<Value> = sqlx::query_scalar(
+        "select jsonb_build_object('currency', currency, 'amount', sum(amount)) from (
+           select currency, case doc_type when 'credit' then -open_balance else open_balance end as amount from invoices where side='ar' and party_id=$1 and status='released'
+           union all
+           select currency, -unapplied from payments where side='ar' and party_id=$1 and status='released') x
+         group by currency having sum(amount) <> 0 order by currency",
     )
     .bind(party)
-    .fetch_one(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
     let invoices: Vec<Value> = sqlx::query_scalar(
         "select jsonb_build_object('id',id,'number',number,'doc_type',doc_type,'date',date,'due_date',due_date,'currency',currency,'total',total,'open_balance',open_balance,'reference',reference)
@@ -53,7 +57,7 @@ pub async fn summary(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>
     let shipments: Vec<Value> = sqlx::query_scalar("select jsonb_build_object('number',number,'date',date,'carrier',carrier,'tracking_number',tracking_number) from shipments where party_id=$1 and status='released' order by date desc, number desc limit 100").bind(party).fetch_all(&mut *tx).await?;
     let cases: Vec<Value> = sqlx::query_scalar("select jsonb_build_object('number',number,'subject',subject,'status',status,'resolution',resolution,'date',created_at::date) from cases where account_id=$1 order by created_at desc limit 100").bind(party).fetch_all(&mut *tx).await?;
     tx.commit().await?;
-    Ok(Json(json!({"customer": customer, "company": company, "balance": balance, "invoices": invoices, "orders": orders, "service": service, "cases": cases, "shipments": shipments})))
+    Ok(Json(json!({"customer": customer, "company": company, "balances": balances, "invoices": invoices, "orders": orders, "service": service, "cases": cases, "shipments": shipments})))
 }
 
 pub async fn invoice(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>) -> Result<Json<Value>> {
@@ -68,8 +72,10 @@ pub async fn invoice(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>)
     .fetch_one(&mut *tx)
     .await?;
     let lines: Vec<Value> = sqlx::query_scalar("select jsonb_build_object('description',description,'qty',qty,'unit_price',unit_price,'amount',amount,'tax_amount',tax_amount) from invoice_lines where invoice_id=$1 order by line_no").bind(id).fetch_all(&mut *tx).await?;
+    let notice = crate::documents::vat_notice(&mut tx, id).await?;
     tx.commit().await?;
     let mut out = row;
+    out["notice"] = json!(notice);
     out["lines"] = Value::Array(lines);
     Ok(Json(out))
 }

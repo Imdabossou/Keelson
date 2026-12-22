@@ -269,6 +269,7 @@ async fn walk_on(seed: u64, steps: usize, require_coverage: bool, cash_vat: bool
                 let d = c.call("POST", "/api/r/pay_runs", Some(json!({"tax_year_start":"2026-04-06","period_no":n,"bank_account_id":w.bank}))).await;
                 if tally.ok("pay run", &d) {
                     let id = d.1["id"].as_str().unwrap().to_string();
+                    tally.ok("calculate pay run", &c.act_raw("pay_runs", &id, "calculate", json!({})).await);
                     if tally.ok("release pay run", &c.act_raw("pay_runs", &id, "release", json!({})).await) && r.random_bool(0.7) {
                         tally.ok("pay", &c.act_raw("pay_runs", &id, "pay", json!({})).await);
                     }
@@ -752,18 +753,20 @@ async fn random_business_days_seed_3() {
     walk(20261104, 1400, true).await;
 }
 
-/// A longer soak, run by hand: WALK_SEEDS=50 cargo test --test it soak -- --ignored
 /// The same business on VAT cash accounting, where every settlement moves VAT as well.
 #[tokio::test(flavor = "multi_thread")]
 async fn random_business_days_on_cash_accounting() {
     walk_on(7, 1000, false, true).await;
 }
 
+/// A longer soak, run by hand: WALK_SEEDS=50 cargo test --test it soak -- --ignored
+/// WALK_FROM sets the first seed, so several can run side by side.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "long running"]
 async fn soak() {
     let n: u64 = std::env::var("WALK_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(20);
-    for seed in 100..100 + n {
+    let from: u64 = std::env::var("WALK_FROM").ok().and_then(|s| s.parse().ok()).unwrap_or(100);
+    for seed in from..from + n {
         walk(seed, 400, false).await;
     }
 }

@@ -234,7 +234,7 @@ pub async fn release_shipment(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resu
         if upd.rows_affected() == 0 {
             return rule("This shipment is for more than is left open on the order.");
         }
-        let loc = stock::Loc { bin: l.get("bin"), lots: l.get("lots"), expires: None };
+        let loc = stock::Loc { bin: l.get("bin"), lots: l.get("lots"), expires: None, kit: None };
         let base_qty = qty * l.get::<Decimal, _>("uom_factor");
         let cogs = item_gl(c, item, "cogs_account_id", "cogs").await?;
         // A kit is sold as one thing, and its parts are what leave the shelf.
@@ -246,7 +246,7 @@ pub async fn release_shipment(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resu
         let moves = if is_kit { parts.into_iter().map(|(p, q)| (p, q * base_qty)).collect() } else { vec![(item, base_qty)] };
         let mut value = Decimal::ZERO;
         for (part, part_qty) in moves {
-            let part_loc = if is_kit { stock::Loc { bin: None, lots: None, expires: None } } else { stock::Loc { bin: loc.bin.clone(), lots: loc.lots.clone(), expires: None } };
+            let part_loc = if is_kit { stock::Loc { kit: Some(item), ..Default::default() } } else { loc.clone() };
             let moved = stock::issue(c, ctx, part, wh, date, part_qty, "shipment", Some(id), &part_loc).await?.value;
             value += moved;
             gl_lines.push(Line::new(item_gl(c, part, "inventory_account_id", "inventory").await?, -moved).desc(number.clone()));
@@ -467,7 +467,7 @@ pub async fn release_receipt(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resul
             return rule("Kits are not bought as kits. Order their parts.");
         } else if l.get::<String, _>("type") == "stock" {
             let Some(wh) = wh else { return rule("Set the warehouse on this receipt first.") };
-            let loc = stock::Loc { bin: l.get("bin"), lots: l.get("lots"), expires: l.get("expires_on") };
+            let loc = stock::Loc { bin: l.get("bin"), lots: l.get("lots"), expires: l.get("expires_on"), kit: None };
             let got = stock::receive(c, ctx, item, wh, date, qty * factor, value, "receipt", Some(id), &loc).await?;
             gl_lines.push(Line::new(item_gl(c, item, "inventory_account_id", "inventory").await?, got.stock_value).desc(number.clone()));
             gl_lines.push(Line::new(gl::default_account(c, "ppv").await?, got.variance).desc(format!("Standard cost variance {number}")));
@@ -488,7 +488,7 @@ pub async fn create_drop_ship(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resu
         return rule("Only an open order can be drop shipped.");
     }
     let lines = sqlx::query(
-        "select l.id, l.item_id, l.qty, l.description, l.tax_code_id, l.vendor_id, i.last_cost from sales_order_lines l join items i on i.id = l.item_id
+        "select l.id, l.item_id, l.qty, l.uom, l.description, l.tax_code_id, l.vendor_id from sales_order_lines l
          where l.order_id = $1 and l.drop_ship and not exists (
            select 1 from purchase_order_lines p join purchase_orders h on h.id = p.order_id where p.so_line_id = l.id and h.status <> 'cancelled')
          order by l.vendor_id, l.line_no",
@@ -524,13 +524,14 @@ pub async fn create_drop_ship(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resu
             }
         };
         n += 1;
-        sqlx::query("insert into purchase_order_lines (order_id, line_no, item_id, description, qty, unit_price, tax_code_id, so_line_id) values ($1,$2,$3,$4,$5,$6,$7,$8)")
+        // In the unit it was sold in. The price is left for `recalc`, which works it out for that unit as on any other order.
+        sqlx::query("insert into purchase_order_lines (order_id, line_no, item_id, description, qty, uom, tax_code_id, so_line_id) values ($1,$2,$3,$4,$5,$6,$7,$8)")
             .bind(po)
             .bind(n)
             .bind(l.get::<Uuid, _>("item_id"))
             .bind(l.get::<Option<String>, _>("description"))
             .bind(l.get::<Decimal, _>("qty"))
-            .bind(l.get::<Decimal, _>("last_cost"))
+            .bind(l.get::<Option<String>, _>("uom"))
             .bind(l.get::<Option<Uuid>, _>("tax_code_id"))
             .bind(l.get::<Uuid, _>("id"))
             .execute(&mut *c)

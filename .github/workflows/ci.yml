@@ -63,6 +63,8 @@ jobs:
           for i in $(seq 1 30); do curl -sf -o /dev/null http://127.0.0.1:38400/ && break; sleep 1; done
           npm install --prefix /tmp/pw --no-save playwright-core@1.64.1
           NODE_PATH=/tmp/pw/node_modules BASE=http://127.0.0.1:38400 EMAIL=demo@example.com PASSWORD=demo-password-1 CHROME=$(command -v google-chrome) node tests/ui/smoke.cjs
+          # Pressing twice, typing faster than the list, a lost signal.
+          NODE_PATH=/tmp/pw/node_modules BASE=http://127.0.0.1:38400 EMAIL=demo@example.com PASSWORD=demo-password-1 CHROME=$(command -v google-chrome) node tests/ui/forms.cjs
           # A brand new company from sign-up to its first VAT return, only through the screens.
           NODE_PATH=/tmp/pw/node_modules BASE=http://127.0.0.1:38400 CHROME=$(command -v google-chrome) OUT=/tmp/walk node tests/ui/new_company.cjs
       - name: Docker image builds

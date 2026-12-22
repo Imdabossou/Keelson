@@ -48,6 +48,11 @@ fn money(v: &Value) -> Option<Decimal> {
     }
 }
 
+/// Discounts Shopify has shared out to one line, or to one delivery charge.
+fn taken_off(line: &Value) -> Decimal {
+    line["discount_allocations"].as_array().map(|a| a.iter().filter_map(|d| money(&d["amount"])).sum()).unwrap_or_default()
+}
+
 /// Reads either platform's order into one shape.
 pub fn read_order(platform: &str, o: &Value) -> std::result::Result<ShopOrder, String> {
     let id = match &o["id"] {
@@ -66,13 +71,17 @@ pub fn read_order(platform: &str, o: &Value) -> std::result::Result<ShopOrder, S
     for (i, l) in o["line_items"].as_array().ok_or("The order has no lines.")?.iter().enumerate() {
         let sku = l["sku"].as_str().filter(|s| !s.is_empty()).ok_or(format!("Line {} has no SKU.", i + 1))?;
         let qty = money(&l["quantity"]).ok_or(format!("Line {} has no quantity.", i + 1))?;
-        lines.push((sku.to_string(), qty, money(&l["price"]).unwrap_or_default()));
+        let price = money(&l["price"]).unwrap_or_default();
+        // Shopify's price is before discounts, and lists what came off the line. WooCommerce's already allows for them.
+        let off = if woo { Decimal::ZERO } else { taken_off(l) };
+        let price = if off > Decimal::ZERO && qty > Decimal::ZERO { ((price * qty - off) / qty).max(Decimal::ZERO).round_dp(4) } else { price };
+        lines.push((sku.to_string(), qty, price));
         line_ids.push(if l["id"].is_null() { None } else { Some(l["id"].to_string().trim_matches('"').to_string()) });
     }
     if lines.is_empty() {
         return Err("The order has no lines.".into());
     }
-    let shipping = if woo { money(&o["shipping_total"]).unwrap_or_default() } else { o["shipping_lines"].as_array().map(|a| a.iter().filter_map(|s| money(&s["price"])).sum()).unwrap_or_default() };
+    let shipping = if woo { money(&o["shipping_total"]).unwrap_or_default() } else { o["shipping_lines"].as_array().map(|a| a.iter().filter_map(|s| money(&s["price"]).map(|p| (p - taken_off(s)).max(Decimal::ZERO))).sum()).unwrap_or_default() };
     Ok(ShopOrder { line_ids, external_id: id, number, email, name, currency: o["currency"].as_str().map(str::to_uppercase), lines, shipping })
 }
 
@@ -91,23 +100,41 @@ async fn import(c: &mut PgConnection, ctx: &Ctx, conn: &sqlx::postgres::PgRow, o
     let customer = customer_for(c, o).await?;
     let net_prices: bool = conn.get("prices_include_tax");
     let mut lines = vec![];
+    let mut paid = vec![];
     for (sku, qty, price) in &o.lines {
         let item = sqlx::query("select i.id, coalesce(t.rate, 0) as rate from items i left join tax_codes t on t.id = i.tax_code_id where i.sku = $1 and i.active").bind(sku).fetch_optional(&mut *c).await?.ok_or_else(|| AppError::Rule(format!("No item with SKU {sku}.")))?;
         let rate: Decimal = item.get("rate");
         let unit = if net_prices { (*price * Decimal::ONE_HUNDRED / (Decimal::ONE_HUNDRED + rate)).round_dp(4) } else { *price };
+        paid.push(unit);
         lines.push(json!({"item_id": item.get::<Uuid, _>("id"), "qty": qty.to_string(), "unit_price": unit.to_string()}));
     }
     if o.shipping > Decimal::ZERO {
         let shipping: Option<Uuid> = conn.get("shipping_item_id");
         let Some(item) = shipping else { return rule("This order has shipping, but the connection has no shipping item set.") };
-        lines.push(json!({"item_id": item, "qty": "1", "unit_price": o.shipping.to_string()}));
+        // Shopify's delivery charge includes tax when its prices do. WooCommerce always gives it without.
+        let rate: Decimal = if net_prices && conn.get::<String, _>("platform") != "woocommerce" {
+            sqlx::query_scalar("select coalesce(t.rate, 0) from items i left join tax_codes t on t.id = i.tax_code_id where i.id = $1").bind(item).fetch_one(&mut *c).await?
+        } else {
+            Decimal::ZERO
+        };
+        let price = (o.shipping * Decimal::ONE_HUNDRED / (Decimal::ONE_HUNDRED + rate)).round_dp(4);
+        paid.push(price);
+        lines.push(json!({"item_id": item, "qty": "1", "unit_price": price.to_string()}));
     }
     let Value::Object(body) = json!({"party_id": customer, "reference": o.number, "warehouse_id": conn.get::<Option<Uuid>, _>("warehouse_id"), "currency": o.currency, "lines": lines}) else { unreachable!("built above") };
     let res = crud::res("sales_orders")?;
     let so = crud::create_record(c, ctx, res, body).await?;
-    for (i, id) in o.line_ids.iter().enumerate() {
-        sqlx::query("update sales_order_lines set external_line_id = $3 where order_id = $1 and line_no = $2").bind(so).bind(i as i32 + 1).bind(id).execute(&mut *c).await?;
+    // The customer has paid the shop's price, so our own lists, promotions and discounts come off again and stay off.
+    for (i, price) in paid.iter().enumerate() {
+        sqlx::query("update sales_order_lines set external_line_id = $3, unit_price = $4, discount_percent = null, promotion_id = null, price_agreed = true where order_id = $1 and line_no = $2")
+            .bind(so)
+            .bind(i as i32 + 1)
+            .bind(o.line_ids.get(i).cloned().flatten())
+            .bind(price)
+            .execute(&mut *c)
+            .await?;
     }
+    crud::recalc(c, res, so).await?;
     if conn.get::<bool, _>("auto_confirm") {
         // A credit limit or similar leaves it as a draft to look at. The sale is still recorded.
         let mut sp = Connection::begin(&mut *c).await?;
@@ -150,6 +177,8 @@ pub async fn webhook(State(st): State<AppState>, Path((company, conn_id)): Path<
             return Ok((StatusCode::OK, "recorded a problem").into_response());
         }
     };
+    // Shops send the same order again if an answer is slow. The second waits here, then finds the first one's order.
+    sqlx::query("select 1 from shop_connections where id = $1 for update").bind(conn_id).execute(&mut *tx).await?;
     let known: Option<String> = sqlx::query_scalar("select status from shop_orders where connection_id = $1 and external_id = $2").bind(conn_id).bind(&order.external_id).fetch_optional(&mut *tx).await?;
     if known.as_deref() == Some("imported") {
         return Ok((StatusCode::OK, "already here").into_response());
@@ -361,6 +390,9 @@ mod tests {
         assert_eq!(o.name, "Ann Lee");
         assert_eq!(o.lines, vec![("W1".to_string(), d("2"), d("9.99"))]);
         assert_eq!(o.shipping, d("4.50"));
+        let off = json!({"id":124,"line_items":[{"sku":"W1","quantity":2,"price":"10.00","discount_allocations":[{"amount":"3.00"},{"amount":"1.00"}]}],"shipping_lines":[{"price":"5.00","discount_allocations":[{"amount":"5.00"}]}]});
+        let o = read_order("shopify", &off).unwrap();
+        assert_eq!((o.lines[0].2, o.shipping), (d("8"), d("0")), "4 off two at 10, and free delivery");
         let w = json!({"id":77,"number":"77","currency":"GBP","billing":{"first_name":"Bo","last_name":"Ng","email":"bo@x.example"},"line_items":[{"sku":"W2","quantity":1,"price":5.5}],"shipping_total":"2.00"});
         let o = read_order("woocommerce", &w).unwrap();
         assert_eq!(o.email.as_deref(), Some("bo@x.example"));

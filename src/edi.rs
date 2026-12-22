@@ -264,12 +264,21 @@ pub struct DocLine {
 pub struct Doc {
     pub number: String,
     pub reference: String,
+    /// What the reference is: ON an order, IV an invoice, CR anything else of the customer's.
+    pub reference_is: &'static str,
+    /// A credit note rather than an invoice.
+    pub credit: bool,
     pub date: String,
     pub currency: String,
     pub subtotal: Decimal,
     pub tax: Decimal,
     pub total: Decimal,
     pub lines: Vec<DocLine>,
+}
+
+/// The price to state for a line: the one on the document, or what a discount left of it, so quantity times price is the amount.
+fn net_price(qty: Decimal, price: Decimal, amount: Decimal) -> Decimal {
+    if qty.is_zero() || (qty * price - amount).abs() < Decimal::new(1, 2) { price } else { (amount / qty).round_dp(6) }
 }
 
 fn cents(d: Decimal) -> String {
@@ -301,13 +310,15 @@ pub fn x12_856(from: &str, to: &str, ctl: &str, d: &Doc) -> String {
 
 pub fn edifact_doc(from: &str, to: &str, ctl: &str, kind: &str, d: &Doc) -> String {
     let now = chrono::Utc::now();
-    let code = if kind == "INVOIC" { "380" } else { "351" };
+    let code = if kind != "INVOIC" { "351" } else if d.credit { "381" } else { "380" };
     let mut b = vec![
         format!("UNH+{ctl}+{kind}:D:96A:UN'"),
         format!("BGM+{code}+{}+9'", ef(&d.number)),
         format!("DTM+137:{}:102'", d.date.replace('-', "")),
-        format!("RFF+ON:{}'", ef(&d.reference)),
     ];
+    if !d.reference.is_empty() {
+        b.push(format!("RFF+{}:{}'", d.reference_is, ef(&d.reference)));
+    }
     if kind == "INVOIC" {
         b.push(format!("CUX+2:{}:4'", ef(&d.currency)));
     }
@@ -385,6 +396,7 @@ pub async fn receive(c: &mut PgConnection, ctx: &Ctx, text: &str) -> Result<Stri
     for o in &orders {
         let mut sp = Connection::begin(&mut *c).await?;
         let result = make_order(&mut sp, ctx, standard, o).await;
+        let accepted = result.is_ok();
         match result {
             Ok(id) => {
                 sp.commit().await?;
@@ -399,7 +411,7 @@ pub async fn receive(c: &mut PgConnection, ctx: &Ctx, text: &str) -> Result<Stri
         }
         if standard == "x12" {
             let ctl = gl::next_number(c, "edi_control", "").await?;
-            let ack = x12_997(&o.receiver, &o.partner, ctl.trim_start_matches('0'), &o.control, refused.is_empty());
+            let ack = x12_997(&o.receiver, &o.partner, ctl.trim_start_matches('0'), &o.control, accepted);
             log(c, "out", standard, "997", &o.partner, &o.po_number, &ack, None, None).await?;
         }
     }
@@ -418,29 +430,46 @@ pub async fn outbound(ctx: Ctx, State(st): State<AppState>, Path((kind, id)): Pa
 /// When a document is released and its customer's partner has a way to receive it, it goes without anyone pressing anything.
 pub async fn auto_send(c: &mut PgConnection, kind: &str, id: Uuid, party: Uuid) -> Result<()> {
     let wanted: bool = sqlx::query_scalar("select exists(select 1 from edi_partners where customer_id = $1 and transport <> 'manual' and auto_send)").bind(party).fetch_one(&mut *c).await?;
-    if wanted {
+    // Nothing stops a credit note being released: one an X12 partner can't take is sent another way.
+    let refused = kind == "invoice"
+        && sqlx::query_scalar("select doc_type = 'credit' from invoices where id = $1").bind(id).fetch_one(&mut *c).await?
+        && partner(c, party).await?.is_some_and(|p| p.0 == "x12");
+    if wanted && !refused {
         make_outbound(c, kind, id).await?;
     }
     Ok(())
 }
 
+/// How a customer trades: the standard, their code and ours. A partner set to send by itself comes first.
+async fn partner(c: &mut PgConnection, party: Uuid) -> Result<Option<(String, String, String)>> {
+    Ok(sqlx::query_as("select standard, partner_code, our_code from edi_partners where customer_id = $1 order by (transport <> 'manual' and auto_send) desc, transport = 'manual', partner_code limit 1").bind(party).fetch_optional(&mut *c).await?)
+}
+
 async fn make_outbound(tx: &mut PgConnection, kind: &str, id: Uuid) -> Result<(&'static str, String, String)> {
     let (party, doc) = match kind {
         "invoice" => {
-            let h = sqlx::query("select party_id, number, coalesce((select o.reference from sales_orders o where o.id = invoices.source_order_id), reference) as reference, date, currency, subtotal, tax_total, total, status from invoices where id = $1 and side = 'ar'").bind(id).fetch_one(&mut *tx).await?;
+            let h = sqlx::query("select party_id, number, coalesce((select o.reference from sales_orders o where o.id = invoices.source_order_id), reference) as reference,
+                   exists(select 1 from invoices x where x.side = 'ar' and x.party_id = invoices.party_id and x.doc_type = 'invoice' and x.number = invoices.reference) as of_invoice, source_order_id is not null as of_order, date, currency, subtotal, tax_total, total, status, doc_type from invoices where id = $1 and side = 'ar'").bind(id).fetch_one(&mut *tx).await?;
             if h.get::<String, _>("status") != "released" {
                 return rule("Release the invoice first.");
+            }
+            let credit = h.get::<String, _>("doc_type") == "credit";
+            // EDIFACT has a number for a credit note. X12 leaves it to each pair of partners, and an 810 would be read as money owed.
+            if credit && partner(tx, h.get("party_id")).await?.is_some_and(|p| p.0 == "x12") {
+                return rule("A credit note can't go to an X12 partner as an EDI file, because each one takes them differently. Send it another way.");
             }
             let lines = sqlx::query("select coalesce(i.sku, '') as sku, coalesce(l.description, '') as description, l.qty, coalesce(l.unit_price, 0) as price, l.amount from invoice_lines l left join items i on i.id = l.item_id where l.invoice_id = $1 order by l.line_no").bind(id).fetch_all(&mut *tx).await?;
             (h.get::<Uuid, _>("party_id"), Doc {
                 number: h.get("number"),
                 reference: h.get::<Option<String>, _>("reference").unwrap_or_default(),
+                reference_is: if !credit || h.get("of_order") { "ON" } else if h.get("of_invoice") { "IV" } else { "CR" },
+                credit,
                 date: h.get::<chrono::NaiveDate, _>("date").to_string(),
                 currency: h.get("currency"),
                 subtotal: h.get("subtotal"),
                 tax: h.get("tax_total"),
                 total: h.get("total"),
-                lines: lines.iter().map(|l| DocLine { sku: l.get("sku"), description: l.get("description"), qty: l.get("qty"), price: l.get("price"), amount: l.get("amount") }).collect(),
+                lines: lines.iter().map(|l| DocLine { sku: l.get("sku"), description: l.get("description"), qty: l.get("qty"), price: net_price(l.get("qty"), l.get("price"), l.get("amount")), amount: l.get("amount") }).collect(),
             })
         }
         "shipment" => {
@@ -452,6 +481,8 @@ async fn make_outbound(tx: &mut PgConnection, kind: &str, id: Uuid) -> Result<(&
             (h.get::<Uuid, _>("party_id"), Doc {
                 number: h.get("number"),
                 reference: h.get::<Option<String>, _>("reference").unwrap_or_default(),
+                reference_is: "ON",
+                credit: false,
                 date: h.get::<chrono::NaiveDate, _>("date").to_string(),
                 currency: h.get("currency"),
                 subtotal: Decimal::ZERO,
@@ -462,8 +493,7 @@ async fn make_outbound(tx: &mut PgConnection, kind: &str, id: Uuid) -> Result<(&
         }
         _ => return Err(AppError::NotFound),
     };
-    let p = sqlx::query("select standard, partner_code, our_code from edi_partners where customer_id = $1 limit 1").bind(party).fetch_optional(&mut *tx).await?.ok_or_else(|| AppError::Rule("This customer is not set up as a trading partner.".into()))?;
-    let (standard, to, from): (String, String, String) = (p.get("standard"), p.get("partner_code"), p.get("our_code"));
+    let Some((standard, to, from)) = partner(tx, party).await? else { return rule("This customer is not set up as a trading partner.") };
     let ctl = gl::next_number(&mut *tx, "edi_control", "").await?;
     let ctl = ctl.trim_start_matches('0').to_string();
     let (name, content) = match (standard.as_str(), kind) {
@@ -521,7 +551,7 @@ mod tests {
     }
 
     fn doc() -> Doc {
-        Doc { number: "INV*1~".into(), reference: "PO+7'88".into(), date: "2026-11-04".into(), currency: "GBP".into(), subtotal: d("37.50"), tax: d("7.50"), total: d("45"),
+        Doc { number: "INV*1~".into(), reference: "PO+7'88".into(), reference_is: "ON", credit: false, date: "2026-11-04".into(), currency: "GBP".into(), subtotal: d("37.50"), tax: d("7.50"), total: d("45"),
             lines: vec![DocLine { sku: "W1".into(), description: "Bolt*big~".into(), qty: d("3"), price: d("12.50"), amount: d("37.50") }] }
     }
 

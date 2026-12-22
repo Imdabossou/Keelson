@@ -99,8 +99,10 @@ pub async fn email_quote(ctx: &Ctx, st: &crate::AppState, id: Uuid) -> Result<ax
     let details = json!({"number": number, "vendor": q.get::<String, _>("name"), "company": company, "needed_by": needed, "lines": list});
     let (subject, body, task) = crate::emailing::wording(&mut tx, "vendor_quotes", id, format!("Request for quotation {number} from {company}"), format!("{company} would like your best price and lead time for:\n\n{list}\nNeeded by: {needed}\nPlease quote {number} in your reply.\n"), &details).await?;
     crate::gl::audit(&mut tx, ctx, "vendor_quotes", Some(id), "email", None, Some(&json!({"to": to}))).await?;
-    let row = crud::read_row(&mut tx, crud::res("vendor_quotes")?, id).await?;
+    let r = crud::res("vendor_quotes")?;
+    let mut row = crud::read_row(&mut tx, r, id).await?;
     tx.commit().await?;
+    crud::redact(ctx, r, &mut row);
     crate::mailbox::send(st, ctx.tenant_id, &task, &to, &subject, body, None).await.map_err(|e| {
         tracing::error!("quote request email failed: {e:#}");
         crate::error::AppError::Rule(crate::mailbox::refusal(&e))

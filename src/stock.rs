@@ -9,12 +9,13 @@ use rust_decimal::Decimal;
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
-/// Where on a document line the stock goes or comes from.
+/// Where on a document line the stock goes or comes from, and the kit it is a part of, if it is sold in one.
 #[derive(Clone, Debug, Default)]
 pub struct Loc {
     pub bin: Option<String>,
     pub lots: Option<String>,
     pub expires: Option<NaiveDate>,
+    pub kit: Option<Uuid>,
 }
 
 #[derive(Clone, Debug)]
@@ -73,9 +74,9 @@ async fn lock_balance(c: &mut PgConnection, item: Uuid, wh: Uuid) -> Result<(Dec
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn record(c: &mut PgConnection, item: Uuid, wh: Uuid, date: NaiveDate, qty: Decimal, value: Decimal, after_q: Decimal, after_v: Decimal, source: &str, source_id: Option<Uuid>, adjusts: Option<Uuid>) -> Result<Uuid> {
+async fn record(c: &mut PgConnection, item: Uuid, wh: Uuid, date: NaiveDate, qty: Decimal, value: Decimal, after_q: Decimal, after_v: Decimal, source: &str, source_id: Option<Uuid>, adjusts: Option<Uuid>, kit: Option<Uuid>) -> Result<Uuid> {
     sqlx::query("update stock_balances set qty = $3, value = $4 where item_id = $1 and warehouse_id = $2").bind(item).bind(wh).bind(after_q).bind(after_v).execute(&mut *c).await?;
-    Ok(sqlx::query_scalar("insert into stock_moves (item_id, warehouse_id, date, qty, value, qty_after, value_after, source, source_id, adjusts_move_id) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) returning id")
+    Ok(sqlx::query_scalar("insert into stock_moves (item_id, warehouse_id, date, qty, value, qty_after, value_after, source, source_id, adjusts_move_id, kit_id) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) returning id")
         .bind(item)
         .bind(wh)
         .bind(date)
@@ -86,6 +87,7 @@ async fn record(c: &mut PgConnection, item: Uuid, wh: Uuid, date: NaiveDate, qty
         .bind(source)
         .bind(source_id)
         .bind(adjusts)
+        .bind(kit)
         .fetch_one(&mut *c)
         .await?)
 }
@@ -197,7 +199,7 @@ async fn pick(c: &mut PgConnection, item: &ItemInfo, item_id: Uuid, wh: Uuid, qt
 pub async fn receive(c: &mut PgConnection, ctx: &Ctx, item: Uuid, wh: Uuid, date: NaiveDate, qty: Decimal, value: Decimal, source: &str, source_id: Option<Uuid>, loc: &Loc) -> Result<Received> {
     let info = item_info(c, item).await?;
     let allocs = incoming_allocs(c, &info, wh, qty, loc).await?;
-    receive_inner(c, ctx, item, &info, wh, date, qty, value, source, source_id, allocs).await
+    receive_inner(c, ctx, item, &info, wh, date, qty, value, source, source_id, allocs, loc.kit).await
 }
 
 /// Brings in stock whose lots and bins are already known, as the far side of a transfer.
@@ -222,15 +224,15 @@ pub async fn receive_transfer(c: &mut PgConnection, ctx: &Ctx, item: Uuid, wh: U
     } else {
         from.iter().map(|a| Alloc { bin: bin.clone(), ..a.clone() }).collect()
     };
-    receive_inner(c, ctx, item, &info, wh, date, qty, value, source, source_id, allocs).await
+    receive_inner(c, ctx, item, &info, wh, date, qty, value, source, source_id, allocs, None).await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn receive_inner(c: &mut PgConnection, ctx: &Ctx, item: Uuid, info: &ItemInfo, wh: Uuid, date: NaiveDate, qty: Decimal, value: Decimal, source: &str, source_id: Option<Uuid>, allocs: Vec<Alloc>) -> Result<Received> {
+async fn receive_inner(c: &mut PgConnection, ctx: &Ctx, item: Uuid, info: &ItemInfo, wh: Uuid, date: NaiveDate, qty: Decimal, value: Decimal, source: &str, source_id: Option<Uuid>, allocs: Vec<Alloc>, kit: Option<Uuid>) -> Result<Received> {
     put_away(c, item, wh, &allocs, info.tracking == Tracking::Serial).await?;
     let stock_value = if info.standard { round_dp(qty * info.std_cost, ctx.base_dp) } else { value };
     let (q, v) = lock_balance(c, item, wh).await?;
-    let mv = record(c, item, wh, date, qty, stock_value, q + qty, v + stock_value, source, source_id, None).await?;
+    let mv = record(c, item, wh, date, qty, stock_value, q + qty, v + stock_value, source, source_id, None, kit).await?;
     record_lots(c, mv, &allocs, Decimal::ONE).await?;
     if info.fifo {
         sqlx::query("insert into stock_layers (item_id, warehouse_id, date, qty_left, value_left) values ($1,$2,$3,$4,$5)").bind(item).bind(wh).bind(date).bind(qty).bind(stock_value).execute(&mut *c).await?;
@@ -250,7 +252,7 @@ pub async fn issue(c: &mut PgConnection, ctx: &Ctx, item: Uuid, wh: Uuid, date: 
     }
     let allocs = pick(c, &info, item, wh, qty, loc).await?;
     let value = if info.fifo { consume_layers(c, item, wh, qty, ctx.base_dp).await? } else { issue_value(q, v, qty, ctx.base_dp) };
-    let mv = record(c, item, wh, date, -qty, -value, q - qty, v - value, source, source_id, None).await?;
+    let mv = record(c, item, wh, date, -qty, -value, q - qty, v - value, source, source_id, None, loc.kit).await?;
     record_lots(c, mv, &allocs, Decimal::NEGATIVE_ONE).await?;
     if !info.standard && !info.fifo {
         recost_if_backdated(c, ctx, item, wh, date).await?;
@@ -280,7 +282,7 @@ async fn consume_layers(c: &mut PgConnection, item: Uuid, wh: Uuid, qty: Decimal
 /// Adds value to stock with no change in quantity, as landed cost or a standard cost change does.
 pub async fn adjust_value(c: &mut PgConnection, item: Uuid, wh: Uuid, date: NaiveDate, delta: Decimal, source: &str, source_id: Option<Uuid>) -> Result<()> {
     let (q, v) = lock_balance(c, item, wh).await?;
-    record(c, item, wh, date, Decimal::ZERO, delta, q, v + delta, source, source_id, None).await?;
+    record(c, item, wh, date, Decimal::ZERO, delta, q, v + delta, source, source_id, None, None).await?;
     // For FIFO, it stays with the newest goods, which are the likeliest to be those it belongs to.
     if item_info(c, item).await?.fifo {
         let newest: Option<Uuid> = sqlx::query_scalar("select id from stock_layers where item_id = $1 and warehouse_id = $2 and qty_left > 0 order by date desc, created_at desc limit 1").bind(item).bind(wh).fetch_optional(&mut *c).await?;
@@ -363,7 +365,7 @@ async fn recost_if_backdated(c: &mut PgConnection, ctx: &Ctx, item: Uuid, wh: Uu
     let mut running = bv;
     for (id, delta) in &corrections {
         running += *delta;
-        record(c, item, wh, date, Decimal::ZERO, *delta, bq, running, "recost", Some(*id), Some(*id)).await?;
+        record(c, item, wh, date, Decimal::ZERO, *delta, bq, running, "recost", Some(*id), Some(*id), None).await?;
     }
     if total.is_zero() {
         return Ok(());

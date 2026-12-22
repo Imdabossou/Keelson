@@ -183,6 +183,7 @@ async fn an_employee_with_recent_pay_stays_and_one_long_gone_is_erased() {
     let bank = w.bank.clone();
     let today = chrono::Local::now().date_naive();
     let run = w.c.make("pay_runs", json!({"tax_year_start":"2026-04-06","period_no":1,"pay_date":today,"bank_account_id":bank})).await;
+    w.c.act("pay_runs", &run, "calculate", json!({})).await;
     w.c.act("pay_runs", &run, "release", json!({})).await;
     let copy = w.c.get(&format!("/api/privacy/employee/{e}")).await;
     assert_eq!(copy["held"]["employee"][0]["tax_reference"], "AB123456C");

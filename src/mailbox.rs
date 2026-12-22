@@ -145,6 +145,11 @@ async fn save(ctx: &Ctx, st: &AppState, id: Option<Uuid>, b: &Settings) -> Resul
         if password.is_none() && had.as_ref().is_none_or(|h| h.get::<Option<String>, _>("smtp_password_enc").is_none()) {
             return rule("Enter the password for this mailbox.");
         }
+        // The saved password belongs to the server it was given for, and must not be handed to another.
+        let moved = had.as_ref().is_some_and(|h| h.get::<Option<String>, _>("smtp_host").unwrap_or_default().to_lowercase() != clean(&b.smtp_host).unwrap_or_default().to_lowercase());
+        if password.is_none() && moved {
+            return rule("Enter the password again, as the mail server has changed.");
+        }
     } else {
         if clean(&b.client_id).is_none() {
             return rule("Enter the client ID from your app registration.");

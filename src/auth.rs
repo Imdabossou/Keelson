@@ -799,6 +799,8 @@ pub async fn change_password(State(state): State<AppState>, headers: HeaderMap, 
     }
     let new_hash = hash_password(b.new).await?;
     sqlx::query("update users set password_hash = $1, must_change_password = false where id = $2").bind(new_hash).bind(su.user_id).execute(&state.pool).await?;
+    // Nor may a link asked for earlier change it again.
+    sqlx::query("update password_resets set used_at = now() where user_id = $1 and used_at is null").bind(su.user_id).execute(&state.pool).await?;
     // Every other session ends: a changed password should lock out whoever had the old one.
     sqlx::query("delete from sessions where user_id = $1 and token_hash <> $2").bind(su.user_id).bind(&su.token_hash).execute(&state.pool).await?;
     record_event(&state, su.user_id, "password_changed", &headers).await;
@@ -943,7 +945,7 @@ pub async fn forgot(State(state): State<AppState>, headers: HeaderMap, Json(b): 
     let reply = Json(json!({"ok": true, "email_enabled": state.mailer.enabled()}));
     // The link must use the configured address: a Host header is attacker-controlled.
     let Some(origin) = state.cfg.public_origin.clone() else { return Ok(reply) };
-    let user: Option<Uuid> = sqlx::query_scalar("select id from users where lower(email) = $1 and not disabled and password_hash <> '!sso-only'").bind(&email).fetch_optional(&state.pool).await?;
+    let user: Option<Uuid> = sqlx::query_scalar("select id from users where lower(email) = $1 and not disabled and password_hash not in ('!sso-only', '!directory')").bind(&email).fetch_optional(&state.pool).await?;
     // Someone who only signs in through their company's provider has no password to reset, or leavers could keep access.
     if let Some(user) = user {
         let token = new_token();
@@ -989,6 +991,8 @@ pub async fn reset(State(state): State<AppState>, headers: HeaderMap, Json(b): J
     let Some(user) = user else { return rule("This link has expired or was already used. Ask for a new one.") };
     // The reset email reached them, which also proves the address.
     sqlx::query("update users set password_hash = $1, must_change_password = false, email_verified_at = coalesce(email_verified_at, now()) where id = $2").bind(hash).bind(user).execute(&mut *tx).await?;
+    // Any other link they were sent stops working, as this one has.
+    sqlx::query("update password_resets set used_at = now() where user_id = $1 and used_at is null").bind(user).execute(&mut *tx).await?;
     sqlx::query("delete from sessions where user_id = $1").bind(user).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(json!({"ok": true})))

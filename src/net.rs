@@ -27,6 +27,18 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
                 return is_public_ip(IpAddr::V4(v4));
             }
             let s = a.segments();
+            let v4 = |hi: u16, lo: u16| IpAddr::V4(std::net::Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo)));
+            // Addresses that carry an IPv4 one lead to it: 6to4, NAT64 and the old compatible form. (::1 and :: are refused below.)
+            if s[0] == 0x2002 && !is_public_ip(v4(s[1], s[2])) {
+                return false;
+            }
+            if ((s[..6] == [0x64, 0xff9b, 0, 0, 0, 0]) || s[..6] == [0; 6]) && !is_public_ip(v4(s[6], s[7])) {
+                return false;
+            }
+            // NAT64 for one site's own use, which only ever leads inside it.
+            if s[..3] == [0x64, 0xff9b, 1] {
+                return false;
+            }
             !(a.is_loopback() || a.is_unspecified() || a.is_multicast() || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80 || s[0] == 0x2001 && s[1] == 0xdb8)
         }
     }
@@ -74,16 +86,40 @@ pub async fn read_json(mut res: reqwest::Response) -> Option<serde_json::Value> 
     serde_json::from_slice(&buf).ok()
 }
 
+/// For the services Keelson itself talks to: HMRC, Stripe, the bank feed. One that stops answering gives an error in a
+/// minute, rather than holding a record locked for as long as it likes.
+pub fn http() -> &'static Client {
+    static HTTP: std::sync::LazyLock<Client> = std::sync::LazyLock::new(|| patient_for(std::time::Duration::from_secs(60)));
+    &HTTP
+}
+
+fn patient_for(limit: std::time::Duration) -> Client {
+    Client::builder().pool_max_idle_per_host(0).connect_timeout(limit / 4).timeout(limit).build().unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_service_that_never_answers_is_given_up_on() {
+        let quiet = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", quiet.local_addr().unwrap());
+        let asked = std::time::Instant::now();
+        let e = patient_for(std::time::Duration::from_millis(300)).get(url).send().await.unwrap_err();
+        assert!(e.is_timeout() && asked.elapsed().as_secs() < 5, "{e:?}");
+    }
 
     #[test]
     fn private_addresses_are_recognised() {
         for ip in ["127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "::1", "fc00::1", "fe80::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1", "255.255.255.255", "224.0.0.1"] {
             assert!(!is_public_ip(ip.parse().unwrap()), "{ip} must be refused");
         }
-        for ip in ["1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"] {
+        // IPv6 addresses that lead to a private IPv4 one: 6to4, NAT64 and the old compatible form.
+        for ip in ["2002:7f00:1::", "2002:a00:1::1", "64:ff9b::a9fe:a9fe", "64:ff9b::c0a8:101", "64:ff9b:1::1", "::127.0.0.1", "::10.0.0.1"] {
+            assert!(!is_public_ip(ip.parse().unwrap()), "{ip} must be refused");
+        }
+        for ip in ["1.1.1.1", "8.8.8.8", "2606:4700:4700::1111", "64:ff9b::808:808", "2002:808:808::1"] {
             assert!(is_public_ip(ip.parse().unwrap()), "{ip} is public");
         }
     }

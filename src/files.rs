@@ -57,6 +57,8 @@ pub async fn list(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Path<(
     let r = crud::res(&name)?;
     ctx.need_res(r, "read")?;
     let mut tx = ctx.begin(&st).await?;
+    // The record itself has to be one this person can see: a branch they don't work in is closed to them.
+    crud::read_row(&mut tx, r, id).await?;
     let rows: Vec<Value> = sqlx::query_scalar(
         "select jsonb_build_object('id', id, 'filename', filename, 'size', size_bytes, 'by', uploaded_by, 'at', created_at) from attachments where entity = $1 and entity_id = $2 order by created_at",
     )
@@ -68,12 +70,14 @@ pub async fn list(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Path<(
     Ok(Json(json!({"rows": rows})))
 }
 
-/// Checks the caller may read the record type the file belongs to, and returns that type.
+/// Checks the caller may do this on the screen the file belongs to and can see its record, and returns both.
 async fn owner(ctx: &Ctx, tx: &mut crate::db::Tx, id: Uuid, perm: &str) -> Result<(String, Uuid)> {
     let row = sqlx::query("select entity, entity_id from attachments where id = $1").bind(id).fetch_optional(&mut **tx).await?.ok_or(AppError::NotFound)?;
-    let entity: String = row.get("entity");
-    ctx.need(&crud::res(&entity)?.perm(perm))?;
-    Ok((entity, row.get("entity_id")))
+    let (entity, record): (String, Uuid) = (row.get("entity"), row.get("entity_id"));
+    let r = crud::res(&entity)?;
+    ctx.need_res(r, perm)?;
+    crud::read_row(tx, r, record).await?;
+    Ok((entity, record))
 }
 
 pub async fn download(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>) -> Result<Response> {

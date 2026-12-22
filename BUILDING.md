@@ -38,6 +38,6 @@ cargo test -- --test-threads=4
 
 The tests can run again and again on the same database: each makes its own companies.
 
-`tests/ui/smoke.cjs` drives real flows through a browser, using `playwright-core`. `tests/ui/new_company.cjs` takes a brand new company from sign-up to its first VAT return. Both run in Chromium by default; set `BROWSER=firefox` or `BROWSER=webkit` for the others. Playwright's WebKit needs the libraries of the Ubuntu release it was built for, so on other systems run it inside Playwright's own Docker image.
+`tests/ui/smoke.cjs` drives real flows through a browser, using `playwright-core`. `tests/ui/new_company.cjs` takes a brand new company from sign-up to its first VAT return. `tests/ui/forms.cjs`, on a fresh demo company, covers what goes wrong in a hurry or on a slow line: pressing twice, fast typing, lost signal; it runs in Chromium only. The other two run in Chromium by default; set `BROWSER=firefox` or `BROWSER=webkit` for the others. Playwright's WebKit needs the libraries of the Ubuntu release it was built for, so on other systems run it inside Playwright's own Docker image.
 
 A longer random-trading soak: `WALK_SEEDS=50 cargo test --test it soak -- --ignored`.

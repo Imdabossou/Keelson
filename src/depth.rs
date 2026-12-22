@@ -125,7 +125,8 @@ pub async fn replenish(c: &mut PgConnection, ctx: &Ctx) -> Result<String> {
         "select i.id, i.preferred_vendor_id, i.reorder_point
               - coalesce((select sum(qty) from stock_balances b where b.item_id = i.id), 0)
               + coalesce((select sum(r.open_qty) from stock_reservations r where r.item_id = i.id), 0)
-              - coalesce((select sum((l.qty - l.received_qty) * l.uom_factor) from purchase_order_lines l join purchase_orders o on o.id = l.order_id where l.item_id = i.id and o.status = 'open'), 0)
+              - coalesce((select sum((l.qty - l.received_qty) * l.uom_factor) from purchase_order_lines l join purchase_orders o on o.id = l.order_id where l.item_id = i.id and o.status = 'open' and l.so_line_id is null), 0)
+              - coalesce((select sum(p.qty - coalesce(p.good_qty, 0) - p.scrap_qty) from production_orders p join boms bm on bm.id = p.bom_id where bm.item_id = i.id and p.status = 'draft'), 0)
               - coalesce((select sum(l.qty) from requisition_lines l join requisitions r on r.id = l.requisition_id where l.item_id = i.id and r.status in ('draft','approved')), 0) as shortfall
          from items i where i.active and i.type = 'stock' and i.reorder_point > 0 order by i.sku",
     )
@@ -144,7 +145,8 @@ pub async fn replenish(c: &mut PgConnection, ctx: &Ctx) -> Result<String> {
     Ok(format!("{number} asks for {count} item{}.", if count == 1 { "" } else { "s" }))
 }
 
-/// Sends the campaign's message to everyone on it who has not had it and has not asked to stop.
+/// Sends the campaign's message to everyone on it who has not had it and has not asked to stop. Asking to stop is about
+/// the person, so it counts for every lead and contact with the same address.
 /// Every message carries a way out and who sent it, and mail is sent after the transaction, so a slow server holds no locks.
 pub async fn email_campaign(ctx: &Ctx, st: &AppState, id: Uuid) -> Result<Json<Value>> {
     if !crate::mailbox::enabled(st, ctx.tenant_id).await {
@@ -163,6 +165,8 @@ pub async fn email_campaign(ctx: &Ctx, st: &AppState, id: Uuid) -> Result<Json<V
         "select m.id, m.lead_id, m.contact_id, coalesce(l.email, x.email) as email
          from campaign_members m left join leads l on l.id = m.lead_id left join contacts x on x.id = m.contact_id
          where m.campaign_id = $1 and m.emailed_at is null and coalesce(l.email, x.email) is not null and not coalesce(l.do_not_contact, false) and not coalesce(x.do_not_contact, false)
+           and not exists (select 1 from leads d where d.do_not_contact and lower(d.email) = lower(coalesce(l.email, x.email)))
+           and not exists (select 1 from contacts d where d.do_not_contact and lower(d.email) = lower(coalesce(l.email, x.email)))
          order by m.line_no",
     )
     .bind(id)

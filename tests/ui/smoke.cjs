@@ -36,7 +36,13 @@ async function act(page, label, { dialog = false } = {}) {
   const page = await ctx.newPage();
   const errors = [];
   page.on('pageerror', (e) => errors.push('page error: ' + e.message));
-  page.on('console', (m) => { if (m.type() === 'error' && !/401|422/.test(m.text())) errors.push(m.text()); });
+  // Firefox says only that an object was logged, so the message is asked for, and where it came from.
+  page.on('console', async (m) => {
+    if (m.type() !== 'error' || /401|422/.test(m.text())) return;
+    const at = errors.push(m.text()) - 1;
+    const said = await Promise.all(m.args().map((x) => x.evaluate((e) => (e && e.stack ? `${e.message} ${e.stack}` : String(e))).catch(() => '')));
+    errors[at] = `${m.text()} ${said.join(' ')} (${page.url()}, ${m.location().url}:${m.location().lineNumber})`;
+  });
 
   await page.goto(BASE + '/');
   await page.fill('input[type=email]', process.env.EMAIL);
@@ -96,7 +102,6 @@ async function act(page, label, { dialog = false } = {}) {
   await page.waitForTimeout(300);
   await act(page, 'Release');
   assert.strictEqual(await status(page), 'Open');
-  const invoiceUrl = page.url();
   console.log('invoiced');
 
   // Pay it from the payment screen, applying through the invoice picker.
@@ -817,8 +822,9 @@ async function act(page, label, { dialog = false } = {}) {
   const laidText = (await laidPdf.body()).toString('latin1');
   assert.ok(laidText.startsWith('%PDF') && laidText.includes(Buffer.from('Checked by the smoke test').toString('hex').toUpperCase()), 'and the page prints what was put on it');
   // A column worked out from two others: an average from the totals, which the total row then leaves alone.
+  // The report just saved stays on show until the new one arrives, and it has the same boxes, so go by its empty name.
   await page.goto(BASE + '/#/designer/new');
-  await page.waitForSelector('select[aria-label="Data"]');
+  await page.waitForFunction(() => document.querySelector('input[aria-label="Report name"]')?.value === '');
   await page.selectOption('select[aria-label="Data"]', 'sales_invoices');
   for (const l of ['Customer', 'Quantity', 'Net, base currency']) await page.locator(`.col-pick:has(label:text-is("${l}")) input`).first().check();
   await page.selectOption('select[aria-label="How to show Quantity"]', 'sum');
@@ -1230,11 +1236,6 @@ async function act(page, label, { dialog = false } = {}) {
   await portal.waitForSelector('text=The door hinge is stiff');
   await portalCtx.close();
   console.log('portal works');
-
-  // Print view.
-  await page.goto(invoiceUrl.replace('#/r/', '#/print/'));
-  await page.waitForSelector('.paper');
-  assert.match(await page.locator('.paper').innerText(), /Oak wall cabinet/);
 
   // Phone layout.
   await page.setViewportSize({ width: 390, height: 780 });

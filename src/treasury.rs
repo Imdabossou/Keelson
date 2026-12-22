@@ -9,7 +9,7 @@ use crate::{actions, crud};
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
-use sqlx::{PgConnection, Row};
+use sqlx::{Connection, PgConnection, Row};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
@@ -98,7 +98,7 @@ pub async fn charge_interest(c: &mut PgConnection, ctx: &Ctx, on: NaiveDate, ann
     }
     let account = account_for(c, "interest_income", "4950", "Interest charged", "income", "Other income").await?;
     let rows = sqlx::query(
-        "select i.id, i.number, i.party_id, i.currency, i.open_balance, greatest(i.due_date, coalesce((select max(x.through) from invoice_interest x where x.invoice_id = i.id), i.due_date)) as since
+        "select i.id, i.number, i.party_id, i.currency, i.open_balance, greatest(i.due_date, coalesce((select max(x.through) from invoice_interest x join invoices v on v.id = x.charge_invoice_id where x.invoice_id = i.id and v.status <> 'void'), i.due_date)) as since
          from invoices i join business_accounts b on b.id = i.party_id
          where i.side = 'ar' and i.doc_type = 'invoice' and i.status = 'released' and i.open_balance > 0 and i.due_date < $1 and b.charge_interest and not i.opening
          order by i.party_id, i.currency, i.due_date",
@@ -147,6 +147,7 @@ pub async fn charge_interest(c: &mut PgConnection, ctx: &Ctx, on: NaiveDate, ann
 pub async fn auto_apply(c: &mut PgConnection, ctx: &Ctx, side: &str, on: NaiveDate) -> Result<String> {
     let mut settled = Decimal::ZERO;
     let mut count = 0;
+    let mut skipped: Vec<(String, String)> = vec![];
     let money = sqlx::query(
         "select 'payment' as kind, p.id, p.party_id, p.currency, p.unapplied as left_over from payments p where p.side = $1 and p.status = 'released' and p.unapplied > 0 and p.date <= $2
          union all
@@ -161,7 +162,7 @@ pub async fn auto_apply(c: &mut PgConnection, ctx: &Ctx, side: &str, on: NaiveDa
         let mut left: Decimal = m.get("left_over");
         let source: Uuid = m.get("id");
         let is_payment = m.get::<String, _>("kind") == "payment";
-        let owed = sqlx::query("select id, open_balance from invoices where side = $1 and party_id = $2 and currency = $3 and doc_type = 'invoice' and status = 'released' and open_balance > 0 and date <= $4 order by coalesce(due_date, date), date, number")
+        let owed = sqlx::query("select id, number, open_balance from invoices where side = $1 and party_id = $2 and currency = $3 and doc_type = 'invoice' and status = 'released' and open_balance > 0 and date <= $4 order by coalesce(due_date, date), date, number")
             .bind(side)
             .bind(m.get::<Uuid, _>("party_id"))
             .bind(m.get::<String, _>("currency"))
@@ -174,13 +175,30 @@ pub async fn auto_apply(c: &mut PgConnection, ctx: &Ctx, side: &str, on: NaiveDa
             }
             let take = left.min(inv.get::<Decimal, _>("open_balance"));
             let src = if is_payment { Source::Payment(source) } else { Source::Credit(source) };
-            subledger::apply(c, ctx, src, inv.get("id"), take, on).await?;
+            // One bill that isn't ready, such as a subcontractor's with its deduction still to make, doesn't hold up the rest.
+            let mut sp = Connection::begin(&mut *c).await?;
+            match subledger::apply(&mut sp, ctx, src, inv.get("id"), take, on).await {
+                Ok(_) => sp.commit().await?,
+                Err(AppError::Rule(why)) => {
+                    sp.rollback().await?;
+                    let number: String = inv.get("number");
+                    if !skipped.iter().any(|(n, _)| *n == number) {
+                        skipped.push((number, why));
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
             left -= take;
             settled += take;
             count += 1;
         }
     }
-    Ok(format!("Made {count} applications, settling {}.", settled.normalize()))
+    let mut said = format!("Made {count} applications, settling {}.", settled.normalize());
+    if let Some((number, why)) = skipped.first() {
+        said.push_str(&format!(" Left out {}. {number}: {why}", skipped.iter().map(|s| s.0.as_str()).collect::<Vec<_>>().join(", ")));
+    }
+    Ok(said)
 }
 
 /// Moves an amount from one account to another with a journal that points back at the original.

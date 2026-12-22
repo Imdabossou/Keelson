@@ -126,6 +126,12 @@ pub async fn resolve_rate(c: &mut PgConnection, ctx: &Ctx, currency: &str, date:
     }
 }
 
+/// An amount kept in the company's own currency, such as an item's price or an hourly rate, in a document's currency.
+/// Four places, as unit prices have.
+pub fn from_base(amount: Decimal, rate: Decimal) -> Decimal {
+    if rate == Decimal::ONE { amount } else { crate::calc::round_dp(amount / rate, 4) }
+}
+
 pub struct Journal<'a> {
     pub date: NaiveDate,
     pub description: String,

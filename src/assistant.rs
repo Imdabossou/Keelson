@@ -131,10 +131,22 @@ const STOP: &[&str] = &[
     "keelson", "page", "screen", "go", "at", "up", "into", "as", "if", "would", "like", "please", "help", "show",
 ];
 
+/// Whether someone used this word or phrase, in any of its everyday endings: refund, refunds, refunded. Short ones only
+/// count as they stand, or a report would hold a "po" and a purchase a "chase".
+fn says(text: &str, phrase: &str) -> bool {
+    text.match_indices(phrase).any(|(at, _)| {
+        let rest = &text[at + phrase.len()..];
+        let end = &rest[..rest.find(|c: char| !c.is_alphanumeric()).unwrap_or(rest.len())];
+        !text[..at].ends_with(char::is_alphanumeric) && (end.is_empty() || (phrase.len() > 3 && ["s", "es", "d", "ed", "r", "ing"].contains(&end)))
+    })
+}
+
 pub(crate) fn tokens(text: &str) -> Vec<String> {
-    let mut low = text.to_lowercase();
+    // "POs" are purchase orders; "pos" and "POS" are tills.
+    static ORDERS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\bPOs\b").unwrap());
+    let mut low = ORDERS.replace_all(text, "PO").to_lowercase();
     for (from, to) in SAME {
-        if low.contains(from) {
+        if says(&low, from) {
             low.push(' ');
             low.push_str(to);
         }
@@ -350,7 +362,8 @@ pub struct Reply {
 pub(crate) async fn chat(base: &str, model: &str, system: &str, user: &str, shape: Value, max_tokens: u32) -> Result<Value> {
     let body = json!({
         "model": model,
-        "temperature": 0.2,
+        // Its likeliest answer every time, so the same question gets the same one.
+        "temperature": 0,
         "max_tokens": max_tokens,
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
         "response_format": {"type": "json_schema", "json_schema": {"name": "reply", "strict": true, "schema": shape}},
@@ -725,6 +738,23 @@ pub async fn remove(ctx: Ctx, State(st): State<AppState>, axum::extract::Path(ke
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_word_inside_another_is_not_that_word() {
+        for (text, phrase) in [("report of sales", "po"), ("purchase order", "chase"), ("production order", "product"), ("private", "vat")] {
+            assert!(!says(text, phrase), "{phrase} in {text}");
+        }
+        for (text, phrase) in [("raise a po", "po"), ("chase it", "chase"), ("give refunds", "refund"), ("refunded it", "refund"), ("what we make.", "we make"), ("p&l?", "p&l")] {
+            assert!(says(text, phrase), "{phrase} in {text}");
+        }
+    }
+
+    #[test]
+    fn purchase_orders_by_their_short_name() {
+        assert!(tokens("show me open POs").contains(&"purchase".to_string()));
+        assert!(tokens("raise a po").contains(&"purchase".to_string()));
+        assert!(!tokens("POS takings").contains(&"purchase".to_string()));
+    }
 
     fn everything() -> Vec<Entry> {
         catalogue(&|_| true, &|_| true, &|_| true, &[])

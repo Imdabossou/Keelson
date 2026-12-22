@@ -3,7 +3,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::{Router, routing::post};
 use russh::server::{Auth, ChannelOpenHandle, Msg, Server as _, Session};
 use russh::{Channel, ChannelId};
-use russh_sftp::protocol::{Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode as Sftp, Version};
+use russh_sftp::protocol::{Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, SftpHandle, Status, StatusCode as Sftp, Version};
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -81,6 +81,11 @@ fn file_attrs(size: u64) -> FileAttributes {
     a
 }
 
+/// This server's handles are just the file's name.
+fn named(h: &SftpHandle) -> String {
+    String::from_utf8_lossy(h.as_ref()).into_owned()
+}
+
 impl russh_sftp::server::Handler for Fs {
     type Error = Sftp;
     fn unimplemented(&self) -> Sftp {
@@ -96,25 +101,29 @@ impl russh_sftp::server::Handler for Fs {
         } else if !f.contains_key(&name) {
             return Err(Sftp::NoSuchFile);
         }
-        Ok(Handle { id, handle: name })
+        Ok(Handle { id, handle: name.into() })
     }
-    async fn write(&mut self, id: u32, handle: String, offset: u64, data: Vec<u8>) -> Result<Status, Sftp> {
+    async fn write(&mut self, id: u32, handle: SftpHandle, offset: u64, data: Vec<u8>) -> Result<Status, Sftp> {
+        // A server with no room left.
+        if named(&handle).starts_with("/full/") {
+            return Err(Sftp::Failure);
+        }
         let mut f = self.files.lock().unwrap();
-        let b = f.get_mut(&handle).ok_or(Sftp::NoSuchFile)?;
+        let b = f.get_mut(&named(&handle)).ok_or(Sftp::NoSuchFile)?;
         b.resize(offset as usize, 0);
         b.extend_from_slice(&data);
         Ok(ok(id))
     }
-    async fn read(&mut self, id: u32, handle: String, offset: u64, len: u32) -> Result<Data, Sftp> {
+    async fn read(&mut self, id: u32, handle: SftpHandle, offset: u64, len: u32) -> Result<Data, Sftp> {
         let f = self.files.lock().unwrap();
-        let b = f.get(&handle).ok_or(Sftp::NoSuchFile)?;
+        let b = f.get(&named(&handle)).ok_or(Sftp::NoSuchFile)?;
         if offset as usize >= b.len() {
             return Err(Sftp::Eof);
         }
         let end = (offset as usize + len as usize).min(b.len());
         Ok(Data { id, data: b[offset as usize..end].to_vec() })
     }
-    async fn close(&mut self, id: u32, _h: String) -> Result<Status, Sftp> {
+    async fn close(&mut self, id: u32, _h: SftpHandle) -> Result<Status, Sftp> {
         Ok(ok(id))
     }
     async fn rename(&mut self, id: u32, from: String, to: String) -> Result<Status, Sftp> {
@@ -129,15 +138,15 @@ impl russh_sftp::server::Handler for Fs {
     }
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Sftp> {
         self.listed = false;
-        Ok(Handle { id, handle: path })
+        Ok(Handle { id, handle: path.into() })
     }
-    async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Sftp> {
+    async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, Sftp> {
         if self.listed {
             return Err(Sftp::Eof);
         }
         self.listed = true;
         let f = self.files.lock().unwrap();
-        let prefix = format!("{}/", handle.trim_end_matches('/'));
+        let prefix = format!("{}/", named(&handle).trim_end_matches('/'));
         let files = f.iter().filter_map(|(k, v)| k.strip_prefix(&prefix).map(|n| File::new(n, file_attrs(v.len() as u64)))).collect();
         Ok(Name { id, files })
     }
@@ -149,8 +158,8 @@ impl russh_sftp::server::Handler for Fs {
         let b = f.get(&path).ok_or(Sftp::NoSuchFile)?;
         Ok(Attrs { id, attrs: file_attrs(b.len() as u64) })
     }
-    async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Sftp> {
-        self.stat(id, handle).await
+    async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, Sftp> {
+        self.stat(id, named(&handle)).await
     }
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Sftp> {
         self.stat(id, path).await
@@ -277,6 +286,30 @@ async fn files_go_over_sftp_only_to_the_server_whose_key_was_saved() {
     files.lock().unwrap().insert("/in/soon.x12".into(), b"not edi".to_vec());
     keelson::edi_transport::collect_due(&st, &owner).await.unwrap();
     assert!(files.lock().unwrap().contains_key("/in/soon.x12"), "not polled again yet");
+
+    // A file too big to take is left there and reported, and the ones after it still come in, stray characters and all.
+    {
+        let mut f = files.lock().unwrap();
+        f.remove("/in/soon.x12");
+        f.insert("/in/a-huge.x12".into(), vec![b' '; 11 * 1024 * 1024]);
+        f.insert("/in/b-order.x12".into(), format!("{}\0", X12_ORDER.replace("PO-777", "PO-778").replace("000000001", "000000002")).into_bytes());
+    }
+    let (_, r) = w.c.act_raw("edi_partners", &partner, "collect_now", json!({})).await;
+    assert!(r.to_string().contains("a-huge.x12 is too large"), "{r}");
+    let mut left: Vec<_> = files.lock().unwrap().keys().filter(|k| k.starts_with("/in/")).cloned().collect();
+    left.sort();
+    assert_eq!(left, ["/in/a-huge.x12", "/in/late.x12.part"]);
+    assert_eq!(w.c.get("/api/r/sales_orders").await["total"], 2, "the second order came in");
+
+    // A file for a partner since taken away says why it can't go.
+    let inv = w.c.make("ar_invoices", json!({"party_id":w.customer,"reference":"PO-2","lines":[{"description":"x","qty":"1","unit_price":"10"}]})).await;
+    w.c.act("ar_invoices", &inv, "release", json!({})).await;
+    let waiting = w.c.get("/api/r/edi_messages?filter.send_status=pending&sort=created_at&dir=desc").await["rows"][0]["id"].as_str().unwrap().to_string();
+    w.c.call("DELETE", &format!("/api/r/edi_partners/{partner}"), None).await;
+    due_now(&owner).await;
+    keelson::edi_transport::send_due(&st, &owner).await.unwrap();
+    let m = w.c.read("edi_messages", &waiting).await;
+    assert!(m["send_error"].as_str().unwrap_or("").contains("no trading partner"), "{m}");
     assert_books_balance(&mut w.c).await;
 
     // Private networks stay closed when that is not allowed.
@@ -455,4 +488,16 @@ fn as2_signatures_verify_with_openssl_and_catch_tampering() {
     assert!(keelson::as2::sign("x", "y", "not a cert", &key, chrono::Utc::now()).is_err());
     assert!(keelson::as2::sign("x", "y", &cert, "not a key", chrono::Utc::now()).is_err());
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn a_file_the_server_had_no_room_for_is_never_put_in_place() {
+    let (files, port) = sftp_server().await;
+    let st = private_ok(&state().await);
+    let to = keelson::edi_transport::SftpTarget { host: "127.0.0.1".into(), port, user: "partner".into(), secret: "right".into(), pin: Some(FINGERPRINT.into()) };
+    let err = keelson::edi_transport::put_file(&st, &to, Some("/full"), "a.x12", b"some of an order").await.unwrap_err();
+    assert!(err.contains("could not be"), "{err}");
+    assert!(!files.lock().unwrap().contains_key("/full/a.x12"));
+    keelson::edi_transport::put_file(&st, &to, Some("/out"), "a.x12", b"all of an order").await.unwrap();
+    assert_eq!(files.lock().unwrap()["/out/a.x12"], b"all of an order");
 }

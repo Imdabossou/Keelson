@@ -102,7 +102,7 @@ pub async fn create_link(ctx: &Ctx, st: &AppState, invoice: Uuid) -> Result<Stri
         ("success_url", format!("{origin}/#/")),
         ("cancel_url", format!("{origin}/#/")),
     ];
-    let res = reqwest::Client::new().post(format!("{}/v1/checkout/sessions", api_base(st))).basic_auth(&key, Some("")).form(&form).send().await.map_err(|e| anyhow::anyhow!("stripe: {e}"))?;
+    let res = crate::net::http().post(format!("{}/v1/checkout/sessions", api_base(st))).basic_auth(&key, Some("")).form(&form).send().await.map_err(|e| anyhow::anyhow!("stripe: {e}"))?;
     if !res.status().is_success() {
         return rule("The payment provider did not accept that. Check the Stripe key under Settings.");
     }

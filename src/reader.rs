@@ -92,8 +92,11 @@ pub(crate) fn dates_in(line: &str) -> Vec<NaiveDate> {
     out.into_iter().map(|(_, d)| d).filter(|d| (2000..2100).contains(&chrono::Datelike::year(d))).collect()
 }
 
+/// A hundred million million: no bill comes to this much, so a longer run of digits is something else.
+pub(crate) const TOO_BIG: Decimal = Decimal::from_parts(276_447_232, 23_283, 0, false, 0);
+
 fn amounts_in(line: &str) -> Vec<Decimal> {
-    AMOUNT.captures_iter(line).filter_map(|c| Decimal::from_str(&c[1].replace(',', "")).ok()).collect()
+    AMOUNT.captures_iter(line).filter_map(|c| Decimal::from_str(&c[1].replace(',', "")).ok()).filter(|v| v.abs() < TOO_BIG).collect()
 }
 
 fn has_any(line: &str, words: &[&str]) -> bool {
@@ -595,6 +598,16 @@ mod tests {
         assert_eq!(f.total, Some(d("108.00")), "amount due beats a plain total");
         assert_eq!(f.tax, Some(d("18.00")));
         assert_eq!(f.net, Some(d("90.00")));
+    }
+
+    #[test]
+    fn a_run_of_digits_too_long_to_be_money_is_left_alone() {
+        assert_eq!(TOO_BIG, d("100000000000000"));
+        let long = "9".repeat(27);
+        let f = parse(&format!("Net total 10.00\nVAT {long}.00\nTotal 12.00\n"));
+        assert_eq!((f.net, f.tax, f.total), (Some(d("10.00")), Some(d("2.00")), Some(d("12.00"))));
+        let rows = crate::bill_lines::bill_lines(&format!("Oak boards {long} {long} 5.00\nSubtotal 5.00\n"), d("5.00")).unwrap();
+        assert_eq!((rows.len(), rows[0].unit_price), (1, d("5.00")));
     }
 
     #[test]

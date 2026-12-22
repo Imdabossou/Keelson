@@ -248,6 +248,14 @@ async fn stripe_checkout_and_webhooks_drive_the_plan() {
     assert_eq!(webhook(&st, "whsec_x", &evt).await, StatusCode::OK);
     assert_eq!(c.get("/api/billing").await["plan"], "business", "an old event replayed does not undo a newer one");
 
+    // A second subscription would be paid for as well as the first.
+    let (s, e) = c.call("POST", "/api/billing/checkout", Some(json!({"plan":"business"}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{e}");
+    // The end of an earlier subscription is not the end of this one.
+    let old = json!({"id":eid(5),"type":"customer.subscription.deleted","data":{"object":{"id":"sub_0","status":"canceled","metadata":{"tenant_id":tenant}}}});
+    assert_eq!(webhook(&st, "whsec_x", &old).await, StatusCode::OK);
+    assert_eq!(c.get("/api/billing").await["subscription_status"], "active");
+
     // Cancelled: read-only, data still there, and they can still come back and pay.
     c.make("branches", json!({"code":"B","name":"Before"})).await;
     let gone = json!({"id":eid(3),"type":"customer.subscription.deleted","data":{"object":{"id":"sub_1","status":"canceled","metadata":{"tenant_id":tenant}}}});
@@ -294,7 +302,7 @@ async fn portal_shows_a_customer_only_their_own_records() {
     let sum = p.get("/api/portal/summary").await;
     assert_eq!(sum["customer"], "Customer One");
     assert_eq!(sum["invoices"].as_array().unwrap().len(), 1, "only released, only theirs");
-    assert_eq!(num(&sum["balance"]), d("100"));
+    assert_eq!((sum["balances"].as_array().unwrap().len(), num(&sum["balances"][0]["amount"])), (1, d("100")));
     assert_eq!(p.get(&format!("/api/portal/invoices/{mine}")).await["lines"][0]["description"], "Mine");
     for id in [&theirs, &draft] {
         let (s, _) = p.call("GET", &format!("/api/portal/invoices/{id}"), None).await;
@@ -1016,4 +1024,14 @@ async fn someone_set_up_in_advance_arrives_through_single_sign_on_with_their_rol
     kim.cookie = cookie;
     assert_eq!(kim.get("/api/me").await["tenant"]["role"], "Sales");
     assert_eq!(kim.call("GET", "/api/r/sales_orders", None).await.0, StatusCode::OK);
+
+    // Another company, adding whoever its provider vouches for, can't take a new address on a domain this one owns.
+    let mut other = company(&st, "GBP").await;
+    let there = other.get("/api/me").await["tenant"]["id"].as_str().unwrap().to_string();
+    let viewer = other.get("/api/r/roles?limit=100").await["rows"].as_array().unwrap().iter().find(|r| r["name"] == "Viewer").unwrap()["id"].clone();
+    other.call("PUT", "/api/admin/sso", Some(json!({"issuer":issuer,"client_id":"app","client_secret":"topsecret","default_role_id":viewer,"auto_provision":true}))).await;
+    *provider.claims.lock().unwrap() = json!({"iss":issuer,"aud":"app","exp":exp,"sub":"new-1","email":format!("new@{domain}"),"email_verified":true,"name":"New"});
+    let (target, cookie) = sso_login(&st, &there, &provider, false).await;
+    assert_eq!(target, "/#/sso-error/not-invited");
+    assert!(cookie.is_none());
 }

@@ -145,6 +145,7 @@ async fn the_three_pension_methods_each_come_out_right() {
     // A real run posts and balances, with the sacrificed amount owed to the pension.
     let e = w.c.make("payroll_employees", json!({"code":"RUN","name":"Run","pay_basis":"salary","annual_salary":"36000","tax_code":"1257L","pension_member":true,"pension_method":"salary_sacrifice"})).await;
     let run = w.c.make("pay_runs", json!({"tax_year_start":"2026-04-06","period_no":1,"bank_account_id":w.bank})).await;
+    w.c.act("pay_runs", &run, "calculate", json!({})).await;
     w.c.act("pay_runs", &run, "release", json!({})).await;
     let tb = w.c.report("trial_balance", "as_of=2100-01-01").await;
     let owed = num(&tb.iter().find(|r| r["code"] == "2225").unwrap()["credit"]);
@@ -155,6 +156,7 @@ async fn the_three_pension_methods_each_come_out_right() {
     let _ = ras_e;
     w.c.call("PUT", &format!("/api/r/payroll_employees/{e}"), Some(json!({"payroll_active":false}))).await;
     let run2 = w.c.make("pay_runs", json!({"tax_year_start":"2026-04-06","period_no":2,"bank_account_id":w.bank})).await;
+    w.c.act("pay_runs", &run2, "calculate", json!({})).await;
     w.c.act("pay_runs", &run2, "release", json!({})).await;
     let tb = w.c.report("trial_balance", "as_of=2100-01-01").await;
     assert_eq!(num(&tb.iter().find(|r| r["code"] == "2225").unwrap()["credit"]), d("372.00"), "198.40 + 99.20 + 74.40");
@@ -171,6 +173,7 @@ async fn a_directors_national_insurance_follows_the_year() {
     let mut seen = vec![];
     for period in 1..=3 {
         let run = w.c.make("pay_runs", json!({"tax_year_start":"2026-04-06","period_no":period,"bank_account_id":w.bank})).await;
+        w.c.act("pay_runs", &run, "calculate", json!({})).await;
         w.c.act("pay_runs", &run, "release", json!({})).await;
         let row = w.c.read("pay_runs", &run).await;
         let a = amounts_for(&mut w, row["lines"][0]["id"].as_str().unwrap()).await;
@@ -421,6 +424,7 @@ async fn salaried(w: &mut World, code: &str, more: Value) -> String {
 
 async fn release_month(w: &mut World, period: i32, date: &str) -> Value {
     let run = w.c.make("pay_runs", json!({"tax_year_start":"2026-04-06","period_no":period,"pay_date":date,"bank_account_id":w.bank})).await;
+    w.c.act("pay_runs", &run, "calculate", json!({})).await;
     w.c.act("pay_runs", &run, "release", json!({})).await;
     w.c.read("pay_runs", &run).await
 }

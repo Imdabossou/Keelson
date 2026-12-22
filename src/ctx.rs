@@ -28,7 +28,6 @@ pub struct Ctx {
     pub party_id: Option<Uuid>,
     /// Set when this session came through single sign-on, which is trusted about this company alone.
     pub sso_locked: bool,
-    pub idle_minutes: Option<i32>,
     /// Address ranges this company's staff may work from. Empty means anywhere.
     pub allowed_ips: Vec<String>,
     /// Branches this person is limited to. Empty means all of them.
@@ -208,7 +207,6 @@ pub async fn system(state: &AppState, tenant_id: Uuid, name: &str) -> Result<Ctx
         read_only: false,
         party_id: None,
         sso_locked: false,
-        idle_minutes: None,
         allowed_ips: vec![],
         branches: vec![],
     })
@@ -224,8 +222,6 @@ pub struct SessionUser {
     pub token_hash: String,
     /// The one company a single sign-on session is locked to.
     pub sso_tenant: Option<Uuid>,
-    /// How long since this sign-in was last used, before this request.
-    pub idle_seconds: Option<i64>,
 }
 
 impl SessionUser {
@@ -258,18 +254,29 @@ pub async fn session_user(state: &AppState, headers: &HeaderMap) -> Result<Sessi
     .await?
     .ok_or(AppError::Unauthorized)?;
     let idle_seconds: Option<i64> = row.get("idle_seconds");
+    let active_tenant: Option<Uuid> = row.get::<Option<Uuid>, _>("sso_tenant_id").or(row.get("active_tenant_id"));
     // Written at most once a minute, so ordinary work does not write on every call.
     if idle_seconds.is_none_or(|i| i >= 60) {
+        // Left alone too long, by this company's own limit: this sign-in is over. Checked before the time is moved on,
+        // and here rather than where a company's records are read, or just reloading the page would start it again.
+        if let (Some(tenant), Some(seconds)) = (active_tenant, idle_seconds) {
+            let mut tx = db::tenant_tx(&state.pool, tenant, row.get("user_id")).await?;
+            let limit: Option<Option<i32>> = sqlx::query_scalar("select session_idle_minutes from tenants where id = $1").bind(tenant).fetch_optional(&mut *tx).await?;
+            tx.commit().await?;
+            if limit.flatten().is_some_and(|minutes| seconds > i64::from(minutes) * 60) {
+                sqlx::query("delete from sessions where token_hash = $1").bind(&hash).execute(&state.pool).await?;
+                return Err(AppError::Unauthorized);
+            }
+        }
         let ip = auth::client_ip(state, headers);
         let browser: String = headers.get(axum::http::header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("").chars().take(200).collect();
         sqlx::query("update sessions set last_seen_at = now(), ip = $2, user_agent = $3 where token_hash = $1").bind(&hash).bind(ip).bind(browser).execute(&state.pool).await?;
     }
     Ok(SessionUser {
-        idle_seconds,
         user_id: row.get("user_id"),
         name: row.get("name"),
         email: row.get("email"),
-        active_tenant: row.get::<Option<Uuid>, _>("sso_tenant_id").or(row.get("active_tenant_id")),
+        active_tenant,
         sso_tenant: row.get("sso_tenant_id"),
         must_change_password: row.get("must_change_password"),
         token_hash: hash,
@@ -283,7 +290,7 @@ pub async fn load(state: &AppState, user_id: Uuid, name: String, tenant_id: Uuid
 async fn load_with(state: &AppState, user_id: Uuid, name: String, tenant_id: Uuid, sso: bool) -> Result<Ctx> {
     let mut tx = db::tenant_tx(&state.pool, tenant_id, user_id).await?;
     let row = sqlx::query(
-        "select r.perms, t.session_idle_minutes, t.allowed_ips, (select coalesce(array_agg(a.branch_id), '{}') from branch_access a where a.membership_id = m.id) as branches, t.base_currency, t.status, t.plan_code, t.trial_ends_at < now() as trial_over, ks_dp(t.base_currency) as dp, t.require_2fa,
+        "select r.perms, t.allowed_ips, (select coalesce(array_agg(a.branch_id), '{}') from branch_access a where a.membership_id = m.id) as branches, t.base_currency, t.status, t.plan_code, t.trial_ends_at < now() as trial_over, ks_dp(t.base_currency) as dp, t.require_2fa,
                 (select u.totp_enabled from users u where u.id = m.user_id) as has_2fa, m.party_id, t.subscription_status
          from memberships m join roles r on r.id = m.role_id join tenants t on t.id = m.tenant_id
          where m.user_id = $1 and m.active",
@@ -313,7 +320,6 @@ async fn load_with(state: &AppState, user_id: Uuid, name: String, tenant_id: Uui
                 || matches!(row.get::<Option<String>, _>("subscription_status").as_deref(), Some("canceled" | "unpaid"))),
         party_id: row.get("party_id"),
         sso_locked: sso,
-        idle_minutes: row.get("session_idle_minutes"),
         allowed_ips: row.get("allowed_ips"),
         branches: row.get("branches"),
     })
@@ -356,8 +362,6 @@ impl FromRequestParts<AppState> for Ctx {
         let su = session_user(state, &parts.headers).await?;
         su.need_own_password()?;
         let tenant = su.active_tenant.ok_or_else(|| AppError::Forbidden("Choose a company first.".into()))?;
-        let idle = su.idle_seconds;
-        let token_hash = su.token_hash.clone();
         // A tab says which company it is showing. If another tab has since moved this sign-in on, nothing here
         // should land in a company the person isn't looking at.
         let shown = parts.headers.get("x-company").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<Uuid>().ok());
@@ -366,13 +370,6 @@ impl FromRequestParts<AppState> for Ctx {
         }
         let c = load_with(state, su.user_id, su.name, tenant, su.sso_tenant.is_some()).await?;
         c.check_address(state, &parts.headers)?;
-        // Left alone too long, by this company's own limit: this sign-in is over.
-        if let (Some(limit), Some(seconds)) = (c.idle_minutes, idle)
-            && seconds > limit as i64 * 60
-        {
-            sqlx::query("delete from sessions where token_hash = $1").bind(token_hash).execute(&state.pool).await?;
-            return Err(AppError::Unauthorized);
-        }
         Ok(c)
     }
 }

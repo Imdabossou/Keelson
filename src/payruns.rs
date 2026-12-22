@@ -21,7 +21,8 @@ use uuid::Uuid;
 pub async fn propose(c: &mut PgConnection, ctx: &crate::ctx::Ctx, bank: Uuid, date: NaiveDate, through: NaiveDate) -> Result<String> {
     let currency: String = sqlx::query_scalar("select currency from bank_accounts where id = $1").bind(bank).fetch_one(&mut *c).await?;
     let bills = sqlx::query(
-        "select i.id, i.party_id, i.open_balance, i.discount_amount, i.discount_date from invoices i join business_accounts b on b.id = i.party_id
+        "select i.id, i.party_id, i.open_balance, i.discount_date,
+                i.discount_amount - coalesce((select sum(a.amount) from invoice_adjustments a where a.invoice_id = i.id and a.kind = 'discount'), 0) as discount_left from invoices i join business_accounts b on b.id = i.party_id
          where i.side = 'ap' and i.doc_type = 'invoice' and i.status = 'released' and i.open_balance > 0 and i.currency = $1 and not b.on_hold
            and (i.due_date <= $2 or (i.discount_date is not null and i.discount_date >= $3 and i.discount_date <= $2))
            and not exists (select 1 from payment_run_lines l join payment_runs r on r.id = l.run_id where l.invoice_id = i.id and r.status = 'draft')
@@ -37,11 +38,11 @@ pub async fn propose(c: &mut PgConnection, ctx: &crate::ctx::Ctx, bank: Uuid, da
     }
     let number = gl::next_number(c, "payment_run", "RUN-").await?;
     let run: Uuid = sqlx::query_scalar("insert into payment_runs (number, bank_account_id, date) values ($1,$2,$3) returning id").bind(&number).bind(bank).bind(date).fetch_one(&mut *c).await?;
-    let mut total = Decimal::ZERO;
+    let (mut total, mut paying) = (Decimal::ZERO, 0);
     for (i, b) in bills.iter().enumerate() {
         let open: Decimal = b.get("open_balance");
         let in_time = b.get::<Option<NaiveDate>, _>("discount_date").is_some_and(|d| date <= d);
-        let discount = if in_time { b.get::<Decimal, _>("discount_amount").min(open) } else { Decimal::ZERO };
+        let discount = if in_time { b.get::<Decimal, _>("discount_left").clamp(Decimal::ZERO, open) } else { Decimal::ZERO };
         // A subcontractor is paid what is left after the deduction, which is made when the run is released.
         let amount = open - discount - crate::subledger::cis_left(c, ctx, b.get("id")).await?;
         if amount <= Decimal::ZERO {
@@ -49,9 +50,10 @@ pub async fn propose(c: &mut PgConnection, ctx: &crate::ctx::Ctx, bank: Uuid, da
         }
         sqlx::query("insert into payment_run_lines (run_id, line_no, invoice_id, party_id, amount, discount) values ($1,$2,$3,$4,$5,$6)").bind(run).bind(i as i32 + 1).bind(b.get::<Uuid, _>("id")).bind(b.get::<Uuid, _>("party_id")).bind(amount).bind(discount).execute(&mut *c).await?;
         total += amount;
+        paying += 1;
     }
     sqlx::query("update payment_runs set total = $2 where id = $1").bind(run).bind(total).execute(&mut *c).await?;
-    Ok(format!("{number} proposes paying {} across {} bills.", total.normalize(), bills.len()))
+    Ok(format!("{number} proposes paying {} across {} bills.", total.normalize(), paying))
 }
 
 pub async fn recalc(c: &mut PgConnection, run: Uuid) -> Result<()> {

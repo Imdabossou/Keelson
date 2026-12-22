@@ -212,6 +212,30 @@ async fn groups_decide_roles_and_leaving_one_takes_the_role_away() {
     s.idp.call("PATCH", &format!("/api/scim/v2/Users/{a}"), Some(json!({"Operations":[{"op":"replace","path":"displayName","value":"Ann B"}]}))).await;
     assert_eq!(role_of(&mut s, &email).await, "Accountant");
 
+    // Nor does coming and going from a group that gives no role change it.
+    let v = s.idp.call("POST", "/api/scim/v2/Groups", Some(json!({"displayName":"Football","members":[{"value":a}]}))).await.1;
+    let football = v["id"].as_str().unwrap().to_string();
+    assert_eq!(s.idp.call("DELETE", &format!("/api/scim/v2/Groups/{football}"), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(role_of(&mut s, &email).await, "Accountant");
+
+    // A group renamed since it gave a role, or whose role was unset, still takes the role back.
+    let maps = json!({"default_role_id":viewer,"maps":[{"group_name":"Sales team","role_id":sales},{"group_name":"Accounts team","role_id":accountant}]});
+    let group = format!("/api/scim/v2/Groups/{g}");
+    for renamed in [true, false] {
+        s.idp.call("PATCH", &group, Some(json!({"Operations":[{"op":"add","path":"members","value":[{"value":a}]}]}))).await;
+        assert_eq!(role_of(&mut s, &email).await, "Sales");
+        if renamed {
+            s.idp.call("PATCH", &group, Some(json!({"Operations":[{"op":"replace","path":"displayName","value":"Sales UK"}]}))).await;
+        } else {
+            s.admin.c.call("PUT", "/api/admin/scim", Some(json!({"default_role_id":viewer,"maps":[]}))).await;
+        }
+        assert_eq!(role_of(&mut s, &email).await, "Sales", "a rename alone takes nothing from anyone");
+        s.idp.call("PATCH", &group, Some(json!({"Operations":[{"op":"remove","path":format!("members[value eq \"{a}\"]")}]}))).await;
+        assert_eq!(role_of(&mut s, &email).await, "Viewer", "renamed: {renamed}");
+        s.idp.call("PATCH", &group, Some(json!({"Operations":[{"op":"replace","path":"displayName","value":"Sales team"}]}))).await;
+        s.admin.c.call("PUT", "/api/admin/scim", Some(maps.clone())).await;
+    }
+
     // Replacing a group's members, and deleting a group, work the same way.
     let (st, _) = s.idp.call("PUT", &format!("/api/scim/v2/Groups/{g}"), Some(json!({"displayName":"Sales team","members":[{"value":a}]}))).await;
     assert_eq!(st, StatusCode::OK);

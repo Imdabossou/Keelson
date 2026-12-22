@@ -466,6 +466,42 @@ async fn a_scheduled_sync_keeps_up_and_never_does_anything_rash() {
 }
 
 #[tokio::test]
+async fn a_full_plan_keeps_new_people_waiting_but_still_switches_off_who_has_left() {
+    let Some(url) = ldap_url() else { eprintln!("skipped: LDAP_TEST_URL isn't set"); return };
+    let _one = DIRECTORY.lock().await;
+    let st = state().await;
+    let st = keelson::AppState { vault: keelson::secrets::Vault::from_hex(Some(&"ab".repeat(32))).unwrap(), ..st };
+    let (mut w, own) = directory_company(&st).await;
+    // The trial's five places count here, as they would on the shared service.
+    let st = cfg(&own, |c| {
+        c.self_hosted = false;
+        c.allow_private_urls = true;
+    });
+    let tenant: uuid::Uuid = w.c.get("/api/me").await["tenant"]["id"].as_str().unwrap().parse().unwrap();
+    let staff = w.c.make("roles", json!({"name":"Staff","perms":["ar.read"]})).await;
+    let config = |filter: &str| json!({"url":url,"bind_dn":"cn=admin,dc=acme,dc=test","bind_password":"ldap-admin-pass","base_dn":BASE_DN,"user_filter":filter,"default_role_id":staff,"maps":[],"sync_switch_off":true,"sync_hours":null});
+    w.c.call("PUT", "/api/admin/ldap", Some(config("(|(uid=alice)(uid=bob)(uid=dave))"))).await;
+    let r = keelson::identity::sync_one(&st, tenant).await.unwrap();
+    assert!(r.contains("3 added"), "{r}");
+    w.c.post("/api/admin/users/managed", json!({"name":"Fifth","email":"fifth@acme.test","role_id":staff,"sign_in":"password","password":"a-good-long-one"})).await;
+
+    // Bob leaves as Erin arrives. She waits, and he is out all the same.
+    w.c.call("PUT", "/api/admin/ldap", Some(config("(|(uid=alice)(uid=dave)(uid=erin))"))).await;
+    let r = keelson::identity::sync_one(&st, tenant).await.unwrap();
+    assert!(r.contains("0 added") && r.contains("1 switched off") && r.contains("1 waiting for a free seat"), "{r}");
+    assert_eq!(person(&mut w.c, "bob@acme.test").await["active"], false);
+    // His place is hers the next time round.
+    let r = keelson::identity::sync_one(&st, tenant).await.unwrap();
+    assert!(r.contains("1 added") && r.contains("0 switched off") && !r.contains("free seat"), "{r}");
+    assert_eq!(person(&mut w.c, "erin@acme.test").await["active"], true, "and she isn't switched off as she arrives");
+    // And with none left, he waits when he comes back.
+    w.c.call("PUT", "/api/admin/ldap", Some(config("(objectClass=inetOrgPerson)"))).await;
+    let r = keelson::identity::sync_one(&st, tenant).await.unwrap();
+    assert!(r.contains("0 switched back on") && r.contains("1 waiting for a free seat"), "{r}");
+    assert_eq!(person(&mut w.c, "bob@acme.test").await["active"], false);
+}
+
+#[tokio::test]
 async fn on_a_shared_service_a_directory_name_cannot_lead_into_the_hosts_own_network() {
     let st = state().await;
     let st = keelson::AppState { vault: keelson::secrets::Vault::from_hex(Some(&"ab".repeat(32))).unwrap(), ..st };

@@ -65,7 +65,7 @@ const DATASETS: &[Dataset] = &[
         from: "invoice_lines l join invoices i on i.id = l.invoice_id join business_accounts c on c.id = i.party_id left join items t on t.id = l.item_id where i.side = 'ap' and i.status = 'released'",
         cols: &[
             Col("date", "Date", "date", "i.date"), Col("month", "Month", "text", "to_char(i.date, 'YYYY-MM')"), Col("number", "Bill", "text", "i.number"), Col("vendor_code", "Vendor code", "text", "c.code"), Col("vendor", "Vendor", "text", "c.name"),
-            Col("sku", "SKU", "text", "t.sku"), Col("item", "Item", "text", "coalesce(t.name, l.description)"), Col("qty", "Quantity", "qty", "l.qty"),
+            Col("sku", "SKU", "text", "t.sku"), Col("item", "Item", "text", "coalesce(t.name, l.description)"), Col("qty", "Quantity", "qty", "(case when i.doc_type = 'credit' then -l.qty else l.qty end)"),
             Col("net_base", "Net, base currency", "money", "(case when i.doc_type = 'credit' then -1 else 1 end * round(l.amount * i.rate, (select app_base_dp())))"),
         ],
         id: None,
@@ -75,10 +75,11 @@ const DATASETS: &[Dataset] = &[
         key: "open_invoices",
         title: "Open invoices",
         module: "ar",
+        // A credit note not yet used is money the customer is owed, so it counts against what they owe.
         from: "invoices i join business_accounts c on c.id = i.party_id where i.side = 'ar' and i.status = 'released' and i.open_balance > 0",
         cols: &[
             Col("number", "Invoice", "text", "i.number"), Col("customer", "Customer", "text", "c.name"), Col("date", "Date", "date", "i.date"), Col("due_date", "Due", "date", "i.due_date"),
-            Col("days_late", "Days late", "qty", "greatest(current_date - i.due_date, 0)"), Col("currency", "Currency", "text", "i.currency"), Col("open_balance", "Open", "money", "i.open_balance"), Col("open_base", "Open, base currency", "money", "i.open_base"),
+            Col("days_late", "Days late", "qty", "(case when i.doc_type = 'credit' then 0 else greatest(current_date - i.due_date, 0) end)"), Col("currency", "Currency", "text", "i.currency"), Col("open_balance", "Open", "money", "(case when i.doc_type = 'credit' then -i.open_balance else i.open_balance end)"), Col("open_base", "Open, base currency", "money", "(case when i.doc_type = 'credit' then -i.open_base else i.open_base end)"),
         ],
         id: None,
         refs: &[],
@@ -90,7 +91,9 @@ const DATASETS: &[Dataset] = &[
         from: "sales_order_lines l join sales_orders o on o.id = l.order_id join business_accounts c on c.id = o.party_id join items t on t.id = l.item_id where o.status <> 'cancelled'",
         cols: &[
             Col("date", "Date", "date", "o.date"), Col("number", "Order", "text", "o.number"), Col("status", "Status", "text", "o.status"), Col("customer", "Customer", "text", "c.name"), Col("sku", "SKU", "text", "t.sku"), Col("item", "Item", "text", "t.name"),
-            Col("qty", "Ordered", "qty", "l.qty"), Col("shipped", "Shipped", "qty", "l.shipped_qty"), Col("open_qty", "Still to ship", "qty", "(l.qty - l.shipped_qty)"), Col("amount", "Amount", "money", "l.amount"),
+            Col("qty", "Ordered", "qty", "l.qty"), Col("shipped", "Shipped", "qty", "l.shipped_qty"), Col("open_qty", "Still to ship", "qty", "(l.qty - l.shipped_qty)"), Col("currency", "Currency", "text", "o.currency"), Col("amount", "Amount, order's currency", "money", "l.amount"),
+            // An order has no rate of its own, so one in another currency is taken at the latest, and is blank with none.
+            Col("amount_base", "Amount, base currency", "money", "round(l.amount * case when o.currency = (select t2.base_currency from tenants t2 where t2.id = app_tenant()) then 1 else (select x.rate from exchange_rates x where x.currency = o.currency and x.rate_date <= current_date order by x.rate_date desc limit 1) end, (select app_base_dp()))"),
         ],
         id: None,
         refs: &[],
@@ -454,6 +457,9 @@ impl Plan {
         for (i, j) in def.joins.iter().enumerate() {
             sources.push((format!("j{}", i + 1), dataset(&j.dataset)?));
         }
+        if def.columns.len() > 100 || def.filters.len() > 100 {
+            return rule("A report can have up to 100 columns and 100 filters.");
+        }
         if def.calcs.len() > 20 {
             return rule("A report can have up to 20 worked-out columns.");
         }
@@ -540,6 +546,10 @@ impl Plan {
             "pct" => (format!("100 * {l} / nullif({right_sql}, 0)"), "qty"),
             _ => return rule("A worked-out column adds, takes away, multiplies, divides or gives a percentage."),
         };
+        // Each step carries the whole of the ones it rests on, so a few that double up would grow without end.
+        if expr.len() > 20_000 {
+            return rule(format!("{} is worked out in too many steps. Use fewer worked-out columns in it.", c.label));
+        }
         let kind = match c.kind.as_deref() {
             Some("money") => "money",
             Some("qty") => "qty",
@@ -670,10 +680,16 @@ fn filters_sql(def: &Definition, plan: &Plan) -> Result<(Vec<String>, String)> {
             continue;
         }
         if f.op == "between" {
-            let (lo, hi) = f.value.split_once(',').ok_or_else(|| AppError::Rule(format!("{} needs a first and a last value.", c.1)))?;
-            binds.push(lo.trim().to_string());
-            binds.push(hi.trim().to_string());
-            conds.push(format!("{sql}{cast} between ${}{cast} and ${}{cast}", binds.len() - 1, binds.len()));
+            let (lo, hi) = f.value.split_once(',').map(|(a, b)| (a.trim(), b.trim())).filter(|(a, b)| !(a.is_empty() && b.is_empty()) || f.ask).ok_or_else(|| AppError::Rule(format!("{} needs a first or a last value.", c.1)))?;
+            // One end left blank is a range open at that end: from a date onwards, or up to one.
+            let mut ends = vec![];
+            for (v, op) in [(lo, ">="), (hi, "<=")].into_iter().filter(|(v, _)| !v.is_empty()) {
+                binds.push(v.to_string());
+                ends.push(format!("{sql}{cast} {op} ${}{cast}", binds.len()));
+            }
+            if !ends.is_empty() {
+                conds.push(format!("({})", ends.join(" and ")));
+            }
             continue;
         }
         let n = binds.len() + 1;
@@ -711,13 +727,22 @@ fn compile_pivot(def: &Definition, plan: &Plan) -> Result<(String, Vec<String>, 
         _ => return rule("A pivot can total, average or count."),
     };
     let (binds, wheres) = filters_sql(def, plan)?;
-    let sql = format!("select to_jsonb(x) from (select {row_sql} as r, {col_sql} as k, {fun}({val_sql}) as v from {}{wheres} group by 1, 2 order by 1 nulls last, 2 nulls last limit 5000) x", plan.from(def)?);
+    let sql = format!("select to_jsonb(x) from (select {row_sql} as r, {col_sql} as k, {fun}({val_sql}) as v from {}{wheres} group by 1, 2 order by 1 nulls last, 2 nulls last limit {}) x", plan.from(def)?, ON_SCREEN + 1);
     let cols = vec![json!({"key": "r", "label": row.label, "kind": row.kind})];
     Ok((sql, binds, cols, plan.base().module))
 }
 
+/// The most rows a report shows on screen, and in a file, unless it was made to show fewer.
+const ON_SCREEN: usize = 5000;
+const IN_A_FILE: usize = 20000;
+
 /// Turns a definition into SQL using only known text. Returns the query, its bound values and its columns.
 pub fn compile(def: &Definition) -> Result<(String, Vec<String>, Vec<Value>, &'static str)> {
+    compile_up_to(def, ON_SCREEN)
+}
+
+/// Asks for one row more than will be shown, so a report that has been cut short is known to have been.
+fn compile_up_to(def: &Definition, most: usize) -> Result<(String, Vec<String>, Vec<Value>, &'static str)> {
     let plan = Plan::of(def)?;
     let d = plan.base();
     if def.columns.is_empty() && def.pivot.is_none() {
@@ -795,7 +820,7 @@ pub fn compile(def: &Definition) -> Result<(String, Vec<String>, Vec<Value>, &'s
             order.push(format!("{}{}", at(&k.key)? + 1, if k.descending { " desc" } else { "" }));
         }
     }
-    let limit = def.limit.unwrap_or(5000).clamp(1, 20000);
+    let limit = def.limit.map_or(most as i64 + 1, |n| n.clamp(1, 20000));
     leading.extend(order);
     sql.push_str(&format!(" order by {} nulls last limit {limit}) x", leading.join(" nulls last, ")));
     Ok((sql, binds, cols, d.module))
@@ -914,7 +939,17 @@ fn to_pivot(row_col: &Value, rows: Vec<Value>) -> Result<(Vec<Value>, Vec<Value>
     Ok((cols, out))
 }
 
+/// A number as people write it: 5,000.
+fn thousands(n: usize) -> String {
+    let d = n.to_string();
+    d.bytes().enumerate().flat_map(|(i, b)| (i > 0 && (d.len() - i).is_multiple_of(3)).then_some(',').into_iter().chain([b as char])).collect()
+}
+
 async fn execute(c: &mut PgConnection, ctx: &Ctx, def: &Definition) -> Result<Value> {
+    execute_up_to(c, ctx, def, ON_SCREEN).await
+}
+
+async fn execute_up_to(c: &mut PgConnection, ctx: &Ctx, def: &Definition, most: usize) -> Result<Value> {
     let plan = Plan::of(def)?;
     let d = plan.base();
     // Every set of data in the report is one this person could open by itself, and every column one they could see there.
@@ -926,7 +961,7 @@ async fn execute(c: &mut PgConnection, ctx: &Ctx, def: &Definition) -> Result<Va
     if plan.sources.iter().any(|s| !may_use(ctx, s.1)) {
         return Err(AppError::Forbidden("Your role does not allow some of this report's data.".into()));
     }
-    let (sql, binds, cols, _) = compile(def)?;
+    let (sql, binds, cols, _) = compile_up_to(def, most)?;
     if let Some((_, k)) = plan.used(def)?.into_iter().find(|(d, k)| field_closed(ctx, d, k)) {
         return Err(AppError::Forbidden(format!("This report uses {k}, which your role cannot see.")));
     }
@@ -934,18 +969,39 @@ async fn execute(c: &mut PgConnection, ctx: &Ctx, def: &Definition) -> Result<Va
     for b in &binds {
         q = q.bind(b);
     }
-    let rows = q.fetch_all(&mut *c).await?;
+    let mut rows = q.fetch_all(&mut *c).await?;
+    let mut cut = Value::Null;
     let (cols, rows) = if def.pivot.is_some() {
+        if rows.len() > ON_SCREEN {
+            return rule("That is too much for one pivot. Choose something with fewer values, or add a filter.");
+        }
         to_pivot(&cols[0], rows)?
     } else {
-        let totals = with_subtotals(def, rows, &cols);
-        (cols, totals)
+        let short = def.limit.is_none() && rows.len() > most;
+        if short {
+            rows.truncate(most);
+        }
+        let mut out = with_subtotals(def, rows, &cols);
+        if short {
+            // The last row is a total of what is shown, or a row to say so if nothing is totalled. Either way it says
+            // what it leaves out, on screen, in a file and on paper, so it is never taken for the whole.
+            let first = cols[0]["key"].as_str().unwrap_or("c0").to_string();
+            let says = format!("Only the first {} rows", thousands(most));
+            if out.last().is_none_or(|r| r["_style"] != "total") {
+                out.push(json!({"_style": "total"}));
+            }
+            if let Some(Value::Object(last)) = out.last_mut() {
+                last.insert(first, json!(says));
+            }
+            cut = json!(says);
+        }
+        (cols, out)
     };
     let chart = def.chart.as_ref().filter(|_| def.pivot.is_none()).and_then(|ch| {
         let at = |k: &str| def.columns.iter().position(|x| x.key == k).map(|i| format!("c{i}"));
         Some(json!({"kind": ch.kind, "x": at(&ch.x)?, "y": at(&ch.y)?}))
     });
-    Ok(json!({"columns": cols, "rows": rows, "title": def.title, "chart": chart, "link": screen_of(d).filter(|_| !plan.joined() && !def.columns.iter().any(|x| x.agg.is_some()) && def.pivot.is_none()).map(|r| r.name)}))
+    Ok(json!({"columns": cols, "rows": rows, "title": def.title, "chart": chart, "cut": cut, "link": screen_of(d).filter(|_| !plan.joined() && !def.columns.iter().any(|x| x.agg.is_some()) && def.pivot.is_none()).map(|r| r.name)}))
 }
 
 /// Fills the questions a report asks with the answers given. Answers are always bound, never written into the query.
@@ -985,7 +1041,7 @@ async fn saved(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<(Definition,
 /// A saved report's rows, for schedules and exports.
 pub async fn run_definition(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<Value> {
     let (def, _) = saved(c, ctx, id).await?;
-    execute(c, ctx, &def).await
+    execute_up_to(c, ctx, &def, IN_A_FILE).await
 }
 
 pub async fn run_saved(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>, Query(q): Query<HashMap<String, String>>) -> Result<Json<Value>> {
@@ -999,7 +1055,7 @@ pub async fn run_saved(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid
 async fn saved_table(ctx: &Ctx, st: &AppState, id: Uuid, q: &HashMap<String, String>) -> Result<(crate::data_io::Table, String, Value)> {
     let mut tx = ctx.begin(st).await?;
     let (def, name) = saved(&mut tx, ctx, id).await?;
-    let out = execute(&mut tx, ctx, &with_answers(def, q)).await?;
+    let out = execute_up_to(&mut tx, ctx, &with_answers(def, q), IN_A_FILE).await?;
     tx.commit().await?;
     let table = crate::data_io::Table {
         columns: out["columns"].as_array().into_iter().flatten().map(|c| (c["key"].as_str().unwrap_or("").to_string(), c["label"].as_str().unwrap_or("").to_string(), c["kind"].as_str().unwrap_or("text").to_string())).collect(),
@@ -1033,7 +1089,9 @@ async fn designed_pdf(c: &mut PgConnection, ctx: &Ctx, def: &Definition, l: &cra
     let group = def.group_by.first().and_then(|g| def.columns.iter().position(|c| c.key == *g)).map(|i| format!("c{i}"));
     let brand = crate::documents::branding(c, ctx.tenant_id).await?;
     let date = crate::documents::fmt_date(chrono::Local::now().date_naive());
-    let src = crate::layout::Source { columns: &columns, rows: &rows, group: group.as_deref(), title, company: &brand.name, date: &date, extras: &[], notice: "" };
+    // A page laid out by hand adds up its own figures, so it says at the top that it isn't all of them.
+    let notice = out["cut"].as_str().map(|s| format!("{s} are here. Add a filter to see the rest.")).unwrap_or_default();
+    let src = crate::layout::Source { columns: &columns, rows: &rows, group: group.as_deref(), title, company: &brand.name, date: &date, extras: &[], notice: &notice };
     Ok(crate::layout::to_pdf(l, &src, brand.logo.as_deref().and_then(crate::pdf::read_jpeg)))
 }
 

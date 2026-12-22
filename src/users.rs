@@ -83,6 +83,9 @@ pub async fn edit(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>, Js
         sqlx::query("update memberships set role_id = $2, version = version + 1 where id = $1").bind(id).bind(role).execute(&mut *tx).await?;
     }
     if let Some(on) = b.active {
+        if on {
+            crate::tenants::seat_to_switch_on(&mut tx, &st, ctx.tenant_id, user).await?;
+        }
         sqlx::query("update memberships set active = $2, version = version + 1 where id = $1").bind(id).bind(on).execute(&mut *tx).await?;
     }
     let name = b.name.as_deref().map(str::trim);

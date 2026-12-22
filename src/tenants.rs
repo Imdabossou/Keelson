@@ -150,6 +150,12 @@ pub async fn seats_left(c: &mut PgConnection, st: &AppState, tenant: Uuid) -> Re
     Ok(())
 }
 
+/// Switching someone back on takes a seat, just as adding them does. Portal customers don't use one.
+pub async fn seat_to_switch_on(c: &mut PgConnection, st: &AppState, tenant: Uuid, user: Uuid) -> Result<()> {
+    let off: bool = sqlx::query_scalar("select exists(select 1 from memberships where tenant_id = $1 and user_id = $2 and not active and party_id is null)").bind(tenant).bind(user).fetch_one(&mut *c).await?;
+    if off { seats_left(c, st, tenant).await } else { Ok(()) }
+}
+
 pub async fn set_access(State(st): State<AppState>, headers: HeaderMap, Json(b): Json<AccessChange>) -> Result<Json<Value>> {
     let companies = administered(&st, &headers).await?;
     let Some((c, _, _)) = companies.iter().find(|(c, _, _)| c.tenant_id == b.tenant_id) else { return Err(AppError::NotFound) };

@@ -89,7 +89,10 @@ pub async fn report(ctx: Ctx, State(st): State<AppState>, Query(q): Query<HashMa
     let today = chrono::Local::now().date_naive();
     let to = date_of(&q, "to", today)?;
     let from = date_of(&q, "from", NaiveDate::from_ymd_opt(2000, 1, 1).expect("valid"))?;
-    let ids: Vec<Uuid> = q.get("companies").map(|s| s.split(',').filter_map(|x| Uuid::parse_str(x.trim()).ok()).collect()).unwrap_or_default();
+    let mut ids: Vec<Uuid> = q.get("companies").map(|s| s.split(',').filter_map(|x| Uuid::parse_str(x.trim()).ok()).collect()).unwrap_or_default();
+    // A company named twice still only counts once.
+    let mut seen = std::collections::HashSet::new();
+    ids.retain(|id| seen.insert(*id));
     if ids.is_empty() {
         return rule("Choose at least one company.");
     }

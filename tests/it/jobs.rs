@@ -95,7 +95,7 @@ async fn job_cost_follows_every_route_money_takes_onto_a_job() {
     let prof = w.c.report("project_profitability", "").await;
     assert_eq!(num(&prof.iter().find(|r| r["code"] == "J1").unwrap()["cost"]), total);
     // Undoing a bill takes it off again, code and all.
-    w.c.act("ap_bills", &direct, "void", json!({"date":"2026-05-07"})).await;
+    w.c.act("ap_bills", &direct, "void", json!({})).await;
     assert_eq!(num(&line(&report(&mut w, &j).await, "Subcontract")["actual"]), d("1200"));
     assert_books_balance(&mut w.c).await;
 }

@@ -270,10 +270,19 @@ dialog::backdrop { background: rgba(0,0,0,.45); }
 .paper .big { font-size: 22px; font-weight: 700; }
 .paper .muted { color: #555; }
 .paper .totals div.grand { border-color: #111; border-bottom-color: #111; }
-.print-bar { display: flex; gap: 8px; justify-content: center; padding-top: 14px; }
 @media print {
   body { background: #fff; }
-  .side, .bar, .print-bar, .toolbar, .pager, .msg { display: none !important; }
+  /* Paper is white whatever the screen is, so a dark theme prints in light colours. Marked important because a company's
+     own theme sets its colours on the page itself. */
+  :root[data-theme="dark"] {
+    color-scheme: light !important;
+    --bg: #ffffff !important; --surface: #ffffff !important; --raised: #ffffff !important; --ink: #141414 !important; --muted: #5c5c5c !important; --faint: #6f6f6f !important;
+    --line: #dcdcdc !important; --line-strong: #a8a8a8 !important; --hover: #ffffff !important; --select: #efefef !important;
+    --link: #141414 !important; --link-q: #141414 !important; --primary: #141414 !important; --on-primary: #ffffff !important; --btn: #141414 !important; --on-btn: #ffffff !important;
+    --good: #1b6e3c !important; --info: #5c5c5c !important; --warn: #8a6d00 !important; --bad: #b3201a !important;
+    --error: #b3201a !important; --error-bg: #fdecea !important; --ok: #1b6e3c !important;
+  }
+  .side, .bar, .toolbar, .pager, .msg { display: none !important; }
   .shell { display: block; height: auto; }
   .main { overflow: visible; }
   .paper { border: 0; margin: 0; padding: 0; max-width: none; }
@@ -331,7 +340,7 @@ dialog::backdrop { background: rgba(0,0,0,.45); }
 .access td { padding: 3px 8px 3px 26px; }
 .access td:last-child { width: 200px; }
 .builder-head { font-size: 13px; margin: 16px 0 6px; }
-.ask { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; color: var(--muted); }
+.ask-when { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; color: var(--muted); }
 .big-figure { font-size: 32px; font-weight: 700; line-height: 1.2; }
 .chart-line { stroke: var(--ink); stroke-width: 2; }
 .chart-dot { fill: var(--ink); stroke: var(--surface); stroke-width: 2; }
