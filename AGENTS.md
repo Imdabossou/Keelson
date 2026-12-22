@@ -7,7 +7,7 @@ Multi-company cloud ERP. One Rust service (axum, sqlx 0.9) on PostgreSQL 17, pla
 - Lint: `cargo clippy --all-targets --locked -- -D warnings`
 - Tests: `cargo test --locked -- --test-threads=4` against a throwaway PostgreSQL (setup in [BUILDING.md](BUILDING.md); a Unix socket avoids pool timeouts)
 - Soak: `WALK_SEEDS=50 cargo test --test it soak -- --ignored`
-- Browser: `tests/ui/smoke.cjs` and `tests/ui/new_company.cjs` with playwright-core
+- Browser: `tests/ui/smoke.cjs`, `tests/ui/forms.cjs` and `tests/ui/new_company.cjs` with playwright-core
 - Ask Keelson, with a model engine running: `AI_URL=... AI_MODEL=... cargo run --bin ai-eval -- tests/ai/<file>.json` for `questions.json` (finding pages), `reports.json` (drafting reports), `drafts.json` and `drafts_holdout.json` (filling in forms)
 - Architecture: [docs/architecture.md](docs/architecture.md); operations: [docs/operations.md](docs/operations.md)
 

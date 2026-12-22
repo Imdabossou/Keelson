@@ -151,7 +151,7 @@ struct Changes {
     external: Option<Option<String>>,
 }
 
-async fn apply(c: &mut PgConnection, ctx: &Ctx, user: Uuid, ch: Changes) -> Result<()> {
+async fn apply(c: &mut PgConnection, st: &AppState, ctx: &Ctx, user: Uuid, ch: Changes) -> Result<()> {
     if let Some(email) = &ch.email {
         if holder(&mut *c, email).await? != Some(ctx.tenant_id) {
             return Err(AppError::Rule(format!("{email} isn't on a domain this company has proved it owns.")));
@@ -179,6 +179,9 @@ async fn apply(c: &mut PgConnection, ctx: &Ctx, user: Uuid, ch: Changes) -> Resu
         sqlx::query("update users set scim_external_id = $2 where id = $1").bind(user).bind(ext).execute(&mut *c).await?;
     }
     if let Some(on) = ch.active {
+        if on {
+            crate::tenants::seat_to_switch_on(&mut *c, st, ctx.tenant_id, user).await?;
+        }
         sqlx::query("update memberships set active = $2 where user_id = $1").bind(user).bind(on).execute(&mut *c).await?;
         if !on {
             // Out straight away, not when their session happens to run out.
@@ -250,7 +253,7 @@ pub async fn users_create(State(st): State<AppState>, headers: HeaderMap, body: 
         };
         let (user, _) = add_managed(&mut tx, &st, &ctx, NewPerson { email: &email, name: &name, role, branches: &[], source: "sso", hash: "!sso-only", must_change: false, dn: None }).await?;
         let ch = Changes { external: Some(text_of(&b["externalId"])), active: b.get("active").and_then(flag_of).filter(|on| !on), ..Changes::default() };
-        apply(&mut tx, &ctx, user, ch).await?;
+        apply(&mut tx, &st, &ctx, user, ch).await?;
         let r = read_person(&mut tx, &ctx, user).await?;
         tx.commit().await?;
         Ok(reply(StatusCode::CREATED, &person_json(&r)))
@@ -265,7 +268,7 @@ pub async fn users_replace(State(st): State<AppState>, headers: HeaderMap, Path(
         let mut tx = ctx.begin(&st).await?;
         read_person(&mut tx, &ctx, id).await?;
         let ch = Changes { email: email_in(&b), name: name_in(&b), active: b.get("active").and_then(flag_of), external: b.get("externalId").map(text_of), ..Changes::default() };
-        apply(&mut tx, &ctx, id, ch).await?;
+        apply(&mut tx, &st, &ctx, id, ch).await?;
         let r = read_person(&mut tx, &ctx, id).await?;
         tx.commit().await?;
         Ok(reply(StatusCode::OK, &person_json(&r)))
@@ -322,7 +325,7 @@ pub async fn users_patch(State(st): State<AppState>, headers: HeaderMap, Path(id
         }
         let mut tx = ctx.begin(&st).await?;
         read_person(&mut tx, &ctx, id).await?;
-        apply(&mut tx, &ctx, id, ch).await?;
+        apply(&mut tx, &st, &ctx, id, ch).await?;
         let r = read_person(&mut tx, &ctx, id).await?;
         tx.commit().await?;
         Ok(reply(StatusCode::OK, &person_json(&r)))
@@ -370,6 +373,9 @@ async fn settle_role(c: &mut PgConnection, ctx: &Ctx, user: Uuid, just_left: boo
     .bind(user)
     .fetch_optional(&mut *c)
     .await?;
+    if mapped.is_some() {
+        sqlx::query("update scim_group_members m set gave_role = true from scim_groups g join scim_role_maps r on lower(r.group_name) = lower(g.display_name) where m.user_id = $1 and g.id = m.group_id and not m.gave_role").bind(user).execute(&mut *c).await?;
+    }
     let role = match mapped {
         Some(r) => Some(r),
         None if just_left => default_role(&mut *c).await?,
@@ -403,10 +409,12 @@ async fn add_members(c: &mut PgConnection, ctx: &Ctx, group: Uuid, members: &[Uu
 }
 
 async fn remove_members(c: &mut PgConnection, ctx: &Ctx, group: Uuid, members: &[Uuid]) -> Result<()> {
+    // A group that never gave a role has none to take away. One that did may have been renamed since, or had its role unset.
+    let gives_role: bool = sqlx::query_scalar("select exists(select 1 from scim_groups g join scim_role_maps r on lower(r.group_name) = lower(g.display_name) where g.id = $1)").bind(group).fetch_one(&mut *c).await?;
     for u in members {
-        let gone = sqlx::query("delete from scim_group_members where group_id = $1 and user_id = $2").bind(group).bind(u).execute(&mut *c).await?;
-        if gone.rows_affected() > 0 {
-            settle_role(&mut *c, ctx, *u, true).await?;
+        let gone: Option<bool> = sqlx::query_scalar("delete from scim_group_members where group_id = $1 and user_id = $2 returning gave_role").bind(group).bind(u).fetch_optional(&mut *c).await?;
+        if let Some(gave_role) = gone {
+            settle_role(&mut *c, ctx, *u, gives_role || gave_role).await?;
         }
     }
     Ok(())

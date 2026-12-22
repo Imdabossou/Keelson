@@ -5,11 +5,23 @@ const $app = document.getElementById('app');
 const state = { me: null, meta: null, dirty: false, picker: null };
 
 // ---------- helpers
+// A button does one thing at a time: pressed again while it is still working, it does nothing, so a double click can't
+// make two of anything.
+function once(fn) {
+  let busy = false;
+  const free = () => { busy = false; };
+  return function (...a) {
+    if (busy) return undefined;
+    const out = fn.apply(this, a);
+    if (out && typeof out.then === 'function') { busy = true; out.then(free, free); }
+    return out;
+  };
+}
 function h(tag, attrs, ...kids) {
   const el = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs || {})) {
     if (v === false || v == null) continue;
-    if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    if (k.startsWith('on')) el.addEventListener(k.slice(2), k === 'onclick' && tag === 'button' ? once(v) : v);
     else if (k === 'class') el.className = v;
     else if (k === 'value') el.value = v;
     else if (k === 'checked' || k === 'disabled' || k === 'selected' || k === 'open' || k === 'hidden' || k === 'required') el[k] = !!v;
@@ -218,7 +230,8 @@ const SETTLED = new Set(['ar_invoices', 'ap_bills']);
 const daysSince = (date) => Math.floor((new Date(today() + 'T00:00:00Z') - new Date(String(date).slice(0, 10) + 'T00:00:00Z')) / 86400000);
 function settlement(r, row) {
   if (!SETTLED.has(r.name) || row.status !== 'released' || row.open_balance == null) return null;
-  const total = Number(row.total), open = Number(row.open_balance);
+  // Money held back until the work is signed off isn't due yet, and hasn't been paid either.
+  const total = Number(row.total) - Number(row.retained || 0), open = Number(row.open_balance);
   if (!(total > 0)) return null;
   const credit = row.doc_type === 'credit';
   const late = !credit && row.due_date && open > 0 ? Math.max(0, daysSince(row.due_date)) : 0;
@@ -349,7 +362,7 @@ function refPicker(f, value, label, onChange, opts = {}) {
     return h('div', { class: 'ref-read' }, h('a', { class: 'rec-linkq', href: `#/r/${f.target}/${value}`, 'aria-label': `${f.label}: ${label}` }, label));
   }
   const input = h('input', { type: 'text', value: label || '', autocomplete: 'off', role: 'combobox', 'aria-label': f.label, disabled: opts.disabled, placeholder: opts.disabled ? '' : 'Search' });
-  let current = value || null, currentLabel = label || '', items = [], active = -1, timer = null, mine = null;
+  let current = value || null, currentLabel = label || '', items = [], active = -1, timer = null, mine = null, asked = 0, shownFor = null;
   const show = (rows) => {
     closePicker();
     items = rows; active = rows.length ? 0 : -1;
@@ -366,20 +379,36 @@ function refPicker(f, value, label, onChange, opts = {}) {
     state.picker = list;
     mine = list;
   };
+  // Only the latest answer counts: a slow one for the first letters must not replace the list for the whole word.
   const search = async () => {
+    const mineIs = ++asked;
+    const typed = input.value;
     try {
       const extra = opts.params ? opts.params() : {};
-      const d = await api('GET', `/r/${f.target}/lookup` + qs({ q: input.value === currentLabel ? '' : input.value, ...extra }));
-      if (document.activeElement === input) show(d.rows);
-    } catch (e) { setMsg(e.message, 'error'); }
+      const d = await api('GET', `/r/${f.target}/lookup` + qs({ q: typed === currentLabel ? '' : typed, ...extra }));
+      if (mineIs !== asked || document.activeElement !== input) return null;
+      shownFor = typed;
+      show(d.rows);
+      return d.rows;
+    } catch (e) { setMsg(e.message, 'error'); return null; }
   };
   const choose = (row) => {
+    clearTimeout(timer); asked += 1; shownFor = row.label;
     current = row.id; currentLabel = row.label; input.value = row.label; closePicker();
     onChange(row.id, row);
   };
   input.addEventListener('focus', search);
   input.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(search, 160); });
   input.addEventListener('keydown', (e) => {
+    // Enter before the list has caught up with the typing: the list on show is for something else, so ask first, and
+    // choose only when there is no doubt which one was meant.
+    if (e.key === 'Enter' && input.value.trim() && input.value !== currentLabel && input.value !== shownFor) {
+      e.preventDefault();
+      clearTimeout(timer);
+      const typed = input.value;
+      search().then((rows) => { if (rows && rows.length && input.value === typed && (rows.length === 1 || rows[0].exact)) choose(rows[0]); });
+      return;
+    }
     if (!state.picker) return;
     const buttons = [...state.picker.querySelectorAll('button')];
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
@@ -438,7 +467,8 @@ function fieldInput(f, rec, disabled, onChange, opts = {}) {
     return h('input', { type: 'datetime-local', disabled, id: opts.id, 'aria-label': f.label, value: local, onchange: (e) => set(e.target.value ? new Date(e.target.value).toISOString() : null) });
   }
   if (NUMERIC.has(f.kind)) return h('input', { type: 'text', inputmode: 'decimal', class: 'num', disabled, id: opts.id, 'aria-label': f.label, value: v ?? '', oninput: (e) => set(e.target.value) });
-  return h('input', { type: 'text', disabled, id: opts.id, 'aria-label': f.label, value: v ?? '', oninput: (e) => set(e.target.value) });
+  // A password or key is not left readable on the screen, nor offered to a browser to remember.
+  return h('input', { type: f.secret ? 'password' : 'text', autocomplete: f.secret ? 'new-password' : null, disabled, id: opts.id, 'aria-label': f.label, value: v ?? '', oninput: (e) => set(e.target.value) });
 }
 
 let uid = 0;
@@ -455,19 +485,24 @@ function field(f, rec, disabled, onChange, opts = {}) {
 function dialog(title, bodyFn, submitLabel, onSubmit) {
   return new Promise((resolve) => {
     const msg = h('div', { class: 'dlg-msg' });
-    const cancel = h('button', { type: 'button', onclick: () => { d.close(); resolve(false); } }, 'Cancel');
+    let working = false;
+    const cancel = h('button', { type: 'button', onclick: () => { if (working) return; d.close(); resolve(false); } }, 'Cancel');
     const submit = h('button', { class: 'primary', type: 'submit' }, submitLabel);
     const form = h('form', { method: 'dialog', onsubmit: async (e) => {
       e.preventDefault();
-      submit.disabled = true; msg.textContent = '';
+      if (working) return;
+      working = true; submit.disabled = true; msg.textContent = '';
       try { const r = onSubmit ? await onSubmit() : true; d.close(); resolve(r === undefined ? true : r); }
       catch (err) { msg.textContent = err.message; submit.disabled = false; }
+      finally { working = false; }
     } },
       h('div', { class: 'dlg-head' }, title),
       h('div', { class: 'dlg-body' }, bodyFn()),
       msg,
       h('div', { class: 'dlg-foot' }, cancel, submit));
     const d = h('dialog', {}, form);
+    // Escape can't stop what has already been sent, so it waits for the answer.
+    d.addEventListener('cancel', (e) => { if (working) e.preventDefault(); });
     d.addEventListener('close', () => { closePicker(); d.remove(); resolve(false); });
     document.body.append(d);
     d.showModal();
@@ -1176,12 +1211,16 @@ const asDay = (s) => {
   if (m) return `${m[1]}-${m[2]}-${m[3]}`;
   m = /^(\d{1,2}) ([A-Za-z]{3})[a-z]*\.? (\d{4})\b/.exec(s);
   if (m && MONTHS.includes(m[2].toLowerCase())) return `${m[3]}-${String(MONTHS.indexOf(m[2].toLowerCase()) + 1).padStart(2, '0')}-${m[1].padStart(2, '0')}`;
+  m = /^([A-Za-z]{3})[a-z]*\.? (\d{1,2}), (\d{4})\b/.exec(s);
+  if (m && MONTHS.includes(m[1].toLowerCase())) return `${m[3]}-${String(MONTHS.indexOf(m[1].toLowerCase()) + 1).padStart(2, '0')}-${m[2].padStart(2, '0')}`;
   m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(s);
   return m ? `${m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}` : '';
 };
+// Figures are shown the way this device writes them, so they are read back the same way: 1.234,56 in Germany.
+const POINT = (new Intl.NumberFormat().formatToParts(1.5).find((p) => p.type === 'decimal') || { value: '.' }).value;
 const asNumber = (s) => {
   if (!/\d/.test(s) || /[a-z]{4,}/i.test(s)) return NaN;
-  const n = parseFloat(s.replace(/[^0-9.]/g, ''));
+  const n = parseFloat([...s].filter((c) => /\d/.test(c) || c === POINT).join('').replace(POINT, '.'));
   return /^\s*[(\-−]/.test(s) ? -n : n;
 };
 function passesTest(kind, value, text) {
@@ -1297,6 +1336,7 @@ async function listScreen(r, query) {
   const next = h('button', { class: 'mini', onclick: () => update({ offset: params.offset + limit }) }, 'Next');
   const update = (o) => { Object.assign(params, o); selected.clear(); history.replaceState(null, '', `#/r/${r.name}` + qs({ q: params.q, sort: params.sort, dir: params.dir, offset: params.offset || '', ...filtersOnly() })); load(); };
   let rowsNow = [];
+  let loads = 0;
   const nameOfRow = (row) => row.number || row.code || row.sku || row.name || row.id;
   // Each record is done on its own: one that is refused does not stop the rest, and says why.
   const runBulk = (a) => guard(async () => {
@@ -1346,7 +1386,9 @@ async function listScreen(r, query) {
     bulkBar.replaceChildren(h('span', { class: 'muted' }, selected.size ? `${selected.size} selected` : 'Select rows to act on several at once'), ...fit.map((a) => h('button', { class: 'mini', onclick: runBulk(a) }, a.label)), ...(selected.size && massFields.length ? [h('button', { class: 'mini', onclick: runMass }, 'Change a field')] : []));
   };
   const load = guard(async () => {
+    const mine = ++loads;
     const d = await api('GET', `/r/${r.name}` + qs({ q: params.q, sort: params.sort, dir: params.dir, limit, offset: params.offset, ...filtersOnly() }));
+    if (mine !== loads) return; // A later search has been asked since.
     rowsNow = d.rows;
     if (allBox) allBox.checked = false;
     tbody.replaceChildren(...d.rows.map((row) => {
@@ -1384,7 +1426,7 @@ async function listScreen(r, query) {
   drawReset();
   const toolbar = h('div', { class: 'toolbar' }, search, phoneFilters, clearFilters, resetWidths, h('div', { class: 'grow' }), collection,
     r.importable && canRes(r, 'write') ? [importFile, h('button', { onclick: () => importFile.click(), title: 'Import from a CSV file with a heading row' }, 'Import')] : null,
-    h('button', { onclick: () => { location.href = `/api/r/${r.name}/export.csv` + qs({ q: params.q, ...filtersOnly() }); }, title: 'Download this list, with its filters, to open in a spreadsheet' }, 'Export CSV'));
+    h('button', { onclick: guard(() => download(`/r/${r.name}/export.csv` + qs({ q: params.q, ...filtersOnly() }))), title: 'Download this list, with its filters, to open in a spreadsheet' }, 'Export CSV'));
   const actions = [r.can_create && canRes(r, 'write') ? h('button', { class: 'primary', onclick: () => go(`#/r/${r.name}/new`) }, 'New') : null];
   // Fetched before the page is drawn, so the list never moves down to make room for it.
   const owedToken = renderToken;
@@ -1561,7 +1603,7 @@ async function recordScreen(r, id) {
     review.lines = (rec.lines || []).slice();
     // What picking each record by hand fills in, like an item's price and tax, so the draft is checked as it will be saved.
     await fillFromPicks(r.fields, rec);
-    if (r.lines) for (const l of rec.lines) await fillFromPicks(r.lines.fields, l);
+    if (r.lines) for (const l of rec.lines) await fillFromPicks(r.lines.fields, l, moneyOf(rec));
     if (started !== renderToken) return;
   }
   const readNames = new Set(fromDoc ? fromDoc.read.found.map((x) => x.field) : []);
@@ -1592,13 +1634,20 @@ async function recordScreen(r, id) {
       b.box.replaceWith(next);
       b.box = next;
     }
+    if (f && (f.name === 'currency' || ((f.name === 'rate' || f.name === 'date') && itemMoney().currency))) repriceLines();
     if (f && ['name', 'email', 'phone'].includes(f.name)) checkSimilar();
-    // A monthly pay date decides its tax month, so the two can't drift apart while a run is being set up.
-    if (r.name === 'pay_runs' && f && f.name === 'pay_date' && v && String(rec.periods_per_year) === '12') {
-      const d = new Date(v);
-      rec.period_no = ((((d.getDate() >= 6 ? d.getMonth() + 1 : d.getMonth()) - 4) % 12 + 12) % 12) + 1;
-      const box = document.querySelector('input[aria-label="Period number"]');
-      if (box) box.value = rec.period_no;
+    // The pay date and how often people are paid decide the tax year and the period, so they can't drift apart while a
+    // run is being set up. Only for a tax year that starts on 6 April.
+    if (r.name === 'pay_runs' && f && ['pay_date', 'periods_per_year'].includes(f.name) && rec.pay_date && /-04-06$/.test(rec.tax_year_start || '')) {
+      const due = payPeriod(rec.pay_date, Number(rec.periods_per_year) || 12);
+      for (const [name, value] of Object.entries(due)) {
+        const old = boxes.get(name);
+        if (rec[name] === value || !old) continue;
+        rec[name] = value;
+        const next = field(r.fields.find((x) => x.name === name), rec, !editable, onHeaderChange);
+        old.replaceWith(next);
+        boxes.set(name, next);
+      }
     }
   };
   // Only ever a warning, in its own spot so nothing on the form moves.
@@ -1613,11 +1662,48 @@ async function recordScreen(r, id) {
   const pickerFor = (f) => {
     if (['ar_invoices', 'ap_bills'].includes(f.target)) return () => ({ open: 1, party: rec.party_id });
     if (f.target === 'customer_sites') return () => ({ party: rec.party_id });
+    // An item's price and cost are in the company's own currency, so a document in another asks for them in that.
+    if (f.target === 'items' && inOther()) return itemMoney;
     return undefined;
   };
+  const inOther = () => r.fields.some((x) => x.name === 'currency');
+  const itemMoney = () => moneyOf(rec);
+  // What choosing an item filled in as its price, so a change of currency can put right the ones nobody has touched.
+  const priced = new WeakMap();
+  const lineRedraw = new WeakMap();
+  const repriceLines = guard(async () => {
+    for (const line of rec.lines || []) {
+      const was = priced.get(line);
+      if (!was || line[was.to] !== was.value) continue;
+      const { rows } = await api('GET', '/r/items/lookup' + qs({ id: was.item, ...itemMoney() }));
+      if (!rows[0] || line[was.to] !== was.value) continue;
+      line[was.to] = rows[0][was.from];
+      priced.set(line, { ...was, value: line[was.to] });
+      if ('amount' in line) line.amount = (Number(line.qty) || 0) * (Number(line[was.to]) || 0);
+      lineRedraw.get(line)?.();
+    }
+  });
   // The fields most people need, with the rest a click away. Anything that has a value stays in sight.
   const extraGrid = h('div', { class: 'form-grid' });
   const isSet = (v) => v != null && v !== '' && v !== false && Number(v) !== 0;
+  const boxes = new Map();
+  // Choosing one record can fill in others on the form, as a pay group does its frequency and bank account.
+  const fillHeader = guard(async (fld, picked) => {
+    for (const [to, from] of fld.fill) {
+      const target = r.fields.find((x) => x.name === to);
+      // A customer or vendor with no currency of their own deals in the company's.
+      const value = picked[from] ?? (to === 'currency' ? state.me.tenant.base_currency : null);
+      if (!target || value == null || rec[to] === value) continue;
+      rec[to] = value;
+      if (target.kind === 'ref') rec[`${to}__label`] = target.target === 'currencies' ? value : await resolveLabel(target.target, value);
+      onHeaderChange(target, value);
+      const old = boxes.get(to);
+      if (!old) continue;
+      const next = field(target, rec, !editable || target.readonly, onHeaderChange, { pickerParams: pickerFor(target), onFill: fillHeader });
+      old.replaceWith(next);
+      boxes.set(to, next);
+    }
+  });
   r.fields.forEach((f) => {
     if (f.name === 'status' && lockStatus) return;
     if (isNew && f.readonly) return;
@@ -1629,7 +1715,8 @@ async function recordScreen(r, id) {
     const quiet = isDoc && !isSet(rec[f.name]) && (f.kind === 'longtext' || !editable);
     const target = quiet || (f.more && !(f.name !== 'rate' && isSet(rec[f.name]))) ? extraGrid : grid;
     const rich = !!helper && f.name === 'body' && rec.format !== 'plain';
-    const box = field(f, rec, !editable || f.readonly, onHeaderChange, { pickerParams: pickerFor(f), rich });
+    const box = field(f, rec, !editable || f.readonly, onHeaderChange, { pickerParams: pickerFor(f), rich, onFill: fillHeader });
+    boxes.set(f.name, box);
     if (helper && f.name === 'body') helper.body = { box, f, disabled: !editable || f.readonly };
     if (readNames.has(f.name)) box.classList.add('was-read');
     if (review) review.mark(box, f.name, null);
@@ -1654,7 +1741,16 @@ async function recordScreen(r, id) {
     const row = (line) => {
       const inputs = {};
       const tr = h('tr');
-      const redraw = () => { const nr = row(line); tr.replaceWith(nr); };
+      // Redrawn a moment after choosing an item, when someone may already be typing in the next box, so it stays with them.
+      const redraw = () => {
+        const at = [...tr.cells].findIndex((td) => td.contains(document.activeElement));
+        const typing = at >= 0 && document.activeElement.matches('input:not([role=combobox]):not([type=checkbox])');
+        const nr = row(line);
+        tr.replaceWith(nr);
+        const box = typing && nr.cells[at] && nr.cells[at].querySelector('input');
+        if (box) { box.focus(); if (box.type === 'text') box.setSelectionRange(box.value.length, box.value.length); }
+      };
+      lineRedraw.set(line, redraw);
       cols.forEach((f) => {
         const dis = !lineEditable || f.readonly;
         const node = fieldInput(f, line, dis, () => {
@@ -1670,10 +1766,13 @@ async function recordScreen(r, id) {
         }, { pickerParams: pickerFor(f), onFill: (fld, picked) => {
           for (const [to, from] of fld.fill) {
             if (picked[from] !== undefined && picked[from] !== null) { line[to] = picked[from]; if (to.endsWith('_id')) line[to + '__label'] = null; }
+            // No rate to work it out at: blank, for the price to be typed, and not the last item's.
+            else if (from === 'sale_price' || from === 'last_cost') line[to] = null;
+            if (from === 'sale_price' || from === 'last_cost') priced.set(line, { to, from, item: picked.id, value: line[to] });
           }
+          if ('qty' in line && 'unit_price' in line) line.amount = (Number(line.qty) || 0) * (Number(line.unit_price) || 0);
           if (fld.fill.some(([to]) => to === 'tax_code_id') && picked.tax_code_id) { resolveLabel('tax_codes', picked.tax_code_id).then((lbl) => { line.tax_code_id__label = lbl; redraw(); }); }
           else redraw();
-          if ('qty' in line && 'unit_price' in line) line.amount = (Number(line.qty) || 0) * (Number(line.unit_price) || 0);
         } });
         // Money that can't be typed into reads as money, like the amount.
         if (f.name === 'amount' || f.name === 'tax_amount' || (dis && f.kind === 'money' && line[f.name] != null)) { node.value = money(line[f.name], rec.currency); }
@@ -1735,12 +1834,14 @@ async function recordScreen(r, id) {
       const d = await api('POST', `/r/${r.name}`, payload());
       if (r.name === 'workflows') await loadSession();
       if (fromDoc) {
-        await api('POST', `/r/${r.name}/${d.id}/attachments` + qs({ name: fromDoc.file.name }), undefined, fromDoc.file);
+        // The bill is made by now. A document that won't attach must not leave the form there, inviting a second one.
+        const attached = await api('POST', `/r/${r.name}/${d.id}/attachments` + qs({ name: fromDoc.file.name }), undefined, fromDoc.file).then(() => null, (e) => e.message);
+        const withIt = attached == null ? 'with the document attached' : `but the document could not be attached (${attached}), so attach it under Files`;
         const saved = await api('GET', `/r/${r.name}/${d.id}`);
         const want = fromDoc.read.total;
         state.flash = want != null && Number(saved.total) !== Number(want)
-          ? [`Created, with the document attached. The bill comes to ${money(saved.total, saved.currency)} but the document says ${money(want, saved.currency)}: check the lines and tax.`, 'error']
-          : ['Created, with the document attached.', 'ok'];
+          ? [`Created, ${withIt}. The bill comes to ${money(saved.total, saved.currency)} but the document says ${money(want, saved.currency)}: check the lines and tax.`, 'error']
+          : [`Created, ${withIt}.`, attached == null ? 'ok' : 'error'];
       }
       state.dirty = false;
       location.hash = `#/r/${r.name}/${d.id}`;
@@ -1757,11 +1858,14 @@ async function recordScreen(r, id) {
   const primary = avail.find((a) => a.primary);
   const others = avail.filter((a) => a !== primary);
   const act = (a) => guard(async () => {
-    if (state.dirty && editable) await save();
-    const out = await runAction(r, a, id, rec);
-    if (out === false) return;
+    const saved = state.dirty && editable;
+    if (saved) await save();
+    // Saved but then refused or thought better of: the page is drawn again, or its next save would be turned away as out of date.
+    let out;
+    try { out = await runAction(r, a, id, rec); } catch (e) { if (saved) await render(); throw e; }
+    if (out === false) { if (saved) { await render(); setMsg('Saved.', 'ok'); } return; }
     if (out && out.redirect) { go(`#/r/${out.redirect.res}/${out.redirect.id}`); return; }
-    if (a.name === 'email') { setMsg('Email sent.', 'ok'); return; }
+    if (a.name === 'email') { if (saved) await render(); setMsg('Email sent.', 'ok'); return; }
     if (out && out.go && out.url) { location.href = out.url; return; }
     if (out && out.message) { state.dirty = false; await render(); setMsg(out.message, 'ok'); return; }
     state.dirty = false;
@@ -1839,11 +1943,14 @@ async function recordScreen(r, id) {
   shell(parts, { title: headerTitle, tag: statusTag(settled ? settled.word : rec.status || rec.stage), back: `#/r/${r.name}`, actions });
 }
 
+// What to ask for an item's price in: nothing special in the company's own currency.
+const moneyOf = (rec) => (rec.currency && state.me.tenant && rec.currency !== state.me.tenant.base_currency ? { currency: rec.currency, on: rec.date, rate: rec.rate } : {});
+
 // Fills in what choosing a record fills in by hand (a field's `fill`), for references set some other way. Only empty
 // fields are filled: what was already there stays.
-async function fillFromPicks(fields, obj) {
+async function fillFromPicks(fields, obj, money = {}) {
   for (const f of fields.filter((x) => x.kind === 'ref' && x.fill && x.fill.length && obj[x.name])) {
-    const d = await api('GET', `/r/${f.target}/lookup` + qs({ q: obj[`${f.name}__label`] || '' })).catch(() => ({ rows: [] }));
+    const d = await api('GET', `/r/${f.target}/lookup` + qs({ id: obj[f.name], ...(f.target === 'items' ? money : {}) })).catch(() => ({ rows: [] }));
     const picked = d.rows.find((x) => String(x.id) === String(obj[f.name]));
     if (!picked) continue;
     for (const [to, from] of f.fill) {
@@ -1926,7 +2033,7 @@ const labelCache = {};
 async function resolveLabel(target, id) {
   const key = target + ':' + id;
   if (labelCache[key]) return labelCache[key];
-  const d = await api('GET', `/r/${target}/lookup`);
+  const d = await api('GET', `/r/${target}/lookup` + qs({ id }));
   d.rows.forEach((x) => { labelCache[target + ':' + x.id] = x.label; });
   return labelCache[key] || '';
 }
@@ -1971,8 +2078,7 @@ function filesPanel(r, id) {
   const input = h('input', { type: 'file', hidden: true, onchange: guard(async (e) => {
     const f = e.target.files[0]; if (!f) return;
     e.target.value = '';
-    const r2 = await fetch(`/api/r/${r.name}/${id}/attachments` + qs({ name: f.name }), { method: 'POST', body: f, credentials: 'same-origin' });
-    if (!r2.ok) { const j = await r2.json().catch(() => ({})); throw new ApiError(j.error || 'That file could not be uploaded.', r2.status); }
+    await api('POST', `/r/${r.name}/${id}/attachments` + qs({ name: f.name }), undefined, f);
     setMsg(`Attached ${f.name}.`, 'ok'); load();
   }) });
   load();
@@ -1988,11 +2094,11 @@ function activityPanel(r, id) {
     notesBox.replaceChildren(...(d.notes.length ? d.notes.map((n) => h('div', {}, n.body, h('div', { class: 'when' }, `${n.who || ''}, ${fmtDateTime(n.at)}`))) : [h('div', { class: 'when' }, 'No notes yet.')]));
     histBox.replaceChildren(...d.history.map((x) => h('div', {}, nice(x.action), h('div', { class: 'when' }, `${x.who || ''}, ${fmtDateTime(x.at)}`))));
   });
-  const add = guard(async () => {
+  const add = once(guard(async () => {
     if (!input.value.trim()) return;
     await api('POST', `/r/${r.name}/${id}/notes`, { body: input.value });
     input.value = ''; load();
-  });
+  }));
   input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); add(); } });
   load();
   return h('div', { class: 'two' },
@@ -2008,8 +2114,11 @@ function reportScreen(name, query) {
   const vals = {};
   rep.params.forEach((p) => { vals[p.name] = query.get(p.name) || defaultValue(p); });
   const holder = h('div', {}, h('div', { class: 'empty' }, 'Choose the options and run the report.'));
+  let runs = 0;
   const run = guard(async () => {
+    const mine = ++runs;
     const d = await api('GET', `/reports/${name}` + qs(vals));
+    if (mine !== runs) return;
     const cols = d.columns;
     const cell = (c, row) => {
       const v = row[c.key];
@@ -2033,9 +2142,9 @@ function reportScreen(name, query) {
   const canRunNow = rep.params.every((p) => !p.required || vals[p.name]);
   shell([form, holder], { title: rep.title, actions: [
     h('button', { onclick: () => window.print() }, 'Print'),
-    h('button', { onclick: () => { location.href = `/api/reports/${name}/export.pdf` + qs(vals); } }, 'PDF'),
-    h('button', { onclick: () => { location.href = `/api/reports/${name}/export.xlsx` + qs(vals); } }, 'Excel'),
-    h('button', { onclick: () => { location.href = `/api/reports/${name}/export.csv` + qs(vals); }, title: 'Download this report to open in a spreadsheet, for pivot tables and charts' }, 'Export CSV'),
+    h('button', { onclick: guard(() => download(`/reports/${name}/export.pdf` + qs(vals))) }, 'PDF'),
+    h('button', { onclick: guard(() => download(`/reports/${name}/export.xlsx` + qs(vals))) }, 'Excel'),
+    h('button', { onclick: guard(() => download(`/reports/${name}/export.csv` + qs(vals))), title: 'Download this report to open in a spreadsheet, for pivot tables and charts' }, 'Export CSV'),
   ] });
   if (canRunNow) run();
 }
@@ -2098,7 +2207,7 @@ async function dashboard(opts) {
   const off = new Set(state.meta.hidden_modules || []);
   const openTiles = d.tiles.filter((t) => !off.has((res(t.link) || {}).module));
   const tiles = h('div', { class: 'tiles' }, openTiles.map((t) => h('a', { class: 'tile' + (t.alert ? ' alert' : ''), href: `#/r/${t.link}` },
-    h('div', { class: 'k' }, t.label), h('div', { class: 'v' }, t.kind === 'count' ? t.value : money(t.value)))));
+    h('div', { class: 'k' }, t.label), h('div', { class: 'v' }, t.kind === 'count' ? t.value : money(t.value)), t.note ? h('div', { class: 'k' }, t.note) : null)));
   const panels = { tiles: openTiles.length ? tiles : h('div', { class: 'panel' }, h('div', { class: 'empty' }, 'Use the menu to get to your work.')) };
   if (Array.isArray(d.chart)) {
     let showTable = false;
@@ -2191,27 +2300,6 @@ async function dashboard(opts) {
 }
 
 // ---------- print view
-async function printView(name, id) {
-  const r = res(name);
-  if (!r) return notFound();
-  const started = renderToken;
-  const rec = await api('GET', `/r/${name}/${id}`);
-  if (started !== renderToken) return;
-  const partyField = r.fields.find((f) => f.name === 'party_id');
-  const cur = rec.currency || '';
-  const paper = h('div', { class: 'paper' },
-    h('div', { class: 'big' }, state.me.tenant.name),
-    h('div', { class: 'meta' },
-      h('div', {}, h('div', { class: 'muted' }, partyField ? partyField.label : ''), h('strong', {}, rec.party_id__label || '')),
-      h('div', {}, h('div', {}, h('strong', {}, `${rec.doc_type === 'credit' ? 'Credit note' : r.singular} ${rec.number}`)), h('div', {}, `Date: ${fmtDate(rec.date)}`), rec.due_date ? h('div', {}, `Due: ${fmtDate(rec.due_date)}`) : null, rec.reference ? h('div', {}, `Reference: ${rec.reference}`) : null)),
-    h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Description'), h('th', { class: 'n' }, 'Quantity'), h('th', { class: 'n' }, 'Unit price'), h('th', { class: 'n' }, 'Tax'), h('th', { class: 'n' }, 'Amount'))),
-      h('tbody', {}, (rec.lines || []).map((l) => h('tr', {}, h('td', {}, l.description || ''), h('td', { class: 'n' }, qty(l.qty)), h('td', { class: 'n' }, qty(l.unit_price)), h('td', { class: 'n' }, money(l.tax_amount, cur)), h('td', { class: 'n' }, money(l.amount, cur)))))),
-    h('div', { class: 'totals' }, h('div', {}, h('span', {}, 'Subtotal'), h('span', {}, money(rec.subtotal, cur))), h('div', {}, h('span', {}, 'Tax'), h('span', {}, money(rec.tax_total, cur))),
-      h('div', { class: 'grand' }, h('span', {}, `Total ${cur}`), h('span', {}, money(rec.total, cur)))),
-    rec.notes ? h('p', { class: 'muted' }, rec.notes) : null);
-  $app.replaceChildren(h('div', { class: 'print-bar' }, h('a', { class: 'btn', href: `#/r/${name}/${id}` }, 'Back'), h('button', { class: 'primary', onclick: () => window.print() }, 'Print')), paper);
-}
-
 // ---------- settings
 function themeControl() {
   let cur = 'system'; try { cur = localStorage.getItem('ks-theme') || 'system'; } catch { /* private mode */ }
@@ -2267,7 +2355,8 @@ function twoFactorPanel() {
 function reportChart(rows, ch, columns, title) {
   const NS = 'http://www.w3.org/2000/svg';
   const el = (tag, attrs, text) => { const e = document.createElementNS(NS, tag); Object.entries(attrs).forEach(([k, v]) => e.setAttribute(k, v)); if (text != null) e.textContent = text; return e; };
-  const data = rows.filter((r) => !r._style).map((r) => ({ x: String(r[ch.x] ?? ''), y: Number(r[ch.y]) || 0 })).slice(0, 60);
+  const all = rows.filter((r) => !r._style);
+  const data = all.slice(0, 60).map((r) => ({ x: String(r[ch.x] ?? ''), y: Number(r[ch.y]) || 0 }));
   const yCol = columns.find((c) => c.key === ch.y) || {};
   const w = 760, ht = 240, left = 64, bottom = 34, top = 10;
   // Round steps, so the gridlines read as 10k, 20k, 30k rather than whatever a quarter of the largest happens to be.
@@ -2300,7 +2389,7 @@ function reportChart(rows, ch, columns, title) {
     });
   }
   data.forEach((d, i) => { if (i % every === 0) svg.append(el('text', { x: left + band * (i + 0.5), y: ht - 12, 'text-anchor': 'middle', class: 'axis' }, d.x.length > fit ? `${d.x.slice(0, fit - 1)}…` : d.x)); });
-  return h('div', { class: 'chart chart-wrap' }, svg);
+  return h('div', { class: 'chart chart-wrap' }, svg, all.length > data.length ? h('p', { class: 'muted' }, `The first ${data.length} of ${qty(all.length)} rows. Group the report to chart it all.`) : null);
 }
 
 const asFigure = (c, v) => (v == null ? '' : c.kind === 'money' ? money(v) : c.kind === 'qty' ? qty(v) : c.kind === 'date' ? fmtDate(v) : String(v));
@@ -2464,6 +2553,18 @@ function layoutEditor(L, cols, preview, restart, opts) {
   return root;
 }
 
+// Saves a file the server makes. It is asked for as any other page's figures are, saying which company this tab shows, so
+// one left open after a switch elsewhere can't quietly save another company's.
+async function download(path) {
+  let res;
+  try { res = await fetch('/api' + path, { credentials: 'same-origin', headers: state.shownCompany ? { 'X-Company': state.shownCompany } : {} }); } catch { throw new ApiError('Could not reach the server. Check your connection and try again.', 0); }
+  if (!res.ok) { let why = 'The file could not be made.'; try { why = (await res.json()).error || why; } catch { /* not JSON */ } throw new ApiError(why, res.status); }
+  const name = /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') || '');
+  const url = URL.createObjectURL(await res.blob());
+  h('a', { href: url, download: name ? name[1] : 'download' }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
 // Asks the server for a PDF made from what is on screen, and opens it in a new tab.
 async function openPdf(path, body) {
   const res = await fetch('/api' + path, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', ...(state.shownCompany ? { 'X-Company': state.shownCompany } : {}) }, body: JSON.stringify(body) });
@@ -2589,7 +2690,7 @@ function dashPanel(w, out) {
   if (w.kind === 'figure') {
     const col = out.columns.find((c) => c.key === w.column && (c.kind === 'money' || c.kind === 'qty') && !c.no_total);
     const value = col ? rows.reduce((a, r) => a + (Number(r[col.key]) || 0), 0) : rows.length;
-    return wrap(h('div', { class: 'panel-body dash-figure' }, h('strong', {}, col ? asFigure(col, value) : String(value)), h('span', { class: 'muted' }, col ? col.label : rows.length === 1 ? 'row' : 'rows')));
+    return wrap(h('div', { class: 'panel-body dash-figure' }, h('strong', {}, col ? asFigure(col, value) : String(value)), h('span', { class: 'muted' }, col ? col.label : rows.length === 1 ? 'row' : 'rows'), out.cut ? h('span', { class: 'muted' }, `${out.cut} of the report`) : null));
   }
   if (w.kind === 'chart') {
     // The report's own chart if it has one; otherwise its first words against its first figure.
@@ -2630,7 +2731,7 @@ async function dashboardScreen(id) {
       const figures = (known[w.report_id] || []).filter((c) => (c.kind === 'money' || c.kind === 'qty') && !c.no_total);
       const move = (by) => () => { widgets.splice(i + by, 0, widgets.splice(i, 1)[0]); draw(); };
       return h('div', { class: 'dash-edit-row' },
-        h('div', { class: 'field' }, h('label', {}, 'Report'), h('select', { 'aria-label': `Panel ${i + 1} report`, onchange: (e) => { w.report_id = e.target.value; w.column = ''; learn(w.report_id); draw(); } }, saved.map((x) => h('option', { value: x.id, selected: x.id === w.report_id }, x.name)))),
+        h('div', { class: 'field' }, h('label', {}, 'Report'), h('select', { 'aria-label': `Panel ${i + 1} report`, onchange: (e) => { w.report_id = e.target.value; w.column = ''; learn(w.report_id); draw(); } }, saved.some((x) => x.id === w.report_id) ? null : h('option', { value: w.report_id, selected: true }, 'A report that has gone'), saved.map((x) => h('option', { value: x.id, selected: x.id === w.report_id }, x.name)))),
         h('div', { class: 'field' }, h('label', {}, 'Shown as'), h('select', { 'aria-label': `Panel ${i + 1} shown as`, onchange: (e) => { w.kind = e.target.value; if (w.kind === 'figure' && w.width === 'full') w.width = 'quarter'; draw(); } }, DASH_KINDS.map(([k, t]) => h('option', { value: k, selected: k === w.kind }, t)))),
         w.kind === 'figure' ? h('div', { class: 'field' }, h('label', {}, 'Figure'), h('select', { 'aria-label': `Panel ${i + 1} figure`, onchange: (e) => { w.column = e.target.value; draw(); } }, h('option', { value: '', selected: !w.column }, 'Number of rows'), figures.map((c) => h('option', { value: c.key, selected: c.key === w.column }, `Total ${c.label.toLowerCase()}`))))
           : w.kind === 'table' ? h('div', { class: 'field' }, h('label', {}, 'Rows shown'), h('input', { type: 'number', min: 1, max: 100, 'aria-label': `Panel ${i + 1} rows shown`, value: w.rows || 8, oninput: (e) => { const n = Math.round(Number(e.target.value)); if (n >= 1 && n <= 100) { w.rows = n; drawPreview(); } } }))
@@ -2729,19 +2830,41 @@ async function designerScreen(id) {
     for (const src of earlier) { const c = mine.set.columns.find((x) => x.points_to === src.set.key); if (c && src.set.record) { j.left = named(src, '_id'); j.right = c.key; return; } }
     j.left = named(earlier[0], earlier[0].set.columns[0].key); j.right = mine.set.columns[0].key;
   };
-  const uses = (key, alias) => String(key || '').startsWith(`${alias}.`);
-  const dropJoin = (n) => {
-    // What was chosen from the data taken away goes with it, and later sets move up one.
-    const gone = `j${n + 1}`;
-    const moved = (key) => { const m = /^j(\d+)\.(.*)$/.exec(key || ''); return m && Number(m[1]) > n + 1 ? `j${Number(m[1]) - 1}.${m[2]}` : key; };
-    d.joins.splice(n, 1);
-    d.joins = d.joins.filter((j) => !uses(j.left, gone));
-    d.joins.forEach((j) => { j.left = moved(j.left); });
-    d.columns = d.columns.filter((c) => !uses(c.key, gone)).map((c) => ({ ...c, key: moved(c.key) }));
-    d.filters = d.filters.filter((f) => !uses(f.key, gone)).map((f) => ({ ...f, key: moved(f.key) }));
-    d.sorts = d.sorts.filter((x) => !uses(x.key, gone)).map((x) => ({ ...x, key: moved(x.key) }));
-    d.group_by = (d.group_by || []).filter((g) => !uses(g, gone)).map(moved);
-    d.pivot = null; d.chart = null;
+  // Leaves out whatever names a column that is no longer there, and any worked-out column made from one.
+  const tidy = () => {
+    for (let n = -1; n !== d.calcs.length;) {
+      n = d.calcs.length;
+      const there = new Set([...dataCols(), ...calcCols()].map((c) => c.key));
+      d.calcs = d.calcs.filter((c) => there.has(c.left) && (c.right == null || c.right === '' || there.has(c.right)));
+    }
+    const there = new Set(allCols().map((c) => c.key));
+    d.columns = d.columns.filter((c) => there.has(c.key));
+    d.filters = d.filters.filter((f) => there.has(f.key));
+    if (d.pivot && !(there.has(d.pivot.row) && there.has(d.pivot.column) && there.has(d.pivot.value))) d.pivot = null;
+    const shown = new Set(d.columns.map((c) => c.key));
+    d.sorts = d.sorts.filter((x) => shown.has(x.key));
+    d.group_by = (d.group_by || []).filter((g) => shown.has(g));
+    if (d.chart && !(shown.has(d.chart.x) && shown.has(d.chart.y))) d.chart = null;
+  };
+  // Takes a set of data away, or puts another in its place. Any matched through it goes too, and what was chosen from
+  // those with it. The sets after them move up, and everything that names one of those moves with it.
+  const dropJoin = (n, instead) => {
+    const at = (key) => { const m = /^j(\d+)\./.exec(key || ''); return m ? Number(m[1]) - 1 : -1; };
+    const gone = new Set([n]);
+    d.joins.forEach((j, i) => { if (i > n && gone.has(at(j.left))) gone.add(i); });
+    const to = new Map();
+    d.joins.forEach((j, i) => { if (!gone.has(i) || (i === n && instead)) to.set(i, to.size + 1); });
+    const keep = (key) => !gone.has(at(key));
+    const moved = (key) => (at(key) < 0 ? key : `j${to.get(at(key))}.${key.slice(key.indexOf('.') + 1)}`);
+    const named2 = (list) => list.filter((x) => keep(x.key)).map((x) => ({ ...x, key: moved(x.key) }));
+    d.joins = d.joins.flatMap((j, i) => (i === n && instead ? [instead] : gone.has(i) ? [] : [{ ...j, left: moved(j.left) }]));
+    d.calcs = d.calcs.filter((c) => keep(c.left) && keep(c.right)).map((c) => ({ ...c, left: moved(c.left), right: c.right ? moved(c.right) : c.right }));
+    d.columns = named2(d.columns); d.filters = named2(d.filters); d.sorts = named2(d.sorts);
+    d.group_by = (d.group_by || []).filter(keep).map(moved);
+    if (d.chart) d.chart = keep(d.chart.x) && keep(d.chart.y) ? { ...d.chart, x: moved(d.chart.x), y: moved(d.chart.y) } : null;
+    if (d.pivot) { const p = d.pivot; d.pivot = [p.row, p.column, p.value].every(keep) ? { ...p, row: moved(p.row), column: moved(p.column), value: moved(p.value) } : null; }
+    // Fields on a page laid out by hand are named the same way, and one left behind is taken off when it is next drawn.
+    if (d.layout) Object.values(d.layout.bands).forEach((band) => { band.items = band.items.filter((i) => i.kind !== 'field' || keep(i.key)).map((i) => (i.kind === 'field' ? { ...i, key: moved(i.key) } : i)); });
   };
   const sourceOptions = (chosen) => [['Reports', sets.filter((x) => !x.screen)], ['Screens', sets.filter((x) => x.screen)]].filter(([, l]) => l.length).map(([label, l]) => h('optgroup', { label }, l.map((x) => h('option', { value: x.key, selected: x.key === chosen }, x.title))));
   // The printed page, if one has been laid out. Its fields name the report's columns, so a column taken out of the
@@ -2774,7 +2897,7 @@ async function designerScreen(id) {
       const chosen = d.columns.find((x) => x.key === c.key);
       const id2 = 'dc' + (++uid);
       return h('div', { class: 'col-pick' }, h('span', { class: 'col-name' }, h('input', { type: 'checkbox', id: id2, checked: !!chosen, onchange: (e) => {
-        if (e.target.checked) d.columns.push({ key: c.key }); else { d.columns = d.columns.filter((x) => x.key !== c.key); d.sorts = d.sorts.filter((x) => x.key !== c.key); }
+        if (e.target.checked) d.columns.push({ key: c.key }); else { d.columns = d.columns.filter((x) => x.key !== c.key); tidy(); }
         draw();
       } }), h('label', { for: id2 }, c.label)),
       chosen && !(c.calc && c.calc.of_totals) ? h('select', { 'aria-label': `How to show ${c.label}`, onchange: (e) => { chosen.agg = e.target.value || null; } },
@@ -2784,16 +2907,7 @@ async function designerScreen(id) {
     if (d.calcs.length) colRows.push([h('h4', { class: 'source-head' }, 'Worked out'), h('div', { class: 'col-picks' }, cols.filter((c) => c.src === WORKED).map(pick))]);
     // Each worked-out column: a figure, what is done to it, and a second figure or a plain number.
     const CALC_OPS = [['mul', 'times'], ['add', 'plus'], ['sub', 'less'], ['div', 'divided by'], ['pct', 'as a % of']];
-    const dropCalc = (key) => {
-      const gone = `=${key}`;
-      d.calcs = d.calcs.filter((c) => c.key !== key && c.left !== gone && c.right !== gone);
-      const there = new Set(d.calcs.map((c) => `=${c.key}`));
-      const keep = (k) => !String(k || '').startsWith('=') || there.has(k);
-      d.columns = d.columns.filter((c) => keep(c.key)); d.filters = d.filters.filter((f) => keep(f.key)); d.sorts = d.sorts.filter((x) => keep(x.key));
-      d.group_by = (d.group_by || []).filter(keep);
-      if (d.chart && !(keep(d.chart.x) && keep(d.chart.y))) d.chart = null;
-      if (d.pivot && !(keep(d.pivot.row) && keep(d.pivot.column) && keep(d.pivot.value))) d.pivot = null;
-    };
+    const dropCalc = (key) => { d.calcs = d.calcs.filter((c) => c.key !== key); tidy(); };
     const calcRows = d.calcs.map((c, i) => {
       // Figures from the data, and worked-out ones that come before this one and aren't already from totals.
       const figures = [...dataCols().filter(isFigure), ...calcCols().slice(0, i).filter((x) => isFigure(x) && !x.calc.of_totals)];
@@ -2819,13 +2933,13 @@ async function designerScreen(id) {
       const mine = { alias: `j${n + 1}`, set: setOf(j.dataset) };
       const earlier = sources().slice(0, n + 1);
       return h('div', { class: 'join-row' },
-        h('div', { class: 'field' }, h('label', {}, n ? 'And with' : 'Combined with'), h('select', { 'aria-label': `More data ${n + 1}`, onchange: (e) => { const keep = j.keep_unmatched; dropJoin(n); d.joins.splice(n, 0, { dataset: e.target.value, keep_unmatched: keep }); guessMatch(n); draw(); } }, sourceOptions(j.dataset))),
+        h('div', { class: 'field' }, h('label', {}, n ? 'And with' : 'Combined with'), h('select', { 'aria-label': `More data ${n + 1}`, onchange: (e) => { dropJoin(n, { dataset: e.target.value, keep_unmatched: j.keep_unmatched }); guessMatch(n); tidy(); draw(); } }, sourceOptions(j.dataset))),
         h('div', { class: 'field' }, h('label', {}, 'Matched where'), h('select', { 'aria-label': `Match ${n + 1}, from the data already there`, onchange: (e) => { j.left = e.target.value; } },
           earlier.map((src) => h('optgroup', { label: src.set.title }, matchCols(src).map((c) => h('option', { value: c.key, selected: c.key === j.left }, c.label)))))),
         h('div', { class: 'field' }, h('label', {}, `is the same as, in ${mine.set.title.toLowerCase()}`), h('select', { 'aria-label': `Match ${n + 1}, in the new data`, onchange: (e) => { j.right = e.target.value; } },
           matchCols(mine).map((c) => h('option', { value: c.own, selected: c.own === j.right }, c.label)))),
         h('label', { class: 'keep-check' }, h('input', { type: 'checkbox', checked: !!j.keep_unmatched, onchange: (e) => { j.keep_unmatched = e.target.checked; } }), ' Keep rows with no match'),
-        h('button', { class: 'mini', type: 'button', 'aria-label': `Remove ${mine.set.title}`, onclick: () => { dropJoin(n); draw(); } }, 'Remove'));
+        h('button', { class: 'mini', type: 'button', 'aria-label': `Remove ${mine.set.title}`, onclick: () => { dropJoin(n); tidy(); draw(); } }, 'Remove'));
     });
     const valueBox = (f) => {
       if (f.op === 'empty' || f.op === 'not_empty') return h('span', { class: 'filter-novalue' });
@@ -2840,7 +2954,7 @@ async function designerScreen(id) {
       h('select', { 'aria-label': 'Filter column', onchange: (e) => { f.key = e.target.value; draw(); } }, groupedOptions(cols, f.key)),
       h('select', { 'aria-label': 'Filter test', onchange: (e) => { f.op = e.target.value; draw(); } }, OPS.map(([o, t]) => h('option', { value: o, selected: o === f.op }, t))),
       valueBox(f),
-      h('label', { class: 'ask' }, h('input', { type: 'checkbox', checked: !!f.ask, onchange: (e) => { f.ask = e.target.checked; } }), ' Ask when run'),
+      h('label', { class: 'ask-when' }, h('input', { type: 'checkbox', checked: !!f.ask, onchange: (e) => { f.ask = e.target.checked; } }), ' Ask when run'),
       h('button', { class: 'mini', type: 'button', onclick: () => { d.filters.splice(i, 1); draw(); } }, 'Remove')));
     const shownCols = d.columns.map((c) => colOf(c.key)).filter(Boolean);
     const sortRows = d.sorts.map((x, i) => h('div', { class: 'toolbar' },
@@ -2850,7 +2964,7 @@ async function designerScreen(id) {
     builder.replaceChildren(...[
       h('h3', { class: 'builder-head' }, 'Data'),
       h('div', { class: 'form-grid' },
-        h('div', { class: 'field' }, h('label', {}, 'Start from'), h('select', { 'aria-label': 'Data', onchange: (e) => { d.dataset = e.target.value; d.joins = []; d.columns = []; d.filters = []; d.sorts = []; d.group_by = []; d.pivot = null; d.chart = null; draw(); } }, sourceOptions(d.dataset)))),
+        h('div', { class: 'field' }, h('label', {}, 'Start from'), h('select', { 'aria-label': 'Data', onchange: (e) => { d.dataset = e.target.value; d.joins = []; d.columns = []; d.calcs = []; d.filters = []; d.sorts = []; d.group_by = []; d.pivot = null; d.chart = null; draw(); } }, sourceOptions(d.dataset)))),
       ...joinRows,
       h('p', {}, h('button', { class: 'mini', type: 'button', disabled: d.joins.length >= 6, onclick: () => {
         // Starts with whatever the data already there points at, if anything does.
@@ -2895,7 +3009,8 @@ async function designerScreen(id) {
   };
   draw();
   const show = (out) => { holder.replaceChildren(h('div', { class: 'panel report' }, reportResults(out))); };
-  const answers = () => Object.fromEntries((d.filters || []).map((f, i) => [`f${i}`, f.value || '']).filter(([, v], i) => (d.filters[i].ask ? v : false)));
+  // A question left blank is sent as blank, so the file leaves that filter off as the screen does.
+  const answers = () => { const p = new URLSearchParams(); (d.filters || []).forEach((f, i) => { if (f.ask) p.set(`f${i}`, f.value || ''); }); return String(p) ? `?${p}` : ''; };
   const run = guard(async () => show(await api('POST', '/designer/run', d)));
   const save = guard(async () => {
     const body = { name: v.name, dataset: d.dataset, definition: d, role_id: v.role_id || null };
@@ -2903,9 +3018,9 @@ async function designerScreen(id) {
     else { const r = await api('POST', '/r/custom_reports', body); await loadSession(); location.hash = `#/designer/${r.id}`; }
   });
   const actions = [
-    saved ? h('button', { onclick: () => { location.href = `/api/designer/${id}/export.pdf` + qs(answers()); } }, 'PDF') : null,
-    saved ? h('button', { onclick: () => { location.href = `/api/designer/${id}/export.xlsx` + qs(answers()); } }, 'Excel') : null,
-    saved ? h('button', { onclick: () => { location.href = `/api/designer/${id}/export.csv` + qs(answers()); }, title: 'Download this report to open in a spreadsheet' }, 'Export CSV') : null,
+    saved ? h('button', { onclick: guard(() => download(`/designer/${id}/export.pdf` + answers())) }, 'PDF') : null,
+    saved ? h('button', { onclick: guard(() => download(`/designer/${id}/export.xlsx` + answers())) }, 'Excel') : null,
+    saved ? h('button', { onclick: guard(() => download(`/designer/${id}/export.csv` + answers())), title: 'Download this report to open in a spreadsheet' }, 'Export CSV') : null,
     saved && writable ? h('button', { onclick: guard(async () => {
       // Onto a dashboard that is already there, or the first panel of a new one.
       const all = state.meta.dashboards || [];
@@ -2923,7 +3038,7 @@ async function designerScreen(id) {
       });
       if (ok) { await loadSession(); state.dashEdit = ok; go(`#/dash/${ok}`); }
     }) }, 'Add to a dashboard') : null,
-    saved && writable ? h('button', { class: 'danger', onclick: guard(async () => { await api('DELETE', `/r/custom_reports/${id}`); await loadSession(); go('#/designer/new'); }) }, 'Delete') : null,
+    saved && writable ? h('button', { class: 'danger', onclick: guard(async () => { if (!(await dialog(`Delete ${saved.name}?`, () => [h('div', {}, 'The report is removed for everyone, and any dashboard panel that shows it is left empty.')], 'Delete'))) return; await api('DELETE', `/r/custom_reports/${id}`); await loadSession(); go('#/designer/new'); }) }, 'Delete') : null,
     writable ? h('button', { onclick: save }, 'Save') : null,
     h('button', { class: 'primary', onclick: run }, 'Run'),
   ];
@@ -2933,9 +3048,9 @@ async function designerScreen(id) {
     questions.map(({ f, c }) => {
       const type = c.kind === 'date' ? 'date' : 'text';
       if (f.op !== 'between') return h('div', { class: 'field' }, h('label', {}, c.label), h('input', { type, 'aria-label': `Question: ${c.label}`, value: f.value || '', oninput: (e) => { f.value = e.target.value; } }));
-      // A range is asked as its two ends. Either left blank, the filter isn't applied.
+      // A range is asked as its two ends. One left blank leaves it open at that end; both, and the filter isn't applied.
       const parts = String(f.value || '').split(',');
-      const end = (i, word) => h('div', { class: 'field' }, h('label', {}, `${c.label}, ${word}`), h('input', { type, 'aria-label': `Question: ${c.label}, ${word}`, value: (parts[i] || '').trim(), oninput: (e) => { parts[i] = e.target.value; f.value = parts[0] && parts[1] ? `${parts[0]},${parts[1]}` : ''; } }));
+      const end = (i, word) => h('div', { class: 'field' }, h('label', {}, `${c.label}, ${word}`), h('input', { type, 'aria-label': `Question: ${c.label}, ${word}`, value: (parts[i] || '').trim(), oninput: (e) => { parts[i] = e.target.value; f.value = parts[0] || parts[1] ? `${parts[0] || ''},${parts[1] || ''}` : ''; } }));
       return [end(0, 'from'), end(1, 'to')];
     }),
     h('button', { type: 'submit', class: 'sr-submit', tabindex: -1, 'aria-hidden': 'true' }, 'Run'))) : null;
@@ -2964,7 +3079,7 @@ async function configureScreen(id) {
     field({ name: 'order_id', label: 'Draft order to add it to', kind: 'ref', target: 'sales_orders', required: true }, v, false)),
     h('div', { class: 'panel-body' }, h('div', { class: 'muted' }, 'Price each, before any discount or tax'), priceBox));
   shell([panel], { title: d.name, actions: [h('button', { class: 'primary', onclick: guard(async () => {
-    if (!v.order_id) { setMsg('Choose a draft order first.', 'err'); return; }
+    if (!v.order_id) { setMsg('Choose a draft order first.', 'error'); return; }
     await api('POST', `/configurators/${id}/build`, { order_id: v.order_id, qty: v.qty, choices: Object.values(picks) });
     go(`#/r/sales_orders/${v.order_id}`);
   }) }, 'Add to order')] });
@@ -2975,7 +3090,7 @@ async function openingScreen() {
   const started = renderToken;
   const st = await api('GET', '/opening/status');
   if (started !== renderToken) return;
-  const v = { date: new Date().toISOString().slice(0, 10) };
+  const v = { date: today() };
   const KINDS = [
     ['customers', 'What customers owe', 'customer,reference,due_date,amount', 'One row for each open invoice. A credit is a negative amount. Add currency and rate columns for other currencies.'],
     ['vendors', 'What you owe vendors', 'vendor,reference,due_date,amount', 'One row for each unpaid bill. A credit is a negative amount.'],
@@ -3041,9 +3156,12 @@ async function posScreen() {
   let total = null;
   const body = h('div', {});
   const sum = h('div', { class: 'big-figure' }, money(0));
+  let priced = 0;
   const preview = async (session) => {
+    const mine = ++priced;
     if (!basket.length) { total = 0; sum.textContent = money(0); return; }
     const r = await api('POST', '/pos/sale', { session_id: session, lines: basket.map((l) => ({ item_id: l.id, qty: String(l.qty) })), preview: true });
+    if (mine !== priced) return; // The basket has changed since.
     total = r.total;
     sum.textContent = money(total);
   };
@@ -3066,7 +3184,8 @@ async function posScreen() {
     scan.addEventListener('keydown', guard(async (e) => {
       if (e.key !== 'Enter' || !scan.value.trim()) return;
       const { rows: found } = await api('GET', `/r/items/lookup?q=${encodeURIComponent(scan.value.trim())}`);
-      if (!found.length) { setMsg(`Nothing matches ${scan.value.trim()}.`, 'err'); return; }
+      if (!found.length) { setMsg(`Nothing matches ${scan.value.trim()}.`, 'error'); return; }
+      if (found.length > 1 && !found[0].exact) { setMsg(`${found.length === 20 ? 'Many' : found.length} items match ${scan.value.trim()}. Type more of the code.`, 'error'); return; }
       const hit = basket.find((l) => l.id === found[0].id);
       if (hit) hit.qty += 1; else basket.push({ id: found[0].id, label: found[0].label, qty: 1 });
       scan.value = '';
@@ -3076,7 +3195,7 @@ async function posScreen() {
     const cash = h('input', { type: 'number', min: '0', step: '0.01', 'aria-label': 'Cash handed over', oninput: (e) => { pay.cash = e.target.value; } });
     const card = h('input', { type: 'number', min: '0', step: '0.01', 'aria-label': 'Paid by card', oninput: (e) => { pay.card = e.target.value; } });
     const finish = guard(async () => {
-      if (!basket.length) { setMsg('Add an item first.', 'err'); return; }
+      if (!basket.length) { setMsg('Add an item first.', 'error'); return; }
       const r = await api('POST', '/pos/sale', { session_id: st.session_id, lines: basket.map((l) => ({ item_id: l.id, qty: String(l.qty) })), cash: pay.cash || '0', card: pay.card || '0' });
       basket.length = 0;
       pay.cash = ''; pay.card = '';
@@ -3126,12 +3245,15 @@ async function posScreen() {
 // A scanner types the code and presses Enter, so the box keeps focus and the result stays put.
 // ---------- guided warehouse work
 async function pickQueueScreen() {
+  const started = renderToken;
   const { rows } = await api('GET', '/guided/queue');
+  if (started !== renderToken) return;
   shell([h('div', { class: 'panel' }, rows.length ? h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, ['Shipment', 'Customer', 'Warehouse', 'Lines', 'Who has it'].map((t) => h('th', {}, t)))),
     h('tbody', {}, rows.map((r) => h('tr', { class: 'link', tabindex: 0, onclick: () => go(`#/pick/${r.id}`), onkeydown: (e) => { if (e.key === 'Enter') go(`#/pick/${r.id}`); } }, h('td', {}, r.number), h('td', {}, r.customer), h('td', {}, r.warehouse), h('td', {}, String(r.lines)), h('td', {}, r.picker || '')))))) : h('div', { class: 'empty' }, 'Nothing is waiting to be picked.'))], { title: 'Pick' });
 }
 
 async function pickScreen(id) {
+  const started = renderToken;
   const big = h('div', { class: 'guide-where' });
   const what = h('div', { class: 'guide-what' });
   const v = { bin: '', code: '', lot: '', qty: '' };
@@ -3153,21 +3275,24 @@ async function pickScreen(id) {
     boxes.bin.value = ''; v.bin = ''; boxes.code.value = ''; v.code = ''; boxes.lot.value = ''; v.lot = '';
     boxes.bin.focus();
   };
-  const submit = guard(async () => {
+  const submit = once(guard(async () => {
     const r = await api('POST', `/guided/pick/${id}`, { bin: v.bin, code: v.code, lot: v.lot, qty: v.qty || null });
     setMsg(`Picked ${qty(r.picked)} of ${r.sku}.`, 'ok');
     draw(r.next, r.left);
-  });
+  }));
   const enterGoes = (from, to) => from.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); if (to) to.focus(); else submit(); } });
   enterGoes(boxes.bin, boxes.code); enterGoes(boxes.code, null); enterGoes(boxes.lot, null); enterGoes(boxes.qty, null);
   form.append(h('div', { class: 'field' }, h('label', {}, 'Bin'), boxes.bin), h('div', { class: 'field' }, h('label', {}, 'Item'), boxes.code), lotField, h('div', { class: 'field' }, h('label', {}, 'How many'), boxes.qty), h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('button', { class: 'primary', onclick: submit }, 'Confirm pick')));
   const d = await api('GET', `/guided/pick/${id}`);
+  if (started !== renderToken) return;
   shell([h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, big, what, form, done))], { title: `Pick ${d.number} for ${d.customer}`, back: '#/pick' });
   draw(d.next, d.left);
 }
 
 async function putAwayScreen() {
+  const started = renderToken;
   const { rows } = await api('GET', '/guided/put-away');
+  if (started !== renderToken) return;
   const row = (r) => {
     const v = { to: r.suggested || '' };
     const box = h('input', { type: 'text', autocomplete: 'off', 'aria-label': `Put ${r.sku} in which bin`, value: v.to, oninput: (e) => { v.to = e.target.value; } });
@@ -3179,10 +3304,12 @@ async function putAwayScreen() {
 
 // ---------- technicians' board
 async function boardScreen(fromArg) {
-  const monday = (() => { const d = fromArg ? new Date(fromArg) : new Date(); const n = new Date(d - d.getTimezoneOffset() * 60000); n.setUTCDate(n.getUTCDate() - ((n.getUTCDay() + 6) % 7)); return n; })();
+  const started = renderToken;
+  const monday = (() => { const n = new Date(`${fromArg || today()}T00:00:00Z`); n.setUTCDate(n.getUTCDate() - ((n.getUTCDay() + 6) % 7)); return n; })();
   const iso = (d) => d.toISOString().slice(0, 10);
   const from = iso(monday);
   const d = await api('GET', `/service/board${qs({ from })}`);
+  if (started !== renderToken) return;
   const days = [...Array(7)].map((_, i) => { const x = new Date(monday); x.setUTCDate(x.getUTCDate() + i); return iso(x); });
   const clock = (t) => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   const localDay = (t) => { const x = new Date(t); return iso(new Date(x - x.getTimezoneOffset() * 60000)); };
@@ -3214,9 +3341,11 @@ async function boardScreen(fromArg) {
 
 // ---------- schedule board: what each work center is doing, a fortnight at a time
 async function shopBoardScreen(fromArg) {
-  const monday = (() => { const d = fromArg ? new Date(fromArg) : new Date(); const n = new Date(d - d.getTimezoneOffset() * 60000); n.setUTCDate(n.getUTCDate() - ((n.getUTCDay() + 6) % 7)); return n; })();
+  const started = renderToken;
+  const monday = (() => { const n = new Date(`${fromArg || today()}T00:00:00Z`); n.setUTCDate(n.getUTCDate() - ((n.getUTCDay() + 6) % 7)); return n; })();
   const iso = (d) => d.toISOString().slice(0, 10);
   const d = await api('GET', `/manufacturing/board${qs({ from: iso(monday), days: 14 })}`);
+  if (started !== renderToken) return;
   const days = [...Array(d.days)].map((_, i) => { const x = new Date(monday); x.setUTCDate(x.getUTCDate() + i); return iso(x); });
   const refresh = (done, said) => guard(async () => { try { const r = await done(); await render(); setMsg((r && r.message) || said, 'ok'); } catch (e) { await render(); throw e; } })();
   const drag = (id, number) => (d.can_plan ? { draggable: 'true', ondragstart: (e) => { e.dataTransfer.setData('text/plain', JSON.stringify({ order: id, number })); } } : {});
@@ -3248,6 +3377,35 @@ async function shopBoardScreen(fromArg) {
     waiting, h('div', { class: 'panel' }, table)], { title: 'Schedule board' });
 }
 
+// Counting and packing keep working with no signal: scans wait on this device, and each carries an id so a resend cannot count twice.
+const scanQueue = {
+  shown: () => {},
+  sending: false,
+  read: () => { try { return JSON.parse(localStorage.getItem('ks-scan-queue') || '[]'); } catch { return []; } },
+  write: (q) => { try { localStorage.setItem('ks-scan-queue', JSON.stringify(q)); } catch { /* private mode */ } },
+  uuid: () => { const b = crypto.getRandomValues(new Uint8Array(16)); b[6] = (b[6] & 15) | 64; b[8] = (b[8] & 63) | 128; const x = [...b].map((v) => v.toString(16).padStart(2, '0')).join(''); return `${x.slice(0, 8)}-${x.slice(8, 12)}-${x.slice(12, 16)}-${x.slice(16, 20)}-${x.slice(20)}`; },
+  path: (target) => (target.startsWith('pack:') ? `/shipments/${target.slice(5)}/pack` : `/stock-counts/${target}/scan`),
+  async flush() {
+    if (scanQueue.sending || !state.me) return;
+    scanQueue.sending = true;
+    try {
+      for (const q of scanQueue.read()) {
+        // One made in another company waits until that company is open again.
+        if (q.company && q.company !== state.shownCompany) continue;
+        try { await api('POST', scanQueue.path(q.target), { code: q.code, scan_id: q.id }); } catch (e) {
+          // No signal, signed out, or the server is in trouble: they all keep, for another try. Only a refusal is final.
+          // So does one refused only because another tab has moved on to a different company.
+          if (!e.status || e.status === 401 || e.status === 429 || e.status >= 500 || (e.status === 409 && e.message.startsWith('This tab was showing'))) break;
+          setMsg(`${q.code}: ${e.message}`, 'error');
+        }
+        scanQueue.write(scanQueue.read().filter((x) => x.id !== q.id));
+      }
+    } finally { scanQueue.sending = false; }
+    scanQueue.shown();
+  },
+};
+window.addEventListener('online', () => scanQueue.flush());
+
 function scanScreen() {
   const box = h('input', { type: 'text', 'aria-label': 'Barcode or SKU', autocomplete: 'off', placeholder: 'Scan or type a code' });
   const picker = h('select', { 'aria-label': 'What the scans are for' }, h('option', { value: '' }, 'Look up only'));
@@ -3264,43 +3422,36 @@ function scanScreen() {
             h('tbody', {}, d.places.map((p) => h('tr', {}, h('td', {}, p.warehouse), h('td', {}, p.bin || ''), h('td', {}, p.lot || ''), h('td', { class: 'n' }, qty(p.qty)))))))
         : h('p', { class: 'muted' }, 'None in stock.'));
   };
-  // Counting and packing keep working with no signal: scans wait on this device, and each carries an id so a resend cannot count twice.
-  const QUEUE = 'ks-scan-queue';
-  const readQueue = () => { try { return JSON.parse(localStorage.getItem(QUEUE) || '[]'); } catch { return []; } };
-  const writeQueue = (q) => { try { localStorage.setItem(QUEUE, JSON.stringify(q)); } catch { /* private mode */ } };
   const waiting = h('p', { class: 'muted scan-waiting' });
-  const showWaiting = () => { const n = readQueue().length; waiting.textContent = n ? `${n} scan${n === 1 ? '' : 's'} waiting to send.` : ''; };
-  const uuid = () => { const b = crypto.getRandomValues(new Uint8Array(16)); b[6] = (b[6] & 15) | 64; b[8] = (b[8] & 63) | 128; const x = [...b].map((v) => v.toString(16).padStart(2, '0')).join(''); return `${x.slice(0, 8)}-${x.slice(8, 12)}-${x.slice(12, 16)}-${x.slice(16, 20)}-${x.slice(20)}`; };
-  const pathFor = (target) => (target.startsWith('pack:') ? `/shipments/${target.slice(5)}/pack` : `/stock-counts/${target}/scan`);
-  const flush = async () => {
-    for (const q of readQueue()) {
-      try { await api('POST', pathFor(q.target), { code: q.code, scan_id: q.id }); } catch (e) {
-        if (e.status === undefined) break; // still no signal
-        setMsg(`${q.code}: ${e.message}`, 'error');
-      }
-      writeQueue(readQueue().filter((x) => x.id !== q.id));
-    }
-    showWaiting();
-  };
-  window.addEventListener('online', flush);
+  const showWaiting = () => { const n = scanQueue.read().length; waiting.textContent = n ? `${n} scan${n === 1 ? '' : 's'} waiting to send.` : ''; };
   const scan = guard(async () => {
     const code = box.value.trim();
     box.value = '';
     box.focus();
     if (!code) return;
-    if (picker.value && !navigator.onLine) {
-      writeQueue([...readQueue(), { id: uuid(), target: picker.value, code }]);
+    const target = picker.value;
+    const one = { id: scanQueue.uuid(), target, code, company: state.shownCompany };
+    const later = () => {
+      scanQueue.write([...scanQueue.read(), one]);
       showWaiting();
       result.replaceChildren(h('div', { class: 'big' }, code), h('p', {}, 'Saved. It will send when the signal returns.'));
-      return;
-    }
-    const d = await api('GET', `/scan/${encodeURIComponent(code)}`);
+    };
+    if (target && !navigator.onLine) { later(); return; }
+    // The device can think it has a signal when it hasn't. The id means a scan that did arrive isn't counted again.
+    const reach = async (method, path, body) => { try { return await api(method, path, body); } catch (e) { if (target && e.status === 0) { later(); return null; } throw e; } };
+    const d = await reach('GET', `/scan/${encodeURIComponent(code)}`);
+    if (!d) return;
     let counted = null;
     let packedNote = null;
-    if (picker.value.startsWith('pack:')) {
-      const r = await api('POST', `/shipments/${picker.value.slice(5)}/pack`, { code });
+    if (target.startsWith('pack:')) {
+      const r = await reach('POST', scanQueue.path(target), { code, scan_id: one.id });
+      if (!r) return;
       packedNote = `Packed ${qty(r.packed)} of ${qty(r.of)}. ${Number(r.left) ? `${qty(r.left)} left on this shipment.` : 'This shipment is fully packed.'}`;
-    } else if (picker.value) counted = (await api('POST', `/stock-counts/${picker.value}/scan`, { code })).counted;
+    } else if (target) {
+      const r = await reach('POST', scanQueue.path(target), { code, scan_id: one.id });
+      if (!r) return;
+      counted = r.counted;
+    }
     show(d, counted, packedNote);
   });
   box.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); scan(); } });
@@ -3328,8 +3479,9 @@ function scanScreen() {
   }) }, 'Use camera') : null;
   window.addEventListener('hashchange', stopCamera, { once: true });
   shell([h('div', { class: 'panel' }, h('div', { class: 'panel-body' }, h('div', { class: 'scan-row' }, box, picker, cameraButton), video, waiting)), h('div', { class: 'panel' }, result)], { title: 'Scan' });
+  scanQueue.shown = showWaiting;
   showWaiting();
-  flush();
+  scanQueue.flush();
   box.focus();
 }
 
@@ -3340,6 +3492,14 @@ const envBadge = (kind) => h('span', { class: `env-badge env-${kind}` }, kind ==
 const envStrip = (kind) => (kind === 'test'
   ? h('div', { class: 'env-strip', role: 'status' }, h('strong', {}, 'Test company'), ' Changes here stay here, and nothing is sent to customers or suppliers.')
   : h('div', { class: 'env-line' }));
+// The UK tax year a pay date falls in, and which payday of it this is: months from the 6th, or weeks counted from 6 April.
+function payPeriod(date, every) {
+  const [y, m, d] = date.split('-').map(Number);
+  const start = m > 4 || (m === 4 && d >= 6) ? y : y - 1;
+  const month = ((d >= 6 ? m : m - 1) - 4 + 12) % 12 + 1;
+  const week = Math.floor((Date.UTC(y, m - 1, d) - Date.UTC(start, 3, 6)) / 604800000);
+  return { tax_year_start: `${start}-04-06`, period_no: every === 12 ? month : Math.floor(week / (52 / every)) + 1 };
+}
 async function switchCompany(id) {
   const to = state.me.companies.find((c) => c.id === id) || { name: 'the company', kind: 'production' };
   // The switch is made while the sea comes in; the new company is only drawn, in its own theme, once the screen is covered.
@@ -3350,6 +3510,9 @@ async function signOut(path = '/auth/logout') {
   const first = ((state.me && state.me.name) || '').trim().split(/\s+/)[0];
   await tideWash({ label: 'Signed out', name: first ? `See you soon, ${first}` : 'See you soon' }, () => api('POST', path, {}), async () => {
     state.me = null;
+    state.ask = undefined;
+    state.help = undefined;
+    state.whose = undefined;
     state.dirty = false;
     history.pushState(null, '', '#/login');
     lastHash = '#/login';
@@ -3801,7 +3964,9 @@ async function openHelp(path, key) {
 }
 
 async function helpScreen(key) {
+  const started = renderToken;
   const guides = await helpGuides();
+  if (started !== renderToken) return;
   const g = key && guides.find((x) => x.key === key);
   if (g) {
     shell([h('div', { class: 'panel help-read' }, h('div', { class: 'panel-body help-text' }, guideBody(g)))], { title: g.title, back: '#/help' });
@@ -4113,7 +4278,9 @@ async function roleEditor(r, which, query) {
 }
 
 async function groupScreen() {
+  const started = renderToken;
   const list = await api('GET', '/group/companies');
+  if (started !== renderToken) return;
   const chosen = new Set(list.rows.map((r) => r.id));
   const vals = { report: 'balance_sheet', from: new Date().getFullYear() + '-01-01', to: today() };
   const holder = h('div');
@@ -4156,11 +4323,13 @@ async function portalOrderPanel() {
   const review = h('div', {});
   const body = () => ({ lines: [...wanted].filter(([, q]) => Number(q) > 0).map(([item_id, qty]) => ({ item_id, qty: String(qty) })), reference: order.reference, ship_to_id: order.ship_to_id });
   const check = guard(async () => {
-    const p = await api('POST', '/portal/orders/preview', body());
+    // What is ordered is what was priced, even if a quantity is changed after.
+    const asked = body();
+    const p = await api('POST', '/portal/orders/preview', asked);
     review.replaceChildren(h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Item'), h('th', { class: 'num' }, 'Quantity'), h('th', { class: 'num' }, 'Price'), h('th', { class: 'num' }, 'Amount'))),
-      h('tbody', {}, p.lines.map((l) => h('tr', {}, h('td', {}, l.item), h('td', { class: 'num' }, String(Number(l.qty))), h('td', { class: 'num' }, money(l.unit_price)), h('td', { class: 'num' }, money(l.amount))))))),
-      h('p', {}, `Net ${money(p.subtotal)}, VAT ${money(p.tax_total)}, total ${money(p.total)} ${p.currency}`),
-      h('button', { class: 'primary', onclick: guard(async () => { const r = await api('POST', '/portal/orders', body()); await render(); setMsg(`Order ${r.number} received. Thank you.`, 'ok'); }) }, 'Place order'));
+      h('tbody', {}, p.lines.map((l) => h('tr', {}, h('td', {}, l.item), h('td', { class: 'num' }, String(Number(l.qty))), h('td', { class: 'num' }, money(l.unit_price, p.currency)), h('td', { class: 'num' }, money(l.amount, p.currency))))))),
+      h('p', {}, `Net ${money(p.subtotal, p.currency)}, VAT ${money(p.tax_total, p.currency)}, total ${money(p.total, p.currency)} ${p.currency}`),
+      h('button', { class: 'primary', onclick: guard(async () => { const r = await api('POST', '/portal/orders', asked); await render(); setMsg(`Order ${r.number} received. Thank you.`, 'ok'); }) }, 'Place order'));
   });
   return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Place an order')), h('div', { class: 'panel-body' },
     h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Code'), h('th', {}, 'Item'), h('th', {}, 'In stock'), h('th', { class: 'num' }, 'Quantity'))),
@@ -4171,6 +4340,7 @@ async function portalOrderPanel() {
 }
 
 async function portalScreen() {
+  const started = renderToken;
   const d = await api('GET', '/portal/summary');
   const invTable = h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Invoices')),
     d.invoices.length ? h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Number'), h('th', {}, 'Date'), h('th', {}, 'Due'), h('th', { class: 'n' }, 'Total'), h('th', { class: 'n' }, 'Still to pay'))),
@@ -4195,17 +4365,20 @@ async function portalScreen() {
     h('p', {}, h('button', { onclick: guard(async () => { const r = await api('POST', '/portal/service-requests', req); setMsg(`Request ${r.number} sent.`, 'ok'); }) }, 'Send request')),
     h('div', { class: 'log' }, d.service.map((s) => h('div', {}, `${s.number}: ${s.description || ''}`, h('div', { class: 'when' }, `${nice(s.status)}, ${fmtDate(s.date)}`))))));
   const shop = await portalOrderPanel();
-  portalShell([h('div', { class: 'tiles' }, h('div', { class: 'tile' }, h('div', { class: 'k' }, 'Your balance'), h('div', { class: 'v' }, money(d.balance)))), shop, invTable, h('div', { class: 'two' }, orders, service), sent, help, library], `${d.customer}, with ${d.company}`);
+  if (started !== renderToken) return;
+  portalShell([h('div', { class: 'tiles' }, h('div', { class: 'tile' }, h('div', { class: 'k' }, 'Your balance'), h('div', { class: 'v' }, d.balances.length ? d.balances.map((b) => h('div', {}, d.balances.length > 1 || b.currency !== state.me.tenant.base_currency ? `${money(b.amount, b.currency)} ${b.currency}` : money(b.amount, b.currency))) : money(0)))), shop, invTable, h('div', { class: 'two' }, orders, service), sent, help, library], `${d.customer}, with ${d.company}`);
 }
 
 async function portalInvoice(id) {
+  const started = renderToken;
   const r = await api('GET', `/portal/invoices/${id}`);
+  if (started !== renderToken) return;
   const cur = r.currency;
   portalShell(h('div', { class: 'paper' }, h('div', { class: 'big' }, `${r.doc_type === 'credit' ? 'Credit note' : 'Invoice'} ${r.number}`),
     h('p', { class: 'muted' }, `Date ${fmtDate(r.date)}`, r.due_date ? `, due ${fmtDate(r.due_date)}` : ''),
     h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Description'), h('th', { class: 'n' }, 'Quantity'), h('th', { class: 'n' }, 'Tax'), h('th', { class: 'n' }, 'Amount'))),
       h('tbody', {}, r.lines.map((l) => h('tr', {}, h('td', {}, l.description || ''), h('td', { class: 'n' }, qty(l.qty)), h('td', { class: 'n' }, money(l.tax_amount, cur)), h('td', { class: 'n' }, money(l.amount, cur)))))),
-    h('div', { class: 'totals' }, h('div', { class: 'grand' }, h('span', {}, `Total ${cur}`), h('span', {}, money(r.total, cur))), h('div', {}, h('span', {}, 'Still to pay'), h('span', {}, money(r.open_balance, cur))))), r.number, '#/');
+    h('div', { class: 'totals' }, h('div', { class: 'grand' }, h('span', {}, `Total ${cur}`), h('span', {}, money(r.total, cur))), h('div', {}, h('span', {}, 'Still to pay'), h('span', {}, money(r.open_balance, cur)))), r.notice ? h('p', { class: 'muted' }, r.notice) : null), r.number, '#/');
 }
 
 function portalShell(content, title, back) {
@@ -4240,7 +4413,7 @@ function ssoPanel() {
       h('p', {}, 'Your people sign in from:'), h('div', { class: 'secret' }, d.login_url), h('p', {}),
       h('div', { class: 'form-grid' },
         field({ name: 'issuer', label: 'Issuer address', kind: 'text' }, v, false), field({ name: 'client_id', label: 'Client ID', kind: 'text' }, v, false),
-        field({ name: 'client_secret', label: c.issuer ? 'Client secret, blank to keep' : 'Client secret', kind: 'text' }, v, false),
+        field({ name: 'client_secret', label: c.issuer ? 'Client secret, blank to keep' : 'Client secret', kind: 'text', secret: true }, v, false),
         field({ name: 'default_role_id', label: 'Role for new people', kind: 'ref', target: 'roles' }, v, false),
         field({ name: 'auto_provision', label: 'Add new people automatically', kind: 'bool' }, v, false), field({ name: 'enabled', label: 'On', kind: 'bool' }, v, false),
         h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('button', { onclick: guard(async () => { await api('PUT', '/admin/sso', v); setMsg('Single sign-on saved.', 'ok'); }) }, 'Save single sign-on'))));
@@ -4279,9 +4452,9 @@ function emailAccountForm(a, callback) {
     const smtp = v.provider === 'smtp';
     rest.replaceChildren(...(smtp ? [
       field({ name: 'address', label: 'Mail comes from', kind: 'text' }, v, false), field({ name: 'smtp_host', label: 'Mail server', kind: 'text' }, v, false), field({ name: 'smtp_port', label: 'Port', kind: 'int' }, v, false),
-      field({ name: 'smtp_user', label: 'User name, blank for the address', kind: 'text' }, v, false), field({ name: 'smtp_password', label: a.id ? 'Password, blank to keep' : 'Password', kind: 'text' }, v, false),
+      field({ name: 'smtp_user', label: 'User name, blank for the address', kind: 'text' }, v, false), field({ name: 'smtp_password', label: a.id ? 'Password, blank to keep' : 'Password', kind: 'text', secret: true }, v, false),
     ] : [
-      field({ name: 'client_id', label: 'Client ID', kind: 'text' }, v, false), field({ name: 'client_secret', label: a.id ? 'Client secret, blank to keep' : 'Client secret', kind: 'text' }, v, false),
+      field({ name: 'client_id', label: 'Client ID', kind: 'text' }, v, false), field({ name: 'client_secret', label: a.id ? 'Client secret, blank to keep' : 'Client secret', kind: 'text', secret: true }, v, false),
       ...(v.provider === 'microsoft' ? [field({ name: 'directory', label: 'Microsoft directory, or organizations', kind: 'text' }, v, false)] : []),
     ]));
   };
@@ -4292,7 +4465,9 @@ function emailAccountForm(a, callback) {
 }
 
 async function emailAccountsScreen() {
+  const started = renderToken;
   const d = await api('GET', '/admin/email-accounts');
+  if (started !== renderToken) return;
   const write = can('admin.write');
   const edit = (a) => guard(async () => {
     const parts = emailAccountForm(a, d.callback_url);
@@ -4698,7 +4873,9 @@ async function identityScreen() {
 }
 
 async function usersScreen() {
+  const started = renderToken;
   const [d, domainList, branchList] = await Promise.all([api('GET', '/admin/users'), api('GET', '/admin/domains').catch(() => ({ rows: [] })), api('GET', '/r/branches?limit=200').catch(() => ({ rows: [] }))]);
+  if (started !== renderToken) return;
   const verified = domainList.rows.filter((x) => x.verified).map((x) => x.domain);
   const branches = branchList.rows;
   const write = can('admin.write');
@@ -4837,7 +5014,7 @@ function payrollPanel() {
     body.replaceChildren(h('div', { class: 'form-grid' },
       field({ name: 'paye_reference', label: 'Employer PAYE reference, like 123/AB456', kind: 'text' }, v, false),
       field({ name: 'rti_sender_id', label: 'PAYE online user ID', kind: 'text' }, v, false),
-      field({ name: 'rti_password', label: v.rti_password_set ? 'PAYE online password (saved, blank keeps it)' : 'PAYE online password', kind: 'text' }, v, false),
+      field({ name: 'rti_password', label: v.rti_password_set ? 'PAYE online password (saved, blank keeps it)' : 'PAYE online password', kind: 'text', secret: true }, v, false),
       field({ name: 'accounts_office_ref', label: 'Accounts Office reference', kind: 'text' }, v, false),
       field({ name: 'small_employer', label: 'Small employer (reclaims 109%)', kind: 'bool' }, v, false),
       field({ name: 'employment_allowance', label: 'Claims Employment Allowance', kind: 'bool' }, v, false),
@@ -4847,7 +5024,7 @@ function payrollPanel() {
       field({ name: 'corporation_tax_ref', label: 'Corporation Tax reference, needed to set CIS against PAYE', kind: 'text' }, v, false),
       h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('button', { onclick: guard(async () => { await api('PUT', '/payroll/settings', v); setMsg('Payroll settings saved.', 'ok'); }) }, 'Save payroll settings')),
       field({ name: 'date', label: 'Employer Payment Summary for the tax month of', kind: 'date' }, eps, false),
-      h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('button', { onclick: () => { location.href = '/api/payroll/eps.xml' + qs(eps); } }, 'Download EPS file'))),
+      h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('button', { onclick: guard(() => download('/payroll/eps.xml' + qs(eps))) }, 'Download EPS file'))),
       h('p', { class: 'when' }, 'Files are checked against HMRC\u2019s 2026 to 2027 schemas. Send them from each pay run, or from HMRC submissions.'));
   })();
   return h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Payroll')), body);
@@ -4859,8 +5036,7 @@ function brandingPanel() {
     const v = await api('GET', '/admin/branding');
     const logo = h('input', { type: 'file', accept: 'image/jpeg', hidden: true, onchange: guard(async (e) => {
       const f = e.target.files[0]; if (!f) return;
-      const r = await fetch('/api/admin/branding/logo', { method: 'PUT', body: f, credentials: 'same-origin' });
-      if (!r.ok) { const j = await r.json().catch(() => ({})); throw new ApiError(j.error || 'That logo could not be saved.', r.status); }
+      await api('PUT', '/admin/branding/logo', undefined, f);
       setMsg('Logo saved.', 'ok');
     }) });
     body.replaceChildren(h('div', { class: 'form-grid' },
@@ -4883,8 +5059,8 @@ function onlinePaymentsPanel() {
     const v = { stripe_secret_key: '', webhook_secret: '', bank_account_id: c.bank_account_id || null, enabled: c.enabled !== false };
     body.replaceChildren(h('p', {}, 'Let customers pay invoices by card with your own Stripe account. Add this webhook in Stripe for checkout.session.completed:'), h('div', { class: 'secret' }, d.webhook_url), h('p', {}),
       h('div', { class: 'form-grid' },
-        field({ name: 'stripe_secret_key', label: d.config ? 'Stripe secret key, blank to keep' : 'Stripe secret key', kind: 'text' }, v, false),
-        field({ name: 'webhook_secret', label: d.config ? 'Webhook secret, blank to keep' : 'Webhook secret', kind: 'text' }, v, false),
+        field({ name: 'stripe_secret_key', label: d.config ? 'Stripe secret key, blank to keep' : 'Stripe secret key', kind: 'text', secret: true }, v, false),
+        field({ name: 'webhook_secret', label: d.config ? 'Webhook secret, blank to keep' : 'Webhook secret', kind: 'text', secret: true }, v, false),
         field({ name: 'bank_account_id', label: 'Payments go to', kind: 'ref', target: 'bank_accounts' }, v, false),
         field({ name: 'enabled', label: 'On', kind: 'bool' }, v, false),
         h('div', { class: 'field' }, h('label', {}, '\u00a0'), h('button', { onclick: guard(async () => { await api('PUT', '/admin/online-payments', v); setMsg('Card payments saved.', 'ok'); }) }, 'Save card payments'))));
@@ -5181,6 +5357,9 @@ async function fetchSession() {
   });
   const ownRule = (c) => (meta.field_rules || {})[`${c.resource}.custom.${c.name}`];
   if (meta.custom_fields) meta.custom_fields = meta.custom_fields.filter((c) => ownRule(c) !== 'none').map((c) => (ownRule(c) === 'view' ? { ...c, readonly: true } : c));
+  // What was asked, and the guides that were read, belong to one person in one company.
+  const whose = `${me.id}/${me.tenant ? me.tenant.id : ''}`;
+  if (state.whose !== whose) { state.whose = whose; state.ask = undefined; state.help = undefined; }
   state.me = me;
   state.meta = meta;
   try { if (me.motion) localStorage.setItem('ks-motion', me.motion); else localStorage.removeItem('ks-motion'); } catch { /* private mode */ }
@@ -5270,7 +5449,6 @@ async function render() {
     if (seg[0] === 'dash' && seg[1]) return await dashboardScreen(seg[1]);
     if (seg[0] === 'doc-layouts') return await docLayoutsScreen(seg[1]);
     if (seg[0] === 'report') return reportScreen(seg[1], query);
-    if (seg[0] === 'print') return await printView(seg[1], seg[2]);
     if (seg[0] === 'r') {
       const r = res(seg[1]);
       if (!r) return notFound();
@@ -5280,6 +5458,7 @@ async function render() {
     }
     return notFound();
   } catch (e) {
+    if (token !== renderToken) return; // It was left before it failed, and another screen is showing.
     if (e.status === 404 || e.status === 403) return notFound();
     if (e.status === 401) return;
     console.error(e);

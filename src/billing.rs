@@ -75,8 +75,12 @@ pub async fn checkout(ctx: Ctx, State(st): State<AppState>, Json(b): Json<Checko
     let Some(price) = price_for(&st, &b.plan) else { return rule("That plan cannot be bought online.") };
     let Some(origin) = st.cfg.public_origin.clone() else { return rule("Billing needs PUBLIC_ORIGIN to be set on the server.") };
     let mut tx = ctx.begin(&st).await?;
-    let customer: Option<String> = sqlx::query_scalar("select stripe_customer_id from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
+    let (customer, status): (Option<String>, Option<String>) = sqlx::query_as("select stripe_customer_id, subscription_status from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
     tx.commit().await?;
+    // Checkout always starts another subscription, so a company that has one would pay for both.
+    if matches!(status.as_deref(), Some("active" | "trialing" | "past_due" | "unpaid" | "paused")) {
+        return rule("You already have a subscription. Change plan or pay under Manage payment and invoices.");
+    }
     let tenant = ctx.tenant_id.to_string();
     let mut form: Vec<(&str, String)> = vec![
         ("mode", "subscription".into()),
@@ -92,7 +96,7 @@ pub async fn checkout(ctx: Ctx, State(st): State<AppState>, Json(b): Json<Checko
     if let Some(c) = customer {
         form.push(("customer", c));
     }
-    let res = reqwest::Client::new().post(format!("{}/v1/checkout/sessions", api_base(&st))).basic_auth(key, Some("")).form(&form).send().await.map_err(|e| anyhow::anyhow!("stripe: {e}"))?;
+    let res = crate::net::http().post(format!("{}/v1/checkout/sessions", api_base(&st))).basic_auth(key, Some("")).form(&form).send().await.map_err(|e| anyhow::anyhow!("stripe: {e}"))?;
     if !res.status().is_success() {
         tracing::error!("stripe checkout failed: {}", res.status());
         return rule("The payment provider did not accept that. Try again shortly.");
@@ -109,7 +113,7 @@ pub async fn portal(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>>
     let customer: Option<String> = sqlx::query_scalar("select stripe_customer_id from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
     tx.commit().await?;
     let Some(customer) = customer else { return rule("There is no subscription to manage yet. Choose a plan first.") };
-    let res = reqwest::Client::new()
+    let res = crate::net::http()
         .post(format!("{}/v1/billing_portal/sessions", api_base(&st)))
         .basic_auth(key, Some(""))
         .form(&[("customer", customer), ("return_url", format!("{origin}/#/settings"))])
@@ -193,7 +197,8 @@ pub async fn webhook(State(st): State<AppState>, headers: HeaderMap, body: Bytes
                 .await?;
         }
         "customer.subscription.deleted" => {
-            sqlx::query("update tenants set subscription_status = 'canceled' where id = $1").bind(tenant).execute(&mut *tx).await?;
+            // Only the subscription in use: an old one ending says nothing about the one that replaced it.
+            sqlx::query("update tenants set subscription_status = 'canceled' where id = $1 and (stripe_subscription_id is null or stripe_subscription_id = $2)").bind(tenant).bind(obj["id"].as_str()).execute(&mut *tx).await?;
         }
         _ => {}
     }

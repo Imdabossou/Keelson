@@ -98,33 +98,19 @@ async fn main() -> Result<()> {
             // Raises recurring documents when they fall due, for as long as the server runs.
             if let Some(url) = admin {
                 let owner = sqlx::postgres::PgPoolOptions::new().max_connections(2).connect(&url).await?;
-                let sender = st.clone();
-                let sender_owner = owner.clone();
+                let (sender, sender_owner) = (st.clone(), owner.clone());
                 tokio::spawn(async move {
                     let mut every = tokio::time::interval(std::time::Duration::from_secs(30));
                     loop {
                         every.tick().await;
-                        if let Err(e) = keelson::webhooks::deliver_due(&sender, &sender_owner).await {
-                            tracing::error!("webhook delivery: {e:#}");
-                        }
-                        if let Err(e) = keelson::edi_transport::send_due(&sender, &sender_owner).await {
-                            tracing::error!("EDI sending: {e:#}");
-                        }
-                        if let Err(e) = keelson::edi_transport::collect_due(&sender, &sender_owner).await {
-                            tracing::error!("EDI collecting: {e:#}");
-                        }
-                        if let Err(e) = keelson::data_io::schedules_due(&sender, &sender_owner).await {
-                            tracing::error!("schedules: {e:#}");
-                        }
-                        if let Err(e) = keelson::rti::poll_due(&sender, &sender_owner).await {
-                            tracing::error!("HMRC polling: {e:#}");
-                        }
-                        if let Err(e) = keelson::identity::sync_due(&sender, &sender_owner).await {
-                            tracing::error!("directory sync: {e:#}");
-                        }
-                        if let Err(e) = keelson::shop::send_due(&sender, &sender_owner).await {
-                            tracing::error!("shop fulfilment: {e:#}");
-                        }
+                        let (s, o) = (&sender, &sender_owner);
+                        step("webhook delivery", s, o, |s, o| async move { keelson::webhooks::deliver_due(&s, &o).await.map(drop) }).await;
+                        step("EDI sending", s, o, |s, o| async move { keelson::edi_transport::send_due(&s, &o).await.map(drop) }).await;
+                        step("EDI collecting", s, o, |s, o| async move { keelson::edi_transport::collect_due(&s, &o).await.map(drop) }).await;
+                        step("schedules", s, o, |s, o| async move { keelson::data_io::schedules_due(&s, &o).await.map(drop) }).await;
+                        step("HMRC polling", s, o, |s, o| async move { keelson::rti::poll_due(&s, &o).await.map(drop) }).await;
+                        step("directory sync", s, o, |s, o| async move { keelson::identity::sync_due(&s, &o).await.map(drop) }).await;
+                        step("shop fulfilment", s, o, |s, o| async move { keelson::shop::send_due(&s, &o).await.map(drop) }).await;
                     }
                 });
                 let sched = st.clone();
@@ -132,20 +118,55 @@ async fn main() -> Result<()> {
                     let mut every = tokio::time::interval(std::time::Duration::from_secs(3600));
                     loop {
                         every.tick().await;
-                        if let Err(e) = processes::scheduler_tick(&sched, &owner).await {
-                            tracing::error!("scheduled documents: {e:#}");
-                        }
+                        step("scheduled documents", &sched, &owner, |s, o| async move { processes::scheduler_tick(&s, &o).await.map(drop) }).await;
                     }
                 });
             }
             let app = router(st);
             let listener = tokio::net::TcpListener::bind(&bind).await.with_context(|| format!("bind {bind}"))?;
             tracing::info!("listening on {bind}");
-            axum::serve(listener, app).with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; }).await?;
+            axum::serve(listener, app).with_graceful_shutdown(told_to_stop()).await?;
         }
         other => bail!("unknown command '{other}'. Commands: serve, migrate, seed-demo, demo-fill, tenants, set-plan, suspend, unsuspend, set-password"),
     }
     Ok(())
+}
+
+/// One round of one kind of background work. It runs as a task of its own, so a fault in it is logged and the rest
+/// carries on: without that, one bad record would stop every company's schedules until the server was restarted.
+async fn step<F, W>(what: &str, st: &AppState, owner: &sqlx::PgPool, work: F)
+where
+    F: FnOnce(AppState, sqlx::PgPool) -> W,
+    W: Future<Output = Result<()>> + Send + 'static,
+{
+    contained(what, work(st.clone(), owner.clone())).await;
+}
+
+/// Runs something as a task of its own and says whether it went well, whatever happens in it.
+async fn contained(what: &str, work: impl Future<Output = Result<()>> + Send + 'static) -> bool {
+    match tokio::spawn(work).await {
+        Ok(Ok(())) => return true,
+        Ok(Err(e)) => tracing::error!("{what}: {e:#}"),
+        Err(e) => tracing::error!("{what} stopped unexpectedly: {e}"),
+    }
+    false
+}
+
+/// Ctrl+C at a terminal, or the signal containers and service managers send. The first process in a container ignores
+/// that one unless it asks for it, and would be killed part way through its work ten seconds later.
+async fn told_to_stop() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 async fn owner_pool(cfg: &Config) -> Result<sqlx::PgPool> {
@@ -158,4 +179,17 @@ async fn state(cfg: Config) -> Result<AppState> {
     let mailer = mail::Mailer::from_settings(cfg.smtp_url.as_deref(), cfg.mail_from.as_deref())?;
     let vault = secrets::Vault::from_hex(cfg.encryption_key.as_deref())?;
     Ok(AppState { pool, cfg: Arc::new(cfg), limiter: Arc::new(auth::Limiter::default()), mailer, vault })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_fault_in_one_job_goes_no_further() {
+        let broken = async { if std::env::args().count() > 0 { panic!("a bad record") } else { Ok(()) } };
+        assert!(!contained("broken", broken).await);
+        assert!(!contained("refused", async { anyhow::bail!("no") }).await);
+        assert!(contained("fine", async { Ok(()) }).await);
+    }
 }

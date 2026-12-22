@@ -35,7 +35,7 @@ pub fn fmt_money(d: Decimal, dp: u32) -> String {
         }
         grouped.push(c);
     }
-    let sign = if d < Decimal::ZERO { "-" } else { "" };
+    let sign = if d < Decimal::ZERO && !s.is_zero() { "-" } else { "" };
     if frac.is_empty() { format!("{sign}{grouped}") } else { format!("{sign}{grouped}.{frac}") }
 }
 
@@ -253,6 +253,62 @@ impl Sheet {
     }
 }
 
+pub const VOID_NOTICE: &str = "VOID: this document was cancelled. Nothing is owed on it.";
+
+/// The code a payslip was worked out on: the employee's own, unless this was paid after they left.
+pub fn slip_tax_code(l: &sqlx::postgres::PgRow) -> Option<String> {
+    let own: Option<String> = l.get("tax_code");
+    if l.get("after_leaving") { Some(crate::rti::code_after_leaving(own.as_deref())) } else { own }
+}
+
+/// What an invoice must say about its VAT besides the figures: in another currency, what was sold at each rate and its VAT
+/// in the company's own, and under a reverse charge, who accounts for it. Nothing until it is released, when the rate is
+/// settled.
+pub async fn vat_notice(c: &mut PgConnection, invoice: Uuid) -> Result<Option<String>> {
+    let rows = sqlx::query(
+        "select t.base_currency as base, app_base_dp() as dp, coalesce(p.pct, 0) as pct, sum(round(l.amount * i.rate, app_base_dp()))::numeric as net, sum(round(l.tax_amount * i.rate, app_base_dp()))::numeric as tax
+         from invoices i join tenants t on t.id = i.tenant_id join invoice_lines l on l.invoice_id = i.id
+         left join lateral (select coalesce(sum(k.rate), max(x.rate)) as pct from tax_codes x left join tax_components k on k.tax_code_id = x.id where x.id = l.tax_code_id) p on true
+         where i.id = $1 and i.side = 'ar' and i.status = 'released' and i.currency <> t.base_currency and i.tax_total <> 0 and l.tax_code_id is not null
+           and not exists (select 1 from tax_codes x where x.id = l.tax_code_id and x.reverse_charge)
+         group by t.base_currency, coalesce(p.pct, 0) order by pct desc",
+    )
+    .bind(invoice)
+    .fetch_all(&mut *c)
+    .await?;
+    let own = rows.first().map(|first| {
+        let dp = first.get::<i32, _>("dp") as u32;
+        let each: Vec<String> = rows.iter().map(|r| format!("{} net at {}%, VAT {}", fmt_money(r.get("net"), dp), r.get::<Decimal, _>("pct").normalize(), fmt_money(r.get("tax"), dp))).collect();
+        let total: Decimal = rows.iter().map(|r| r.get::<Decimal, _>("tax")).sum();
+        let sum = if rows.len() > 1 { format!(". Total VAT {}", fmt_money(total, dp)) } else { String::new() };
+        format!("In {}, for VAT: {}{sum}.", first.get::<String, _>("base"), each.join("; "))
+    });
+    let said: Vec<String> = [own, reverse_charge_notice(c, invoice).await?].into_iter().flatten().collect();
+    Ok((!said.is_empty()).then(|| said.join(" ")))
+}
+
+/// What a sale under a reverse charge must say: that the customer accounts for the VAT, and how much it is.
+async fn reverse_charge_notice(c: &mut PgConnection, invoice: Uuid) -> Result<Option<String>> {
+    let r = sqlx::query(
+        "select i.currency, i.doc_type, ks_dp(i.currency) as dp, sum(p.tax)::numeric as tax from invoices i join invoice_lines l on l.invoice_id = i.id
+         cross join lateral ks_tax_parts(l.tax_code_id, l.amount, ks_dp(i.currency)) p where i.id = $1 and i.side = 'ar' and p.reverse_charge group by i.id, i.currency, i.doc_type",
+    )
+    .bind(invoice)
+    .fetch_optional(&mut *c)
+    .await?;
+    Ok(r.map(|r| {
+        let amount = format!("{} {}", fmt_money(r.get("tax"), r.get::<i32, _>("dp") as u32), r.get::<String, _>("currency"));
+        if r.get::<String, _>("doc_type") == "credit" {
+            format!("Reverse charge: the VAT you account for on this supply goes down by {amount}.")
+        } else {
+            format!("Reverse charge: you, the customer, must account for the VAT of {amount} to the tax authority. It is not included in the total.")
+        }
+    }))
+}
+
+/// What a line on a sales order was let off, put after its description so quantity times price still explains the amount.
+pub const LESS_DISCOUNT: &str = "case when coalesce(l.discount_percent, 0) > 0 then ' (less ' || trim_scale(l.discount_percent) || '%)' else '' end";
+
 /// An invoice or credit note, for the customer or a vendor's copy.
 pub async fn invoice_pdf(c: &mut PgConnection, tenant: Uuid, id: Uuid) -> Result<(String, Vec<u8>)> {
     invoice_sheet(c, tenant, id, false).await
@@ -314,6 +370,10 @@ async fn invoice_sheet(c: &mut PgConnection, tenant: Uuid, id: Uuid, pro_forma: 
     if h.get::<String, _>("status") == "draft" {
         s.paragraph(None, "DRAFT: this document has not been issued.");
     }
+    let void = h.get::<String, _>("status") == "void";
+    if void {
+        s.paragraph(None, VOID_NOTICE);
+    }
     let cols = [
         Col { label: "Description", x: LEFT, width: 215.0, right: false },
         Col { label: "Quantity", x: 260.0, width: 45.0, right: true },
@@ -337,13 +397,16 @@ async fn invoice_sheet(c: &mut PgConnection, tenant: Uuid, id: Uuid, pro_forma: 
     let total: Decimal = h.get("total");
     let open: Decimal = h.get("open_balance");
     s.totals(&[("Subtotal".to_string(), fmt_money(h.get("subtotal"), dp)), ("VAT".to_string(), fmt_money(h.get("tax_total"), dp))], (format!("Total {currency}"), fmt_money(total, dp)));
+    if !void && let Some(n) = vat_notice(c, id).await? {
+        s.paragraph(None, &n);
+    }
     if ar && !credit && h.get::<String, _>("status") == "released" && open != total {
         s.paragraph(None, &format!("Still to pay: {} {currency}", fmt_money(open, dp)));
     }
     if let Some(n) = h.get::<Option<String>, _>("notes").filter(|n| !n.is_empty()) {
         s.paragraph(Some("Notes"), &n);
     }
-    if ar && !credit && let Some(b) = bank {
+    if ar && !credit && !void && let Some(b) = bank {
         s.paragraph(Some("How to pay"), &b);
     }
     Ok((format!("{number}.pdf"), s.done()))
@@ -388,7 +451,7 @@ async fn order_pdf(c: &mut PgConnection, tenant: Uuid, id: Uuid, sales: bool) ->
     ];
     s.table_head(&cols);
     // A vendor looks things up by their own code.
-    let their_code = if sales { "''" } else { "coalesce((select ' (' || v.vendor_sku || ')' from vendor_items v where v.item_id = l.item_id and v.party_id = (select party_id from purchase_orders where id = l.order_id) and v.vendor_sku is not null limit 1), '')" };
+    let their_code = if sales { LESS_DISCOUNT } else { "coalesce((select ' (' || v.vendor_sku || ')' from vendor_items v where v.item_id = l.item_id and v.party_id = (select party_id from purchase_orders where id = l.order_id) and v.vendor_sku is not null limit 1), '')" };
     let lines = sqlx::query(sqlx::AssertSqlSafe(format!("select coalesce(l.description, i.name, '') || {their_code} || coalesce(' (by ' || to_char(l.due_date, 'FMDD Mon YYYY') || ')', '') as description, l.qty, l.uom, coalesce(l.unit_price, 0) as price, l.tax_amount, l.amount from {lines_table} l join items i on i.id = l.item_id where l.order_id = $1 order by l.line_no"))).bind(id).fetch_all(&mut *c).await?;
     for l in &lines {
         let qty = fmt_qty(l.get("qty"));
@@ -874,14 +937,14 @@ async fn payslips_pdf(c: &mut PgConnection, ctx: &Ctx, run: Uuid) -> Result<(Str
     let brand = branding(c, ctx.tenant_id).await?;
     let number: String = r.get("number");
     let dp = ctx.base_dp;
-    let lines = sqlx::query("select l.id, l.gross, l.net, l.overtime_pay, l.holiday_pay, e.code, e.name, e.tax_code, e.tax_reference, e.address from pay_run_lines l join employees e on e.id = l.employee_id where l.run_id = $1 order by e.code").bind(run).fetch_all(&mut *c).await?;
+    let lines = sqlx::query("select l.id, l.gross, l.net, l.overtime_pay, l.holiday_pay, l.after_leaving, e.code, e.name, e.tax_code, e.tax_reference, e.address from pay_run_lines l join employees e on e.id = l.employee_id where l.run_id = $1 order by e.code").bind(run).fetch_all(&mut *c).await?;
     let mut s = Sheet::new(brand, "Payslip", &number);
     for (i, l) in lines.iter().enumerate() {
         if i > 0 {
             s.page_break();
         }
         let mut facts = vec![("Pay date".to_string(), fmt_date(r.get("pay_date"))), ("Period".to_string(), r.get::<i32, _>("period_no").to_string())];
-        if let Some(t) = l.get::<Option<String>, _>("tax_code") {
+        if let Some(t) = slip_tax_code(l) {
             facts.push(("Tax code".to_string(), t));
         }
         if let Some(t) = l.get::<Option<String>, _>("tax_reference") {
@@ -942,8 +1005,8 @@ async fn pick_list_pdf(c: &mut PgConnection, tenant: Uuid, id: Uuid) -> Result<(
     let rows = sqlx::query(
         "with wanted as (
            select coalesce(k.component_id, l.item_id) as item, (l.qty - l.shipped_qty) * l.uom_factor * coalesce(k.qty, 1) as qty
-           from sales_order_lines l left join kit_components k on k.kit_id = l.item_id
-           where l.order_id = $1 and l.qty > l.shipped_qty)
+           from sales_order_lines l join items t on t.id = l.item_id left join kit_components k on k.kit_id = l.item_id
+           where l.order_id = $1 and l.qty > l.shipped_qty and t.type in ('stock','kit') and not l.drop_ship)
          select coalesce((select x.bin from stock_locations x where x.item_id = w.item and x.warehouse_id = $2 and x.qty > 0 and x.bin <> '' order by x.expires_on nulls last, x.bin limit 1), '') as bin,
                 i.sku, i.name, sum(w.qty) as qty
          from wanted w join items i on i.id = w.item group by w.item, i.sku, i.name order by 1, i.sku",
@@ -1206,6 +1269,7 @@ mod tests {
         assert_eq!(fmt_money(d("1000"), 0), "1,000");
         assert_eq!(fmt_money(d("1.2345"), 3), "1.235");
         assert_eq!(fmt_money(d("0"), 2), "0.00");
+        assert_eq!(fmt_money(d("-0.004"), 2), "0.00", "nothing, not minus nothing");
     }
 
 }

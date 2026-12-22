@@ -946,7 +946,7 @@ async fn scottish_loans_and_pension_all_land_on_the_payslip_correctly() {
 
     // A pension comes off before tax: 124 employee, 74.40 employer, on 2,480 of qualifying pay.
     w.c.call("PUT", &format!("/api/r/payroll_employees/{e}"), Some(json!({"tax_code":"1257L","student_loan_plan":null,"postgraduate_loan":false,"pension_member":true}))).await;
-    let run2 = w.c.make("pay_runs", json!({"tax_year_start":"2027-04-06","period_no":1,"pay_date":"2026-04-30","bank_account_id":w.bank})).await;
+    let run2 = w.c.make("pay_runs", json!({"tax_year_start":"2027-04-06","period_no":1,"pay_date":"2027-04-30","bank_account_id":w.bank})).await;
     w.c.act("pay_runs", &run2, "release", json!({})).await;
     let slips = w.c.report("payslips", &format!("run_id={run2}")).await;
     let item = |name: &str| num(&slips.iter().find(|r| r["item"] == name).unwrap_or_else(|| panic!("{name}: {slips:?}"))["amount"]);
@@ -954,7 +954,7 @@ async fn scottish_loans_and_pension_all_land_on_the_payslip_correctly() {
     assert_eq!(item("Employer paid: Pension, employer"), d("74.40"));
     assert_eq!(item("Income tax"), d("-365.40"), "taxable falls to 2,876, less 1,048.25 free, floored at 1,827");
     assert_eq!(item("Employee National Insurance"), d("-156.16"), "NI is not reduced by a net pay pension");
-    let tb = w.c.report("trial_balance", "").await;
+    let tb = w.c.report("trial_balance", "as_of=2027-04-30").await;
     let row = tb.iter().find(|r| r["code"] == "2225").unwrap();
     assert_eq!(num(&row["credit"]), d("198.40"), "owed to the pension scheme");
     assert_books_balance(&mut w.c).await;

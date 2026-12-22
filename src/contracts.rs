@@ -130,7 +130,7 @@ async fn bill_period(c: &mut PgConnection, ctx: &Ctx, k: &sqlx::postgres::PgRow,
         .fetch_all(&mut *c)
         .await?;
     let bill: Uuid = sqlx::query_scalar("insert into contract_bills (contract_id, period_start, period_end) values ($1,$2,$3) returning id").bind(id).bind(start).bind(end).fetch_one(&mut *c).await?;
-    let mut lines = vec![];
+    let (mut lines, mut kept) = (vec![], vec![]);
     for l in &fixed {
         let (qty, price): (Decimal, Decimal) = (l.get("qty"), l.get("unit_price"));
         let description = format!("{}, {label}", l.get::<String, _>("name"));
@@ -143,20 +143,25 @@ async fn bill_period(c: &mut PgConnection, ctx: &Ctx, k: &sqlx::postgres::PgRow,
             line["defer_months"] = json!(period_months(&frequency));
             line["defer_start"] = json!(start);
         }
-        sqlx::query("insert into contract_bill_lines (bill_id, description, item_id, tax_code_id, net) values ($1,$2,$3,$4,$5)")
+        let charge: Uuid = sqlx::query_scalar("insert into contract_bill_lines (bill_id, description, item_id, tax_code_id, net) values ($1,$2,$3,$4,$5) returning id")
             .bind(bill)
             .bind(&description)
             .bind(l.get::<Uuid, _>("item_id"))
             .bind(l.get::<Option<Uuid>, _>("tax_code_id"))
             .bind(qty * unit)
-            .execute(&mut *c)
+            .fetch_one(&mut *c)
             .await?;
+        kept.push(charge);
         lines.push(line);
     }
     let (usage, ids) = usage_lines(c, id, on).await?;
     lines.extend(usage);
     let invoice = if lines.is_empty() { None } else { Some(raise(c, ctx, invoice_body(k, on, "invoice", lines), k.get("auto_release")).await?) };
     sqlx::query("update contract_bills set invoice_id = $2 where id = $1").bind(bill).bind(invoice).execute(&mut *c).await?;
+    // What a cancellation credits is what was charged, after any discount the customer has. These lines came first.
+    for (i, charge) in kept.iter().enumerate() {
+        sqlx::query("update contract_bill_lines b set net = l.amount from invoice_lines l where b.id = $1 and l.invoice_id = $2 and l.line_no = $3").bind(charge).bind(invoice).bind(i as i32 + 1).execute(&mut *c).await?;
+    }
     mark_usage(c, &ids, bill).await
 }
 
@@ -355,8 +360,11 @@ async fn credit_unused(c: &mut PgConnection, ctx: &Ctx, k: &sqlx::postgres::PgRo
     let mut lines = vec![];
     for b in &bills {
         let Some(invoice) = b.get::<Option<Uuid>, _>("invoice_id") else { continue };
-        if b.get::<Option<String>, _>("invoice_status").as_deref() == Some("draft") {
-            return rule("A bill for that period is still a draft. Release it or delete it first.");
+        match b.get::<Option<String>, _>("invoice_status").as_deref() {
+            Some("draft") => return rule("A bill for that period is still a draft. Release it or delete it first."),
+            // Taken back already, so there is nothing left to credit.
+            Some("void") => continue,
+            _ => {}
         }
         let (from, to): (NaiveDate, NaiveDate) = (b.get("period_start"), b.get("period_end"));
         let share = unused_share(from, to, last_day);
@@ -364,7 +372,7 @@ async fn credit_unused(c: &mut PgConnection, ctx: &Ctx, k: &sqlx::postgres::PgRo
         for l in charges {
             let description: String = l.get("description");
             let net: Decimal = l.get("net");
-            let mut line = json!({"item_id": l.get::<Uuid, _>("item_id"), "tax_code_id": l.get::<Option<Uuid>, _>("tax_code_id"), "qty": 1, "description": format!("Credit for unused service: {description}")});
+            let mut line = json!({"item_id": l.get::<Uuid, _>("item_id"), "tax_code_id": l.get::<Option<Uuid>, _>("tax_code_id"), "qty": 1, "discount_percent": 0, "description": format!("Credit for unused service: {description}")});
             if let Some(hold) = holding {
                 // Earned months stay; what is left of the spread goes back to the customer, not to revenue.
                 let d = sqlx::query("select id, total_base, months, months_done, recognized from deferrals where invoice_id = $1 and description = $2 and status <> 'cancelled' for update")

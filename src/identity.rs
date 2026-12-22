@@ -74,7 +74,7 @@ pub async fn add_domain(ctx: Ctx, State(st): State<AppState>, Json(b): Json<Doma
 /// Looks up the domain's proof in public DNS, through a DNS over HTTPS service.
 async fn published(st: &AppState, domain: &str, token: &str) -> bool {
     let base = st.cfg.dns_api_base.as_deref().unwrap_or("https://cloudflare-dns.com/dns-query");
-    let Ok(res) = reqwest::Client::new().get(base).query(&[("name", format!("_keelson.{domain}")), ("type", "TXT".to_string())]).header("accept", "application/dns-json").timeout(Duration::from_secs(10)).send().await else {
+    let Ok(res) = crate::net::http().get(base).query(&[("name", format!("_keelson.{domain}")), ("type", "TXT".to_string())]).header("accept", "application/dns-json").timeout(Duration::from_secs(10)).send().await else {
         return false;
     };
     let Ok(body) = res.json::<Value>().await else { return false };
@@ -469,11 +469,13 @@ pub async fn ldap_put(ctx: Ctx, State(st): State<AppState>, Json(b): Json<LdapBo
         return rule("Enter the account to connect with and where to look for people.");
     }
     let mut tx = ctx.begin(&st).await?;
-    let stored: Option<String> = sqlx::query_scalar("select bind_password_enc from ldap_configs").fetch_optional(&mut *tx).await?;
+    let stored: Option<(String, String)> = sqlx::query_as("select url, bind_password_enc from ldap_configs").fetch_optional(&mut *tx).await?;
     let secret = match b.bind_password.as_deref().filter(|p| !p.is_empty()) {
         Some(p) => st.vault.encrypt(p).map_err(|_| AppError::Rule("Set ENCRYPTION_KEY on the server to keep this secret.".into()))?,
         None => match stored {
-            Some(s) => s,
+            Some((url, s)) if url == b.url.trim() => s,
+            // Otherwise anyone who can change the address could have the saved password sent to a server of their own.
+            Some(_) => return rule("The address has changed, so enter the password again."),
             None => return rule("Enter the password for the account to connect with."),
         },
     };
@@ -673,6 +675,7 @@ pub async fn ldap_import(ctx: Ctx, State(st): State<AppState>, Json(b): Json<Lda
                     return rule("Choose one of this company's roles.");
                 }
                 sqlx::query("update users set name = $2, ldap_dn = $3, auth_source = 'ldap', password_hash = '!directory' where id = $1").bind(id).bind(&p.name).bind(&p.dn).execute(&mut *tx).await?;
+                crate::tenants::seat_to_switch_on(&mut tx, &st, ctx.tenant_id, id).await?;
                 sqlx::query("update memberships set role_id = $2, active = true where user_id = $1").bind(id).bind(pick.role_id).execute(&mut *tx).await?;
                 changed += 1;
             }
@@ -715,7 +718,7 @@ pub async fn sync_one(st: &AppState, company: Uuid) -> Result<String> {
     if people.is_empty() && !current.is_empty() {
         return rule("The directory returned nobody, so nothing was changed. Check its settings.");
     }
-    let (mut added, mut changed, mut waiting, mut back) = (0, 0, 0, 0);
+    let (mut added, mut changed, mut waiting, mut back, mut no_seat) = (0, 0, 0, 0, 0);
     let mut here = vec![];
     for p in &people {
         if holder(&mut tx, &p.email).await? != Some(company) {
@@ -728,7 +731,18 @@ pub async fn sync_one(st: &AppState, company: Uuid) -> Result<String> {
                     waiting += 1;
                     continue;
                 };
-                add_managed(&mut tx, st, &ctx, NewPerson { email: &p.email, name: &p.name, role, branches: &[], source: "ldap", hash: "!directory", must_change: false, dn: Some(&p.dn) }).await?;
+                // Someone new with nowhere to sit waits. The rest still goes ahead, above all switching off who has left.
+                match crate::tenants::seats_left(&mut tx, st, company).await {
+                    Ok(()) => {}
+                    Err(AppError::Rule(_)) => {
+                        no_seat += 1;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+                let (id, _) = add_managed(&mut tx, st, &ctx, NewPerson { email: &p.email, name: &p.name, role, branches: &[], source: "ldap", hash: "!directory", must_change: false, dn: Some(&p.dn) }).await?;
+                // As much in the directory as anyone already here, or they would be switched off below as they arrived.
+                here.push(id);
                 added += 1;
             }
             Some((id, managed, source, was_off)) if managed == Some(company) && source == "ldap" => {
@@ -740,6 +754,14 @@ pub async fn sync_one(st: &AppState, company: Uuid) -> Result<String> {
                     changed += moved.rows_affected();
                 }
                 if was_off {
+                    match crate::tenants::seat_to_switch_on(&mut tx, st, company, id).await {
+                        Ok(()) => {}
+                        Err(AppError::Rule(_)) => {
+                            no_seat += 1;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
                     sqlx::query("update memberships set active = true where user_id = $1").bind(id).execute(&mut *tx).await?;
                     sqlx::query("update users set directory_switched_off = false where id = $1").bind(id).execute(&mut *tx).await?;
                     back += 1;
@@ -769,6 +791,9 @@ pub async fn sync_one(st: &AppState, company: Uuid) -> Result<String> {
     let mut words = format!("{added} added, {changed} roles changed, {off} switched off, {back} switched back on.");
     if waiting > 0 {
         words.push_str(&format!(" {waiting} waiting for a role: bring them in by hand or set a default."));
+    }
+    if no_seat > 0 {
+        words.push_str(&format!(" {no_seat} waiting for a free seat: your plan is full."));
     }
     if held_back > 0 {
         words.push_str(&format!(" {held_back} people have gone from the directory, which is too many to be right, so nobody was switched off. Check the settings, or switch them off by hand."));

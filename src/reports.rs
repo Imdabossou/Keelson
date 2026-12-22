@@ -640,8 +640,8 @@ pub async fn customer_statement(c: &mut PgConnection, q: &Q) -> Result<Value> {
            union all select a.date, i.number, case a.kind when 'discount' then 'Settlement discount' when 'retention' then 'Retention held' when 'cis_suffered' then 'CIS held back' else 'Written off' end, -a.base from invoice_adjustments a join invoices i on i.id = a.invoice_id where i.side='ar' and i.party_id=$1
            union all select f.date, i.number, 'Revaluation', case when i.doc_type='credit' then -f.adjustment else f.adjustment end from fx_revaluation_lines f join invoices i on i.id = f.invoice_id where i.side='ar' and i.party_id=$1
            union all select f.date, p.number, 'Revaluation', -f.adjustment from fx_revaluation_lines f join payments p on p.id = f.payment_id where p.side='ar' and p.party_id=$1
-           union all select r.date, i.number, 'Refund', r.amount from credit_refunds r join invoices i on i.id = r.invoice_id where i.side='ar' and i.party_id=$1
-           union all select r.undone_on, i.number, 'Refund undone', -r.amount from credit_refunds r join invoices i on i.id = r.invoice_id where i.side='ar' and i.party_id=$1 and r.undone_on is not null
+           union all select r.date, i.number, 'Refund', coalesce(r.base_amount, r.amount) from credit_refunds r join invoices i on i.id = r.invoice_id where i.side='ar' and i.party_id=$1
+           union all select r.undone_on, i.number, 'Refund undone', -coalesce(r.base_amount, r.amount) from credit_refunds r join invoices i on i.id = r.invoice_id where i.side='ar' and i.party_id=$1 and r.undone_on is not null
          ) x where date <= $3 order by date, number",
     )
     .bind(party)
@@ -747,8 +747,6 @@ async fn vendor_statement_check(c: &mut PgConnection, q: &Q) -> Result<Value> {
     Ok(json!({"columns": [col("reference","Their invoice number","text"), col("date","Date","date"), col("they","They say","money"), col("bill","Our bill","text"), col("we","We say","money"), col("difference","Difference","money"), col("result","Result","text")], "rows": out}))
 }
 
-/// Goods and services received on a purchase order that no bill has yet been matched to, as at a date, with what the
-/// ledger's own account for them says beside the total. It answers "they say we owe it: did we get it?", and at a
 /// What is still to ship on sales orders, or still to arrive on purchase orders, in the order it is due: a line's
 /// own date, else the order's, else the day the order was placed. Late means due before the date asked about.
 async fn orders_due(c: &mut PgConnection, q: &Q, sales: bool) -> Result<Value> {
@@ -807,6 +805,8 @@ async fn cis_suffered(c: &mut PgConnection, q: &Q) -> Result<Value> {
     Ok(json!({"columns": [col("month","Tax month from","date"), col("code","Code","text"), col("name","Customer","text"), col("invoices","Invoices","qty"), col("held","Tax held back","money")], "rows": out}))
 }
 
+/// Goods and services received on a purchase order that no bill has yet been matched to, as at a date, with what the
+/// ledger's own account for them says beside the total. It answers "they say we owe it: did we get it?", and at a
 /// period end it is the list behind the accrual.
 async fn received_not_billed(c: &mut PgConnection, q: &Q) -> Result<Value> {
     let d = p_date(q, "as_of", today())?;
@@ -958,7 +958,14 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
                 format!("with sold as (
                      select l.item_id, sum((case when i.doc_type='credit' then -1 else 1 end) * round(l.amount * i.rate, (select app_base_dp()))) as net
                      from invoices i join invoice_lines l on l.invoice_id = i.id where i.side='ar' and i.status='released' and l.item_id is not null and i.date between '{from}' and '{to}' group by l.item_id),
-                   cost as (select m.item_id, sum(-m.value) as cost from stock_moves m where m.source in ('shipment','customer_returns') and m.date between '{from}' and '{to}' group by m.item_id)
+                   -- The parts of a kit are a cost of the kit, which is what was sold. A cost corrected afterwards counts when it was corrected,
+                   -- as it does in the ledger. Goods a vendor sent straight to the customer never were in stock, so their cost is on the receipt.
+                   cost as (select z.item_id, sum(z.cost) as cost from (
+                     select coalesce(m.kit_id, m.item_id) as item_id, -m.value as cost from stock_moves m where m.source in ('shipment','customer_returns') and m.date between '{from}' and '{to}'
+                     union all select coalesce(m.kit_id, m.item_id), -a.value from stock_moves a join stock_moves m on m.id = a.adjusts_move_id
+                       where m.source in ('shipment','customer_returns') and a.date between '{from}' and '{to}'
+                     union all select rl.item_id, rl.value from receipt_lines rl join receipts r on r.id = rl.receipt_id join purchase_order_lines p on p.id = rl.order_line_id
+                       where p.so_line_id is not null and r.status = 'released' and r.date between '{from}' and '{to}') z group by z.item_id)
                    select t.sku, t.name, coalesce(s.net, 0) as net, coalesce(c.cost, 0) as cost, coalesce(s.net, 0) - coalesce(c.cost, 0) as margin,
                           case when coalesce(s.net, 0) <> 0 then round(100 * (coalesce(s.net, 0) - coalesce(c.cost, 0)) / s.net, 1) end as margin_percent
                    from sold s full join cost c on c.item_id = s.item_id join items t on t.id = coalesce(s.item_id, c.item_id) order by margin desc, t.sku"),
@@ -1017,11 +1024,11 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
             "select i.sku, i.name, w.code as warehouse, coalesce(b.qty, 0) as on_hand,
                     coalesce((select sum(r.open_qty) from stock_reservations r where r.item_id = i.id and r.warehouse_id = w.id), 0) as promised,
                     coalesce(b.qty, 0) - coalesce((select sum(r.reserved) from stock_reservations r where r.item_id = i.id and r.warehouse_id = w.id), 0) as free,
-                    coalesce((select sum((l.qty - l.received_qty) * l.uom_factor) from purchase_order_lines l join purchase_orders o on o.id = l.order_id where l.item_id = i.id and o.warehouse_id = w.id and o.status = 'open'), 0) as on_order
+                    coalesce((select sum((l.qty - l.received_qty) * l.uom_factor) from purchase_order_lines l join purchase_orders o on o.id = l.order_id where l.item_id = i.id and o.warehouse_id = w.id and o.status = 'open' and l.so_line_id is null), 0) as on_order
              from items i cross join warehouses w left join stock_balances b on b.item_id = i.id and b.warehouse_id = w.id
              where i.type = 'stock' and (coalesce(b.qty, 0) <> 0
                or exists (select 1 from stock_reservations r where r.item_id = i.id and r.warehouse_id = w.id)
-               or exists (select 1 from purchase_order_lines l join purchase_orders o on o.id = l.order_id where l.item_id = i.id and o.warehouse_id = w.id and o.status = 'open' and l.qty > l.received_qty))
+               or exists (select 1 from purchase_order_lines l join purchase_orders o on o.id = l.order_id where l.item_id = i.id and o.warehouse_id = w.id and o.status = 'open' and l.qty > l.received_qty and l.so_line_id is null))
              order by i.sku, w.code".into(),
         ),
         "back_orders" => (
@@ -1031,11 +1038,13 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
              where r.short > 0 order by o.priority, o.date, o.number".into(),
         ),
         "reorder" => (
-            vec![col("sku","SKU","text"), col("name","Item","text"), col("on_hand","On hand","qty"), col("on_order","On order","qty"), col("reorder_point","Reorder point","qty"), col("shortfall","Shortfall","qty")],
+            vec![col("sku","SKU","text"), col("name","Item","text"), col("on_hand","On hand","qty"), col("promised","Promised to orders","qty"), col("on_order","On order","qty"), col("in_production","In production","qty"), col("reorder_point","Reorder point","qty"), col("shortfall","Shortfall","qty")],
             "select * from (select i.sku, i.name, coalesce((select sum(qty) from stock_balances b where b.item_id = i.id),0) as on_hand,
-               coalesce((select sum((l.qty - l.received_qty) * l.uom_factor) from purchase_order_lines l join purchase_orders o on o.id = l.order_id where l.item_id = i.id and o.status = 'open'),0) as on_order,
+               coalesce((select sum(r.open_qty) from stock_reservations r where r.item_id = i.id),0) as promised,
+               coalesce((select sum((l.qty - l.received_qty) * l.uom_factor) from purchase_order_lines l join purchase_orders o on o.id = l.order_id where l.item_id = i.id and o.status = 'open' and l.so_line_id is null),0) as on_order,
+               coalesce((select sum(p.qty - coalesce(p.good_qty, 0) - p.scrap_qty) from production_orders p join boms bm on bm.id = p.bom_id where bm.item_id = i.id and p.status = 'draft'),0) as in_production,
                i.reorder_point from items i where i.active and i.type = 'stock' and i.reorder_point > 0) y
-             cross join lateral (select y.reorder_point - y.on_hand - y.on_order as shortfall) z where z.shortfall > 0 order by y.sku".into(),
+             cross join lateral (select y.reorder_point - y.on_hand + y.promised - y.on_order - y.in_production as shortfall) z where z.shortfall > 0 order by y.sku".into(),
         ),
         "sales_by_customer" => (
             vec![col("code","Code","text"), col("name","Customer","text"), col("invoices","Invoices","qty"), col("net","Net sales","money")],
@@ -1045,7 +1054,7 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
         ),
         "sales_by_item" => (
             vec![col("sku","SKU","text"), col("name","Item","text"), col("qty","Quantity","qty"), col("net","Net sales","money")],
-            format!("select coalesce(t.sku,'') as sku, coalesce(t.name, 'No item') as name, sum((case when i.doc_type='credit' then -1 else 1 end) * l.qty) as qty, sum((case when i.doc_type='credit' then -1 else 1 end) * round(l.amount * i.rate, (select app_base_dp()))) as net
+            format!("select coalesce(t.sku,'') as sku, coalesce(t.name, 'No item') as name, sum((case when i.doc_type='credit' then -1 else 1 end) * l.qty * coalesce(ks_unit_factor(l.item_id, l.uom), 1)) as qty, sum((case when i.doc_type='credit' then -1 else 1 end) * round(l.amount * i.rate, (select app_base_dp()))) as net
              from invoices i join invoice_lines l on l.invoice_id = i.id left join items t on t.id = l.item_id
              where i.side='ar' and i.status='released' and i.date between '{from}' and '{to}' group by t.sku, t.name order by net desc"),
         ),
@@ -1118,7 +1127,7 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
         ),
         "short_with_substitutes" => (
             vec![col("sku","Short item","text"), col("name","Name","text"), col("wanted","Wanted","qty"), col("on_hand","On hand","qty"), col("substitute","Substitute","text"), col("substitute_on_hand","Substitute on hand","qty")],
-            "with wanted as (select l.item_id, sum(l.qty - l.shipped_qty) as qty from sales_order_lines l join sales_orders o on o.id = l.order_id where o.status = 'open' group by l.item_id),
+            "with wanted as (select l.item_id, sum((l.qty - l.shipped_qty) * l.uom_factor) as qty from sales_order_lines l join sales_orders o on o.id = l.order_id where o.status = 'open' and not l.drop_ship group by l.item_id),
                   held as (select item_id, sum(qty) as qty from stock_balances group by item_id)
              select i.sku, i.name, w.qty as wanted, coalesce(h.qty, 0) as on_hand, si.sku || ' ' || si.name as substitute, coalesce(sh.qty, 0) as substitute_on_hand
              from wanted w join items i on i.id = w.item_id left join held h on h.item_id = w.item_id
@@ -1209,7 +1218,7 @@ async fn simple(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
         "p60" => {
             let start = p_date(q, "tax_year_start", crate::rti::tax_year_start(today()))?;
             (
-                vec![col("code","Code","text"), col("name","Employee","text"), col("national_insurance","NI number","text"), col("tax_code","Tax code","text"), col("taxable","Taxable pay","money"), col("tax","Income tax","money"), col("levy","Apprenticeship Levy","money"), col("employee_ni","Employee NI","money"), col("employer_ni","Employer NI","money"), col("loans","Student loans","money"), col("statutory","Statutory pay","money")],
+                vec![col("code","Code","text"), col("name","Employee","text"), col("national_insurance","NI number","text"), col("tax_code","Tax code","text"), col("taxable","Taxable pay","money"), col("tax","Income tax","money"), col("employee_ni","Employee NI","money"), col("employer_ni","Employer NI","money"), col("loans","Student loans","money"), col("statutory","Statutory pay","money")],
                 format!("select e.code, e.name, e.tax_reference as national_insurance, e.tax_code, sum(l.taxable_pay) as taxable, sum(l.statutory_pay) as statutory,
                      coalesce(sum((select sum(a.amount) from pay_run_amounts a join payroll_rates p on p.id = a.rate_id where a.line_id = l.id and p.code like 'PAYE%')),0) as tax,
                      coalesce(sum((select sum(a.amount) from pay_run_amounts a join payroll_rates p on p.id = a.rate_id where a.line_id = l.id and p.code like 'NI-EE%')),0) as employee_ni,
@@ -1314,7 +1323,7 @@ async fn p32(c: &mut PgConnection, q: &Q) -> Result<Value> {
         out.push(json!({"month": month, "due_by": format!("{}", crate::rti::month_end_for(start, month) + chrono::Duration::days(17)), "levy": n(levy), "tax": n(tax), "employee_ni": n(ee), "employer_ni": n(er), "loans": n(loans), "reclaimed": n(reclaimed), "allowance": n(used), "cis": n(cis), "due": n(due)}));
     }
     out.push(json!({"due_by": "Total", "due": n(grand), "_style": "total"}));
-    Ok(json!({"columns": [col("month","Tax month","qty"), col("due_by","Pay by, electronically","text"), col("tax","Income tax","money"), col("employee_ni","Employee NI","money"), col("employer_ni","Employer NI","money"), col("loans","Student loans","money"), col("reclaimed","Reclaimed","money"), col("allowance","Employment Allowance","money"), col("cis","CIS held back by customers","money"), col("due","Due","money")], "rows": out}))
+    Ok(json!({"columns": [col("month","Tax month","qty"), col("due_by","Pay by, electronically","text"), col("tax","Income tax","money"), col("employee_ni","Employee NI","money"), col("employer_ni","Employer NI","money"), col("loans","Student loans","money"), col("levy","Apprenticeship Levy","money"), col("reclaimed","Reclaimed","money"), col("allowance","Employment Allowance","money"), col("cis","CIS held back by customers","money"), col("due","Due","money")], "rows": out}))
 }
 
 /// Thirteen weeks of money in and out, from what customers and vendors are due to pay and be paid.
@@ -1373,8 +1382,8 @@ pub async fn build(c: &mut PgConnection, name: &str, q: &Q) -> Result<Value> {
                 "select to_jsonb(x) from (
                    select r.code, r.name, r.applies_to, count(distinct d.id) as documents, coalesce(sum(abs(m.value)), 0) as value
                    from reason_codes r join stock_docs d on d.reason_code_id = r.id and d.status = 'released' and d.date between $1 and $2 left join stock_moves m on m.source = 'stock_docs' and m.source_id = d.id group by r.code, r.name, r.applies_to
-                   union all select r.code, r.name, r.applies_to, count(*), coalesce(sum(a.amount), 0) from reason_codes r join invoice_adjustments a on a.reason_code_id = r.id and a.date between $1 and $2 group by r.code, r.name, r.applies_to
-                   union all select r.code, r.name, r.applies_to, count(*), coalesce(sum(i.total), 0) from reason_codes r join invoices i on i.reason_code_id = r.id and i.doc_type = 'credit' and i.status <> 'draft' and i.date between $1 and $2 group by r.code, r.name, r.applies_to
+                   union all select r.code, r.name, r.applies_to, count(*), coalesce(sum(a.base), 0) from reason_codes r join invoice_adjustments a on a.reason_code_id = r.id and a.date between $1 and $2 group by r.code, r.name, r.applies_to
+                   union all select r.code, r.name, r.applies_to, count(*), coalesce(sum(i.total_base), 0) from reason_codes r join invoices i on i.reason_code_id = r.id and i.doc_type = 'credit' and i.status <> 'draft' and i.date between $1 and $2 group by r.code, r.name, r.applies_to
                    order by 1) x",
             )
             .bind(from)
@@ -1512,13 +1521,15 @@ pub async fn dashboard(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Valu
         let cash = scalar("select coalesce(sum(l.debit - l.credit),0) from journal_lines l join journals j on j.id = l.journal_id where j.status <> 'draft' and l.account_id in (select account_id from bank_accounts)").fetch_one(&mut *tx).await?;
         tiles.push(json!({"label": "Cash at bank", "value": n(cash), "kind": "money", "link": "cash_txns"}));
     }
-    if ctx.can("ar.read") {
+    // What someone's role hides on the documents themselves is not given away in a total.
+    let owed_shown = ctx.can("ar.read") && !ctx.field_hidden("ar_invoices", "open_balance");
+    if owed_shown {
         let ar = scalar("select coalesce(sum(case doc_type when 'credit' then -open_base else open_base end),0) from invoices where side='ar' and status='released'").fetch_one(&mut *tx).await?;
         let over = scalar("select coalesce(sum(open_base),0) from invoices where side='ar' and status='released' and doc_type='invoice' and due_date < current_date").fetch_one(&mut *tx).await?;
         tiles.push(json!({"label": "Owed by customers", "value": n(ar), "kind": "money", "link": "ar_invoices"}));
         tiles.push(json!({"label": "Overdue", "value": n(over), "kind": "money", "link": "ar_invoices", "alert": over > Decimal::ZERO}));
     }
-    if ctx.can("ap.read") {
+    if ctx.can("ap.read") && !ctx.field_hidden("ap_bills", "open_balance") {
         let ap = scalar("select coalesce(sum(case doc_type when 'credit' then -open_base else open_base end),0) from invoices where side='ap' and status='released'").fetch_one(&mut *tx).await?;
         tiles.push(json!({"label": "Owed to vendors", "value": n(ap), "kind": "money", "link": "ap_bills"}));
     }
@@ -1526,9 +1537,18 @@ pub async fn dashboard(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Valu
         let v = scalar("select coalesce(sum(value),0) from stock_balances").fetch_one(&mut *tx).await?;
         tiles.push(json!({"label": "Stock value", "value": n(v), "kind": "money", "link": "items"}));
     }
-    if ctx.can("sales.read") {
-        let v = scalar("select coalesce(sum(total),0) from sales_orders where status='open'").fetch_one(&mut *tx).await?;
-        tiles.push(json!({"label": "Open sales orders", "value": n(v), "kind": "money", "link": "sales_orders"}));
+    if ctx.can("sales.read") && !ctx.field_hidden("sales_orders", "total") {
+        let v = scalar(
+            // An order has no rate of its own, so one in another currency is taken at the latest.
+            "select coalesce(sum(round(o.total * case when o.currency = t.base_currency then 1 else (select x.rate from exchange_rates x where x.currency = o.currency and x.rate_date <= current_date order by x.rate_date desc limit 1) end, app_base_dp())), 0)
+             from sales_orders o join tenants t on t.id = app_tenant() where o.status = 'open'",
+        ).fetch_one(&mut *tx).await?;
+        let left_out: i64 = sqlx::query_scalar(
+            "select count(*) from sales_orders o join tenants t on t.id = app_tenant() where o.status = 'open' and o.currency <> t.base_currency
+               and not exists (select 1 from exchange_rates x where x.currency = o.currency and x.rate_date <= current_date)",
+        ).fetch_one(&mut *tx).await?;
+        let note = (left_out > 0).then(|| format!("{left_out} more with no exchange rate"));
+        tiles.push(json!({"label": "Open sales orders", "value": n(v), "kind": "money", "link": "sales_orders", "note": note}));
     }
     if ctx.can("approvals.read") {
         let v: i64 = sqlx::query_scalar("select count(*) from approval_requests where status = 'pending'").fetch_one(&mut *tx).await?;
@@ -1556,7 +1576,7 @@ pub async fn dashboard(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Valu
         chart = Value::Array(rows);
     }
     let mut overdue: Vec<Value> = vec![];
-    if ctx.can("ar.read") {
+    if owed_shown {
         overdue = sqlx::query_scalar(
             "select jsonb_build_object('id', i.id, 'number', i.number, 'customer', b.name, 'due', i.due_date, 'open', i.open_balance, 'currency', i.currency)
              from invoices i join business_accounts b on b.id = i.party_id

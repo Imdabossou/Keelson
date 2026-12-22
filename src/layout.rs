@@ -198,7 +198,7 @@ fn dec(v: &Value) -> Option<Decimal> {
 fn shown(v: &Value, kind: &str) -> String {
     match (v, kind) {
         (Value::Null, _) => String::new(),
-        (v, "money") => dec(v).map(|d| format!("{}{}", if d < Decimal::ZERO { "-" } else { "" }, fmt_money(d, 2))).unwrap_or_default(),
+        (v, "money") => dec(v).map(|d| fmt_money(d, 2)).unwrap_or_default(),
         (v, "qty" | "ratio") => dec(v).map(|d| d.normalize().to_string()).unwrap_or_default(),
         (Value::String(s), "date") => chrono::NaiveDate::parse_from_str(s.get(..10).unwrap_or(s), "%Y-%m-%d").map(fmt_date).unwrap_or_else(|_| s.clone()),
         (Value::String(s), _) => s.clone(),
@@ -409,7 +409,20 @@ pub fn lay_out(l: &Layout, src: &Source) -> Vec<Vec<Draw>> {
         // What must be said is said on every page, unless the design has given it a place of its own.
         let placed = l.all().iter().any(|(_, band)| band.items.iter().any(|i| i.key == "@doc.notice"));
         if !src.notice.is_empty() && !placed {
-            page.push(Draw::Text { x: l.margin, y: (l.margin - 6.0).max(12.0), s: fit(src.notice, l.page().0 - 2.0 * l.margin, 8.0, true), size: 8.0, bold: true });
+            // The margin holds as many lines as it has room for, and the smallest size that can still be read holds most.
+            let (wide, room) = (l.page().0 - 2.0 * l.margin, (l.margin - 6.0).max(12.0));
+            let lines_at = |size: f32| crate::pdf::wrap(src.notice, wide, size, true);
+            let size = [8.0, 7.0, 6.0].into_iter().find(|s| lines_at(*s).len() as f32 * (s + 1.0) <= room).unwrap_or(6.0);
+            let mut lines = lines_at(size);
+            let most = ((room / (size + 1.0)) as usize).max(1);
+            if lines.len() > most {
+                let rest = lines.split_off(most - 1).join(" ");
+                lines.push(fit(&rest, wide, size, true));
+            }
+            let first = room - (lines.len() - 1) as f32 * (size + 1.0);
+            for (n, s) in lines.into_iter().enumerate() {
+                page.push(Draw::Text { x: l.margin, y: first + n as f32 * (size + 1.0), s, size, bold: true });
+            }
         }
         band(page, &b.page_footer, &set(&b.page_footer, src, &a, None), l.margin, ph - l.margin - b.page_footer.height);
     }
@@ -450,6 +463,16 @@ pub fn to_pdf_many(l: &Layout, srcs: &[Source], logo: Option<Jpeg>) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_notice_is_said_in_full_in_the_margin() {
+        let l: Layout = serde_json::from_value(serde_json::json!({"bands": {}})).unwrap();
+        let notice = "In GBP, for VAT: 1,234.56 net at 20%, VAT 246.91; 100.00 net at 5%, VAT 5.00. Total VAT 251.91. Reverse charge: you, the customer, must account for the VAT of 100.00 EUR to the tax authority. It is not included in the total.";
+        let pages = lay_out(&l, &Source { columns: &[], rows: &[], group: None, title: "", company: "", date: "", extras: &[], notice });
+        let said: Vec<(String, f32)> = pages[0].iter().filter_map(|d| if let Draw::Text { s, y, .. } = d { Some((s.clone(), *y)) } else { None }).collect();
+        assert_eq!(said.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>().join(" "), notice);
+        assert!(said.iter().all(|(_, y)| *y > 0.0 && *y < l.margin), "{said:?}");
+    }
     use serde_json::json;
 
     fn cols() -> Vec<(String, String, String)> {
@@ -469,6 +492,12 @@ mod tests {
             "report_footer": {"height": 20, "items": [{"kind":"field","key":"c2","x":400,"y":2,"w":100,"h":12,"align":"right","bold":true}]},
             "page_footer": {"height": 20, "items": [{"kind":"field","key":"@page","x":0,"y":4,"w":200,"h":12}]}
         }}))
+    }
+
+    #[test]
+    fn money_owed_the_other_way_has_one_minus() {
+        assert_eq!(shown(&json!("-1234.5"), "money"), "-1,234.50");
+        assert_eq!(shown(&json!(-0.001), "money"), "0.00");
     }
 
     fn rows() -> Vec<Value> {

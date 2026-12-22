@@ -261,7 +261,7 @@ pub async fn send(ctx: &Ctx, st: &AppState, id: Uuid, client: &Value, ip: &str) 
     let (year, body): (String, Option<Value>) = (row.get("tax_year"), row.get("figures"));
     let body = body.ok_or_else(|| AppError::Rule("Work the update out before sending it.".into()))?;
     let url = format!("{}/individuals/business/self-employment/{nino}/{business}/cumulative/{year}", base(st));
-    let res = with_client(with_headers_for(reqwest::Client::new().put(url).json(&body), &token, ctx, SE_ACCEPT), client, ip).send().await.map_err(|e| anyhow::anyhow!("hmrc: {e}"))?;
+    let res = with_client(with_headers_for(crate::net::http().put(url).json(&body), &token, ctx, SE_ACCEPT), client, ip).send().await.map_err(|e| anyhow::anyhow!("hmrc: {e}"))?;
     let code = res.status();
     let reference = res.headers().get("X-CorrelationId").and_then(|v| v.to_str().ok()).map(str::to_string);
     if !code.is_success() {
@@ -271,9 +271,10 @@ pub async fn send(ctx: &Ctx, st: &AppState, id: Uuid, client: &Value, ip: &str) 
     }
     let reference = reference.unwrap_or_else(|| "accepted".into());
     sqlx::query("update income_tax_updates set status = 'sent', sent_at = now(), filing_reference = $2, version = version + 1 where id = $1").bind(id).bind(&reference).execute(&mut *tx).await?;
-    let after = crud::read_row(&mut tx, r, id).await?;
+    let mut after = crud::read_row(&mut tx, r, id).await?;
     gl::audit(&mut tx, ctx, r.name, Some(id), "send to HMRC", None, Some(&json!({"reference": reference}))).await?;
     tx.commit().await?;
+    crud::redact(ctx, r, &mut after);
     Ok(Json(json!({"record": after, "redirect": null, "message": "HMRC accepted the update."})))
 }
 
@@ -285,7 +286,7 @@ pub async fn estimate(ctx: &Ctx, st: &AppState, id: Uuid, client: &Value, ip: &s
     let year: String = sqlx::query_scalar("select tax_year from income_tax_updates where id = $1").bind(id).fetch_one(&mut *tx).await?;
     tx.commit().await?;
     let token = access_token(ctx, st).await?;
-    let http = reqwest::Client::new();
+    let http = crate::net::http();
     let res = with_client(with_headers_for(http.post(format!("{}/individuals/calculations/{nino}/self-assessment/{year}/trigger/in-year", base(st))), &token, ctx, CALC_ACCEPT), client, ip).send().await.map_err(|e| anyhow::anyhow!("hmrc: {e}"))?;
     let code = res.status();
     let answer: Value = res.json().await.unwrap_or(Value::Null);
@@ -355,7 +356,7 @@ pub async fn settings(ctx: Ctx, State(st): State<AppState>, Json(b): Json<Settin
     }
     let business = b.business_id.map(|s| s.trim().to_uppercase()).filter(|s| !s.is_empty());
     if let Some(id) = &business {
-        let ok = id.len() == 15 && id.starts_with('X') && &id[2..4] == "IS" && id[4..].chars().all(|c| c.is_ascii_digit()) && id.as_bytes()[1].is_ascii_alphanumeric();
+        let ok = id.is_ascii() && id.len() == 15 && id.starts_with('X') && &id[2..4] == "IS" && id[4..].chars().all(|c| c.is_ascii_digit()) && id.as_bytes()[1].is_ascii_alphanumeric();
         if !ok {
             return rule("HMRC's business IDs look like XAIS12345678901. Use Find my business to fill it in.");
         }
@@ -379,7 +380,7 @@ pub async fn businesses(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Val
     ctx.need("gl.read")?;
     let nino = nino_only(&ctx, &st).await?;
     let token = access_token(&ctx, &st).await?;
-    let res = with_client(with_headers_for(reqwest::Client::new().get(format!("{}/individuals/business/details/{nino}/list", base(&st))), &token, &ctx, DETAILS_ACCEPT), &Value::Null, "direct").send().await.map_err(|e| anyhow::anyhow!("hmrc: {e}"))?;
+    let res = with_client(with_headers_for(crate::net::http().get(format!("{}/individuals/business/details/{nino}/list", base(&st))), &token, &ctx, DETAILS_ACCEPT), &Value::Null, "direct").send().await.map_err(|e| anyhow::anyhow!("hmrc: {e}"))?;
     let code = res.status();
     let v: Value = res.json().await.unwrap_or(Value::Null);
     if !code.is_success() {
@@ -405,7 +406,7 @@ pub async fn obligations(ctx: Ctx, State(st): State<AppState>, Query(q): Query<H
         query.push(("fromDate", f.clone()));
         query.push(("toDate", t.clone()));
     }
-    let res = with_client(with_headers_for(reqwest::Client::new().get(format!("{}/obligations/details/{nino}/income-and-expenditure", base(&st))).query(&query), &token, &ctx, OBLIGATIONS_ACCEPT), &Value::Null, "direct").send().await.map_err(|e| anyhow::anyhow!("hmrc: {e}"))?;
+    let res = with_client(with_headers_for(crate::net::http().get(format!("{}/obligations/details/{nino}/income-and-expenditure", base(&st))).query(&query), &token, &ctx, OBLIGATIONS_ACCEPT), &Value::Null, "direct").send().await.map_err(|e| anyhow::anyhow!("hmrc: {e}"))?;
     let code = res.status();
     let v: Value = res.json().await.unwrap_or(Value::Null);
     if !code.is_success() {

@@ -24,6 +24,9 @@ pub async fn migrate(admin_url: &str, app_url: &str) -> anyhow::Result<()> {
     if admin_role == role {
         bail!("DATABASE_URL must use a separate, unprivileged role from DATABASE_ADMIN_URL");
     }
+    // In one step: the app is never seen with a right it is about to lose, and two servers starting together take turns.
+    let mut tx = admin.begin().await?;
+    sqlx::query("select pg_advisory_xact_lock(hashtext('keelson:grants'))").execute(&mut *tx).await?;
     for stmt in [
         format!("grant usage on schema public to {role}"),
         format!("grant select, insert, update, delete on all tables in schema public to {role}"),
@@ -34,8 +37,9 @@ pub async fn migrate(admin_url: &str, app_url: &str) -> anyhow::Result<()> {
         format!("grant execute on all functions in schema public to {role}"),
         format!("grant usage on all sequences in schema public to {role}"),
     ] {
-        sqlx::query(AssertSqlSafe(stmt.clone())).execute(&admin).await?;
+        sqlx::query(AssertSqlSafe(stmt.clone())).execute(&mut *tx).await?;
     }
+    tx.commit().await?;
     admin.close().await;
     Ok(())
 }

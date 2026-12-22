@@ -108,7 +108,7 @@ pub async fn release_count(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<
         let (item, expected, counted): (Uuid, Decimal, Decimal) = (l.get("item_id"), l.get("expected"), l.get("counted"));
         let delta = counted - expected;
         let inv = orders::item_gl(c, item, "inventory_account_id", "inventory").await?;
-        let loc = stock::Loc { bin: l.get("bin"), lots: l.get("lot"), expires: l.get("expires_on") };
+        let loc = stock::Loc { bin: l.get("bin"), lots: l.get("lot"), expires: l.get("expires_on"), kit: None };
         let mut value = Decimal::ZERO;
         if delta > Decimal::ZERO {
             let cost = l.get::<Option<Decimal>, _>("avg_cost").unwrap_or(l.get("last_cost"));
@@ -215,7 +215,15 @@ pub async fn scan_count(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uui
     }
     let counted: Decimal = match matches.first() {
         Some(line) => sqlx::query_scalar("update stock_count_lines set counted = coalesce(counted, 0) + $2 where id = $1 returning counted").bind(line).bind(qty).fetch_one(&mut *tx).await?,
-        None => sqlx::query_scalar("insert into stock_count_lines (count_id, line_no, item_id, bin, lot, counted) values ($1, (select coalesce(max(line_no), 0) + 1 from stock_count_lines where count_id = $1), $2, $3, $4, $5) returning counted")
+        // An item nobody listed is still measured against what the books hold for it, as those chosen beforehand are.
+        None => sqlx::query_scalar(
+            "insert into stock_count_lines (count_id, line_no, item_id, bin, lot, counted, expected)
+             select $1, (select coalesce(max(line_no), 0) + 1 from stock_count_lines where count_id = $1), $2, $3, $4, $5,
+               case when $3::text is not null or $4::text is not null
+                 then coalesce((select sum(s.qty) from stock_locations s where s.item_id = $2 and s.warehouse_id = k.warehouse_id and s.bin = coalesce($3, '') and s.lot = coalesce($4, '')), 0)
+                 else coalesce((select b.qty from stock_balances b where b.item_id = $2 and b.warehouse_id = k.warehouse_id), 0) end
+             from stock_counts k where k.id = $1 returning counted",
+        )
             .bind(id)
             .bind(item_id)
             .bind(&bin)
@@ -274,7 +282,9 @@ pub async fn order_requisition(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Res
     let res = crud::res("purchase_orders")?;
     let count = by_vendor.len();
     for (vendor, group) in by_vendor {
-        let body = json!({"party_id": vendor, "reference": number, "lines": group.iter().map(|l| json!({"item_id": l.get::<Uuid, _>("item_id"), "description": l.get::<Option<String>, _>("description"), "qty": l.get::<Decimal, _>("qty").to_string(), "unit_price": l.get::<Option<Decimal>, _>("unit_price").map(|p| p.to_string())})).collect::<Vec<_>>()});
+        // A requisition is in the company's own currency, whoever it ends up being bought from.
+        let rate = party_rate(c, ctx, vendor).await?;
+        let body = json!({"party_id": vendor, "reference": number, "lines": group.iter().map(|l| json!({"item_id": l.get::<Uuid, _>("item_id"), "description": l.get::<Option<String>, _>("description"), "qty": l.get::<Decimal, _>("qty").to_string(), "unit_price": l.get::<Option<Decimal>, _>("unit_price").map(|p| gl::from_base(p, rate).to_string())})).collect::<Vec<_>>()});
         let Value::Object(body) = body else { unreachable!("built above") };
         let order = crud::create_record(c, ctx, res, body).await?;
         for l in group {
@@ -321,6 +331,12 @@ pub async fn call_off(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<(&'st
 
 // ---------- projects
 
+/// Today's rate for the currency a customer or vendor deals in.
+pub(crate) async fn party_rate(c: &mut PgConnection, ctx: &Ctx, party: Uuid) -> Result<Decimal> {
+    let currency: Option<String> = sqlx::query_scalar("select currency from business_accounts where id = $1").bind(party).fetch_one(&mut *c).await?;
+    gl::resolve_rate(c, ctx, currency.as_deref().unwrap_or(&ctx.base_currency), chrono::Local::now().date_naive(), None).await
+}
+
 pub async fn bill_milestone(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<Uuid> {
     let m = sqlx::query("select m.name, m.status, m.amount, m.project_id, p.customer_id, p.code from project_milestones m join projects p on p.id = m.project_id where m.id = $1 for update of m").bind(id).fetch_one(&mut *c).await?;
     if m.get::<String, _>("status") != "planned" {
@@ -331,9 +347,11 @@ pub async fn bill_milestone(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result
     let project: Uuid = m.get("project_id");
     let acct = gl::default_account(c, "service_revenue").await?;
     let tax: Option<Uuid> = sqlx::query_scalar("select tax_code_id from business_accounts where id = $1").bind(customer).fetch_one(&mut *c).await?;
+    // Agreed in the company's own currency, as the project's budget is.
+    let amount = gl::from_base(m.get("amount"), party_rate(c, ctx, customer).await?);
     let code: String = m.get("code");
     let name: String = m.get("name");
-    let body = json!({"party_id": customer, "reference": code, "lines": [{"description": format!("{code}: {name}"), "qty": "1", "unit_price": m.get::<Decimal, _>("amount").to_string(), "account_id": acct, "project_id": project, "tax_code_id": tax}]});
+    let body = json!({"party_id": customer, "reference": code, "lines": [{"description": format!("{code}: {name}"), "qty": "1", "unit_price": amount.to_string(), "account_id": acct, "project_id": project, "tax_code_id": tax}]});
     let Value::Object(body) = body else { unreachable!("built above") };
     let inv = crud::create_record(c, ctx, meta::find("ar_invoices").expect("defined"), body).await?;
     sqlx::query("update project_milestones set status = 'billed', invoice_id = $2, version = version + 1 where id = $1").bind(id).bind(inv).execute(&mut *c).await?;
@@ -400,7 +418,7 @@ pub async fn ship_transfer(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<
             return rule("Only stock items can be transferred.");
         }
         let item: Uuid = l.get("item_id");
-        let loc = stock::Loc { bin: l.get("bin"), lots: l.get("lots"), expires: None };
+        let loc = stock::Loc { bin: l.get("bin"), lots: l.get("lots"), expires: None, kit: None };
         let out = stock::issue(c, ctx, item, wh, date, l.get("qty"), "transfer_orders", Some(id), &loc).await?;
         let allocs: Vec<Value> = out.allocs.iter().map(|a| json!({"bin": a.bin, "lot": a.lot, "qty": a.qty.to_string(), "expires": a.expires})).collect();
         sqlx::query("update transfer_order_lines set value = $2, allocs = $3 where id = $1").bind(l.get::<Uuid, _>("id")).bind(out.value).bind(json!(allocs)).execute(&mut *c).await?;

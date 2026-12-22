@@ -29,7 +29,8 @@ struct Row {
 
 fn figure(w: &str) -> Option<(Decimal, bool)> {
     let c = FIGURE.captures(w)?;
-    let v = Decimal::from_str(&c[1].replace(',', "")).ok()?;
+    // Past this it is a barcode or a reference, not a figure, and two of them multiplied would not fit in a number.
+    let v = Decimal::from_str(&c[1].replace(',', "")).ok().filter(|v| *v < crate::reader::TOO_BIG)?;
     let minus = w.contains('-') || (w.starts_with('(') && w.ends_with(')'));
     Some((if minus { -v } else { v }, c[1].rsplit_once('.').is_some_and(|(_, d)| d.len() == 2)))
 }

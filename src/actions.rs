@@ -59,6 +59,10 @@ pub async fn duplicate(c: &mut PgConnection, ctx: &Ctx, r: &Res, id: Uuid) -> Re
             body.insert(f.name.to_string(), v.clone());
         }
     }
+    // The copy has its own date, so it takes the exchange rate for that day rather than the original's.
+    if row.get("currency").is_some() && r.name != "exchange_rates" {
+        body.remove("rate");
+    }
     if let (Some(l), Some(Value::Array(lines))) = (&r.lines, row.get("lines")) {
         let copied = lines
             .iter()
@@ -157,8 +161,9 @@ pub async fn run(ctx: Ctx, State(st): State<AppState>, Path((name, id, action)):
         ctx.need("payroll.post")?;
         crate::rti::poll_one(&st, ctx.tenant_id, id).await.map_err(|e| AppError::Rule(e.to_string()))?;
         let mut tx = ctx.begin(&st).await?;
-        let row = crud::read_row(&mut tx, r, id).await?;
+        let mut row = crud::read_row(&mut tx, r, id).await?;
         tx.commit().await?;
+        crud::redact(&ctx, r, &mut row);
         return Ok(Json(json!({"record": row})));
     }
     if action == "send_email" {
@@ -180,11 +185,12 @@ pub async fn run(ctx: Ctx, State(st): State<AppState>, Path((name, id, action)):
         return Ok(Json(json!({"message": "Secret saved."})));
     }
     let mut tx = ctx.begin(&st).await?;
-    let before = crud::read_row(&mut tx, r, id).await?;
+    let mut before = crud::read_row(&mut tx, r, id).await?;
     // A rule may need someone else's approval first. The request is kept, and the action does not run.
     if let Some(message) = crate::processes::gate(&mut tx, &ctx, r, id, &action, &before).await? {
         gl::audit(&mut tx, &ctx, r.name, Some(id), "request approval", None, None).await?;
         tx.commit().await?;
+        crud::redact(&ctx, r, &mut before);
         return Ok(Json(json!({"record": before, "redirect": null, "message": message})));
     }
     let staged = crate::workflow::with_stage(&mut tx, r.name, id, &before).await?;
@@ -193,13 +199,19 @@ pub async fn run(ctx: Ctx, State(st): State<AppState>, Path((name, id, action)):
     }
     // The row read above honours the resource's fixed filter, so a bill's id can't act through the invoice screen.
     let redirect = dispatch(&mut tx, &ctx, r, id, &action, &params).await?;
-    let after = crud::read_row(&mut tx, r, id).await?;
+    let mut after = crud::read_row(&mut tx, r, id).await?;
     gl::audit(&mut tx, &ctx, r.name, Some(id), &action, Some(&before), Some(&after)).await?;
     crate::webhooks::emit(&mut tx, r.name, &action, id, &after).await?;
     let mail = crate::automation::after(&mut tx, &ctx, r.name, &action, id, &after).await?;
     tx.commit().await?;
     // The action has happened. A mail server's trouble is logged, and does not undo it.
     crate::automation::send_all(&st, ctx.tenant_id, mail).await;
+    crud::redact(&ctx, r, &mut after);
+    if (r.name, action.as_str()) == ("pay_runs", "calculate")
+        && let Some(n) = after["to_check"].as_str().map(|t| t.lines().count())
+    {
+        return Ok(Json(json!({"record": after, "redirect": redirect, "message": format!("Calculated. There {} under To check.", if n == 1 { "is 1 thing to look at".to_string() } else { format!("are {n} things to look at") })})));
+    }
     Ok(Json(json!({"record": after, "redirect": redirect})))
 }
 
@@ -209,7 +221,7 @@ async fn email_invoice(ctx: &Ctx, st: &AppState, r: &Res, id: Uuid, p: &Value) -
         return rule("Email is not set up on this server.");
     }
     let mut tx = ctx.begin(st).await?;
-    let row = crud::read_row(&mut tx, r, id).await?;
+    let mut row = crud::read_row(&mut tx, r, id).await?;
     let party: Uuid = row["party_id"].as_str().and_then(|s| Uuid::parse_str(s).ok()).ok_or(AppError::NotFound)?;
     let (name, email): (String, Option<String>) = sqlx::query_as("select name, email from business_accounts where id = $1").bind(party).fetch_one(&mut *tx).await?;
     let company: String = sqlx::query_scalar("select name from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
@@ -231,6 +243,7 @@ async fn email_invoice(ctx: &Ctx, st: &AppState, r: &Res, id: Uuid, p: &Value) -
         tracing::error!("invoice email failed: {e:#}");
         return rule(crate::mailbox::refusal(&e));
     }
+    crud::redact(ctx, r, &mut row);
     Ok(Json(json!({"record": row, "redirect": null})))
 }
 
@@ -914,7 +927,7 @@ async fn release_stock_doc(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<
         };
         let qty = doc_qty * factor;
         let inv = orders::item_gl(c, item, "inventory_account_id", "inventory").await?;
-        let loc = stock::Loc { bin: l.get("bin"), lots: l.get("lots"), expires: l.get("expires_on") };
+        let loc = stock::Loc { bin: l.get("bin"), lots: l.get("lots"), expires: l.get("expires_on"), kit: None };
         match kind.as_str() {
             "receipt" => {
                 let cost: Option<Decimal> = l.get("unit_cost");
@@ -1003,11 +1016,14 @@ async fn bill_time(c: &mut PgConnection, ctx: &Ctx, project: Uuid) -> Result<Uui
         return rule(format!("{} has no hourly bill rate, so this time would bill at nothing. Set one under Employees, or mark the time as not billable.", t.get::<String, _>("name")));
     }
     let currency: Option<String> = sqlx::query_scalar("select currency from business_accounts where id = $1").bind(cust).fetch_one(&mut *c).await?;
+    let currency = currency.unwrap_or_else(|| ctx.base_currency.clone());
+    // Hourly rates are in the company's own currency.
+    let rate = gl::resolve_rate(c, ctx, &currency, chrono::Local::now().date_naive(), None).await?;
     let number = gl::next_number(c, "ar_invoice", "INV-").await?;
     let inv: Uuid = sqlx::query_scalar("insert into invoices (side, number, party_id, date, currency, reference) values ('ar',$1,$2,current_date,$3,$4) returning id")
         .bind(number)
         .bind(cust)
-        .bind(currency.unwrap_or_else(|| ctx.base_currency.clone()))
+        .bind(currency)
         .bind(p.get::<String, _>("code"))
         .fetch_one(&mut *c)
         .await?;
@@ -1020,7 +1036,7 @@ async fn bill_time(c: &mut PgConnection, ctx: &Ctx, project: Uuid) -> Result<Uui
             .bind(i as i32 + 1)
             .bind(format!("{date} {name}"))
             .bind(t.get::<Decimal, _>("hours"))
-            .bind(t.get::<Decimal, _>("bill_rate"))
+            .bind(gl::from_base(t.get("bill_rate"), rate))
             .bind(acct)
             .bind(project)
             .bind(t.get::<Option<Uuid>, _>("cost_code_id"))
@@ -1213,7 +1229,7 @@ pub async fn produce(c: &mut PgConnection, ctx: &Ctx, id: Uuid, good_param: Opti
         lines.push(Line::new(gl::default_account(c, "subcontract_accrual").await?, -subcontract).desc(format!("Subcontract {number}")));
     }
     let total = material + labor + overhead + subcontract;
-    let loc = stock::Loc { bin: m.get("output_bin"), lots: m.get("output_lot"), expires: None };
+    let loc = stock::Loc { bin: m.get("output_bin"), lots: m.get("output_lot"), expires: None, kit: None };
     let got = stock::receive(c, ctx, output, wh, date, good, total, "production_orders", Some(id), &loc).await?;
     let inv = orders::item_gl(c, output, "inventory_account_id", "inventory").await?;
     lines.push(Line::new(inv, got.stock_value).desc(number.clone()));
@@ -1290,13 +1306,24 @@ async fn finish_short(c: &mut PgConnection, ctx: &Ctx, id: Uuid, date: NaiveDate
     if !extra.is_zero() {
         let item: Uuid = m.get("item_id");
         let standard = m.get::<String, _>("cost_method") == "standard";
-        let onto = if standard {
-            gl::default_account(c, "ppv").await?
+        let what = format!("Work on {number} beyond what was charged");
+        let mut lines = if standard {
+            vec![Line::new(gl::default_account(c, "ppv").await?, extra).desc(what)]
         } else {
-            stock::adjust_value(c, item, m.get("warehouse_id"), date, extra, "production_orders", Some(id)).await?;
-            orders::item_gl(c, item, "inventory_account_id", "inventory").await?
+            // As with a landed cost, only the share still on the shelf goes onto stock. The rest has gone to cost of sales.
+            let wh: Uuid = m.get("warehouse_id");
+            let on_hand: Decimal = sqlx::query_scalar("select coalesce((select qty from stock_balances where item_id = $1 and warehouse_id = $2), 0)::numeric").bind(item).bind(wh).fetch_one(&mut *c).await?;
+            let in_stock = if on_hand >= made { extra } else { crate::calc::round_dp(extra * on_hand / made, ctx.base_dp) };
+            let mut lines = vec![];
+            if !in_stock.is_zero() {
+                stock::adjust_value(c, item, wh, date, in_stock, "production_orders", Some(id)).await?;
+                lines.push(Line::new(orders::item_gl(c, item, "inventory_account_id", "inventory").await?, in_stock).desc(what.clone()));
+            }
+            if in_stock != extra {
+                lines.push(Line::new(orders::item_gl(c, item, "cogs_account_id", "cogs").await?, extra - in_stock).desc(format!("{what}, on goods already gone")));
+            }
+            lines
         };
-        let mut lines = vec![Line::new(onto, extra).desc(format!("Work on {number} beyond what was charged"))];
         if !labor.is_zero() {
             lines.push(Line::new(gl::default_account(c, "labor_absorbed").await?, -labor).desc(format!("Labour {number}")));
         }
@@ -1980,7 +2007,7 @@ async fn release_customer_return(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> R
                 let part_qty = p.get::<Decimal, _>("qty") * doc_qty * line_factor;
                 let cost = p.get::<Option<Decimal>, _>("avg_cost").unwrap_or(p.get("last_cost"));
                 let value = crate::calc::round_dp(part_qty * cost, ctx.base_dp);
-                let got = stock::receive(c, ctx, part, wh, date, part_qty, value, "customer_returns", Some(id), &stock::Loc::default()).await?;
+                let got = stock::receive(c, ctx, part, wh, date, part_qty, value, "customer_returns", Some(id), &stock::Loc { kit: Some(item), ..Default::default() }).await?;
                 gl_lines.push(Line::new(orders::item_gl(c, part, "inventory_account_id", "inventory").await?, got.stock_value).desc(number.clone()));
                 total += got.stock_value;
             }
@@ -2010,7 +2037,7 @@ async fn release_customer_return(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> R
         };
         let cost = l.get::<Option<Decimal>, _>("unit_cost").map(|u| u / line_factor).or(sold_at).or(l.get::<Option<Decimal>, _>("avg_cost")).unwrap_or(l.get("last_cost"));
         let value = crate::calc::round_dp(qty * cost, ctx.base_dp);
-        let loc = stock::Loc { bin: l.get("bin"), lots: l.get("lots"), expires: None };
+        let loc = stock::Loc { bin: l.get("bin"), lots: l.get("lots"), expires: None, kit: None };
         let got = stock::receive(c, ctx, item, wh, date, qty, value, "customer_returns", Some(id), &loc).await?;
         sqlx::query("update customer_return_lines set value = $2 where id = $1").bind(l.get::<Uuid, _>("id")).bind(got.stock_value).execute(&mut *c).await?;
         gl_lines.push(Line::new(orders::item_gl(c, item, "inventory_account_id", "inventory").await?, got.stock_value).desc(number.clone()));
@@ -2047,13 +2074,13 @@ pub async fn void_customer_return(c: &mut PgConnection, ctx: &Ctx, id: Uuid, dat
                 let parts = sqlx::query("select component_id, qty from kit_components where kit_id = $1 order by line_no").bind(item).fetch_all(&mut *c).await?;
                 for p in &parts {
                     let part: Uuid = p.get("component_id");
-                    let out = stock::issue(c, ctx, part, wh, date, p.get::<Decimal, _>("qty") * qty, "customer_returns", Some(id), &stock::Loc::default()).await?;
+                    let out = stock::issue(c, ctx, part, wh, date, p.get::<Decimal, _>("qty") * qty, "customer_returns", Some(id), &stock::Loc { kit: Some(item), ..Default::default() }).await?;
                     gl_lines.push(Line::new(orders::item_gl(c, part, "inventory_account_id", "inventory").await?, -out.value).desc(number.clone()));
                     gl_lines.push(Line::new(cogs, out.value).desc(number.clone()));
                 }
             }
             "stock" => {
-                let loc = stock::Loc { bin: l.get("bin"), lots: l.get("lots"), expires: None };
+                let loc = stock::Loc { bin: l.get("bin"), lots: l.get("lots"), expires: None, kit: None };
                 let out = stock::issue(c, ctx, item, wh, date, qty, "customer_returns", Some(id), &loc).await?;
                 gl_lines.push(Line::new(orders::item_gl(c, item, "inventory_account_id", "inventory").await?, -out.value).desc(number.clone()));
                 gl_lines.push(Line::new(cogs, out.value).desc(number.clone()));
@@ -2108,7 +2135,7 @@ async fn release_vendor_return(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Res
     let mut gl_lines = vec![];
     for l in &lines {
         let (item, qty, price): (Uuid, Decimal, Decimal) = (l.get("item_id"), l.get("qty"), l.get("unit_price"));
-        let loc = stock::Loc { bin: l.get("bin"), lots: l.get("lots"), expires: None };
+        let loc = stock::Loc { bin: l.get("bin"), lots: l.get("lots"), expires: None, kit: None };
         let line_factor = return_factor(c, item, l.get("uom"), l.get("base_uom")).await?;
         let value = stock::issue(c, ctx, item, wh, date, qty * line_factor, "vendor_returns", Some(id), &loc).await?.value;
         sqlx::query("update vendor_return_lines set value = $2 where id = $1").bind(l.get::<Uuid, _>("id")).bind(value).execute(&mut *c).await?;
@@ -2171,7 +2198,7 @@ async fn complete_service(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<(
         }
         let Some(wh) = wh else { return rule("Choose the warehouse the parts come from.") };
         let item: Uuid = l.get("item_id");
-        let loc = stock::Loc { bin: l.get("bin"), lots: l.get("lots"), expires: None };
+        let loc = stock::Loc { bin: l.get("bin"), lots: l.get("lots"), expires: None, kit: None };
         let value = stock::issue(c, ctx, item, wh, date, l.get("qty"), "service_orders", Some(id), &loc).await?.value;
         gl_lines.push(Line::new(orders::item_gl(c, item, "cogs_account_id", "cogs").await?, value).desc(format!("Parts {number}")));
         gl_lines.push(Line::new(orders::item_gl(c, item, "inventory_account_id", "inventory").await?, -value).desc(format!("Parts {number}")));
@@ -2203,7 +2230,7 @@ async fn invoice_service(c: &mut PgConnection, id: Uuid) -> Result<Uuid> {
     let revenue = gl::default_account(c, "service_revenue").await?;
     sqlx::query(
         "insert into invoice_lines (invoice_id, line_no, item_id, description, qty, unit_price, tax_code_id, account_id)
-         select $1, l.line_no, l.item_id, coalesce(l.description, i.name), l.qty, coalesce(l.unit_price, i.sale_price), coalesce(l.tax_code_id, i.tax_code_id), coalesce(i.revenue_account_id, $3)
+         select $1, l.line_no, l.item_id, coalesce(l.description, i.name), l.qty, l.unit_price, coalesce(l.tax_code_id, i.tax_code_id), coalesce(i.revenue_account_id, $3)
          from service_order_lines l join items i on i.id = l.item_id where l.order_id = $2",
     )
     .bind(inv)

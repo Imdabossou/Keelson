@@ -2,6 +2,7 @@
 //! Filing with a tax authority is separate and not done here.
 use crate::calc::{Band, StatRate, TaxCode, cumulative_tax, is_scottish_code, loan_repayment, noncumulative_tax, parse_tax_code, period_contribution, round_dp, statutory_in_period};
 use crate::ctx::Ctx;
+use crate::documents::fmt_date;
 use crate::error::{AppError, Result, rule};
 use crate::gl::{self, Journal, Line};
 use chrono::{Datelike, NaiveDate};
@@ -102,6 +103,28 @@ async fn load_rates(c: &mut PgConnection) -> Result<Vec<Rate>> {
     Ok(out)
 }
 
+/// Whether someone's salary for the period needs a second look, in words. A salary is a whole period's pay whatever the
+/// dates, since what a part of one comes to depends on their contract: so it is pointed out, never quietly changed.
+async fn salary_to_check(c: &mut PgConnection, name: &str, start: Option<NaiveDate>, leave: Option<NaiveDate>, from: NaiveDate, to: NaiveDate) -> Result<Vec<String>> {
+    let day = chrono::Duration::days(1);
+    let mut out = vec![];
+    if let Some(d) = leave.filter(|d| *d < to) {
+        if d < from {
+            out.push(format!("{name} left on {}, before this period, and is still being paid a salary. If they have had their last pay, take them off payroll and calculate again.", fmt_date(d)));
+        } else if crate::people::working_days_between(c, d + day, to).await? > Decimal::ZERO {
+            out.push(format!("{name} leaves on {}, part way through this period, and has a full period's salary. Take off what they won't work, or add holiday they are owed, under Bonus or adjustment.", fmt_date(d)));
+        }
+    }
+    if let Some(d) = start.filter(|d| *d > from) {
+        if d > to {
+            out.push(format!("{name} doesn't start until {}, after this period, and is being paid a salary. Take them off payroll until then and calculate again.", fmt_date(d)));
+        } else if crate::people::working_days_between(c, from, d - day).await? > Decimal::ZERO {
+            out.push(format!("{name} started on {}, part way through this period, and has a full period's salary. Take off what they didn't work under Bonus or adjustment.", fmt_date(d)));
+        }
+    }
+    Ok(out)
+}
+
 /// Works out every employee's pay for the run. Safe to repeat until released: entered hours and bonuses stay.
 pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
     let h = sqlx::query("select status, tax_year_start, period_no, periods_per_year, pay_date, period_start, period_end, pay_group_id from pay_runs where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
@@ -109,8 +132,15 @@ pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> 
         return rule("Only a draft pay run can be recalculated.");
     }
     let (year, period, periods): (NaiveDate, i32, i32) = (h.get("tax_year_start"), h.get("period_no"), h.get("periods_per_year"));
-    if period > periods {
-        return rule(format!("Period {period} does not exist in a year of {periods} pay periods."));
+    // Fifty-two weeks are a day or two short of a year, so a payday on its last days is one more than usual.
+    let extra = crate::rti::is_extra_period(period, periods);
+    let pay_date: NaiveDate = h.get("pay_date");
+    if period > periods && !(extra && (pay_date - year).num_days() >= 364 && year.checked_add_months(chrono::Months::new(12)).is_some_and(|next| pay_date < next)) {
+        return rule(if extra {
+            format!("Period {period} is only for a payday on the last day of the tax year, or the last two after a 29 February. Check the period number and the pay date.")
+        } else {
+            format!("Period {period} does not exist in a year of {periods} pay periods.")
+        });
     }
     let (from, to) = period_dates(h.get("pay_date"), periods, h.get("period_start"), h.get("period_end"));
     let mut rates = load_rates(c).await?;
@@ -131,6 +161,18 @@ pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> 
         }
     }
     sqlx::query("delete from pay_run_lines where run_id = $1 and employee_id in (select id from employees where pay_group_id is distinct from $2)").bind(id).bind(group).execute(&mut *c).await?;
+    // Someone taken off payroll since this was last worked out isn't paid by it any more, and the run says so.
+    let gone: Vec<String> = sqlx::query_scalar("delete from pay_run_lines l using employees e where l.run_id = $1 and e.id = l.employee_id and not (e.payroll_active and e.active) returning e.name").bind(id).fetch_all(&mut *c).await?;
+    let mut to_check: Vec<String> = gone.iter().map(|name| format!("{name} is no longer on payroll, so they have been taken out of this run.")).collect();
+    // Tax so far is worked out by the period number, so a wrong one takes the wrong tax from everybody.
+    if (year.month(), year.day()) == (4, 6) {
+        let right = crate::rti::period_of(pay_date, periods);
+        if crate::rti::tax_year_start(pay_date) != year {
+            to_check.push(format!("The pay date of {} is not in the tax year starting {}, so everyone's tax may be wrong.", fmt_date(pay_date), fmt_date(year)));
+        } else if right != period {
+            to_check.push(format!("The pay date of {} falls in period {right}, and this run says period {period}, so everyone's tax may be wrong.", fmt_date(pay_date)));
+        }
+    }
     sqlx::query(
         "insert into pay_run_lines (run_id, employee_id) select $1, e.id from employees e where e.payroll_active and e.active and e.pay_group_id is not distinct from $2
          on conflict (tenant_id, run_id, employee_id) do nothing",
@@ -140,7 +182,7 @@ pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> 
     .execute(&mut *c)
     .await?;
     let lines = sqlx::query(
-        "select l.id, l.employee_id, l.hours, l.overtime_hours, l.extra_pay, e.hours_per_week, e.overtime_after, e.date_of_birth, e.timesheets_from, e.overtime_multiplier, e.hours_per_day, e.holiday_basis, e.name, e.pay_basis, e.annual_salary, e.hourly_wage, e.tax_code, e.ni_category, e.director, e.director_from, e.pension_refund_due, e.pension_enrolled_on, e.pension_method, e.student_loan_plan, e.postgraduate_loan, e.pension_member
+        "select l.id, l.employee_id, l.hours, l.overtime_hours, l.extra_pay, e.hours_per_week, e.overtime_after, e.date_of_birth, e.start_date, e.leave_date, e.timesheets_from, e.overtime_multiplier, e.hours_per_day, e.holiday_basis, e.name, e.pay_basis, e.annual_salary, e.hourly_wage, e.tax_code, e.ni_category, e.director, e.director_from, e.pension_refund_due, e.pension_enrolled_on, e.pension_method, e.student_loan_plan, e.postgraduate_loan, e.pension_member
          from pay_run_lines l join employees e on e.id = l.employee_id where l.run_id = $1 order by e.code",
     )
     .bind(id)
@@ -189,6 +231,23 @@ pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> 
         }
         let worked = l.get::<Option<Decimal>, _>("hours").unwrap_or_default() + sheet_hours;
         let basic = round_dp(if hourly { worked * wage } else { l.get::<Decimal, _>("annual_salary") / Decimal::from(periods) }, dp);
+        if !hourly && !basic.is_zero() {
+            to_check.extend(salary_to_check(c, &name, l.get("start_date"), l.get("leave_date"), from, to).await?);
+            let already: Option<String> = sqlx::query_scalar(
+                "select r.number from pay_run_lines l join pay_runs r on r.id = l.run_id where l.employee_id = $1 and r.id <> $2 and r.status <> 'draft'
+                 and r.tax_year_start = $3 and r.period_no = $4 and r.periods_per_year = $5 and l.basic_pay > 0 order by r.number limit 1",
+            )
+            .bind(employee)
+            .bind(id)
+            .bind(year)
+            .bind(period)
+            .bind(periods)
+            .fetch_optional(&mut *c)
+            .await?;
+            if let Some(other) = already {
+                to_check.push(format!("{name} has already had their salary for period {period}, in {other}."));
+            }
+        }
         let overtime_hours = l.get::<Decimal, _>("overtime_hours") + sheet_overtime;
         if !overtime_hours.is_zero() && wage.is_zero() {
             return rule(format!("{name}: set an hourly wage so overtime can be worked out."));
@@ -234,7 +293,24 @@ pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> 
         if gross < Decimal::ZERO {
             return rule(format!("{name}: adjustments take this period's pay below zero."));
         }
-        let tax_code: Option<String> = l.get("tax_code");
+        // Once HMRC has been told someone has left, they have been given a P45 and their allowance has gone with it.
+        // Someone who has since put off leaving hasn't left.
+        let told: Option<NaiveDate> = sqlx::query_scalar(
+            "select x.left_on from pay_run_lines x join pay_runs r on r.id = x.run_id join employees e on e.id = x.employee_id
+             where x.employee_id = $1 and r.id <> $2 and r.status <> 'draft' and r.pay_date <= $3 and x.left_on is not null and (e.leave_date <= x.left_on or e.leave_date <= $3) and (e.start_date is null or e.start_date <= x.left_on)
+             order by r.pay_date desc, x.left_on desc limit 1",
+        )
+        .bind(employee)
+        .bind(id)
+        .bind(pay_date)
+        .fetch_optional(&mut *c)
+        .await?;
+        let mut tax_code: Option<String> = l.get("tax_code");
+        if let Some(d) = told {
+            tax_code = Some(crate::rti::code_after_leaving(tax_code.as_deref()));
+            to_check.push(format!("{name} was reported to HMRC as leaving on {}, so this is taxed as a payment after leaving: code 0T, on this payment by itself.", fmt_date(d)));
+        }
+        sqlx::query("update pay_run_lines set left_on = $2, after_leaving = $3 where id = $1").bind(line).bind(told).bind(told.is_some()).execute(&mut *c).await?;
         let (mut ded, mut er) = (Decimal::ZERO, Decimal::ZERO);
         // Pay and tax so far this tax year, from runs already released.
         let ytd = sqlx::query(
@@ -301,11 +377,12 @@ pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> 
                 match code {
                     Some(TaxCode::NoTax) => Decimal::ZERO,
                     Some(TaxCode::Flat(p)) => round_dp(taxable * p / Decimal::ONE_HUNDRED, dp),
-                    Some(TaxCode::Allowance { annual, cumulative: false }) => noncumulative_tax(taxable, annual, &rate.bands, periods, dp),
-                    Some(TaxCode::Allowance { annual, cumulative: true }) => cumulative_tax(gross_ytd, paid, annual, &rate.bands, period, periods, dp),
+                    Some(TaxCode::Allowance { annual, cumulative: true }) if !extra => cumulative_tax(gross_ytd, paid, annual, &rate.bands, period, periods, dp),
+                    Some(TaxCode::Allowance { annual, .. }) => noncumulative_tax(taxable, annual, &rate.bands, periods, dp),
                     // HMRC's regulatory limit: a K code cannot take more than half of pay, on either basis.
-                    Some(TaxCode::Addition { annual, cumulative: false }) => noncumulative_tax(taxable, -annual, &rate.bands, periods, dp).min(round_dp(taxable / Decimal::from(2), dp)),
-                    Some(TaxCode::Addition { annual, cumulative: true }) => cumulative_tax(gross_ytd, paid, -annual, &rate.bands, period, periods, dp).min(round_dp(taxable / Decimal::from(2), dp)),
+                    Some(TaxCode::Addition { annual, cumulative: true }) if !extra => cumulative_tax(gross_ytd, paid, -annual, &rate.bands, period, periods, dp).min(round_dp(taxable / Decimal::from(2), dp)),
+                    Some(TaxCode::Addition { annual, .. }) => noncumulative_tax(taxable, -annual, &rate.bands, periods, dp).min(round_dp(taxable / Decimal::from(2), dp)),
+                    None if extra => noncumulative_tax(taxable, rate.allowance, &rate.bands, periods, dp),
                     None => cumulative_tax(gross_ytd, paid, rate.allowance, &rate.bands, period, periods, dp),
                 }
             } else if director && rate.ni_letters.is_some() {
@@ -397,12 +474,13 @@ pub async fn calculate(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> 
         t_er += er;
         t_net += net;
     }
-    sqlx::query("update pay_runs set gross = $2, deductions = $3, employer_cost = $4, net = $5, version = version + 1 where id = $1")
+    sqlx::query("update pay_runs set gross = $2, deductions = $3, employer_cost = $4, net = $5, to_check = $6, version = version + 1 where id = $1")
         .bind(id)
         .bind(t_gross)
         .bind(t_ded)
         .bind(t_er)
         .bind(t_net)
+        .bind(Some(to_check.join("\n")).filter(|t| !t.is_empty()))
         .execute(&mut *c)
         .await?;
     Ok(())
@@ -464,8 +542,16 @@ async fn clear_project_time(c: &mut PgConnection, run: Uuid, to: NaiveDate) -> R
 
 /// Posts the run: wages and employer costs as expense; net pay and each tax as owed.
 pub async fn release(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
+    let to_check = async |c: &mut PgConnection| sqlx::query_scalar::<_, Option<String>>("select to_check from pay_runs where id = $1").bind(id).fetch_one(c).await;
+    let seen = to_check(c).await?.unwrap_or_default();
     calculate(c, ctx, id).await?;
-    let h = sqlx::query("select number, pay_date, gross, net, periods_per_year, period_start, period_end from pay_runs where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
+    // Nothing worth a second look is first said once it is too late to change.
+    let now = to_check(c).await?.unwrap_or_default();
+    let new: Vec<&str> = now.lines().filter(|n| !seen.lines().any(|s| s == *n)).collect();
+    if !new.is_empty() {
+        return rule(format!("{} Press Calculate, check the run, then release it.", new.join(" ")));
+    }
+    let h = sqlx::query("select number, pay_date, gross, net, tax_year_start, period_no, periods_per_year, period_start, period_end from pay_runs where id = $1 for update").bind(id).fetch_one(&mut *c).await?;
     let (number, date): (String, NaiveDate) = (h.get("number"), h.get("pay_date"));
     // What this run paid can't be paid again by the next one.
     let (_, to) = period_dates(date, h.get("periods_per_year"), h.get("period_start"), h.get("period_end"));
@@ -485,6 +571,16 @@ pub async fn release(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Result<()> {
     .bind(to)
     .execute(&mut *c)
     .await?;
+    // The leaving dates that go to HMRC with this run, so that anything paid later is known to come after them.
+    let (year, period, periods): (NaiveDate, i32, i32) = (h.get("tax_year_start"), h.get("period_no"), h.get("periods_per_year"));
+    let leavers = sqlx::query("select l.id, e.leave_date, e.payroll_active and e.active as more_to_come from pay_run_lines l join employees e on e.id = l.employee_id where l.run_id = $1 and e.leave_date is not null and not l.after_leaving")
+        .bind(id)
+        .fetch_all(&mut *c)
+        .await?;
+    for l in &leavers {
+        let left = crate::rti::leaving_with(l.get("leave_date"), l.get("more_to_come"), year, period, periods, date);
+        sqlx::query("update pay_run_lines set left_on = $2 where id = $1").bind(l.get::<Uuid, _>("id")).bind(left).execute(&mut *c).await?;
+    }
     let wages = gl::default_account(c, "wages").await?;
     let net_pay = gl::default_account(c, "net_pay").await?;
     // Time on projects has already cost the job and been set down as wages owed. This run is what pays for it, so

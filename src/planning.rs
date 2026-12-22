@@ -189,7 +189,7 @@ pub async fn plan(c: &mut PgConnection, from: NaiveDate, months: u32) -> Result<
         .bind(item)
         .fetch_optional(&mut *c)
         .await?;
-        let Some(it) = it.filter(|i| i.get::<String, _>("type") == "stock" || lvl == 0) else { continue };
+        let Some(it) = it.filter(|i| i.get::<String, _>("type") == "stock" || forecast_items.contains(&item)) else { continue };
         let per_month = |rows: Vec<sqlx::postgres::PgRow>| -> HashMap<NaiveDate, Decimal> { rows.iter().map(|r| (r.get::<NaiveDate, _>("m"), r.get::<Decimal, _>("q"))).collect() };
         let forecast = per_month(sqlx::query("select month as m, qty as q from demand_forecasts where item_id = $1").bind(item).fetch_all(&mut *c).await?);
         let orders = per_month(sqlx::query("select greatest(date_trunc('month', coalesce(l.due_date, o.due_date, o.date))::date, $2::date) as m, sum((l.qty - l.shipped_qty) * l.uom_factor)::numeric as q from sales_order_lines l join sales_orders o on o.id = l.order_id where l.item_id = $1 and o.status = 'open' and not l.drop_ship and l.qty > l.shipped_qty group by 1").bind(item).bind(start).fetch_all(&mut *c).await?);
@@ -203,7 +203,7 @@ pub async fn plan(c: &mut PgConnection, from: NaiveDate, months: u32) -> Result<
         .fetch_all(&mut *c)
         .await?);
         // Something only ever a part, with nothing asking for it in these months, has nothing to show.
-        let wanted = lvl == 0 || (0..months).filter_map(|n| start.checked_add_months(Months::new(n))).any(|m| !dependent.get(&(item, m)).copied().unwrap_or_default().is_zero());
+        let wanted = forecast_items.contains(&item) || (0..months).filter_map(|n| start.checked_add_months(Months::new(n))).any(|m| !dependent.get(&(item, m)).copied().unwrap_or_default().is_zero());
         if !wanted {
             continue;
         }

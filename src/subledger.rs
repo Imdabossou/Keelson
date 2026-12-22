@@ -49,7 +49,7 @@ pub async fn release_invoice(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Resul
     let doc = sqlx::query("select side, doc_type, party_id from invoices where id = $1").bind(id).fetch_one(&mut *c).await?;
     // A balance brought across was already sent by the old system.
     let brought: bool = sqlx::query_scalar("select opening from invoices where id = $1").bind(id).fetch_one(&mut *c).await?;
-    if doc.get::<String, _>("side") == "ar" && doc.get::<String, _>("doc_type") == "invoice" && !brought {
+    if doc.get::<String, _>("side") == "ar" && !brought {
         crate::edi::auto_send(c, "invoice", id, doc.get("party_id")).await?;
     }
     // A share held back until the work is signed off. It leaves the amount due and sits on its own account until released.
@@ -338,6 +338,9 @@ pub async fn void_invoice(c: &mut PgConnection, ctx: &Ctx, id: Uuid, date: Naive
     if h.status != "released" {
         return rule("Only a released document can be voided.");
     }
+    if date < h.date {
+        return rule(format!("It is dated {}, so it can't be voided before then.", h.date));
+    }
     if h.open_balance != h.total {
         return rule("Payments, credits or write-offs are settled against this document. Use Undo settlements first.");
     }
@@ -351,9 +354,10 @@ pub async fn void_invoice(c: &mut PgConnection, ctx: &Ctx, id: Uuid, date: Naive
         gl::reverse(c, ctx, j, date).await?;
     }
     clear_revaluation(c, ctx, &h.side, h.doc_type == "credit", h.party_id, h.open_base, id, true, date).await?;
+    undo_cash_vat(c, ctx, id, &h.number, date).await?;
     sqlx::query(
-        "insert into invoice_tax_lines (invoice_id, side, date, tax_code_id, component, net_base, tax_base, reverse_charge, held, account_id)
-         select invoice_id, side, $2, tax_code_id, component, -net_base, -tax_base, reverse_charge, held, account_id from invoice_tax_lines where invoice_id = $1",
+        "insert into invoice_tax_lines (invoice_id, side, date, tax_code_id, component, net_base, tax_base, reverse_charge, held, account_id, source_line, kind)
+         select invoice_id, side, $2, tax_code_id, component, -net_base, -tax_base, reverse_charge, held, account_id, source_line, kind from invoice_tax_lines where invoice_id = $1",
     )
     .bind(id)
     .bind(date)
@@ -367,9 +371,7 @@ pub async fn void_invoice(c: &mut PgConnection, ctx: &Ctx, id: Uuid, date: Naive
     .bind(id)
     .execute(&mut *c)
     .await?;
-    sqlx::query("update time_entries set status = 'released', invoice_id = null where invoice_id = $1").bind(id).execute(&mut *c).await?;
-    // A return this credited is released again, to be credited afresh or voided.
-    sqlx::query("update customer_returns set status = 'released', credit_id = null, version = version + 1 where credit_id = $1 and status = 'credited'").bind(id).execute(&mut *c).await?;
+    free_sources(c, id).await?;
     sqlx::query("update project_milestones set invoice_id = null where invoice_id = $1").bind(id).execute(&mut *c).await?;
     sqlx::query("update production_operations set subcontract_bill_id = null where subcontract_bill_id = $1").bind(id).execute(&mut *c).await?;
     // Its order may have closed itself on this document. What it covered needs billing again, so reopen it.
@@ -377,6 +379,37 @@ pub async fn void_invoice(c: &mut PgConnection, ctx: &Ctx, id: Uuid, date: Naive
     let table = if h.side == "ar" { "sales_orders" } else { "purchase_orders" };
     sqlx::query(AssertSqlSafe(format!("update {table} set status = 'open', version = version + 1 where id = $1 and status = 'closed'"))).bind(order).execute(&mut *c).await?;
     sqlx::query("update invoices set status = 'void', open_balance = 0, open_base = 0, version = version + 1 where id = $1").bind(id).execute(&mut *c).await?;
+    Ok(())
+}
+
+/// What a document was raised from can be billed or credited afresh once the document is voided or deleted.
+pub async fn free_sources(c: &mut PgConnection, id: Uuid) -> Result<()> {
+    for sql in [
+        "update time_entries set status = 'released', invoice_id = null where invoice_id = $1",
+        "update service_orders set status = 'completed', invoice_id = null, version = version + 1 where invoice_id = $1 and status = 'invoiced'",
+        "update customer_returns set status = 'released', credit_id = null, version = version + 1 where credit_id = $1 and status = 'credited'",
+        "update vendor_returns set status = 'released', credit_id = null, version = version + 1 where credit_id = $1 and status = 'credited'",
+    ] {
+        sqlx::query(sql).bind(id).execute(&mut *c).await?;
+    }
+    Ok(())
+}
+
+/// Takes back VAT that cash accounting has moved on for a document. Undone payments have already taken theirs back, so
+/// this is only what was made due on leaving cash accounting, which the document's own journal knows nothing about.
+async fn undo_cash_vat(c: &mut PgConnection, ctx: &Ctx, id: Uuid, number: &str, date: NaiveDate) -> Result<()> {
+    let moved: Vec<(Uuid, Decimal)> = sqlx::query_as(
+        "select l.account_id, sum(l.debit - l.credit)::numeric from journals j join journal_lines l on l.journal_id = j.id
+         where j.source = 'cash_vat' and j.source_id = $1 and j.status <> 'draft' group by l.account_id having sum(l.debit - l.credit) <> 0 order by l.account_id",
+    )
+    .bind(id)
+    .fetch_all(&mut *c)
+    .await?;
+    if moved.is_empty() {
+        return Ok(());
+    }
+    let lines = moved.into_iter().map(|(account, net)| Line::new(account, -net).desc(format!("VAT taken back: {number}"))).collect();
+    gl::post(c, ctx, Journal { date, description: format!("Cash accounting VAT taken back: {number}"), source: "cash_vat", source_id: Some(id), lines }).await?;
     Ok(())
 }
 
@@ -574,7 +607,10 @@ pub async fn deduct_cis(c: &mut PgConnection, ctx: &Ctx, bill: Uuid, paying: Opt
         None => left,
         Some(cash) if cash <= Decimal::ZERO => return rule("Enter what is being paid."),
         Some(cash) => {
-            let share = whole / total;
+            let share = if total.is_zero() { Decimal::ONE } else { whole / total };
+            if share >= Decimal::ONE {
+                return rule("The deduction is as much as the bill, so there is nothing to pay in cash. Make the whole deduction instead.");
+            }
             round_dp(cash * share / (Decimal::ONE - share), ctx.base_dp).min(left)
         }
     };
@@ -597,6 +633,9 @@ pub async fn cis_suffered(c: &mut PgConnection, ctx: &Ctx, invoice: Uuid, amount
 /// Money can't reach a subcontractor ahead of the deduction that belongs with it.
 async fn check_cis_kept_up(c: &mut PgConnection, ctx: &Ctx, bill: Uuid, after: Decimal) -> Result<()> {
     let Some((whole, held, total)) = cis_position(c, ctx, bill).await? else { return Ok(()) };
+    if total.is_zero() {
+        return Ok(());
+    }
     let owing = round_dp(whole * after / total, ctx.base_dp);
     if held + Decimal::new(1, ctx.base_dp) < owing {
         return rule(format!("Make the CIS deduction on this bill first. {} should have been held back by now, and {} has.", owing.normalize(), held.normalize()));

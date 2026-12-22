@@ -50,7 +50,7 @@ Back up, then `docker compose up -d --build`. Migrations run at start-up and are
 - **Card payments on invoices:** each company enters its own Stripe keys under Settings, and adds the webhook shown there.
 - **Bank feeds:** set `GOCARDLESS_SECRET_ID` and `GOCARDLESS_SECRET_KEY`. Anything else can push transactions to `/api/bank-feed/<bank account id>` with an API token.
 - **Web shops:** add a connection, set its secret, and point the shop's order webhook at the path shown.
-- **EDI:** add a partner, then paste or post files to Receive EDI file. Moving files to and from partners is not included.
+- **EDI:** add a partner, then paste or post files to Receive EDI file, or let them travel by SFTP, HTTPS or AS2: see EDI below.
 - **HMRC:** register a developer application, set `HMRC_CLIENT_ID` and `HMRC_CLIENT_SECRET`, and add `/api/hmrc/callback` as its redirect. It uses the sandbox until `HMRC_API_BASE` is set to production, which HMRC only grants after approving the software.
 
 ## Address limits

@@ -109,6 +109,22 @@ fn stamp(ir: &str) -> (String, String) {
     (ir.replace(IRMARK_SLOT, &format!("<IRmark Type=\"generic\">{mark}</IRmark>")), mark)
 }
 
+/// The code for anything paid once someone's leaving date has gone to HMRC: no allowance, and that payment by itself.
+/// A Scottish or Welsh taxpayer stays one.
+pub fn code_after_leaving(code: Option<&str>) -> String {
+    let regime = code.and_then(|c| split_tax_code(c).1).map(String::from).unwrap_or_default();
+    format!("{regime}0T M1")
+}
+
+/// The leaving date to send with this pay, if this is their last. Someone leaving later still has pay to come, and HMRC
+/// would close their record now. Unless they have been taken off payroll already: then this is their last, and HMRC
+/// takes a leaving date up to 30 days ahead.
+pub fn leaving_with(leave: Option<NaiveDate>, more_to_come: bool, year: NaiveDate, period: i32, periods: i32, pay_date: NaiveDate) -> Option<NaiveDate> {
+    let end = period_end(year, period, periods);
+    let last = if more_to_come { end } else { pay_date.min(chrono::Local::now().date_naive()) + chrono::Duration::days(30) };
+    leave.filter(|d| *d <= pay_date.max(end).max(last))
+}
+
 /// Splits a tax code into what HMRC holds apart: S1257L W1 is 1257L, Scottish, not cumulative.
 pub fn split_tax_code(raw: &str) -> (String, Option<char>, bool) {
     let mut code: String = raw.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_uppercase();
@@ -145,6 +161,32 @@ fn limit(annual: Decimal, periods: i32) -> Decimal {
     (annual / Decimal::from(periods)).round_dp(0)
 }
 
+/// HMRC counts in tax weeks however often people are paid: the third fortnight is week 6.
+pub fn tax_week(period: i32, periods: i32) -> i32 {
+    period * (52 / periods.max(1))
+}
+
+/// The payday left over when 52 weeks of them don't quite fill a tax year. HMRC calls it week 53, 54 or 56, and has its
+/// tax worked out by itself.
+pub fn is_extra_period(period: i32, periods: i32) -> bool {
+    periods != 12 && period == periods + 1
+}
+
+/// The pay period a date falls in, for a UK tax year.
+pub fn period_of(date: NaiveDate, periods: i32) -> i32 {
+    if periods == 12 {
+        return tax_month(date);
+    }
+    let week = (date - tax_year_start(date)).num_days() as i32 / 7 + 1;
+    (week - 1) / (52 / periods.max(1)) + 1
+}
+
+/// The last day of a pay period, counted from the start of the tax year.
+fn period_end(year: NaiveDate, period: i32, periods: i32) -> NaiveDate {
+    let next = if periods == 12 { year.checked_add_months(chrono::Months::new(period.max(0) as u32)) } else { year.checked_add_signed(chrono::Duration::days((365 / periods.max(1) * period) as i64)) };
+    next.and_then(|d| d.pred_opt()).unwrap_or(year)
+}
+
 /// The IRenvelope for a released pay run, with its IRmark, or the list of what stops it being built.
 async fn build_fps(c: &mut sqlx::PgConnection, tenant: Uuid, id: Uuid) -> Result<(String, String, String, String, String, String)> {
     let t = sqlx::query("select paye_reference, accounts_office_ref from tenants where id = $1").bind(tenant).fetch_one(&mut *c).await?;
@@ -153,6 +195,7 @@ async fn build_fps(c: &mut sqlx::PgConnection, tenant: Uuid, id: Uuid) -> Result
     if r.get::<String, _>("status") == "draft" {
         return rule("Release the pay run first.");
     }
+    let accepted: bool = sqlx::query_scalar("select exists(select 1 from rti_submissions where run_id = $1 and status = 'accepted' and not test)").bind(id).fetch_one(&mut *c).await?;
     let (pay_date, period, periods, year): (NaiveDate, i32, i32, NaiveDate) = (r.get("pay_date"), r.get("period_no"), r.get("periods_per_year"), r.get("tax_year_start"));
     // HMRC goes by the date. Better to say so here than to have the file turned away or the tax put in the wrong month.
     if periods == 12 {
@@ -167,7 +210,7 @@ async fn build_fps(c: &mut sqlx::PgConnection, tenant: Uuid, id: Uuid) -> Result
     let uel_annual = uel_annual.unwrap_or(pt_annual);
     let lel_annual = Decimal::from(LOWER_EARNINGS_LIMIT);
     let lines = sqlx::query(
-        "select l.id, l.employee_id, l.hours, l.gross, l.taxable_pay, e.ni_category, e.director, e.director_from, e.hours_band, e.starter_declaration, e.student_loan_plan, e.postgraduate_loan, e.code, e.name, e.tax_reference, e.date_of_birth, e.gender, e.tax_code, e.start_date, e.leave_date, e.address, e.postcode
+        "select l.id, l.employee_id, l.hours, l.gross, l.taxable_pay, l.left_on, l.after_leaving, e.payroll_active and e.active as more_to_come, e.ni_category, e.director, e.director_from, e.hours_band, e.starter_declaration, e.student_loan_plan, e.postgraduate_loan, e.code, e.name, e.tax_reference, e.date_of_birth, e.gender, e.tax_code, e.start_date, e.leave_date, e.address, e.postcode
          from pay_run_lines l join employees e on e.id = l.employee_id where l.run_id = $1 order by e.code",
     )
     .bind(id)
@@ -184,7 +227,8 @@ async fn build_fps(c: &mut sqlx::PgConnection, tenant: Uuid, id: Uuid) -> Result
         let nino: Option<String> = l.get("tax_reference");
         let dob: Option<NaiveDate> = l.get("date_of_birth");
         let gender: Option<String> = l.get("gender");
-        let code: Option<String> = l.get("tax_code");
+        let after_leaving: bool = l.get("after_leaving");
+        let code: Option<String> = if after_leaving { Some(code_after_leaving(l.get::<Option<String>, _>("tax_code").as_deref())) } else { l.get("tax_code") };
         let start: Option<NaiveDate> = l.get("start_date");
         let leave: Option<NaiveDate> = l.get("leave_date");
         if !nino.as_deref().is_some_and(valid_nino) {
@@ -204,7 +248,7 @@ async fn build_fps(c: &mut sqlx::PgConnection, tenant: Uuid, id: Uuid) -> Result
         let amt = |want: &str| amounts.iter().filter(|a| a.get::<String, _>("code").starts_with(want)).map(|a| a.get::<Decimal, _>("amount")).sum::<Decimal>();
         // Everything so far this tax year, up to and including this run.
         let history = sqlx::query(
-            "select r.id, l.gross, l.taxable_pay from pay_run_lines l join pay_runs r on r.id = l.run_id
+            "select r.id, r.periods_per_year, l.gross, l.taxable_pay from pay_run_lines l join pay_runs r on r.id = l.run_id
              where l.employee_id = $1 and r.tax_year_start = $2 and r.status <> 'draft' and r.pay_date <= $3 order by r.pay_date",
         )
         .bind(employee)
@@ -241,7 +285,9 @@ async fn build_fps(c: &mut sqlx::PgConnection, tenant: Uuid, id: Uuid) -> Result
             (at_lel, to_pt, to_uel) = earnings_bands(gross_ytd, lel_annual, pt_annual, uel_annual);
         } else {
             for h in &history {
-                let (a, b, u) = earnings_bands(h.get("gross"), limit(lel_annual, periods), limit(pt_annual, periods), limit(uel_annual, periods));
+                // Someone moved from monthly to weekly pay keeps the limits each payment was made under.
+                let of: i32 = h.get("periods_per_year");
+                let (a, b, u) = earnings_bands(h.get("gross"), limit(lel_annual, of), limit(pt_annual, of), limit(uel_annual, of));
                 at_lel += a;
                 to_pt += b;
                 to_uel += u;
@@ -292,7 +338,13 @@ async fn build_fps(c: &mut sqlx::PgConnection, tenant: Uuid, id: Uuid) -> Result
             x.push_str("</Starter>");
         }
         write!(x, "<PayId>{}</PayId>", ct(&l.get::<String, _>("code"))).ok();
-        if let Some(d) = leave {
+        // Pay after that goes out under the leaving date HMRC already has.
+        let left = if after_leaving { l.get("left_on") } else { leaving_with(leave, l.get("more_to_come"), year, period, periods, pay_date) };
+        if !after_leaving && !accepted {
+            // It may have been put in, or they may have come off payroll, since the run was released.
+            sqlx::query("update pay_run_lines set left_on = $2 where id = $1 and left_on is distinct from $2").bind(l.get::<Uuid, _>("id")).bind(left).execute(&mut *c).await?;
+        }
+        if let Some(d) = left {
             write!(x, "<LeavingDate>{d}</LeavingDate>").ok();
         }
         write!(x, "<FiguresToDate><TaxablePay>{}</TaxablePay><TotalTax>{}</TotalTax>", money(taxable_ytd), money(ytd("PAYE"))).ok();
@@ -309,17 +361,17 @@ async fn build_fps(c: &mut sqlx::PgConnection, tenant: Uuid, id: Uuid) -> Result
             write!(x, "<EmpeePenContribnsNotPaidYTD>{}</EmpeePenContribnsNotPaidYTD>", money(ytd("PEN-RAS"))).ok();
         }
         x.push_str("</FiguresToDate>");
-        let period_tag = if periods == 12 { format!("<MonthNo>{period}</MonthNo>") } else { format!("<WeekNo>{period}</WeekNo>") };
+        let period_tag = if periods == 12 { format!("<MonthNo>{period}</MonthNo>") } else { format!("<WeekNo>{}</WeekNo>", tax_week(period, periods)) };
         let (tax_code, regime, non_cumulative) = split_tax_code(code.as_deref().unwrap_or(""));
         let mut attrs = String::new();
-        if non_cumulative {
+        if non_cumulative || is_extra_period(period, periods) {
             attrs.push_str(" BasisNonCumulative=\"yes\"");
         }
         if let Some(r) = regime {
             write!(attrs, " TaxRegime=\"{r}\"").ok();
         }
-        write!(x, "<Payment><PayFreq>{}</PayFreq><PmtDate>{pay_date}</PmtDate>{period_tag}<PeriodsCovered>1</PeriodsCovered><HoursWorked>{}</HoursWorked><TaxCode{attrs}>{}</TaxCode><TaxablePay>{}</TaxablePay>",
-            pay_freq(periods), ct(&l.get::<String, _>("hours_band")), ct(&tax_code), money(l.get("taxable_pay"))).ok();
+        write!(x, "<Payment><PayFreq>{}</PayFreq><PmtDate>{pay_date}</PmtDate>{period_tag}<PeriodsCovered>1</PeriodsCovered>{}<HoursWorked>{}</HoursWorked><TaxCode{attrs}>{}</TaxCode><TaxablePay>{}</TaxablePay>",
+            pay_freq(periods), if after_leaving { "<PmtAfterLeaving>yes</PmtAfterLeaving>" } else { "" }, ct(&l.get::<String, _>("hours_band")), ct(&tax_code), money(l.get("taxable_pay"))).ok();
         if amt("PEN-EE") > Decimal::ZERO {
             write!(x, "<EmpeePenContribnsPaid>{}</EmpeePenContribnsPaid>", money(amt("PEN-EE"))).ok();
         }
@@ -516,6 +568,9 @@ async fn post_xml(url: &str, body: String) -> std::result::Result<String, String
 
 /// Sends an FPS for a pay run or an EPS for a month, then leaves the answer to be collected by polling, as the protocol asks.
 pub async fn submit(ctx: &Ctx, st: &AppState, kind: &str, run: Option<Uuid>, date: Option<NaiveDate>) -> Result<serde_json::Value> {
+    if crate::tenants::is_test(st, ctx.tenant_id).await {
+        return rule(crate::tenants::NOT_SENT);
+    }
     let mut tx = ctx.begin(st).await?;
     let t = sqlx::query("select rti_sender_id, rti_password_enc from tenants where id = $1").bind(ctx.tenant_id).fetch_one(&mut *tx).await?;
     let (Some(sender), Some(enc)) = (t.get::<Option<String>, _>("rti_sender_id").filter(|s| !s.is_empty()), t.get::<Option<String>, _>("rti_password_enc")) else {
@@ -524,6 +579,8 @@ pub async fn submit(ctx: &Ctx, st: &AppState, kind: &str, run: Option<Uuid>, dat
     let password = st.vault.decrypt(&enc).map_err(|_| AppError::Rule("The saved PAYE password cannot be read. Enter it again under Settings.".into()))?;
     let (ir, mark, office, reference, _, period) = match (kind, run, date) {
         ("fps", Some(id), _) => {
+            // Held until the answer is recorded, so pressing it twice sends it once.
+            sqlx::query("select id from pay_runs where id = $1 for update").bind(id).fetch_optional(&mut *tx).await?.ok_or(AppError::NotFound)?;
             let already: bool = sqlx::query_scalar("select exists(select 1 from rti_submissions where run_id = $1 and status in ('pending','accepted') and test = $2)").bind(id).bind(!st.cfg.rti_live).fetch_one(&mut *tx).await?;
             if already {
                 return rule("This pay run has already been submitted.");
@@ -535,7 +592,6 @@ pub async fn submit(ctx: &Ctx, st: &AppState, kind: &str, run: Option<Uuid>, dat
     };
     let period = if kind == "fps" { sqlx::query_scalar::<_, String>("select number from pay_runs where id = $1").bind(run).fetch_one(&mut *tx).await? } else { period };
     let test = !st.cfg.rti_live;
-    tx.commit().await?;
     let class = message_class(kind, false);
     let vendor = st.cfg.rti_vendor_id.clone().unwrap_or_else(|| "0000".to_string());
     let body = govtalk_request(&class, test, &sender, &password, &office, &reference, &vendor, &ir);
@@ -549,7 +605,6 @@ pub async fn submit(ctx: &Ctx, st: &AppState, kind: &str, run: Option<Uuid>, dat
         other => ("rejected", Some(format!("HMRC's service gave an answer this does not understand: {other}."))),
     };
     let wait = poll_after(&answer);
-    let mut tx = ctx.begin(st).await?;
     let id: Uuid = sqlx::query_scalar("insert into rti_submissions (kind, run_id, period, irmark, test, status, correlation_id, endpoint, next_at, message) values ($1,$2,$3,$4,$5,$6,$7,$8, now() + make_interval(secs => $9), $10) returning id")
         .bind(kind)
         .bind(run)
@@ -662,6 +717,18 @@ mod tests {
         assert_eq!(month_end_for(dt(2026, 4, 6), 1), dt(2026, 5, 5));
         assert_eq!(month_end_for(dt(2026, 4, 6), 9), dt(2027, 1, 5));
         assert_eq!(month_end_for(dt(2026, 4, 6), 12), dt(2027, 4, 5));
+    }
+
+    #[test]
+    fn weeks_are_counted_as_hmrc_counts_them() {
+        assert_eq!([(1, 52), (52, 52), (53, 52), (3, 26), (26, 26), (27, 26), (13, 13), (14, 13)].map(|(p, n)| tax_week(p, n)), [1, 52, 53, 6, 52, 54, 52, 56]);
+        for (date, periods, period) in [
+            (dt(2026, 4, 6), 52, 1), (dt(2026, 4, 12), 52, 1), (dt(2026, 4, 13), 52, 2), (dt(2027, 4, 4), 52, 52), (dt(2027, 4, 5), 52, 53),
+            (dt(2026, 4, 19), 26, 1), (dt(2026, 4, 20), 26, 2), (dt(2027, 4, 5), 26, 27), (dt(2027, 4, 4), 13, 13), (dt(2027, 4, 5), 13, 14),
+            (dt(2028, 4, 4), 52, 53), (dt(2028, 4, 5), 52, 53), (dt(2026, 5, 6), 12, 2),
+        ] {
+            assert_eq!(period_of(date, periods), period, "{date} paid {periods} times a year");
+        }
     }
 
     #[test]

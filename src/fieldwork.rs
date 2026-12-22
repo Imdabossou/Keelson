@@ -5,7 +5,7 @@ use crate::ctx::Ctx;
 use crate::error::{Result, rule};
 use axum::Json;
 use axum::extract::{Query, State};
-use chrono::{Duration, Months, NaiveDate};
+use chrono::{Duration, NaiveDate};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use sqlx::{PgConnection, Row};
@@ -39,7 +39,7 @@ pub async fn create_from_template(c: &mut PgConnection, ctx: &Ctx, template: Uui
 /// so a long gap doesn't leave a stack of visits for the same machine. A plan under a contract only runs while that contract does.
 pub async fn run_due(c: &mut PgConnection, ctx: &Ctx, through: NaiveDate) -> Result<String> {
     let plans = sqlx::query(
-        "select p.id, p.template_id, p.equipment_id, p.warehouse_id, p.every_months, p.next_due, e.customer_id, e.code
+        "select p.id, p.template_id, p.equipment_id, p.warehouse_id, p.every_months, p.next_due, p.anchor_day, e.customer_id, e.code
          from maintenance_plans p join equipment e on e.id = p.equipment_id left join contracts k on k.id = p.contract_id
          where p.active and p.next_due <= $1 and (p.contract_id is null or k.status = 'active') order by p.next_due, e.code for update of p",
     )
@@ -54,12 +54,13 @@ pub async fn run_due(c: &mut PgConnection, ctx: &Ctx, through: NaiveDate) -> Res
         };
         let due: NaiveDate = p.get("next_due");
         order_from_template(c, ctx, p.get("template_id"), party, p.get("equipment_id"), p.get("warehouse_id"), due).await?;
-        let step = Months::new(p.get::<i32, _>("every_months") as u32);
+        let step = p.get::<i32, _>("every_months") as u32;
+        let anchor = crate::data_io::anchor_day(due, p.get("anchor_day"));
         let mut next = due;
         while next <= through {
-            next = next.checked_add_months(step).unwrap_or(through + Duration::days(1));
+            next = crate::data_io::months_on(next, step, anchor).unwrap_or(through + Duration::days(1));
         }
-        sqlx::query("update maintenance_plans set next_due = $2, version = version + 1 where id = $1").bind(p.get::<Uuid, _>("id")).bind(next).execute(&mut *c).await?;
+        sqlx::query("update maintenance_plans set next_due = $2, anchor_day = $3, version = version + 1 where id = $1").bind(p.get::<Uuid, _>("id")).bind(next).bind(anchor as i32).execute(&mut *c).await?;
         made += 1;
     }
     Ok(if skipped.is_empty() { format!("Raised {made} service orders.") } else { format!("Raised {made} service orders. Skipped {}, with no customer on the equipment.", skipped.join(", ")) })

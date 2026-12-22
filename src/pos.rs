@@ -248,14 +248,18 @@ pub async fn refund(ctx: Ctx, State(st): State<AppState>, Json(b): Json<Refund>)
     if s.get::<String, _>("status") != "open" {
         return rule("This till has been closed. Open it again to give a refund.");
     }
-    let sale = sqlx::query("select x.invoice_id, x.card, i.party_id, i.number from pos_sales x join invoices i on i.id = x.invoice_id where x.id = $1 for update of x").bind(b.sale_id).fetch_optional(&mut *tx).await?.ok_or(AppError::NotFound)?;
+    let sale = sqlx::query("select x.invoice_id, x.card, i.party_id, i.number, i.status from pos_sales x join invoices i on i.id = x.invoice_id where x.id = $1 for update of x").bind(b.sale_id).fetch_optional(&mut *tx).await?.ok_or(AppError::NotFound)?;
+    if sale.get::<String, _>("status") == "void" {
+        return rule("That sale has been voided, so there is nothing to refund.");
+    }
     let invoice: Uuid = sale.get("invoice_id");
     let party: Uuid = sale.get("party_id");
     let left = refundable(&mut tx, b.sale_id, invoice).await?;
     let mut lines = vec![];
     for l in &b.lines {
         let Some(on_sale) = left.iter().find(|x| x.item == l.item_id) else { return rule("That item was not on this sale.") };
-        if l.qty > on_sale.left {
+        // The same item can be on several lines, so the limit is on all of them together.
+        if b.lines.iter().filter(|x| x.item_id == l.item_id).map(|x| x.qty).sum::<Decimal>() > on_sale.left {
             return rule(format!("Only {} of {} can still come back.", on_sale.left.normalize(), on_sale.label));
         }
         lines.push(json!({"item_id": l.item_id, "qty": l.qty, "unit_price": on_sale.price, "tax_code_id": on_sale.tax, "restock": on_sale.stock}));

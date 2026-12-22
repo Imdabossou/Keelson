@@ -58,12 +58,12 @@ fn canonical(xml: &[u8]) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-async fn employer(w: &mut World) {
+pub(crate) async fn employer(w: &mut World) {
     w.c.post("/api/r/payroll_rates/actions/load_uk", json!({})).await;
     w.c.call("PUT", "/api/payroll/settings", Some(json!({"paye_reference":"123/AB456","accounts_office_ref":"123PA00123456","small_employer":true,"employment_allowance":true,"rti_sender_id":"USER1","rti_password":"p<a>ss&w"}))).await;
 }
 
-fn staff() -> Vec<Value> {
+pub(crate) fn staff() -> Vec<Value> {
     let base = |code: &str, name: &str, nino: &str| json!({"code":code,"name":name,"pay_basis":"salary","annual_salary":"36000","tax_code":"1257L","tax_reference":nino,"date_of_birth":"1990-02-03","gender":"F","address":"1 High Street\nYork","postcode":"YO1 7AA","start_date":"2020-01-01"});
     let with = |mut v: Value, more: Value| { for (k, x) in more.as_object().unwrap() { v[k] = x.clone(); } v };
     vec![
@@ -78,8 +78,9 @@ fn staff() -> Vec<Value> {
     ]
 }
 
-async fn released_run(w: &mut World, period: i32, date: &str) -> String {
+pub(crate) async fn released_run(w: &mut World, period: i32, date: &str) -> String {
     let run = w.c.make("pay_runs", json!({"tax_year_start":"2026-04-06","period_no":period,"pay_date":date,"bank_account_id":w.bank})).await;
+    w.c.act("pay_runs", &run, "calculate", json!({})).await;
     w.c.act("pay_runs", &run, "release", json!({})).await;
     run
 }

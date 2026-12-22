@@ -559,9 +559,9 @@ pub fn dates_said(question: &str, today: NaiveDate) -> Vec<NaiveDate> {
     for c in IN.captures_iter(&low) {
         let n = numbers_in(&c[1]).first().copied().unwrap_or(1.0) as i64;
         let d = match &c[2] {
-            "day" | "days" => today.checked_add_signed(Duration::days(n)),
-            "week" | "weeks" => today.checked_add_signed(Duration::weeks(n)),
-            _ => today.checked_add_months(chrono::Months::new(n as u32)),
+            "day" | "days" => Duration::try_days(n).and_then(|d| today.checked_add_signed(d)),
+            "week" | "weeks" => Duration::try_weeks(n).and_then(|d| today.checked_add_signed(d)),
+            _ => u32::try_from(n).ok().and_then(|n| today.checked_add_months(chrono::Months::new(n))),
         };
         add(&mut out, d);
     }
@@ -913,6 +913,24 @@ pub fn settle(r: &'static Res, head: &[&Field], line_fields: &[&Field], refs: &H
             checks.push(stop(None, None, format!("Your request says \u{201c}{}\u{201d}, but no price or discount was set, so the usual prices apply. Set them yourself.", m.as_str())));
         }
     }
+    // An amount of money it was given that is nowhere on the form: something else, like the list price, would go on unnoticed.
+    static AMOUNT: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)[£$€]\s?(\d[\d,]*(?:\.\d+)?)\s?(k\b)?|\b(\d[\d,]*(?:\.\d+)?)\s?(k\s)?\s?(?:pounds|quid|gbp|euros|eur|dollars|usd)\b").unwrap());
+    let is_money = |k: &str, among: &[&Field]| among.iter().any(|f| f.name == k && matches!(f.kind, "int" | "decimal" | "money"));
+    let on_form: Vec<f64> = fields.iter().filter(|(k, _)| is_money(k, head)).chain(lines.iter().flatten().filter(|(k, _)| k.as_str() != "qty" && is_money(k, line_fields))).filter_map(|(_, v)| v.as_f64()).collect();
+    let texts: Vec<f64> = fields.iter().filter(|(k, _)| !k.ends_with("__label")).chain(lines.iter().flatten().filter(|(k, _)| !k.ends_with("__label"))).filter_map(|(_, v)| v.as_str()).flat_map(numbers_in).collect();
+    let mut left_out: Vec<&str> = vec![];
+    for m in AMOUNT.captures_iter(question) {
+        let Some(n) = m.get(1).or(m.get(3)).and_then(|x| x.as_str().replace(',', "").parse::<f64>().ok()) else { continue };
+        let whole = if m.get(2).or(m.get(4)).is_some() { n * 1000.0 } else { n };
+        let said = m.get(0).map_or("", |x| x.as_str().trim());
+        if !given(whole, &on_form) && !given(n, &texts) && !given(whole, &texts) && !left_out.contains(&said) {
+            left_out.push(said);
+        }
+    }
+    if !left_out.is_empty() {
+        let (it, them) = if left_out.len() > 1 { ("aren't", "them") } else { ("isn't", "it") };
+        checks.push(stop(None, None, format!("\u{201c}{}\u{201d} in your request {it} on this form. Check the prices and amounts, and add {them} yourself if needed.", left_out.join("\u{201d} and \u{201c}"))));
+    }
     if let Some(same) = refs.get("self").and_then(|own| {
         let mine: Vec<String> = ["name", "code", "sku", "subject"].iter().filter_map(|k| fields.get(*k).and_then(Value::as_str)).map(flat).collect();
         own.iter().find(|c| mine.iter().any(|m| !m.is_empty() && (flat(&c.label) == *m || flat(&c.label).ends_with(&format!(" {m}")))))
@@ -1151,6 +1169,7 @@ mod tests {
         assert!(dates_said("from 21 December 2026 to 2 January 2027", fri).contains(&d(2027, 1, 2)));
         assert!(dates_said("due 4/12/2026", fri).contains(&d(2026, 12, 4)));
         assert!(dates_said("in 2 weeks", fri).contains(&d(2026, 12, 11)));
+        assert!(dates_said("in 99999999999999999999 days, or in 99999999999 weeks, or in 9999999999 months", fri).is_empty(), "no such day, and no crash");
         assert!(!dates_said("next Tuesday", fri).contains(&d(2026, 12, 4)));
     }
 
@@ -1202,6 +1221,20 @@ mod tests {
         let q = "Invoice Hartley & Sons for 4 oak dining chairs";
         let d = settle_invoice(q, json!({"fields": {"party_id": "HP1"}, "lines": [{"said": "4 oak dining chairs", "item_id": "LI3", "qty": 4, "unit_price": 199, "description": null}], "not_found": []}));
         assert!(d.checks.iter().any(|c| c.level == "stop" && c.says.contains("199")), "{:?}", d.checks);
+    }
+
+    #[test]
+    fn an_amount_that_was_left_out_is_stopped() {
+        let ask = |q: &str, price: Value| {
+            let d = settle_invoice(q, json!({"fields": {"party_id": "HP1"}, "lines": [{"said": "the oak dining chair", "item_id": "LI3", "qty": 1, "unit_price": price, "description": null}], "not_found": []}));
+            d.checks.iter().filter(|c| c.level == "stop").map(|c| c.says.clone()).collect::<Vec<_>>().join(" ")
+        };
+        for said in ["£1,950", "1950 pounds", "£2k", "£0"] {
+            let says = ask(&format!("Bill Hartley & Sons {said} for the oak dining chair"), Value::Null);
+            assert!(says.contains(&format!("\u{201c}{said}\u{201d} in your request isn't on this form")), "{said}: {says}");
+        }
+        assert_eq!(ask("Bill Hartley & Sons £1,950 for the oak dining chair", json!(1950)), "");
+        assert_eq!(ask("Bill Hartley & Sons for the oak dining chair", Value::Null), "");
     }
 
     #[test]

@@ -9,7 +9,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
-use chrono::{DateTime, Months, Utc};
+use chrono::{DateTime, Datelike, Months, NaiveDate, Utc};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool, Row};
 use std::collections::HashMap;
@@ -109,8 +109,9 @@ pub async fn gather(c: &mut PgConnection, ctx: &Ctx, kind: &str, source: Option<
         _ => {
             let r = crud::res(source.unwrap_or("")).map_err(|_| AppError::Rule("There is no screen by that name.".into()))?;
             ctx.need_res(r, "read")?;
-            let (rows, _) = crud::list_rows(c, r, &HashMap::new(), 100_000, 0).await?;
-            let columns = r.fields.iter().map(|f| (f.name.to_string(), f.label.to_string(), f.kind.to_string())).collect();
+            let (mut rows, _) = crud::list_rows(c, r, &HashMap::new(), 100_000, 0).await?;
+            rows.iter_mut().for_each(|row| crud::redact(ctx, r, row));
+            let columns = r.fields.iter().filter(|f| !ctx.field_hidden(r.name, f.name)).map(|f| (f.name.to_string(), f.label.to_string(), f.kind.to_string())).collect();
             Ok(Table { columns, rows })
         }
     }
@@ -217,12 +218,25 @@ pub async fn run_import(ctx: &Ctx, st: &AppState, id: Uuid, text: &str) -> Resul
     Ok(format!("Imported {} records.", result?))
 }
 
+/// The day of the month a series belongs on: the one kept, unless someone has since moved the date to another day.
+pub fn anchor_day(on: NaiveDate, kept: Option<i32>) -> u32 {
+    let last = on.with_day(1).and_then(|f| f.checked_add_months(Months::new(1))).and_then(|f| f.pred_opt()).map_or(31, |d| d.day());
+    kept.and_then(|k| u32::try_from(k).ok()).filter(|k| (*k).min(last) == on.day()).unwrap_or(on.day())
+}
+
+/// So many months on, on the anchor day or the last day of a shorter month.
+pub fn months_on(from: NaiveDate, months: u32, anchor: u32) -> Option<NaiveDate> {
+    let first = from.with_day(1)?.checked_add_months(Months::new(months))?;
+    let last = first.checked_add_months(Months::new(1))?.pred_opt()?.day();
+    first.with_day(anchor.min(last))
+}
+
 /// The next time after this one. Calendar months keep their day where they can.
-pub fn next_time(from: DateTime<Utc>, frequency: &str) -> DateTime<Utc> {
+pub fn next_time(from: DateTime<Utc>, frequency: &str, anchor: u32) -> DateTime<Utc> {
     match frequency {
         "hourly" => from + chrono::Duration::hours(1),
         "weekly" => from + chrono::Duration::weeks(1),
-        "monthly" => from.checked_add_months(Months::new(1)).unwrap_or(from + chrono::Duration::days(30)),
+        "monthly" => months_on(from.date_naive(), 1, anchor).map_or(from + chrono::Duration::days(30), |d| d.and_time(from.time()).and_utc()),
         _ => from + chrono::Duration::days(1),
     }
 }
@@ -272,12 +286,14 @@ pub async fn schedules_due(st: &AppState, owner: &PgPool) -> anyhow::Result<usiz
         let mut tx = crate::db::tenant_tx(&st.pool, tenant, user).await.map_err(|e| anyhow::anyhow!("{e}"))?;
         let row = sqlx::query("select * from automation_schedules where id = $1 and active and next_run_at <= now() for update skip locked").bind(id).fetch_optional(&mut *tx).await?;
         let Some(row) = row else { continue };
-        let mut next = next_time(row.get("next_run_at"), row.get("frequency"));
+        let from: DateTime<Utc> = row.get("next_run_at");
+        let anchor = anchor_day(from.date_naive(), row.get("anchor_day"));
+        let mut next = next_time(from, row.get("frequency"), anchor);
         // Back from a long stop, it runs once and carries on from now, not once for every time it missed.
         while next <= Utc::now() {
-            next = next_time(next, row.get("frequency"));
+            next = next_time(next, row.get("frequency"), anchor);
         }
-        sqlx::query("update automation_schedules set next_run_at = $2, last_run_at = now() where id = $1").bind(id).bind(next).execute(&mut *tx).await?;
+        sqlx::query("update automation_schedules set next_run_at = $2, last_run_at = now(), anchor_day = $3 where id = $1").bind(id).bind(next).bind(anchor as i32).execute(&mut *tx).await?;
         tx.commit().await?;
         let name: Option<String> = sqlx::query_scalar("select name from users where id = $1 and not disabled").bind(user).fetch_optional(&st.pool).await?;
         let schedule: String = row.get("name");

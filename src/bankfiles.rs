@@ -111,7 +111,7 @@ pub fn parse_mt940(text: &str) -> std::result::Result<Vec<BankLine>, String> {
             let date = NaiveDate::parse_from_str(rest.get(..6).ok_or(format!("Line {n}: too short."))?, "%y%m%d").map_err(|_| format!("Line {n}: the date cannot be read."))?;
             let mut r = &rest[6..];
             // An optional four-digit entry date follows the value date.
-            if r.len() >= 4 && r[..4].chars().all(|c| c.is_ascii_digit()) {
+            if r.get(..4).is_some_and(|d| d.chars().all(|c| c.is_ascii_digit())) {
                 r = &r[4..];
             }
             let (reversal, credit, skip) = if r.starts_with("RC") { (true, true, 2) } else if r.starts_with("RD") { (true, false, 2) } else if r.starts_with('C') { (false, true, 1) } else if r.starts_with('D') { (false, false, 1) } else { return Err(format!("Line {n}: not marked as credit or debit.")) };
@@ -212,7 +212,7 @@ pub async fn apply_rules(c: &mut PgConnection, ctx: &Ctx, bank: Uuid) -> Result<
     if rules.is_empty() {
         return Ok(0);
     }
-    let lines = sqlx::query("select id, date, amount, description from bank_statement_lines where bank_account_id = $1 and status = 'unmatched' order by date").bind(bank).fetch_all(&mut *c).await?;
+    let lines = sqlx::query("select id, date, amount, description from bank_statement_lines where bank_account_id = $1 and status = 'unmatched' order by date for update").bind(bank).fetch_all(&mut *c).await?;
     let gl_acct: Uuid = sqlx::query_scalar("select account_id from bank_accounts where id = $1").bind(bank).fetch_one(&mut *c).await?;
     let mut made = 0;
     for l in &lines {
@@ -280,7 +280,7 @@ async fn gc_token(st: &AppState) -> Result<String> {
     let (Some(id), Some(key)) = (st.cfg.gocardless_secret_id.as_deref(), st.cfg.gocardless_secret_key.as_deref()) else {
         return rule("Bank feeds are not set up on this server. Statement files and the feed API still work.");
     };
-    let res = reqwest::Client::new().post(format!("{}/token/new/", gc_base(st))).json(&json!({"secret_id": id, "secret_key": key})).send().await.map_err(|e| anyhow::anyhow!("feed: {e}"))?;
+    let res = crate::net::http().post(format!("{}/token/new/", gc_base(st))).json(&json!({"secret_id": id, "secret_key": key})).send().await.map_err(|e| anyhow::anyhow!("feed: {e}"))?;
     if !res.status().is_success() {
         return rule("The bank feed service refused this server's credentials.");
     }
@@ -295,7 +295,7 @@ pub async fn connect_feed(ctx: &Ctx, st: &AppState, bank: Uuid, institution: &st
     }
     let Some(origin) = st.cfg.public_origin.clone() else { return rule("Bank feeds need PUBLIC_ORIGIN to be set on the server.") };
     let token = gc_token(st).await?;
-    let res = reqwest::Client::new()
+    let res = crate::net::http()
         .post(format!("{}/requisitions/", gc_base(st)))
         .bearer_auth(&token)
         .json(&json!({"redirect": format!("{origin}/#/r/bank_accounts/{bank}"), "institution_id": institution.trim(), "reference": Uuid::new_v4().to_string()}))
@@ -321,7 +321,7 @@ pub async fn sync_feed(ctx: &Ctx, st: &AppState, bank: Uuid) -> Result<String> {
     let req: Option<String> = row.get("feed_requisition_id");
     let Some(req) = req else { return rule("Connect this account to its bank first.") };
     let token = gc_token(st).await?;
-    let http = reqwest::Client::new();
+    let http = crate::net::http();
     let mut account: Option<String> = row.get("feed_account_id");
     if account.is_none() {
         let r: Value = http.get(format!("{}/requisitions/{req}/", gc_base(st))).bearer_auth(&token).send().await.map_err(|e| anyhow::anyhow!("feed: {e}"))?.json().await.map_err(|e| anyhow::anyhow!("feed: {e}"))?;
@@ -357,6 +357,13 @@ mod tests {
     }
     fn dt(y: i32, m: u32, day: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    #[test]
+    fn a_garbled_mt940_line_is_refused_and_does_not_crash() {
+        for line in [":61:261103ab€D1,00", ":61:261103€€", ":61:26110€", ":61:261103"] {
+            assert!(parse_mt940(line).is_err(), "{line}");
+        }
     }
 
     #[test]

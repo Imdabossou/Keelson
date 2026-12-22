@@ -96,7 +96,7 @@ fn doc_fields(doc: &str) -> Vec<(&'static str, &'static str)> {
             }
             v.extend([
                 ("doc.reference", "Reference"), ("doc.currency", "Currency"), ("doc.party", party), ("doc.address", if doc == "purchase_order" { "Vendor's address" } else { "Customer's address" }),
-                ("doc.subtotal", "Subtotal"), ("doc.tax_total", "VAT total"), ("doc.total", "Total"), ("doc.notes", "Notes"), ("doc.notice", "Draft or pro forma notice"),
+                ("doc.subtotal", "Subtotal"), ("doc.tax_total", "VAT total"), ("doc.total", "Total"), ("doc.notes", "Notes"), ("doc.notice", "Draft, pro forma or VAT notice"),
             ]);
         }
     }
@@ -152,7 +152,7 @@ async fn payslips(c: &mut PgConnection, tenant: Uuid, run: Uuid) -> Result<Vec<D
     let brand = branding(c, tenant).await?;
     let dp = r.get::<i32, _>("dp") as u32;
     let number: String = r.get("number");
-    let lines = sqlx::query("select l.id, l.gross, l.net, l.overtime_pay, l.holiday_pay, e.code, e.name, e.tax_code, e.tax_reference, e.address from pay_run_lines l join employees e on e.id = l.employee_id where l.run_id = $1 order by e.code").bind(run).fetch_all(&mut *c).await?;
+    let lines = sqlx::query("select l.id, l.gross, l.net, l.overtime_pay, l.holiday_pay, l.after_leaving, e.code, e.name, e.tax_code, e.tax_reference, e.address from pay_run_lines l join employees e on e.id = l.employee_id where l.run_id = $1 order by e.code").bind(run).fetch_all(&mut *c).await?;
     let mut out = vec![];
     for l in &lines {
         let mut rows = vec![];
@@ -171,7 +171,7 @@ async fn payslips(c: &mut PgConnection, tenant: Uuid, run: Uuid) -> Result<Vec<D
         let text = |o: Option<String>| o.unwrap_or_default();
         let extras = vec![
             ("doc.title", "Payslip".to_string()), ("doc.number", number.clone()), ("doc.date", fmt_date(r.get("pay_date"))), ("doc.period", r.get::<i32, _>("period_no").to_string()),
-            ("doc.party", l.get("name")), ("doc.address", text(l.get("address"))), ("doc.employee_code", l.get("code")), ("doc.tax_code", text(l.get("tax_code"))), ("doc.ni_number", text(l.get("tax_reference"))),
+            ("doc.party", l.get("name")), ("doc.address", text(l.get("address"))), ("doc.employee_code", l.get("code")), ("doc.tax_code", text(crate::documents::slip_tax_code(l))), ("doc.ni_number", text(l.get("tax_reference"))),
             ("doc.gross", fmt_money(l.get("gross"), dp)), ("doc.total", fmt_money(l.get("net"), dp)), ("doc.employer_paid", employer.join("\n")),
             ("co.name", brand.name.clone()), ("co.address", text(brand.address.clone())), ("co.phone", text(brand.phone.clone())), ("co.email", text(brand.email.clone())),
             ("co.tax_number", brand.tax_number.clone().map(|t| format!("VAT number: {t}")).unwrap_or_default()), ("co.footer", text(brand.footer.clone())),
@@ -210,7 +210,9 @@ async fn data(c: &mut PgConnection, tenant: Uuid, doc: &str, of: Of) -> Result<V
         let draft = h.get::<String, _>("status") == "draft";
         title = if credit { "Credit note" } else if pro_forma { "Pro forma invoice" } else { "Invoice" }.to_string();
         number = h.get("number");
-        notice = if pro_forma { "This is not a tax invoice and is not a demand for payment. The amounts may change until the invoice is issued." } else if draft { "DRAFT: this document has not been issued." } else { "" }.to_string();
+        let state = if pro_forma { "This is not a tax invoice and is not a demand for payment. The amounts may change until the invoice is issued." } else if draft { "DRAFT: this document has not been issued." } else if h.get::<String, _>("status") == "void" { crate::documents::VOID_NOTICE } else { "" };
+        let reverse = if h.get::<String, _>("status") == "void" { None } else { crate::documents::vat_notice(c, id).await? };
+        notice = [state, reverse.as_deref().unwrap_or("")].into_iter().filter(|n| !n.is_empty()).collect::<Vec<_>>().join(" ");
         let (total, open): (Decimal, Decimal) = (h.get("total"), h.get("open_balance"));
         let currency: String = h.get("currency");
         put("doc.due_date", h.get::<Option<NaiveDate>, _>("due_date").filter(|_| !credit).map(fmt_date).unwrap_or_default());
@@ -224,7 +226,7 @@ async fn data(c: &mut PgConnection, tenant: Uuid, doc: &str, of: Of) -> Result<V
         put("doc.tax_total", fmt_money(h.get("tax_total"), dp));
         put("doc.total", fmt_money(total, dp));
         put("doc.notes", text(h.get("notes")));
-        put("co.bank_details", if credit { String::new() } else { brand.bank_details.clone().unwrap_or_default() });
+        put("co.bank_details", if credit || h.get::<String, _>("status") == "void" { String::new() } else { brand.bank_details.clone().unwrap_or_default() });
         let lines = sqlx::query("select coalesce(l.description, i.name, '') || case when coalesce(l.discount_percent, 0) > 0 then ' (less ' || trim_scale(l.discount_percent) || '%)' else '' end as description, l.qty, l.uom, coalesce(l.unit_price, 0) as price, l.tax_amount, l.amount, t.rate as vat_rate from invoice_lines l left join items i on i.id = l.item_id left join tax_codes t on t.id = l.tax_code_id where l.invoice_id = $1 order by l.line_no").bind(id).fetch_all(&mut *c).await?;
         rows = lines
             .iter()
@@ -391,7 +393,7 @@ async fn data(c: &mut PgConnection, tenant: Uuid, doc: &str, of: Of) -> Result<V
         put("doc.notes", text(h.get("notes")));
         put("co.bank_details", brand.bank_details.clone().unwrap_or_default());
         // A vendor looks things up by their own code.
-        let their_code = if sales { "''" } else { "coalesce((select ' (' || v.vendor_sku || ')' from vendor_items v where v.item_id = l.item_id and v.party_id = (select party_id from purchase_orders where id = l.order_id) and v.vendor_sku is not null limit 1), '')" };
+        let their_code = if sales { crate::documents::LESS_DISCOUNT } else { "coalesce((select ' (' || v.vendor_sku || ')' from vendor_items v where v.item_id = l.item_id and v.party_id = (select party_id from purchase_orders where id = l.order_id) and v.vendor_sku is not null limit 1), '')" };
         let lines = sqlx::query(AssertSqlSafe(format!("select coalesce(l.description, i.name, '') || {their_code} as description, l.qty, l.uom, coalesce(l.unit_price, 0) as price, l.tax_amount, l.amount from {lines_table} l join items i on i.id = l.item_id where l.order_id = $1 order by l.line_no"))).bind(id).fetch_all(&mut *c).await?;
         rows = lines
             .iter()

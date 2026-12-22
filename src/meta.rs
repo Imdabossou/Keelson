@@ -339,7 +339,7 @@ fn invoice(side: &'static str) -> Res {
     let fields = vec![
         text("number", "Number").ro().ls(),
         en("doc_type", "Type", &["invoice", "credit"]).def("invoice").ls(),
-        rf("party_id", party_label, party).req().ls(),
+        rf("party_id", party_label, party).req().fill(&[("currency", "currency")]).ls(),
         date("date", "Date").req().def("today").ls(),
         date("due_date", "Due").ls(),
         rf("currency", "Currency", "currencies"),
@@ -1115,7 +1115,7 @@ fn all() -> Vec<Res> {
         delete_when: vec!["draft"],
         fields: vec![
             text("number", "Number").ro().ls(),
-            rf("party_id", "Customer", "customers").req().ls(),
+            rf("party_id", "Customer", "customers").req().fill(&[("currency", "currency")]).ls(),
             text("description", "Description").ls(),
             rf("currency", "Currency", "currencies"),
             rf("branch_id", "Branch", "branches"),
@@ -1620,7 +1620,7 @@ fn all() -> Vec<Res> {
     });
     v.push(Res {
         search: vec!["name"],
-        hidden: vec!["created_by"],
+        hidden: vec!["created_by", "anchor_day"],
         fields: vec![
             text("name", "Name").req().ls(),
             en("what", "Does", &["export", "report_email", "report_alert", "action"]).req().ls(),
@@ -2040,6 +2040,7 @@ fn all() -> Vec<Res> {
             qty("qty_after", "Quantity after").ro().ls(),
             money("value_after", "Value after").ro().ls(),
             text("source", "Source").ro().ls(),
+            rf("kit_id", "Sold in kit", "items").ro(),
         ],
         ..base("stock_moves", "Stock movements", "Stock movement", "inventory", "stock_moves", "source", "created_at desc")
     });
@@ -2063,7 +2064,7 @@ fn all() -> Vec<Res> {
         number: Some(("customer_return", "RMA-")),
         fields: vec![
             text("number", "Number").ro().ls(),
-            rf("party_id", "Customer", "customers").req().ls(),
+            rf("party_id", "Customer", "customers").req().fill(&[("currency", "currency")]).ls(),
             rf("warehouse_id", "Return to", "warehouses").req().ls(),
             date("date", "Date").req().def("today").ls(),
             rf("currency", "Currency", "currencies").def("base"),
@@ -2140,7 +2141,7 @@ fn all() -> Vec<Res> {
         printable: true,
         fields: vec![
             text("number", "Number").ro().ls(),
-            rf("party_id", "Customer", "customers").req().ls(),
+            rf("party_id", "Customer", "customers").req().fill(&[("currency", "currency")]).ls(),
             date("date", "Date").req().def("today").ls(),
             date("valid_until", "Valid until").def("in_30_days").ls(),
             rf("currency", "Currency", "currencies"),
@@ -2181,7 +2182,7 @@ fn all() -> Vec<Res> {
         fields: vec![
             f("from_portal", "Ordered online", "bool").ro(),
             text("number", "Number").ro().ls(),
-            rf("party_id", "Customer", "customers").req().ls(),
+            rf("party_id", "Customer", "customers").req().fill(&[("currency", "currency")]).ls(),
             date("date", "Date").req().def("today").ls(),
             date("due_date", "Wanted by"),
             rf("currency", "Currency", "currencies"),
@@ -2369,7 +2370,7 @@ fn all() -> Vec<Res> {
         fields: vec![
             rf("project_id", "Project", "projects"),
             text("number", "Number").ro().ls(),
-            rf("party_id", "Vendor", "vendors").req().ls(),
+            rf("party_id", "Vendor", "vendors").req().fill(&[("currency", "currency")]).ls(),
             date("date", "Date").req().def("today").ls(),
             date("due_date", "Expected"),
             rf("currency", "Currency", "currencies"),
@@ -2478,7 +2479,7 @@ fn all() -> Vec<Res> {
             fixed: vec![("side", if ar { "ar" } else { "ap" })],
             fields: vec![
                 text("number", "Number").ro().ls(),
-                rf("party_id", label, party).req().ls(),
+                rf("party_id", label, party).req().fill(&[("currency", "currency")]).ls(),
                 rf("currency", "Currency", "currencies").ls(),
                 date("date", "Date").req().def("today").ls(),
                 date("valid_to", "Runs until").ls(),
@@ -2637,6 +2638,7 @@ fn all() -> Vec<Res> {
             boolean("active", "Active").def("true").ls(),
         ],
         collection_actions: vec![act("run_due", "Raise everything due", &[], "service.post").params(vec![date("through", "Up to").req().def("today")])],
+        hidden: vec!["anchor_day"],
         ..base("maintenance_plans", "Maintenance plans", "Maintenance plan", "service", "maintenance_plans", "next_due::text", "next_due")
     });
     v.push(Res {
@@ -3227,6 +3229,7 @@ fn all() -> Vec<Res> {
             money("levy_amount", "Apprenticeship Levy").ro(),
             money("net", "Net pay").ro().ls(),
             status(&["draft", "released", "paid"]),
+            long("to_check", "To check").ro(),
         ],
         lines: Some(Lines {
             table: "pay_run_lines",
@@ -3429,7 +3432,7 @@ fn all() -> Vec<Res> {
         delete_when: vec!["draft"],
         fields: vec![
             text("number", "Number").ro().ls(),
-            rf("party_id", "Customer", "customers").req().ls(),
+            rf("party_id", "Customer", "customers").req().fill(&[("currency", "currency")]).ls(),
             rf("equipment_id", "Equipment", "equipment").ls(),
             date("date", "Date").req().def("today").ls(),
             en("priority", "Priority", &["low", "normal", "high", "urgent"]).def("normal").ls(),

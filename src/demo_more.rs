@@ -90,7 +90,7 @@ pub async fn fill(state: &AppState, tenant: Uuid, user: Uuid, user_name: &str) -
         let row = sqlx::query("select base_currency, ks_dp(base_currency) as dp from tenants where id = $1").bind(tenant).fetch_one(&mut *tx).await?;
         (row.get("base_currency"), row.get("dp"))
     };
-    let ctx = Ctx { user_id: user, user_name: user_name.into(), tenant_id: tenant, base_currency: base.0, base_dp: base.1 as u32, perms: vec!["*".into()], read_only: false, party_id: None, sso_locked: false, idle_minutes: None, allowed_ips: vec![], branches: vec![] };
+    let ctx = Ctx { user_id: user, user_name: user_name.into(), tenant_id: tenant, base_currency: base.0, base_dp: base.1 as u32, perms: vec!["*".into()], read_only: false, party_id: None, sso_locked: false, allowed_ips: vec![], branches: vec![] };
     let mut problems = vec![];
     for part in PARTS {
         let mut tx = db::tenant_tx(&state.pool, tenant, user).await?;
@@ -851,7 +851,8 @@ async fn part_schedules(c: &mut PgConnection, ctx: &Ctx, k: &Known) -> Result<()
     }
     #[allow(unused_variables)]
     let (today, main, std) = (k.today, k.id("warehouses", "MAIN")?, k.id("tax_codes", "STD")?);
-        let morning = (today + Duration::days(1)).and_hms_opt(7, 0, 0).expect("valid").and_utc();
+        let monday = today + Duration::days(7 - i64::from(today.weekday().num_days_from_monday()));
+        let morning = monday.and_hms_opt(7, 0, 0).expect("valid").and_utc();
         mk(c, ctx, "automation_schedules", json!({"name":"Monday reminders","what":"action","action_key":"dunning_letters.run","frequency":"weekly","next_run_at":morning})).await?;
         mk(c, ctx, "automation_schedules", json!({"name":"Depreciation at month end","what":"action","action_key":"assets.depreciate","frequency":"monthly","next_run_at":(month_start(today, -1) - Duration::days(1)).and_hms_opt(22, 0, 0).expect("valid").and_utc()})).await?;
     Ok(())

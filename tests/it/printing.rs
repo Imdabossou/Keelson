@@ -225,7 +225,7 @@ async fn invoices_shipments_and_waves_follow_their_rules_and_anything_can_be_sen
     assert!(shows("W1") && shows("Widget") && shows("3"), "the item and what's left to pick");
     // Voiding isn't releasing.
     let before = jobs(&mut w).await.len();
-    w.c.act("ar_invoices", &inv, "void", json!({"date":"2026-11-05"})).await;
+    w.c.act("ar_invoices", &inv, "void", json!({})).await;
     assert_eq!(jobs(&mut w).await.len(), before);
     // No printers, no offer.
     let w2 = world(&st).await;

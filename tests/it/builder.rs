@@ -947,3 +947,36 @@ async fn receipts_for_a_day_go_to_everyone_who_paid_that_day() {
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{m}");
     assert_eq!(w.c.call("POST", "/api/r/ap_payments/actions/email_receipts", Some(json!({"date":today}))).await.0, StatusCode::NOT_FOUND, "vendors are told by remittance advice");
 }
+
+#[tokio::test]
+async fn an_invoice_in_another_currency_says_its_vat_in_the_companys_own() {
+    let pdf_text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).to_string();
+    let st = state().await;
+    let mut w = world(&st).await;
+    let today = chrono::Local::now().date_naive();
+    w.c.make("exchange_rates", json!({"currency":"EUR","rate_date":today,"rate":"0.85"})).await;
+    let (customer, std) = (w.customer.clone(), w.c.lookup_id("tax_codes", "STD").await);
+    let sold = w.c.lookup_id("accounts", "4000").await;
+    let mut page = async |currency: &str, tax: bool| {
+        let line = json!({"description":"Work","qty":"1","unit_price":"33.33","account_id":sold,"tax_code_id":if tax { json!(std) } else { json!(null) }});
+        let id = w.c.make("ar_invoices", json!({"party_id":customer,"currency":currency,"date":today,"lines":[line.clone(), line]})).await;
+        let (s, _, draft) = crate::external::get_bytes(&w.c, &format!("/api/pdf/ar_invoices/{id}")).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(!pdf_text(draft).contains(&hex("In GBP, for VAT")), "the rate isn't settled until it is released");
+        w.c.act("ar_invoices", &id, "release", json!({})).await;
+        let (s, _, pdf) = crate::external::get_bytes(&w.c, &format!("/api/pdf/ar_invoices/{id}")).await;
+        assert_eq!(s, StatusCode::OK);
+        pdf_text(pdf)
+    };
+    // 6.67 of VAT on each line, 5.67 in pounds: as it was posted, line by line.
+    assert!(page("EUR", true).await.contains(&hex("In GBP, for VAT: 56.66 net at 20%, VAT 11.34.")));
+    assert!(!page("EUR", false).await.contains(&hex("In GBP, for VAT")), "no VAT, nothing to say");
+    assert!(!page("GBP", true).await.contains(&hex("In GBP, for VAT")));
+    // What the customer accounts for themselves isn't among what was charged.
+    let rc = w.c.make("tax_codes", json!({"code":"RC","name":"Reverse charge","rate":"20","reverse_charge":true})).await;
+    let line = |tax: &str| json!({"description":"Work","qty":"1","unit_price":"100","account_id":sold,"tax_code_id":tax});
+    let id = w.c.make("ar_invoices", json!({"party_id":customer,"currency":"EUR","date":today,"lines":[line(&std), line(&rc)]})).await;
+    w.c.act("ar_invoices", &id, "release", json!({})).await;
+    let pdf = pdf_text(crate::external::get_bytes(&w.c, &format!("/api/pdf/ar_invoices/{id}")).await.2);
+    assert!(pdf.contains(&hex("In GBP, for VAT: 85.00 net at 20%, VAT 17.00.")), "{pdf}");
+}

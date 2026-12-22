@@ -74,6 +74,10 @@ pub fn parse_tax_code(raw: &str) -> Result<TaxCode, String> {
         _ => {}
     }
     let bad = || format!("'{raw}' is not a tax code this can read.");
+    // No code has more than a handful of figures. Beyond that it is a slip, and would run off the end of a number.
+    if code.len() > 8 {
+        return Err(bad());
+    }
     if let Some(n) = code.strip_prefix('K') {
         let n: u32 = n.parse().map_err(|_| bad())?;
         return Ok(TaxCode::Addition { annual: Decimal::from(n * 10 + 9), cumulative });

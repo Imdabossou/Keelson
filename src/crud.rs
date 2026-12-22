@@ -10,6 +10,7 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
+use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
 use std::collections::HashMap;
@@ -225,7 +226,10 @@ fn drop_hidden_queries(ctx: &Ctx, r: &Res, q: &mut HashMap<String, String>) {
         }
         unsearched.push(f.name);
     }
-    q.retain(|k, _| !(k.starts_with("custom.") && ctx.field_hidden(r.name, k)));
+    q.retain(|k, _| match k.split_once('.') {
+        Some(("custom" | "cwhere" | "customhas", name)) => !ctx.field_hidden(r.name, &format!("custom.{name}")),
+        _ => true,
+    });
     // Set here whatever the caller sent, and it can only ever narrow a search.
     q.insert(UNSEARCHED.to_string(), unsearched.join(","));
 }
@@ -506,8 +510,29 @@ pub async fn lookup(ctx: Ctx, State(st): State<AppState>, Path(name): Path<Strin
     }
     let key = if r.table == "currencies" { "code" } else { "id" };
     let label = label_expr(r);
-    let extras: String = r.lookup_extra.iter().filter(|c| !ctx.field_hidden(r.name, c)).map(|c| format!(", '{c}', r.{c}")).collect();
-    let open_extra = if r.table == "invoices" { ", 'open_balance', r.open_balance, 'total', r.total" } else { "" };
+    let term = q.get("q").map(|s| s.trim().to_string()).unwrap_or_default();
+    let mut tx = ctx.begin(&st).await?;
+    // An item's price and cost are in the company's own currency. A document in another asks for them in that, at its own
+    // rate or the one on file for its date, worked out just as saving it would. With no rate they come back empty.
+    let other = q.get("currency").filter(|c| r.table == "items" && **c != ctx.base_currency);
+    let rate: Option<Decimal> = match other {
+        Some(currency) => match q.get("rate").and_then(|v| v.parse().ok()).filter(|v| *v > Decimal::ZERO) {
+            Some(own) => Some(own),
+            None => {
+                let on = q.get("on").and_then(|d| d.parse().ok()).unwrap_or_else(|| chrono::Local::now().date_naive());
+                sqlx::query_scalar("select rate from exchange_rates where currency = $1 and rate_date <= $2 order by rate_date desc limit 1").bind(currency).bind(on).fetch_optional(&mut *tx).await?
+            }
+        },
+        None => None,
+    };
+    let extra = |c: &&str| match (other, rate) {
+        (Some(_), Some(rate)) if matches!(*c, "sale_price" | "last_cost") => format!(", '{c}', round(r.{c} / {rate}, 4)"),
+        (Some(_), None) if matches!(*c, "sale_price" | "last_cost") => format!(", '{c}', null"),
+        _ => format!(", '{c}', r.{c}"),
+    };
+    let extras: String = r.lookup_extra.iter().filter(|c| !ctx.field_hidden(r.name, c)).map(extra).collect();
+    let amounts: &[&str] = if r.table == "invoices" { &["open_balance", "total"] } else { &[] };
+    let open_extra: String = amounts.iter().filter(|c| !ctx.field_hidden(r.name, c)).map(|c| format!(", '{c}', r.{c}")).collect();
     let mut w = format!("true{}", fixed_where(r, "r"));
     if r.table == "invoices" && q.get("open").is_some_and(|v| v == "1") {
         w.push_str(" and r.status = 'released' and r.doc_type = 'invoice' and r.open_balance > 0");
@@ -518,19 +543,30 @@ pub async fn lookup(ctx: Ctx, State(st): State<AppState>, Path(name): Path<Strin
             w.push_str(&format!(" and r.party_id = '{p}'"));
         }
     }
-    let term = q.get("q").map(|s| s.trim().to_string()).unwrap_or_default();
+    // One record, wanted by its id, for a form that has the id and needs the name.
+    if let Some(id) = q.get("id").filter(|_| key == "id") {
+        let Ok(id) = Uuid::parse_str(id) else { return Ok(Json(json!({"rows": []}))) };
+        w.push_str(&format!(" and r.id = '{id}'"));
+    }
     let pattern = format!("%{}%", term.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
-    let search = if term.is_empty() { "true".to_string() } else { format!("({label}) ilike $1") };
+    // An item's own code or barcode is that item, ahead of any that only contain it: A1 is not A10.
+    let whole = (r.table == "items" && !term.is_empty()).then_some("(lower(r.sku) = lower($2) or coalesce(r.barcode = $2, false))");
+    let search = match whole {
+        _ if term.is_empty() => "true".to_string(),
+        Some(own) => format!("(({label}) ilike $1 or {own})"),
+        None => format!("({label}) ilike $1"),
+    };
+    let (exact, first) = whole.map(|own| (format!(", 'exact', {own}"), format!("{own} desc, "))).unwrap_or_default();
     let sql = format!(
-        "select jsonb_build_object('id', r.{key}, 'label', {label}{extras}{open_extra}) from {table} r where {w} and {search}
-         order by {label} limit 20",
+        "select jsonb_build_object('id', r.{key}, 'label', {label}{extras}{open_extra}{exact}) from {table} r where {w} and {search}
+         order by {first}{label} limit 20",
         table = r.table
     );
-    let mut tx = ctx.begin(&st).await?;
     let rows: Vec<Value> = if term.is_empty() {
         sqlx::query_scalar(AssertSqlSafe(sql.clone())).fetch_all(&mut *tx).await?
     } else {
-        sqlx::query_scalar(AssertSqlSafe(sql.clone())).bind(pattern).fetch_all(&mut *tx).await?
+        let found = sqlx::query_scalar(AssertSqlSafe(sql.clone())).bind(pattern);
+        if whole.is_some() { found.bind(&term).fetch_all(&mut *tx).await? } else { found.fetch_all(&mut *tx).await? }
     };
     tx.commit().await?;
     Ok(Json(json!({"rows": rows})))
@@ -683,6 +719,40 @@ async fn save_lines(c: &mut PgConnection, r: &Res, id: Uuid, body: &Map<String, 
     Ok(())
 }
 
+/// The rate a document's own currency is worth: its own if it has one, or the latest on file. Only a line that needs an
+/// item's price has to have one.
+async fn item_rate(c: &mut PgConnection, lines: &str, fk: &str, hdr: &str, id: Uuid) -> Result<Decimal> {
+    let (currency, date, rate, needed): (String, chrono::NaiveDate, Option<Decimal>, bool) = sqlx::query_as(AssertSqlSafe(format!(
+        "select h.currency, h.date,
+                case when h.currency = (select base_currency from tenants where id = app_tenant()) then 1
+                     else coalesce(nullif((to_jsonb(h) ->> 'rate')::numeric, 0), (select x.rate from exchange_rates x where x.currency = h.currency and x.rate_date <= h.date order by x.rate_date desc limit 1)) end,
+                exists(select 1 from {lines} l join items i on i.id = l.item_id where l.{fk} = h.id and l.unit_price is null)
+         from {hdr} h where h.id = $1"
+    )))
+    .bind(id)
+    .fetch_one(&mut *c)
+    .await?;
+    match rate {
+        Some(r) if r > Decimal::ZERO => Ok(r),
+        _ if needed => rule(format!("There is no exchange rate for {currency} on or before {date}, so an item's usual price can't be worked out. Add one under Exchange rates, or enter the price.")),
+        _ => Ok(Decimal::ONE),
+    }
+}
+
+/// Sets the price on a customer's list for the lines `which` picks out, where the list has one.
+fn list_price(lines: &str, fk: &str, hdr: &str, factor: &str, which: &str) -> String {
+    format!(
+        "update {lines} l set unit_price = coalesce((
+           select x.price * {factor} from price_list_lines x join price_lists pl on pl.id = x.list_id
+           where x.list_id = b.price_list_id and x.item_id = l.item_id and x.min_qty <= (l.qty * {factor}) and pl.active
+             and (pl.currency is null or pl.currency = h.currency)
+             and (pl.valid_from is null or pl.valid_from <= h.date) and (pl.valid_to is null or pl.valid_to >= h.date)
+           order by x.min_qty desc limit 1), l.unit_price)
+         from items i, {hdr} h, business_accounts b
+         where l.{fk} = $1 and h.id = $1 and i.id = l.item_id and b.id = h.party_id and {which}"
+    )
+}
+
 /// Defaults missing prices and tax from the item, works out each line, and totals the header.
 pub async fn recalc(c: &mut PgConnection, r: &Res, id: Uuid) -> Result<()> {
     let Some(kind) = r.recalc else { return Ok(()) };
@@ -707,6 +777,9 @@ pub async fn recalc(c: &mut PgConnection, r: &Res, id: Uuid) -> Result<()> {
         "so" => ("sales_order_lines", "order_id", "sale_price", "sales_orders"),
         _ => ("purchase_order_lines", "order_id", "last_cost", "purchase_orders"),
     };
+    // Items hold their price and cost in the company's own currency, so a document in another takes them at its rate.
+    let rate = item_rate(c, lines, fk, hdr, id).await?;
+    let own = |amount: String| if rate == Decimal::ONE { amount } else { format!("round({amount} / {rate}, 4)") };
     // Orders can be in any unit the item converts from. Stock always moves in its base unit.
     if matches!(kind, "so" | "po") {
         let unknown: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
@@ -719,10 +792,11 @@ pub async fn recalc(c: &mut PgConnection, r: &Res, id: Uuid) -> Result<()> {
         if let Some(m) = unknown {
             return rule(format!("{m}. Add it under Units of measure."));
         }
+        let usual = own(format!("i.{price} * coalesce((select u.factor from item_uoms u where u.item_id = l.item_id and u.uom = l.uom and l.uom <> i.uom), 1)"));
         sqlx::query(AssertSqlSafe(format!(
             "update {lines} l set uom = coalesce(l.uom, i.uom),
                uom_factor = coalesce((select u.factor from item_uoms u where u.item_id = l.item_id and u.uom = l.uom and l.uom <> i.uom), 1),
-               unit_price = coalesce(l.unit_price, i.{price} * coalesce((select u.factor from item_uoms u where u.item_id = l.item_id and u.uom = l.uom and l.uom <> i.uom), 1))
+               unit_price = coalesce(l.unit_price, {usual})
              from items i where i.id = l.item_id and l.{fk} = $1"
         )))
         .bind(id)
@@ -731,7 +805,8 @@ pub async fn recalc(c: &mut PgConnection, r: &Res, id: Uuid) -> Result<()> {
     }
     // A vendor's agreed price beats the last one paid, unless someone typed a different one.
     if kind == "po" {
-        sqlx::query(
+        let usual = own("i.last_cost * l.uom_factor".into());
+        sqlx::query(AssertSqlSafe(format!(
             "with best as (
                select l.id as line, v.price * l.uom_factor as price
                from purchase_order_lines l join purchase_orders h on h.id = l.order_id join items i on i.id = l.item_id
@@ -739,17 +814,22 @@ pub async fn recalc(c: &mut PgConnection, r: &Res, id: Uuid) -> Result<()> {
                  select x.price from vendor_items x where x.party_id = h.party_id and x.item_id = l.item_id and x.price is not null
                    and x.min_qty <= l.qty * l.uom_factor and (x.currency is null or x.currency = h.currency) and (x.valid_to is null or x.valid_to >= h.date)
                  order by x.min_qty desc limit 1) v
-               where l.order_id = $1 and (l.unit_price is null or l.unit_price = i.last_cost * l.uom_factor))
-             update purchase_order_lines l set unit_price = best.price from best where l.id = best.line",
-        )
+               where l.order_id = $1 and (l.unit_price is null or l.unit_price = {usual}))
+             update purchase_order_lines l set unit_price = best.price from best where l.id = best.line"
+        )))
         .bind(id)
         .execute(&mut *c)
         .await?;
     }
     let party = "(select party_id from {hdr} where id = $1)".replace("{hdr}", hdr);
+    // A credit note gives back what was charged, so the customer's list only fills in a price nobody gave.
+    if kind == "ar" {
+        sqlx::query(AssertSqlSafe(list_price(lines, fk, hdr, "1", "l.unit_price is null and h.doc_type = 'credit'"))).bind(id).execute(&mut *c).await?;
+    }
+    let usual = own(format!("i.{price}"));
     // A rule for the party's tax zone beats the item's usual tax, unless someone chose a different code on the line.
     sqlx::query(AssertSqlSafe(format!(
-        "update {lines} l set description = coalesce(l.description, i.name), unit_price = coalesce(l.unit_price, i.{price}),
+        "update {lines} l set description = coalesce(l.description, i.name), unit_price = coalesce(l.unit_price, {usual}),
            tax_code_id = coalesce(
              case when l.tax_code_id is null or l.tax_code_id = i.tax_code_id then (
                select r.tax_code_id from business_accounts b join tax_zone_rules r on r.zone_id = b.tax_zone_id
@@ -773,22 +853,14 @@ pub async fn recalc(c: &mut PgConnection, r: &Res, id: Uuid) -> Result<()> {
     // Selling prices: the customer's list beats the item's usual price, unless someone typed a different one.
     if matches!(kind, "ar" | "so") {
         let factor = if kind == "so" { "l.uom_factor" } else { "1" };
-        // The price on a blanket order was agreed, so a list does not replace it.
-        let unlocked = if kind == "so" { "and l.blanket_line_id is null" } else { "" };
+        // The price on a blanket order was agreed, so a list does not replace it, nor one already paid in a web shop. Nor does anything that has changed since
+        // an order was confirmed: its invoice charges what the order said.
+        let unlocked = if kind == "so" { "and l.blanket_line_id is null and not l.price_agreed" } else { "and l.so_line_id is null" };
+        let agreed = if kind == "ar" { unlocked } else { "and not l.price_agreed" };
+        let charges = if kind == "ar" { "and h.doc_type = 'invoice'" } else { "" };
         let base_qty = format!("(l.qty * {factor})");
-        sqlx::query(AssertSqlSafe(format!(
-            "update {lines} l set unit_price = coalesce((
-               select x.price * {factor} from price_list_lines x join price_lists pl on pl.id = x.list_id
-               where x.list_id = b.price_list_id and x.item_id = l.item_id and x.min_qty <= {base_qty} and pl.active
-                 and (pl.currency is null or pl.currency = h.currency)
-                 and (pl.valid_from is null or pl.valid_from <= h.date) and (pl.valid_to is null or pl.valid_to >= h.date)
-               order by x.min_qty desc limit 1), l.unit_price)
-             from items i, {hdr} h, business_accounts b
-             where l.{fk} = $1 and h.id = $1 and i.id = l.item_id and b.id = h.party_id and (l.unit_price is null or l.unit_price = i.sale_price * {factor}) {unlocked}"
-        )))
-        .bind(id)
-        .execute(&mut *c)
-        .await?;
+        let usual = format!("(l.unit_price is null or l.unit_price = {}) {unlocked} {charges}", own(format!("i.sale_price * {factor}")));
+        sqlx::query(AssertSqlSafe(list_price(lines, fk, hdr, factor, &usual))).bind(id).execute(&mut *c).await?;
         // A promotion's discount is reworked each time: it comes off if the line stops qualifying. One typed over it stays.
         sqlx::query(AssertSqlSafe(format!(
             "update {lines} l set promotion_id = null, discount_percent = case when l.discount_percent = p.discount_percent then null else l.discount_percent end
@@ -798,7 +870,6 @@ pub async fn recalc(c: &mut PgConnection, r: &Res, id: Uuid) -> Result<()> {
         .execute(&mut *c)
         .await?;
         // Credit notes give back what was charged, so no new offer applies to them.
-        let sells = if kind == "ar" { "and h.doc_type = 'invoice'" } else { "" };
         sqlx::query(AssertSqlSafe(format!(
             "with best as (
                select l.id as line, x.id as promotion, x.discount_percent as percent
@@ -810,7 +881,7 @@ pub async fn recalc(c: &mut PgConnection, r: &Res, id: Uuid) -> Result<()> {
                    and (p.customer_class_id is null or p.customer_class_id = b.customer_class_id)
                    and (p.item_class_id is null or p.item_class_id = (select i.class_id from items i where i.id = l.item_id))
                  order by p.discount_percent desc, p.code limit 1) x
-               where l.{fk} = $1 and l.discount_percent is null and x.discount_percent > b.discount_percent {sells} {unlocked})
+               where l.{fk} = $1 and l.discount_percent is null and x.discount_percent > b.discount_percent {charges} {unlocked})
              update {lines} l set discount_percent = best.percent, promotion_id = best.promotion from best where l.id = best.line"
         )))
         .bind(id)
@@ -818,7 +889,7 @@ pub async fn recalc(c: &mut PgConnection, r: &Res, id: Uuid) -> Result<()> {
         .await?;
         sqlx::query(AssertSqlSafe(format!(
             "update {lines} l set discount_percent = b.discount_percent from {hdr} h, business_accounts b
-             where l.{fk} = $1 and h.id = $1 and b.id = h.party_id and l.discount_percent is null and b.discount_percent > 0"
+             where l.{fk} = $1 and h.id = $1 and b.id = h.party_id and l.discount_percent is null and b.discount_percent > 0 {agreed}"
         )))
         .bind(id)
         .execute(&mut *c)
@@ -951,10 +1022,11 @@ pub async fn create(ctx: Ctx, State(st): State<AppState>, Path(name): Path<Strin
         let changed: Vec<String> = d["changed"].as_array().into_iter().flatten().filter_map(Value::as_str).take(40).map(|s| s.chars().take(300).collect()).collect();
         gl::audit(&mut tx, &ctx, r.name, Some(id), "drafted by Ask Keelson", None, Some(&json!({"request": request, "confirmed": confirmed, "changed": changed}))).await?;
     }
-    let row = if r.name == "email_templates" { crate::emailing::settle_template(&mut tx, r, id).await? } else { read_row(&mut tx, r, id).await? };
+    let mut row = if r.name == "email_templates" { crate::emailing::settle_template(&mut tx, r, id).await? } else { read_row(&mut tx, r, id).await? };
     let mail = crate::automation::on_change(&mut tx, &ctx, r.name, id, None, &row).await?;
     tx.commit().await?;
     crate::automation::send_all(&st, ctx.tenant_id, mail).await;
+    redact(&ctx, r, &mut row);
     Ok(Json(row))
 }
 
@@ -1038,6 +1110,9 @@ pub async fn update(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Path
         crate::emailing::take_over_default(&mut tx, resource, Some(id)).await?;
     }
     let obj = clean(&r.fields, &body, false)?;
+    if r.name == "memberships" && obj.get("active") == Some(&Value::Bool(true)) && let Some(user) = before["user_id"].as_str().and_then(|s| Uuid::parse_str(s).ok()) {
+        crate::tenants::seat_to_switch_on(&mut tx, &st, ctx.tenant_id, user).await?;
+    }
     let version = body.get("version").and_then(Value::as_i64);
     // Any change at all moves the version on, since an approval is for one exact version.
     if !obj.is_empty() || version.is_some() || body.contains_key("lines") || body.contains_key("custom") {
@@ -1055,11 +1130,12 @@ pub async fn update(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Path
     if matches!(r.name, "memberships" | "roles") {
         ensure_admin_remains(&mut tx).await?;
     }
-    let after = if r.name == "email_templates" { crate::emailing::settle_template(&mut tx, r, id).await? } else { read_row(&mut tx, r, id).await? };
+    let mut after = if r.name == "email_templates" { crate::emailing::settle_template(&mut tx, r, id).await? } else { read_row(&mut tx, r, id).await? };
     gl::audit(&mut tx, &ctx, r.name, Some(id), "update", Some(&before), Some(&after)).await?;
     let mail = crate::automation::on_change(&mut tx, &ctx, r.name, id, Some(&before), &after).await?;
     tx.commit().await?;
     crate::automation::send_all(&st, ctx.tenant_id, mail).await;
+    redact(&ctx, r, &mut after);
     Ok(Json(after))
 }
 
@@ -1070,6 +1146,8 @@ pub async fn delete(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Path
         return rule(format!("{} cannot be deleted.", r.title));
     }
     let mut tx = ctx.begin(&st).await?;
+    // Lock first, as an edit does: a release must not slip between the status check and the delete.
+    sqlx::query(AssertSqlSafe(format!("select 1 from {} t where t.id = $1{} for update", r.table, fixed_where(r, "t")))).bind(id).fetch_one(&mut *tx).await?;
     let before = read_row(&mut tx, r, id).await?;
     if r.name == "roles" {
         if before["builtin"] == true {
@@ -1085,11 +1163,15 @@ pub async fn delete(ctx: Ctx, State(st): State<AppState>, Path((name, id)): Path
     if !r.delete_when.is_empty() && !status.is_some_and(|s| r.delete_when.contains(&s)) {
         return rule(format!("This {} can no longer be deleted.", r.singular.to_lowercase()));
     }
-    if r.name == "ar_invoices" {
-        sqlx::query("update time_entries set status = 'released', invoice_id = null where invoice_id = $1").bind(id).execute(&mut *tx).await?;
+    if r.table == "invoices" {
+        crate::subledger::free_sources(&mut tx, id).await?;
+        // The period stays billed, as it does when a contract's bill is voided: deleting one is a choice not to charge it.
+        sqlx::query("update contract_bills set invoice_id = null where invoice_id = $1").bind(id).execute(&mut *tx).await?;
     }
     sqlx::query(AssertSqlSafe(format!("delete from {} t where t.id = $1{}", r.table, fixed_where(r, "t")))).bind(id).execute(&mut *tx).await?;
     sqlx::query("delete from custom_values where entity = $1 and entity_id = $2").bind(r.name).bind(id).execute(&mut *tx).await?;
+    // Nobody could reach its files again, and they would go on counting towards the company's storage.
+    sqlx::query("delete from attachments where entity = $1 and entity_id = $2").bind(r.name).bind(id).execute(&mut *tx).await?;
     if matches!(r.name, "memberships" | "roles") {
         ensure_admin_remains(&mut tx).await?;
     }

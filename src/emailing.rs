@@ -315,7 +315,7 @@ pub async fn send_record(ctx: &Ctx, st: &AppState, r: &Res, id: Uuid, p: &Value)
         return rule("Email isn't set up. Add an account under Email accounts.");
     }
     let mut tx = ctx.begin(st).await?;
-    let row = crud::read_row(&mut tx, r, id).await?;
+    let mut row = crud::read_row(&mut tx, r, id).await?;
     let chosen = p.get("template_id").and_then(Value::as_str).and_then(|s| s.parse::<Uuid>().ok());
     let template = match chosen {
         Some(t) => t,
@@ -335,6 +335,7 @@ pub async fn send_record(ctx: &Ctx, st: &AppState, r: &Res, id: Uuid, p: &Value)
     crate::gl::audit(&mut tx, ctx, r.name, Some(id), "email", None, Some(&json!({"to": to}))).await?;
     tx.commit().await?;
     crate::mailbox::send(st, ctx.tenant_id, &m.task, &to, &m.subject, m.body, attachment).await.map_err(|e| AppError::Rule(format!("{e:#}")))?;
+    crud::redact(ctx, r, &mut row);
     Ok(Json(json!({"record": row, "redirect": null, "message": format!("Sent to {to}.")})))
 }
 

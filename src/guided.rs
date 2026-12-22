@@ -21,7 +21,7 @@ pub async fn queue(ctx: Ctx, State(st): State<AppState>) -> Result<Json<Value>> 
         "select to_jsonb(x) from (select s.id, s.number, s.date, b.name as customer, w.code as warehouse, o.priority, s.picker_id, u.name as picker,
                 (select count(*) from shipment_lines l where l.shipment_id = s.id) as lines
          from shipments s join sales_orders o on o.id = s.order_id join business_accounts b on b.id = s.party_id join warehouses w on w.id = s.warehouse_id left join users u on u.id = s.picker_id
-         where s.status = 'draft' and s.picked_at is null order by o.priority desc nulls last, s.date, s.number limit 200) x",
+         where s.status = 'draft' and s.picked_at is null order by o.priority, s.date, s.number limit 200) x",
     )
     .fetch_all(&mut *tx)
     .await?;

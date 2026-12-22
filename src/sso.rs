@@ -256,6 +256,10 @@ async fn finish(st: &AppState, headers: &HeaderMap, q: &HashMap<String, String>)
                     if !cfg.get::<bool, _>("auto_provision") {
                         return Err(AppError::Forbidden("not a member, and this company does not add people automatically".into()));
                     }
+                    // Another company has shown it owns this address's domain, so only it can make accounts there.
+                    if crate::identity::holder(&mut tx, &email).await?.is_some_and(|h| h != company) {
+                        return Err(AppError::Forbidden("that email domain belongs to another company".into()));
+                    }
                     let role: Option<Uuid> = cfg.get("default_role_id");
                     let Some(role) = role else { return Err(AppError::Forbidden("no default role is set for new people".into())) };
                     let used: i64 = sqlx::query_scalar("select count(*) from memberships where active and party_id is null").fetch_one(&mut *tx).await?;

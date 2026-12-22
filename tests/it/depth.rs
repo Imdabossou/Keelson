@@ -128,4 +128,10 @@ async fn campaign_email_offers_a_way_out_and_respects_it() {
     let camp2 = w.c.make("campaigns", json!({"code":"E2","name":"Again","email_subject":"S","email_body":"B","lines":[{"lead_id":a},{"lead_id":b}]})).await;
     let r = w.c.act("campaigns", &camp2, "email_members", json!({})).await;
     assert!(r["message"].as_str().unwrap().contains("Sent to 1"), "the unsubscribed stay out of later campaigns: {r}");
+    // The same person kept as a contact as well is still the person who asked to stop.
+    let customer = w.customer.clone();
+    let same = w.c.make("contacts", json!({"account_id":customer,"name":"Ann again","email":"A@t.example"})).await;
+    let camp3 = w.c.make("campaigns", json!({"code":"E3","name":"Contacts","email_subject":"S","email_body":"B","lines":[{"contact_id":same}]})).await;
+    let r = w.c.act("campaigns", &camp3, "email_members", json!({})).await;
+    assert!(r["message"].as_str().unwrap().contains("Sent to 0"), "{r}");
 }

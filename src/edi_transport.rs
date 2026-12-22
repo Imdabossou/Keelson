@@ -167,7 +167,7 @@ async fn deliver(st: &AppState, d: &sqlx::postgres::PgRow) -> std::result::Resul
     let (standard, content): (String, String) = (d.get("standard"), d.get("content"));
     let name = file_name(d.get::<Option<String>, _>("doc_type").as_deref().unwrap_or("edi"), d.get::<Option<String>, _>("reference").as_deref().unwrap_or(""), id, &standard);
     let media = if standard == "x12" { "application/edi-x12" } else { "application/edifact" };
-    match d.get::<String, _>("transport").as_str() {
+    match d.get::<Option<String>, _>("transport").ok_or("There is no trading partner with this code and standard any more.")?.as_str() {
         "sftp" => {
             let t = target(st, d)?;
             let dir: Option<String> = d.get("out_dir");
@@ -239,7 +239,7 @@ pub async fn send_due(st: &AppState, owner: &PgPool) -> anyhow::Result<usize> {
         let ids: Vec<Uuid> = sqlx::query_scalar("update edi_messages set next_at = now() + interval '5 minutes', attempts = attempts + 1 where id in (select id from edi_messages where send_status = 'pending' and next_at <= now() order by created_at limit 50 for update skip locked) returning id").fetch_all(&mut *tx).await?;
         let due = sqlx::query(
             "select m.id, m.attempts, m.standard, m.doc_type, m.reference, m.content, p.transport, p.url, p.as2_from, p.as2_to, p.as2_certificate, p.sftp_host, p.sftp_port, p.sftp_user, p.sftp_host_key, p.out_dir, p.secret_enc
-             from edi_messages m join edi_partners p on p.standard = m.standard and p.partner_code = m.partner_code where m.id = any($1)",
+             from edi_messages m left join edi_partners p on p.standard = m.standard and p.partner_code = m.partner_code where m.id = any($1)",
         )
         .bind(&ids)
         .fetch_all(&mut *tx)
@@ -278,23 +278,40 @@ pub async fn collect(st: &AppState, tenant: Uuid, partner: Uuid) -> std::result:
     let listing = sftp.read_dir(dir.clone().filter(|x| !x.trim().is_empty()).unwrap_or_else(|| ".".to_string())).await.map_err(|e| format!("The folder could not be read: {e}."))?;
     let c = ctx::system(st, tenant, "EDI").await.map_err(|e| e.to_string())?;
     let mut done = 0;
-    for entry in listing.take(50) {
+    // A file that can't be taken is left where it is and reported, and the rest still come in.
+    let mut problem = None;
+    let waiting = listing.filter(|e| !e.file_name().starts_with('.') && !e.file_name().ends_with(".part") && e.metadata().is_regular());
+    for entry in waiting.take(200) {
+        if done >= 50 {
+            break;
+        }
         let name = entry.file_name();
-        if name.starts_with('.') || name.ends_with(".part") || !entry.metadata().is_regular() {
+        if entry.metadata().size.unwrap_or(0) > MAX_FILE {
+            problem.get_or_insert(format!("{name} is too large to read."));
             continue;
         }
-        if entry.metadata().size.unwrap_or(0) > MAX_FILE {
-            return Err(format!("{name} is too large to read."));
-        }
         let path = join(dir.as_deref(), &name);
-        let bytes = sftp.read(&path).await.map_err(|e| format!("{name} could not be read: {e}."))?;
-        let text = String::from_utf8_lossy(&bytes).to_string();
-        receive_text(st, &c, &text).await.map_err(|e| e.to_string())?;
+        let bytes = match sftp.read(&path).await {
+            Ok(b) => b,
+            Err(e) => {
+                problem.get_or_insert(format!("{name} could not be read: {e}."));
+                continue;
+            }
+        };
+        if let Err(e) = receive_text(st, &c, &readable(&bytes)).await {
+            problem.get_or_insert(format!("{name}: {e}"));
+            continue;
+        }
         sftp.remove_file(&path).await.map_err(|e| format!("{name} was read but could not be removed: {e}."))?;
         done += 1;
     }
     let _ = sftp.close().await;
-    Ok(done)
+    problem.map_or(Ok(done), Err)
+}
+
+/// The database can't hold a null character in text, and no EDI file has a use for one.
+fn readable(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).replace('\0', "")
 }
 
 async fn receive_text(st: &AppState, c: &Ctx, text: &str) -> Result<String> {
@@ -347,7 +364,7 @@ pub async fn inbound(State(st): State<AppState>, Path((tenant, partner)): Path<(
         return Err(AppError::Unauthorized);
     }
     let c = ctx::system(&st, tenant, "EDI").await?;
-    let message = receive_text(&st, &c, &String::from_utf8_lossy(&body)).await?;
+    let message = receive_text(&st, &c, &readable(&body)).await?;
     Ok((StatusCode::OK, Json(json!({"message": message}))))
 }
 

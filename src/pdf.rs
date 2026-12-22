@@ -4,10 +4,30 @@
 const H: [u16; 95] = [278,278,355,556,556,889,667,191,333,333,389,584,278,333,278,278,556,556,556,556,556,556,556,556,556,556,278,278,584,584,584,556,1015,667,667,722,722,667,611,778,722,278,500,667,556,833,722,778,667,778,722,667,611,722,667,944,667,667,611,278,278,278,469,556,333,556,556,500,556,556,278,556,556,222,222,500,222,833,556,556,556,556,333,500,278,556,500,722,500,500,500,334,260,334,584];
 const B: [u16; 95] = [278,333,474,556,556,889,722,238,333,333,389,584,278,333,278,278,556,556,556,556,556,556,556,556,556,556,333,333,584,584,584,611,975,722,722,722,722,667,611,778,722,278,556,722,611,833,722,778,667,778,722,667,611,722,667,944,667,667,611,333,278,333,584,556,333,556,611,556,611,556,333,611,611,278,278,556,278,889,611,611,611,611,389,556,333,611,556,778,556,556,500,389,280,389,584];
 
-/// Characters outside Windows-1252 print as a question mark rather than breaking the file.
+/// The plain letter for each of Latin Extended-A, U+0100 to U+017F: Polish, Czech, Hungarian, Turkish, Baltic and more.
+const LATIN_A: &[u8; 128] = b"AaAaAaCcCcCcCcDdDdEeEeEeEeEeGgGgGgGgHhHhIiIiIiIiIiIiJjKkkLlLlLlLlLlNnNnNnnNnOoOoOoOoRrRrRrSsSsSsSsTtTtTtUuUuUuUuUuUuWwYyYZzZzZzs";
+
+/// Letters the standard fonts lack print as the plain letter beneath: Lukasz for Łukasz, never ?ukasz. Alphabets with no
+/// Latin letter beneath them print as a question mark rather than breaking the file.
 fn winansi(s: &str) -> Vec<u8> {
     s.chars()
         .map(|c| match c as u32 {
+            0x0160 => 0x8a,
+            0x0161 => 0x9a,
+            0x0152 => 0x8c,
+            0x0153 => 0x9c,
+            0x017d => 0x8e,
+            0x017e => 0x9e,
+            0x0178 => 0x9f,
+            0x2022 => 0x95,
+            0x2122 => 0x99,
+            0x0100..=0x017f => LATIN_A[(c as u32 - 0x100) as usize],
+            0x0218 => b'S',
+            0x0219 => b's',
+            0x021a => b'T',
+            0x021b => b't',
+            0x2010 | 0x2011 | 0x2212 => b'-',
+            0x2009 | 0x202f => b' ',
             0x20..=0x7e | 0xa0..=0xff => c as u32 as u8,
             0x20ac => 0x80,
             0x2018 => 0x91,
@@ -226,6 +246,15 @@ impl Pdf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn letters_the_fonts_lack_print_as_the_nearest_one() {
+        let said = |s: &str| winansi(s).iter().map(|b| *b as char).collect::<String>();
+        assert_eq!(said("Łukasz Żółć"), "Lukasz Z\u{f3}lc");
+        assert_eq!(said("Dvořák Ångström Őry Işık Țîru"), "Dvor\u{e1}k \u{c5}ngstr\u{f6}m Ory Isik T\u{ee}ru");
+        assert_eq!(winansi("Šž€"), [0x8a, 0x9e, 0x80], "these it has");
+        assert_eq!(said("Ж"), "?");
+    }
 
     #[test]
     fn measures_and_wraps() {

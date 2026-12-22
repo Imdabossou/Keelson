@@ -47,11 +47,14 @@ pub async fn estimate_to_quote(c: &mut PgConnection, ctx: &Ctx, id: Uuid) -> Res
     }
     let Some(party) = e.get::<Option<Uuid>, _>("party_id") else { return rule("Choose a customer first.") };
     let qty: Decimal = e.get("qty");
+    // The estimate is worked out in the company's own money, and the quote goes out in the customer's. Its price was
+    // worked out for this job, so the customer's usual discount and any offer don't come off it as well.
+    let rate = crate::operations::party_rate(c, ctx, party).await?;
     let mut body = Map::new();
     body.insert("party_id".into(), json!(party));
     body.insert("date".into(), json!(chrono::Local::now().date_naive()));
     body.insert("reference".into(), json!(e.get::<String, _>("number")));
-    body.insert("lines".into(), json!([{"item_id": e.get::<Uuid, _>("item_id"), "qty": qty, "unit_price": (p.price / qty).round_dp(4)}]));
+    body.insert("lines".into(), json!([{"item_id": e.get::<Uuid, _>("item_id"), "qty": qty, "unit_price": crate::gl::from_base((p.price / qty).round_dp(4), rate), "discount_percent": "0"}]));
     let so = crud::create_record(c, ctx, crud::res("sales_quotes")?, body).await?;
     sqlx::query("update mfg_estimates set status = 'quoted', sales_order_id = $2, version = version + 1 where id = $1").bind(id).bind(so).execute(&mut *c).await?;
     Ok(so)
@@ -146,6 +149,10 @@ pub async fn build(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>, J
     if unit < Decimal::ZERO {
         return rule("Those choices come to less than nothing.");
     }
+    // Configured prices are in the company's own currency.
+    let of = sqlx::query("select currency, date from sales_orders where id = $1").bind(b.order_id).fetch_one(&mut *tx).await?;
+    let rate = crate::gl::resolve_rate(&mut tx, &ctx, &of.get::<String, _>("currency"), of.get("date"), None).await?;
+    let unit = crate::gl::from_base(unit, rate);
     let spec = picked.iter().map(|o| format!("{}: {}", o.get::<String, _>("feature"), o.get::<String, _>("choice"))).collect::<Vec<_>>().join(", ");
     let line_no: i32 = sqlx::query_scalar("select coalesce(max(line_no), 0) + 1 from sales_order_lines where order_id = $1").bind(b.order_id).fetch_one(&mut *tx).await?;
     let order: String = sqlx::query_scalar("select number from sales_orders where id = $1").bind(b.order_id).fetch_one(&mut *tx).await?;
@@ -187,9 +194,10 @@ pub async fn build(ctx: Ctx, State(st): State<AppState>, Path(id): Path<Uuid>, J
         .await?;
     let so = crud::res("sales_orders")?;
     crud::recalc(&mut tx, so, b.order_id).await?;
-    let row = crud::read_row(&mut tx, so, b.order_id).await?;
+    let mut row = crud::read_row(&mut tx, so, b.order_id).await?;
     crate::gl::audit(&mut tx, &ctx, "sales_orders", Some(b.order_id), "configured line", None, Some(&json!({"configurator": k.get::<String, _>("code"), "spec": spec}))).await?;
     tx.commit().await?;
+    crud::redact(&ctx, so, &mut row);
     Ok(Json(json!({"record": row, "unit_price": unit, "description": description, "bom_id": bom})))
 }
 
@@ -301,7 +309,16 @@ pub async fn machine_event(ctx: Ctx, State(st): State<AppState>, Json(b): Json<M
 /// Books a machine's run to its order, the same as someone clocking on and off: hours on the step, scrap with them.
 async fn book_run(c: &mut PgConnection, machine: Uuid, center: Option<Uuid>, order: Uuid, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<()> {
     let Some(center) = center else { return rule("This machine has no work centre to book to.") };
-    let scrap: Decimal = sqlx::query_scalar("select coalesce(sum(scrap_qty), 0) from machine_events where machine_id = $1 and at >= $2 and at <= $3").bind(machine).bind(from).bind(to).fetch_one(&mut *c).await?;
+    // Scrap on the message that started this run is this run's, unless that message also ended another one, which has it already.
+    let scrap: Decimal = sqlx::query_scalar(
+        "select coalesce(sum(scrap_qty), 0) from machine_events where machine_id = $1 and at <= $3 and (at > $2 or (at = $2 and not coalesce(
+           (select p.state = 'running' and p.order_id is not null from machine_events p where p.machine_id = $1 and p.at < $2 and p.state is not null order by p.at desc limit 1), false)))",
+    )
+    .bind(machine)
+    .bind(from)
+    .bind(to)
+    .fetch_one(&mut *c)
+    .await?;
     let hours = Decimal::from((to - from).num_seconds()) / Decimal::from(3600);
     let log: Uuid = sqlx::query_scalar("insert into shop_floor_logs (order_id, work_center_id, started_at, notes) values ($1,$2,$3,'From the machine') returning id").bind(order).bind(center).bind(from).fetch_one(&mut *c).await?;
     crate::actions::clock_out(c, log, Some(hours.round_dp(2)), Some(scrap)).await?;

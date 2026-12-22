@@ -105,7 +105,7 @@ pub async fn callback(State(st): State<AppState>, headers: HeaderMap, Query(q): 
     other.need("gl.post")?;
     let (id, secret) = client(&st)?;
     let cb = callback_url(&st)?;
-    let res = reqwest::Client::new().post(format!("{}/oauth/token", base(&st))).form(&[("grant_type", "authorization_code"), ("code", code.as_str()), ("client_id", id), ("client_secret", secret), ("redirect_uri", cb.as_str())]).send().await.map_err(|e| anyhow::anyhow!("hmrc: {e}"))?;
+    let res = crate::net::http().post(format!("{}/oauth/token", base(&st))).form(&[("grant_type", "authorization_code"), ("code", code.as_str()), ("client_id", id), ("client_secret", secret), ("redirect_uri", cb.as_str())]).send().await.map_err(|e| anyhow::anyhow!("hmrc: {e}"))?;
     if !res.status().is_success() {
         return rule("HMRC refused the connection. Try again.");
     }
@@ -129,7 +129,7 @@ pub(crate) async fn access_token(ctx: &Ctx, st: &AppState) -> Result<String> {
     let Some(enc) = enc else { return rule("The connection to HMRC has expired. Connect again under Settings.") };
     let refresh = st.vault.decrypt(&enc)?;
     let (id, secret) = client(st)?;
-    let res = reqwest::Client::new().post(format!("{}/oauth/token", base(st))).form(&[("grant_type", "refresh_token"), ("refresh_token", refresh.as_str()), ("client_id", id), ("client_secret", secret)]).send().await.map_err(|e| anyhow::anyhow!("hmrc: {e}"))?;
+    let res = crate::net::http().post(format!("{}/oauth/token", base(st))).form(&[("grant_type", "refresh_token"), ("refresh_token", refresh.as_str()), ("client_id", id), ("client_secret", secret)]).send().await.map_err(|e| anyhow::anyhow!("hmrc: {e}"))?;
     if !res.status().is_success() {
         return rule("The connection to HMRC has expired. Connect again under Settings.");
     }
@@ -192,7 +192,7 @@ pub async fn obligations(ctx: Ctx, State(st): State<AppState>, Query(q): Query<H
     let today = chrono::Local::now().date_naive();
     let from = q.get("from").cloned().unwrap_or_else(|| (today - chrono::Duration::days(365)).to_string());
     let to = q.get("to").cloned().unwrap_or_else(|| today.to_string());
-    let res = with_client(with_headers(reqwest::Client::new().get(format!("{}/organisations/vat/{vrn}/obligations", base(&st))).query(&[("from", from), ("to", to)]), &token, &ctx), &Value::Null, "direct").send().await.map_err(|e| anyhow::anyhow!("hmrc: {e}"))?;
+    let res = with_client(with_headers(crate::net::http().get(format!("{}/organisations/vat/{vrn}/obligations", base(&st))).query(&[("from", from), ("to", to)]), &token, &ctx), &Value::Null, "direct").send().await.map_err(|e| anyhow::anyhow!("hmrc: {e}"))?;
     if !res.status().is_success() {
         return rule("HMRC did not return the filing periods. Check the VAT number and connection.");
     }
@@ -236,7 +236,7 @@ pub async fn file_return(ctx: &Ctx, st: &AppState, id: Uuid, client: &Value, ip:
         "totalAcquisitionsExVAT": num0(row.get("box9")),
         "finalised": true,
     });
-    let res = with_client(with_headers(reqwest::Client::new().post(format!("{}/organisations/vat/{vrn}/returns", base(st))).json(&body), &token, ctx), client, ip).send().await.map_err(|e| anyhow::anyhow!("hmrc: {e}"))?;
+    let res = with_client(with_headers(crate::net::http().post(format!("{}/organisations/vat/{vrn}/returns", base(st))).json(&body), &token, ctx), client, ip).send().await.map_err(|e| anyhow::anyhow!("hmrc: {e}"))?;
     let code = res.status();
     let answer: Value = res.json().await.unwrap_or(Value::Null);
     if !code.is_success() {
@@ -246,8 +246,9 @@ pub async fn file_return(ctx: &Ctx, st: &AppState, id: Uuid, client: &Value, ip:
     }
     let reference = answer["formBundleNumber"].as_str().map(str::to_string).unwrap_or_else(|| "accepted".to_string());
     sqlx::query("update tax_returns set status = 'filed', filed_at = now(), filing_reference = $2, version = version + 1 where id = $1").bind(id).bind(&reference).execute(&mut *tx).await?;
-    let after = crud::read_row(&mut tx, r, id).await?;
+    let mut after = crud::read_row(&mut tx, r, id).await?;
     gl::audit(&mut tx, ctx, r.name, Some(id), "file", None, Some(&json!({"reference": reference}))).await?;
     tx.commit().await?;
+    crud::redact(ctx, r, &mut after);
     Ok(Json(json!({"record": after, "redirect": null})))
 }
