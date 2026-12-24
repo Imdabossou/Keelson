@@ -36,6 +36,11 @@ function h(tag, attrs, ...kids) {
 
 class ApiError extends Error { constructor(msg, status) { super(msg); this.status = status; } }
 
+// Waits for the server. A connection can go before it answers or part way through the answer, and both are said the same.
+async function reached(answer) {
+  try { return await answer; } catch { throw new ApiError('Could not reach the server. Check your connection and try again.', 0); }
+}
+
 async function api(method, path, body, raw) {
   const opts = { method, headers: {}, credentials: 'same-origin' };
   // Says which company this tab is showing, so nothing lands in another one switched to elsewhere.
@@ -43,9 +48,8 @@ async function api(method, path, body, raw) {
   if (raw instanceof Blob) { opts.body = raw; opts.headers['Content-Type'] = raw.type || 'application/octet-stream'; }
   else if (raw !== undefined) { opts.body = raw; opts.headers['Content-Type'] = 'text/csv'; }
   else if (body !== undefined) { opts.body = JSON.stringify(body); opts.headers['Content-Type'] = 'application/json'; }
-  let res;
-  try { res = await fetch('/api' + path, opts); } catch { throw new ApiError('Could not reach the server. Check your connection and try again.', 0); }
-  const text = await res.text();
+  const res = await reached(fetch('/api' + path, opts));
+  const text = await reached(res.text());
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch { data = text; }
   if (!res.ok) {
@@ -2556,20 +2560,19 @@ function layoutEditor(L, cols, preview, restart, opts) {
 // Saves a file the server makes. It is asked for as any other page's figures are, saying which company this tab shows, so
 // one left open after a switch elsewhere can't quietly save another company's.
 async function download(path) {
-  let res;
-  try { res = await fetch('/api' + path, { credentials: 'same-origin', headers: state.shownCompany ? { 'X-Company': state.shownCompany } : {} }); } catch { throw new ApiError('Could not reach the server. Check your connection and try again.', 0); }
+  const res = await reached(fetch('/api' + path, { credentials: 'same-origin', headers: state.shownCompany ? { 'X-Company': state.shownCompany } : {} }));
   if (!res.ok) { let why = 'The file could not be made.'; try { why = (await res.json()).error || why; } catch { /* not JSON */ } throw new ApiError(why, res.status); }
   const name = /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') || '');
-  const url = URL.createObjectURL(await res.blob());
+  const url = URL.createObjectURL(await reached(res.blob()));
   h('a', { href: url, download: name ? name[1] : 'download' }).click();
   setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 
 // Asks the server for a PDF made from what is on screen, and opens it in a new tab.
 async function openPdf(path, body) {
-  const res = await fetch('/api' + path, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', ...(state.shownCompany ? { 'X-Company': state.shownCompany } : {}) }, body: JSON.stringify(body) });
+  const res = await reached(fetch('/api' + path, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', ...(state.shownCompany ? { 'X-Company': state.shownCompany } : {}) }, body: JSON.stringify(body) }));
   if (!res.ok) { let why = 'The page could not be made.'; try { why = (await res.json()).error || why; } catch { /* not JSON */ } throw new ApiError(why, res.status); }
-  const url = URL.createObjectURL(await res.blob());
+  const url = URL.createObjectURL(await reached(res.blob()));
   h('a', { href: url, target: '_blank', rel: 'noopener' }).click();
   setTimeout(() => URL.revokeObjectURL(url), 60000);
 }

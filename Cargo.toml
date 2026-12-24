@@ -1,6 +1,6 @@
 [package]
 name = "keelson"
-version = "1.2.1"
+version = "1.2.2"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 description = "Multi-tenant cloud ERP: general ledger, receivables, payables, cash, inventory, sales, purchasing, projects, CRM, manufacturing and fixed assets."
@@ -37,11 +37,12 @@ rand = "0.10"
 ring = "0.17"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 rust-embed = "8"
-russh = { version = "0.65", default-features = false, features = ["ring"] }
+# What partners' servers commonly ask for. RSA stays off: the library behind it has a known weakness and no fix.
+russh = { version = "0.66", default-features = false, features = ["ring", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-encryption", "hash-sha1"] }
 russh-sftp = "4"
 regex = "1"
 libc = "0.2"
-rust_xlsxwriter = "0.104"
+rust_xlsxwriter = "0.106"
 rust_decimal = { version = "1", features = ["serde-str"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }

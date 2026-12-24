@@ -392,3 +392,22 @@ pub async fn host_key_action(ctx: &Ctx, st: &AppState, id: Uuid) -> Result<Value
     let found = read_host_key(st, &host, d.get::<i32, _>("sftp_port") as u16).await.map_err(AppError::Rule)?;
     Ok(json!({"message": format!("The server presents {found}. Check this with the partner, by a route you already trust, before saving it as the host key.")}))
 }
+
+#[cfg(test)]
+mod tests {
+    /// An update of the SSH library can switch these off without a word, and a partner's server then can't be reached.
+    #[test]
+    fn the_ways_partners_servers_are_spoken_to_are_all_there() {
+        let p = russh::Preferred::DEFAULT;
+        let ciphers: Vec<&str> = p.cipher.iter().map(|c| c.as_ref()).collect();
+        assert_eq!(ciphers, ["chacha20-poly1305@openssh.com", "aes256-gcm@openssh.com", "aes256-ctr", "aes192-ctr", "aes128-ctr"]);
+        let exchanges: Vec<&str> = p.kex.iter().map(|k| k.as_ref()).collect();
+        for k in ["mlkem768x25519-sha256", "curve25519-sha256", "diffie-hellman-group-exchange-sha256", "diffie-hellman-group16-sha512", "diffie-hellman-group14-sha256"] {
+            assert!(exchanges.contains(&k), "{k}: {exchanges:?}");
+        }
+        let keys: Vec<String> = p.key.iter().map(|k| k.to_string()).collect();
+        for k in ["ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521"] {
+            assert!(keys.iter().any(|x| x == k), "{k}: {keys:?}");
+        }
+    }
+}

@@ -314,6 +314,25 @@ const BASE = process.env.BASE || 'http://127.0.0.1:8080';
   });
   await ctx.close();
 
+  await check('an answer cut off part way is told as a lost connection', async () => {
+    const cut = await open();
+    try {
+      await cut.page.goto(BASE + '/#/r/customers');
+      const csv = cut.page.locator('button', { hasText: 'Export CSV' });
+      await csv.waitFor();
+      // The server starts to answer, and the connection goes before it has finished.
+      await cut.page.evaluate(() => {
+        window.fetch = async () => new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('{"rows":[')); setTimeout(() => c.error(new DOMException('The operation was aborted.', 'AbortError')), 50); } }), { status: 200 });
+      });
+      const lost = 'Could not reach the server. Check your connection and try again.';
+      await csv.click();
+      await cut.page.locator('#msg', { hasText: lost }).waitFor({ timeout: 5000 });
+      await cut.page.evaluate(() => { location.hash = '#/r/items'; });
+      await cut.page.locator('h1', { hasText: 'Items' }).waitFor({ timeout: 5000 });
+      await cut.page.locator('#msg', { hasText: lost }).waitFor({ timeout: 5000 });
+    } finally { await cut.ctx.close(); }
+  });
+
   await check('the boards move a week at a time west of Greenwich too', async () => {
     const west = await open({ timezoneId: 'America/New_York', locale: 'en-US' });
     try {
